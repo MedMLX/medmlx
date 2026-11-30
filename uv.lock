@@ -584,7 +584,7 @@ wheels = [
 
 [[package]]
 name = "medmlx"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "." }
 dependencies = [
     { name = "medmlx-core" },
@@ -703,8 +703,8 @@ requires-dist = [
     { name = "mlx-reason-ct", extras = ["tools"], marker = "extra == 'reason-tools'", specifier = ">=0.9.0,<0.10" },
     { name = "mlx-segment-ct", marker = "extra == 'all'", specifier = ">=0.4.1,<0.5" },
     { name = "mlx-segment-ct", marker = "extra == 'segment'", specifier = ">=0.4.1,<0.5" },
-    { name = "mlxradiomics", marker = "extra == 'all'", specifier = ">=1.2.0,<1.3" },
-    { name = "mlxradiomics", marker = "extra == 'vision'", specifier = ">=1.2.0,<1.3" },
+    { name = "mlxradiomics", marker = "extra == 'all'", specifier = ">=1.3.0,<1.4" },
+    { name = "mlxradiomics", marker = "extra == 'vision'", specifier = ">=1.3.0,<1.4" },
     { name = "musclemap-mlx", marker = "extra == 'all'", specifier = ">=0.3.0,<0.4" },
     { name = "musclemap-mlx", marker = "extra == 'segment'", specifier = ">=0.3.0,<0.4" },
     { name = "nibabel", marker = "extra == 'all'", specifier = ">=5.4.2,<6" },
@@ -907,7 +907,7 @@ wheels = [
 
 [[package]]
 name = "mlxradiomics"
-version = "1.2.1"
+version = "1.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "isal" },
@@ -919,9 +919,9 @@ dependencies = [
     { name = "scipy" },
     { name = "simpleitk" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/33/9a/141c565fbdf7bbfdcc322f671e283a4d325831150fec2eef4566a1fcda80/mlxradiomics-1.2.1.tar.gz", hash = "sha256:33168abd5c3efb432882b9a6eb07a9f6ddd84181a446c1a1ed5a6981dd1898d3", size = 365162, upload-time = "2026-11-27T01:40:39.537Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ed/21/f6e26c3d5e118d0fe80ed46e6077bd5d1b0d2b8593b75d19c0be10c0f4b9/mlxradiomics-1.3.0.tar.gz", hash = "sha256:3adc617ba81a05e88dee31a4ff181e4a2e4f7ade4306ee0ca006ea97b13f1e35", size = 370465, upload-time = "2026-11-30T06:59:05.006Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d9/cc/7a5b4ffb14f7a73f67b30be3fe3d6f038a98da219c337a7c351a5109e61a/mlxradiomics-1.2.1-py3-none-any.whl", hash = "sha256:d93e60291abea9eb8eb03781f947a4698a274e8c3675438bce6868d5078b1fac", size = 417921, upload-time = "2026-11-27T01:40:38.241Z" },
+    { url = "https://files.pythonhosted.org/packages/f4/37/60ddb97e2e2041b4b0189f8043eb2deac5563a38353243d2f51a3fca2554/mlxradiomics-1.3.0-py3-none-any.whl", hash = "sha256:dc64680c5e0cb87bc7eb1776cc319a68337637e6ac8b2561c3162b537b847f90", size = 427071, upload-time = "2026-11-30T06:59:03.642Z" },
 ]
 
 [[package]]

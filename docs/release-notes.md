@@ -1,5 +1,11 @@
 # Release notes
 
+## Unreleased
+
+## 0.12.0
+
+The `vision` and `all` extras now use [MLX-Radiomics 1.3](https://github.com/MedMLX/mlx-radiomics/releases/tag/v1.3.0). Radiomics 1.3.0 adds ten 3D ROI moment invariants and connected-lesion extraction in its Python API, and changes some numerical results for existing features and filters.
+
 ## 0.11.0
 
 ### Breaking changes
