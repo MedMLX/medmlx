@@ -7,6 +7,7 @@ import html
 import io
 import json
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -64,6 +65,23 @@ def _frame(
     return [_png(original), _png(combined)]
 
 
+def _ct_slabs(
+    scan: Scan, candidates: list[Candidate], margin_z: int,
+) -> Iterator[tuple[int, NDArray[np.float32]]]:
+    """Read the shared axial extent once from the compressed CT, then yield candidate views."""
+    if not candidates:
+        return
+    bounds: list[tuple[int, int]] = []
+    for candidate in candidates:
+        start, end = candidate.slice_range
+        bounds.append((max(0, start - margin_z), min(scan.working.shape[2], end + margin_z + 1)))
+    first = min(start for start, _ in bounds)
+    stop = max(end for _, end in bounds)
+    ct = np.asarray(scan.working.dataobj[:, :, first:stop], dtype=np.float32)
+    for start, end in bounds:
+        yield start, ct[:, :, start - first : end - first]
+
+
 def write_review(
     scan: Scan,
     candidates: list[Candidate],
@@ -81,31 +99,30 @@ def write_review(
     each box keeps small lesions visible; every tracked axial slice is available.
     No network requests, remote assets, model-generated images or raw HTML are used.
     """
-    ct = scan.working.get_fdata(dtype=np.float32)
     assert scan.working.affine is not None
     spacing = voxel_sizes(scan.working.affine)
+    margin = np.ceil(30 / spacing).astype(int)
+    by_id = {c.candidate_id: c for c in candidates}
+    selected = [by_id[m.candidate_id] for m in measurements]
+    slabs = _ct_slabs(scan, selected, int(margin[2]))
     cards: list[str] = []
     frames: dict[str, list[list[str]]] = {}
-    for measurement in measurements:
-        candidate = next(c for c in candidates if c.candidate_id == measurement.candidate_id)
+    for measurement, candidate, (first, ct) in zip(measurements, selected, slabs, strict=True):
         identifier = candidate.candidate_id
-        mask = read_nifti(output / identifier / "medsam2/mask.nii.gz").get_fdata(
-            dtype=np.float32,
-        )
+        image = read_nifti(output / identifier / "medsam2/mask.nii.gz")
+        mask = np.asarray(image.dataobj[:, :, first:first + ct.shape[2]], dtype=np.float32)
         x0, y0, x1, y1 = candidate.box_xyxy
         start, end = candidate.slice_range
-        low = np.maximum(np.floor([x0, y0, start]) - np.ceil(30 / spacing), 0).astype(int)
-        high = np.minimum(np.ceil([x1, y1, end]) + np.ceil(30 / spacing) + 1, ct.shape).astype(int)
+        low = np.maximum(np.floor([x0, y0]) - margin[:2], 0).astype(int)
+        high = np.minimum(np.ceil([x1, y1]) + margin[:2] + 1, ct.shape[:2]).astype(int)
         region = tuple(slice(int(a), int(b)) for a, b in zip(low, high, strict=True))
         crop, labels = ct[region], mask[region]
         centre = np.rint(np.argwhere(labels != 0).mean(axis=0)).astype(int)
         overview = [
-            _frame(ct, mask, 2, z, spacing, window, candidate.box_xyxy)
+            _frame(ct, mask, 2, z - first, spacing, window, candidate.box_xyxy)
             for z in range(start, end + 1)
         ]
-        axial = [
-            _frame(crop, labels, 2, z - int(low[2]), spacing, window) for z in range(start, end + 1)
-        ]
+        axial = [_frame(crop, labels, 2, z - first, spacing, window) for z in range(start, end + 1)]
         coronal = _frame(crop, labels, 1, int(centre[1]), spacing, window)
         sagittal = _frame(crop, labels, 0, int(centre[0]), spacing, window)
         frames[identifier] = axial

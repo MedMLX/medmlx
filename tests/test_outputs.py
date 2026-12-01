@@ -171,7 +171,9 @@ def test_output_summary_preserves_labels_above_signed_int64(
     tmp_path: Path, dtype: type[np.uint64] | type[np.float64],
 ) -> None:
     label = 2**63 + 2048
-    data = np.array([0, label, label, 7], dtype=dtype).reshape(2, 2, 1)
+    data = np.zeros((96, 96, 40), dtype=dtype)
+    data[0, 0, [0, -1]] = label
+    data[-1, -1, -1] = 7
     path = tmp_path / "large-labels.nii"
     header = nib.Nifti1Header()
     header.set_data_dtype(dtype)
@@ -190,7 +192,9 @@ def test_output_summary_preserves_labels_above_signed_int64(
 def test_output_summary_counts_sparse_unsigned_labels(
     tmp_path: Path, dtype: type[np.uint8] | type[np.uint16], label: int,
 ) -> None:
-    data = np.array([0, 3, 3, label, label, label], dtype=dtype).reshape(3, 2, 1)
+    data = np.zeros((96, 96, 40), dtype=dtype)
+    data[0, 0, [0, -1]] = 3
+    data[-1, -1, [0, 1, -1]] = label
     path = tmp_path / "sparse-labels.nii"
     nib.save(nib.Nifti1Image(data, np.eye(4)), path)
 

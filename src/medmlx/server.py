@@ -264,8 +264,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
             with _tool_errors(missing="unknown_job"):
                 jobs.get(job_id)
         with _tool_errors():
-            summary = api.summarize_job_output(jobs, path, job_id=job_id, model_id=model_id)
-            png = api.preview_job_output(
+            png, summary = api.preview_job_output_with_summary(
                 jobs, path, job_id=job_id, model_id=model_id, image_path=image_path,
             )
         return CallToolResult(

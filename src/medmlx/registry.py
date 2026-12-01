@@ -151,6 +151,13 @@ class Discovery:
     errors: list[DiscoveryError]
     warnings: list[DiscoveryWarning] = field(default_factory=list[DiscoveryWarning])
 
+    def get_model(self, model_id: str) -> ModelSpec:
+        """Look up an id among the models found by this discovery."""
+        if model_id not in self.models:
+            known = ", ".join(sorted(self.models)) or "none installed"
+            raise LookupError(f"Unknown MedMLX model {model_id!r}; known models: {known}")
+        return self.models[model_id]
+
 
 def discover() -> Discovery:
     """Load every ``medmlx.models`` entry point; report bad ones instead of raising.
@@ -201,11 +208,7 @@ def discover() -> Discovery:
 def get_model(model_id: str) -> ModelSpec:
     """Return one discovered model, or raise ``LookupError`` naming the known ids."""
 
-    models = discover().models
-    if model_id not in models:
-        known = ", ".join(sorted(models)) or "none installed"
-        raise LookupError(f"Unknown MedMLX model {model_id!r}; known models: {known}")
-    return models[model_id]
+    return discover().get_model(model_id)
 
 
 def resolve(reference: str) -> Callable[..., object]:

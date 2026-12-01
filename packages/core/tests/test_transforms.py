@@ -133,17 +133,18 @@ def test_spacing_and_inverse_match_monai(monai: _Monai, grid: str, mode: str) ->
 
 
 @pytest.mark.parametrize("grid", ["anisotropic", "oblique"])
-def test_resampled_argmax_matches_monai(monai: _Monai, grid: str) -> None:
+@pytest.mark.parametrize("mode", ["bilinear", "nearest"])
+def test_resampled_argmax_matches_monai(monai: _Monai, grid: str, mode: transforms.Mode) -> None:
     shape, affine, pixdim = GRIDS[grid]
     target, out_shape = transforms.spacing_grid(affine, shape, pixdim)
     # Few distinct values make many channel ties and float32 rounding ties.
-    data = np.rint(_image(shape, channels=5) / np.float32(256))
-    resample = monai.transform("SpatialResample", mode="bilinear", padding_mode="border")
+    data = np.rint(_image(shape, channels=5) / np.float32(256))[:, ::-1]
+    resample = monai.transform("SpatialResample", mode=mode, padding_mode="border")
     sampled = resample(
         monai.tensor(data, affine), dst_affine=monai.array(target), spatial_size=out_shape
     )
     expected = monai.transform("AsDiscrete", argmax=True)(sampled)
-    labels, _ = transforms.spatial_resample(data, affine, target, out_shape, argmax=True)
+    labels, _ = transforms.spatial_resample(data, affine, target, out_shape, mode=mode, argmax=True)
     _assert_identical(labels, cast(Float32Array, expected.numpy()))
     _assert_identical(transforms.channel_argmax(cast(Float32Array, sampled.numpy())), labels)
 

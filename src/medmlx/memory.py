@@ -32,7 +32,7 @@ from pathlib import Path
 from tempfile import mkstemp
 from typing import Literal, cast
 
-from medmlx.payloads import ActiveRun, MemoryPeak, MemoryStatus
+from medmlx.payloads import ActiveRun, MemoryCheck, MemoryPeak, MemoryStatus
 
 _GB = 1e9
 _RECLAIMABLE = ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable")
@@ -72,9 +72,14 @@ def peak_info(model_id: str, version: str | None, declared: float | None) -> Mem
     A measurement from a small input can be lower than a large input needs, so it
     never lowers a declared figure.
     """
-    measured = (
-        None if version is None else _read_peaks(_peaks_path()).get(model_id, {}).get(version)
-    )
+    peaks = {} if version is None else _read_peaks(_peaks_path())
+    return _peak_info(peaks, model_id, version, declared)
+
+
+def _peak_info(
+    peaks: dict[str, dict[str, float]], model_id: str, version: str | None, declared: float | None,
+) -> MemoryPeak:
+    measured = None if version is None else peaks.get(model_id, {}).get(version)
     effective: float | None = None
     source: Literal["declared", "measured"] | None = None
     if measured is not None:
@@ -211,10 +216,32 @@ def status() -> MemoryStatus:
 
 def fits(peak_memory_gb: float | None) -> bool | None:
     """Whether a peak fits in available memory; ``None`` when either is unknown."""
-    available = available_bytes()
+    return _fits(peak_memory_gb, available_bytes())
+
+
+def _fits(peak_memory_gb: float | None, available: int | None) -> bool | None:
     if peak_memory_gb is None or available is None:
         return None
     return peak_memory_gb * _GB <= available
+
+
+class ReadinessMemory:
+    """One reading of machine availability, active runs and stored peaks per readiness request."""
+
+    def __init__(self) -> None:
+        self._available = available_bytes()
+        self._runs = active_runs()
+        self._peaks = _read_peaks(_peaks_path())
+
+    def check(self, model_id: str, version: str | None, declared: float | None) -> MemoryCheck:
+        """Compare one model with the same available bytes shown in its report."""
+        peak = _peak_info(self._peaks, model_id, version, declared)
+        return {
+            **peak,
+            "available_gb": None if self._available is None else round(self._available / _GB, 1),
+            "fits": _fits(peak["effective_peak_memory_gb"], self._available),
+            "other_runs": [run.copy() for run in self._runs],
+        }
 
 
 @contextmanager

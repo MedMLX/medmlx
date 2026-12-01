@@ -29,7 +29,6 @@ from medmlx.payloads import (
     ImageCheck,
     JobPayload,
     JsonValue,
-    MemoryCheck,
     MemoryStatus,
     MlxProbe,
     ModelDescription,
@@ -407,8 +406,19 @@ def preview_job_output(
         FileNotFoundError: A path does not exist.
         ImportError: nibabel or Pillow is not installed.
     """
+    png, _ = preview_job_output_with_summary(
+        jobs, path, job_id=job_id, model_id=model_id, image_path=image_path,
+    )
+    return png
+
+
+def preview_job_output_with_summary(
+    jobs: Jobs, path: str | Path, *, job_id: str | None, model_id: str | None,
+    image_path: str | Path | None,
+) -> tuple[bytes, OutputSummary]:
+    """Render the job preview and its structured report from the same volume and label map."""
     names, source = _job_names(jobs, path, job_id=job_id, model_id=model_id)
-    return outputs.preview_output(
+    return outputs.preview_with_summary(
         path, image_path=image_path, labels=names, names_from=source, root=jobs.root,
     )
 
@@ -468,7 +478,9 @@ def _root_directory(root: str | Path | None) -> Path:
     return directory
 
 
-def _install_check(spec: registry.ModelSpec, mlx: MlxProbe) -> ModelReadiness:
+def _install_check(
+    spec: registry.ModelSpec, mlx: MlxProbe, snapshot: memory.ReadinessMemory,
+) -> ModelReadiness:
     """Combine the provider/import check with the shared Metal probe for one model."""
     runtime = registry.readiness(spec)
     ready = runtime["ready"]
@@ -480,7 +492,8 @@ def _install_check(spec: registry.ModelSpec, mlx: MlxProbe) -> ModelReadiness:
         reasons.append(f"MLX is not usable: {mlx.get('reason')}")
     return {
         "id": spec.id, "runtime_ready": ready, "reason": "; ".join(reasons) or None,
-        "setup_hint": hint, "weights": _weights(spec, None, Path.cwd()), "memory": _memory(spec),
+        "setup_hint": hint, "weights": _weights(spec, None, Path.cwd()),
+        "memory": snapshot.check(spec.id, spec.version, spec.peak_memory_gb),
     }
 
 
@@ -498,13 +511,16 @@ def model_readiness(model_ids: Sequence[str] | None = None) -> ReadinessPayload:
     Raises:
         LookupError: A requested id is not discovered.
     """
-    specs = (
-        [registry.get_model(model_id) for model_id in model_ids]
-        if model_ids
-        else list(registry.discover().models.values())
+    discovery = registry.discover()
+    specs = [discovery.get_model(model_id) for model_id in model_ids] if model_ids else (
+        discovery.models.values()
     )
     mlx = runtime_info()["mlx"]
-    return {"mlx_usable": mlx["usable"], "models": [_install_check(spec, mlx) for spec in specs]}
+    rows: list[ModelReadiness] = []
+    if specs:
+        snapshot = memory.ReadinessMemory()
+        rows = [_install_check(spec, mlx, snapshot) for spec in specs]
+    return {"mlx_usable": mlx["usable"], "models": rows}
 
 
 def check_run(
@@ -548,7 +564,7 @@ def check_run_arguments(
     """
     directory = _root_directory(root)
     spec = registry.get_model(model_id)
-    install = _install_check(spec, runtime_info()["mlx"])
+    install = _install_check(spec, runtime_info()["mlx"], memory.ReadinessMemory())
     reasons = [install["reason"]] if install["reason"] else []
     check: RunCheck = {
         "id": spec.id, "runtime_ready": install["runtime_ready"],
@@ -601,18 +617,6 @@ def _check_paths(arguments: dict[str, object], root: Path) -> list[PathCheck]:
 def memory_status() -> MemoryStatus:
     """Report this Mac's memory and every MedMLX model run holding it, from any session."""
     return memory.status()
-
-
-def _memory(spec: registry.ModelSpec) -> MemoryCheck:
-    """Check, without starting anything, whether a run of ``spec`` would be admitted now."""
-    available = memory.available_bytes()
-    peak = memory.peak_info(spec.id, spec.version, spec.peak_memory_gb)
-    return {
-        **peak,
-        "available_gb": None if available is None else round(available / 1e9, 1),
-        "fits": memory.fits(peak["effective_peak_memory_gb"]),
-        "other_runs": memory.active_runs(),
-    }
 
 
 def _judge(row: RunCheck, reasons: list[str], weight_arguments: set[str]) -> None:

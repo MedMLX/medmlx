@@ -16,6 +16,7 @@ import io
 import json
 import os
 import textwrap
+from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,7 +25,6 @@ from typing import TYPE_CHECKING
 from medmlx.payloads import (
     ConvertedSeries,
     DicomSeries,
-    LabelSummary,
     OutputNamesFrom,
     OutputSummary,
 )
@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 
 # Integer masks with more distinct values than this are treated as images.
 _MAX_LABELS = 512
+# Bound temporary arrays used to classify and count labels on strided volumes.
+_SUMMARY_BLOCK_VOXELS = 262_144
 _PREVIEW_SIZE = 512
 _CT_WINDOW = (-160.0, 240.0)
 # Distinct, muted colors that read on a gray scan; label n uses entry n % len.
@@ -95,6 +97,43 @@ def _millimetres_per_unit(image: nibabel.Nifti1Image) -> float:
     ]
 
 
+def _label_counts(data: NDArray[np.generic]) -> list[tuple[int, int]] | None:
+    """Return sorted counts for at most 512 integral values, or None for an image."""
+    import numpy as np
+
+    kind = data.dtype.kind
+    if kind not in "buif" or (kind == "f" and not data.size):
+        return None
+    # Walk in storage order, including reversed and noncontiguous canonical views.
+    blocks = np.nditer(data, flags=["external_loop", "buffered", "zerosize_ok"],
+                       order="K", buffersize=_SUMMARY_BLOCK_VOXELS)
+    if kind == "u" and data.itemsize <= 2:
+        # bincount widens to intp. Only one block needs that copy at a time.
+        histogram = np.zeros(1 << (8 * data.itemsize), dtype=np.intp)
+        for block in blocks:
+            counts = np.bincount(block)
+            histogram[:counts.size] += counts
+        values = np.flatnonzero(histogram)
+        if values.size > _MAX_LABELS:
+            return None
+        return [(int(value), int(histogram[value])) for value in values]
+
+    totals: Counter[int] = Counter()
+    for block in blocks:
+        if kind == "f" and (
+            not np.isfinite(block).all() or not np.array_equal(block, np.rint(block))
+        ):
+            return None
+        values, counts = np.unique(block, return_counts=True)
+        if values.size > _MAX_LABELS:
+            return None
+        for value, count in zip(values.tolist(), counts.tolist(), strict=True):
+            totals[int(value)] += count
+        if len(totals) > _MAX_LABELS:
+            return None
+    return sorted(totals.items())
+
+
 def summarize_output(
     path: str | Path, *, labels: Mapping[int, str] | None = None, root: str | Path | None = None,
 ) -> OutputSummary:
@@ -112,11 +151,18 @@ def summarize_output(
         ValueError: ``path`` is not a NIfTI image.
         ImportError: nibabel is not installed.
     """
-    import numpy as np
-
     file = _resolve(path, root)
     image = _nifti(file)
-    data = _volume(image)
+    return _summarize(file, image, _volume(image), labels)
+
+
+def _summarize(
+    file: Path, image: nibabel.Nifti1Image, data: NDArray[np.generic],
+    labels: Mapping[int, str] | None,
+) -> OutputSummary:
+    """Measure the canonical volume used for both the report and the preview."""
+    import numpy as np
+
     scale = _millimetres_per_unit(image)
     zooms = [float(size) * scale for size in image.header.get_zooms()[:3]]
     affine = image.affine
@@ -129,35 +175,19 @@ def summarize_output(
         "spacing_mm": zooms, "dtype": str(data.dtype), "kind": "image",
         "labels": [], "value_range": None, "names_from": None,
     }
-    integral = bool(np.issubdtype(data.dtype, np.integer) or np.issubdtype(data.dtype, np.bool_))
-    if not integral and np.issubdtype(data.dtype, np.floating) and data.size:
-        values = data.astype(np.float64)
-        integral = bool(np.all(np.isfinite(values)) and np.array_equal(values, np.round(values)))
-    if integral:
-        if np.issubdtype(data.dtype, np.unsignedinteger) and data.dtype.itemsize <= 2:
-            # At most 65536 bins: avoid sorting a widened copy of a small-label mask.
-            histogram = np.bincount(data.reshape(-1))
-            values = np.flatnonzero(histogram)
-            counts = histogram[values]
-        else:
-            # Keep wide unsigned and floating labels intact rather than narrowing to int64.
-            count_data = (
-                data.astype(np.int64, copy=False) if np.can_cast(data.dtype, np.int64) else data
-            )
-            values, counts = np.unique(count_data, return_counts=True)
-        if len(values) <= _MAX_LABELS:
-            names = dict(labels or {})
-            rows: list[LabelSummary] = [
-                {"value": int(value), "name": names.get(int(value)), "voxels": int(count),
-                 "volume_ml": round(int(count) * voxel_ml, 3)}
-                for value, count in zip(values.tolist(), counts.tolist(), strict=True)
-                if value != 0
-            ]
-            summary["kind"] = "labels"
-            summary["labels"] = rows
-            return summary
-    if data.size:
-        values = data.astype(np.float64)
+    counts = _label_counts(data)
+    if counts is not None:
+        names = labels or {}
+        summary["kind"] = "labels"
+        summary["labels"] = [
+            {"value": value, "name": names.get(value), "voxels": count,
+             "volume_ml": round(count * voxel_ml, 3)}
+            for value, count in counts if value != 0
+        ]
+    elif data.size:
+        # Conversion of real extrema to float preserves their order. Other dtypes
+        # retain the float64 conversion used for NIfTI image intensity ranges.
+        values = data if data.dtype.kind in "buif" else data.astype(np.float64)
         summary["value_range"] = [float(np.nanmin(values)), float(np.nanmax(values))]
     return summary
 
@@ -188,6 +218,17 @@ def preview_output(
         ValueError: A file is not NIfTI, or the output and scan grids differ.
         ImportError: nibabel or Pillow is not installed.
     """
+    png, _ = preview_with_summary(
+        path, image_path=image_path, root=root, labels=labels, names_from=names_from,
+    )
+    return png
+
+
+def preview_with_summary(
+    path: str | Path, *, image_path: str | Path | None, root: str | Path | None,
+    labels: Mapping[int, str] | None, names_from: OutputNamesFrom,
+) -> tuple[bytes, OutputSummary]:
+    """Render a PNG and return the summary used to choose its slice, colors and legend."""
     import numpy as np
 
     try:
@@ -197,7 +238,8 @@ def preview_output(
     output = _resolve(path, root)
     volume = _nifti(output)
     data = _volume(volume)
-    summary = summarize_output(output, labels=labels)
+    summary = _summarize(output, volume, data, labels)
+    summary["names_from"] = names_from
     mask = summary["kind"] == "labels"
     index = int(np.argmax((data != 0).sum(axis=(0, 1)))) if mask else data.shape[2] // 2
     label_plane = _display(data[:, :, index]).astype(np.int64) if mask else None
@@ -261,7 +303,7 @@ def preview_output(
     metadata.add_text("names_from", names_from or "null")
     buffer = io.BytesIO()
     picture.save(buffer, format="PNG", pnginfo=metadata)
-    return buffer.getvalue()
+    return buffer.getvalue(), summary
 
 
 def _series(directory: Path) -> dict[str, list[str]]:

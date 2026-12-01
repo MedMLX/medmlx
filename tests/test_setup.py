@@ -3,10 +3,12 @@
 import json
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from importlib.metadata import EntryPoint
 from pathlib import Path
 from types import ModuleType
 
+import huggingface_hub
 import pytest
 
 import medmlx
@@ -215,25 +217,44 @@ def test_invalid_weights_from_is_a_discovery_error(
     assert "weights_from" in discovery.errors[0]["error"]
 
 
-def test_all_continues_after_failures_and_never_reports_partial_success(
+def test_batch_refresh_shares_downloads_and_retries_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    models = {name: spec(name) for name in ("first", "second", "third")}
+    models = {name: spec(name) for name in ("flexray", "lung-nodule")}
+    models["workflow"] = replace(spec("workflow"), weights_from=(
+        ("bone_weights", "flexray"), ("lung_weights", "lung-nodule"),
+    ))
     monkeypatch.setattr(registry, "discover", lambda: registry.Discovery(models, []))
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path))
+    flexray, lung = "MedMLX/flexray-mlx", "MedMLX/retinanet-lung-nodule-mlx"
     requested: list[str] = []
 
-    def download(model_id: str, **_kwargs: object) -> Path:
-        requested.append(model_id)
-        if model_id == "second":
+    def download(repo: str, *, local_dir: Path, force_download: bool, **_kwargs: object) -> str:
+        assert force_download
+        requested.append(repo)
+        if repo == lung and requested.count(lung) == 1:
             raise OSError("download interrupted")
-        return tmp_path / model_id
+        local_dir.mkdir(parents=True, exist_ok=True)
+        return str(local_dir)
 
-    monkeypatch.setattr(setup, "weights_dir", download)
-    result = medmlx.setup_all()
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    result = medmlx.setup_all(refresh=True)
     assert not result["complete"]
-    assert [model["model_id"] for model in result["models"]] == ["first", "third"]
-    assert [error["model_id"] for error in result["errors"]] == ["second"]
-    assert requested == ["first", "second", "third"]
+    assert [model["model_id"] for model in result["models"]] == ["flexray", "workflow"]
+    assert [error["model_id"] for error in result["errors"]] == ["lung-nodule"]
+    assert requested == [flexray, lung, lung]
+
+    result = medmlx.setup_all(refresh=True)
+    assert result["complete"] and not result["errors"]
+    bone, nodule, workflow = result["models"]
+    assert workflow["arguments"] == {
+        "bone_weights": bone["arguments"]["weights_path"],
+        "lung_weights": nodule["arguments"]["weights_path"],
+    }
+    assert requested == [flexray, lung, lung, flexray, lung]
+
+
+def test_batch_reports_discovery_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     errors: list[DiscoveryError] = [{"entry_point": "bad = broken:MODEL", "error": "Cannot import"}]
     monkeypatch.setattr(registry, "discover", lambda: registry.Discovery({}, errors))
     result = medmlx.setup_all()

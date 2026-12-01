@@ -88,13 +88,12 @@ def test_unsupported_mlx_versions_fail_before_backend_execution(version: str) ->
         patch.object(runtime.platform, "system", return_value="Darwin"),
         patch.object(runtime.platform, "machine", return_value="arm64"),
         patch.object(runtime, "_load_mlx_core", return_value=SimpleNamespace(__version__=version)),
-        patch.object(runtime, "_metal_available") as metal,
     ):
         report = runtime.probe_mlx_runtime()
         assert not report.available and report.mlx_version == version
-        with pytest.raises(errors.MissingDependencyError):
+        assert report.reason is not None and f"found {version}" in report.reason
+        with pytest.raises(errors.MissingDependencyError, match=f"found {version}"):
             runtime.import_mlx()
-        metal.assert_not_called()
 
 
 @pytest.mark.parametrize(("value", "expected"), [(None, "0"), ("1", "1")])

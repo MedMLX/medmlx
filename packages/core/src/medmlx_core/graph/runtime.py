@@ -7,7 +7,6 @@ caller. Runtime operations use MLX Metal explicitly, with no CPU fallback.
 
 from __future__ import annotations
 
-from collections import Counter
 from pathlib import Path
 from typing import cast
 
@@ -31,6 +30,19 @@ def _check(value: mx.array, spec: Tensor) -> None:
     if tuple(value.shape) != spec.shape or str(value.dtype).removeprefix("mlx.core.") != spec.dtype:
         raise ValueError(f"{spec.source_name}: expected {spec.shape}/{spec.dtype}, "
                          f"got {value.shape}/{value.dtype}")
+
+
+def _release_plan(graph: Graph) -> tuple[tuple[str, ...], ...]:
+    """Group values by their last consumer, keeping graph outputs until evaluation."""
+    needed_later = {ref.id for ref in graph.outputs}
+    releases: list[tuple[str, ...]] = []
+    for call in reversed(graph.calls):
+        # An unused result can be released at its producing call.
+        current = {call.id}
+        current.update(ref for arg in call.arguments for ref in references(arg.value))
+        releases.append(tuple(current - needed_later))
+        needed_later.update(current)
+    return tuple(reversed(releases))
 
 
 class Session:
@@ -59,10 +71,7 @@ class Session:
         self.graph = graph
         self._weights = dict(weights)
         self.inputs = tuple(tensor for tensor in graph.tensors if tensor.role == Role.INPUT)
-        self._operands = tuple(tuple(ref for arg in call.arguments for ref in references(arg.value))
-                               for call in graph.calls)
-        self._uses = Counter(ref for operands in self._operands for ref in operands)
-        self._uses.update(ref.id for ref in graph.outputs)
+        self._releases = _release_plan(graph)
 
     @classmethod
     def load(cls, folder: Path) -> Session:
@@ -101,20 +110,14 @@ class Session:
         for value, spec in zip(inputs, self.inputs, strict=True):
             _check(value, spec)
             values[spec.id] = value
-        uses = self._uses.copy()
         with mx.stream(mx.gpu):
-            for call, operands in zip(self.graph.calls, self._operands, strict=True):
-                arguments = {arg.name: _resolve(arg.value, values) for arg in call.arguments}
-                values[call.id] = execute(call.op, arguments)
+            for call, releases in zip(self.graph.calls, self._releases, strict=True):
+                values[call.id] = execute(
+                    call.op, {arg.name: _resolve(arg.value, values) for arg in call.arguments})
                 # MLX owns lazy dependencies. Drop Python ownership at the final
                 # graph consumer so evaluation can reclaim or donate their buffers.
-                for ref in operands:
-                    uses[ref] -= 1
-                    if not uses[ref]:
-                        del values[ref]
-                arguments.clear()
-                if not uses[call.id]:
-                    del values[call.id]
+                for ref in releases:
+                    del values[ref]
             outputs = tuple(values[ref.id] for ref in self.graph.outputs)
             values.clear()
             if not all(isinstance(value, mx.array) for value in outputs):

@@ -47,7 +47,14 @@ class MlxSlabAccumulator:
             selected = (slice(lower - self.start, upper - self.start), *self.crop[1:])
             values = self.scores[(slice(None), *selected)] / self.counts[selected]
             _eval(values)
-            self.sink(self.image, lower - self.crop[0].start, cast(FloatArray, np.array(values)))
+            self.sink(self.image, lower - self.crop[0].start, cast(FloatArray, np.asarray(values)))
+        self.start = stop
+        if length >= self.depth:
+            # There is no overlap to shift. Another image can materialize fresh
+            # zeros on its first addition; finishing the last image needs none.
+            self.scores = mx.zeros(self.scores.shape, dtype=mx.float32)
+            self.counts = mx.zeros(self.counts.shape, dtype=mx.float32)
+            return
         # Shift only after exporting finalized planes. Evaluation releases the
         # preceding slab graph before more windows are accumulated.
         self.scores = mx.concatenate(
@@ -57,7 +64,6 @@ class MlxSlabAccumulator:
             [self.counts[length:], mx.zeros_like(self.counts[:length])], axis=0
         )
         _eval(self.scores, self.counts)
-        self.start = stop
 
     def add(self, image: int, window: Sequence[slice], weighted: mx.array) -> None:
         """Blend one weighted window; callers supply lexicographically ordered patches."""

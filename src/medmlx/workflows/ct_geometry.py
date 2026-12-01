@@ -29,7 +29,7 @@ class Scan:
 
     source: Path
     original: nib.Nifti1Image
-    original_mm: nib.Nifti1Image
+    original_affine_mm: NDArray[np.float64]
     working: nib.Nifti1Image
     working_path: Path
     resampled: bool
@@ -73,7 +73,7 @@ def prepare_scan(source: Path, output: Path, *, assume_mm: bool = False) -> Scan
     nib.save(working, output)
     # Use the serialized transform for prompts, matching the models' own loader.
     working = read_nifti(output)
-    return Scan(source, original, original_mm, working, output, resampled, units == "unknown")
+    return Scan(source, original, affine, working, output, resampled, units == "unknown")
 
 
 def ground_candidates(
@@ -174,22 +174,21 @@ def restore_mask(scan: Scan, candidate: Candidate, mask_path: Path, output: Path
     ]
     if not np.any(seed):
         raise ValueError("MedSAM2 seed mask does not overlap the detector prompt")
-    assert scan.original_mm.affine is not None
     if scan.resampled:
-        native = resample_from_to(mask, scan.original_mm, order=0)
-        labels = np.asarray(native.get_fdata(), dtype=np.uint8)
+        native = resample_from_to(mask, (scan.original.shape, scan.original_affine_mm), order=0)
+        labels = np.asarray(native.dataobj, dtype=np.uint8)
     else:
         orientation = ornt_transform(
             io_orientation(scan.working.affine),
-            io_orientation(scan.original_mm.affine),
+            io_orientation(scan.original_affine_mm),
         )
         labels = np.asarray(apply_orientation(values, orientation), dtype=np.uint8)
     indices = np.argwhere(labels != 0)
     if not len(indices):
         raise ValueError("The segmentation disappears on the source grid")
-    voxel_volume = abs(float(np.linalg.det(scan.original_mm.affine[:3, :3])))
+    voxel_volume = abs(float(np.linalg.det(scan.original_affine_mm[:3, :3])))
     volume = len(indices) * voxel_volume
-    centroid = apply_affine(scan.original_mm.affine, indices.mean(axis=0))
+    centroid = apply_affine(scan.original_affine_mm, indices.mean(axis=0))
     header = scan.original.header.copy()
     header.set_data_dtype(np.uint8)
     restored = type(scan.original)(labels, scan.original.affine, header)
@@ -210,4 +209,5 @@ def display_plane[T: np.generic](values: NDArray[T], axis: int, index: int) -> N
     RAS arrays display R at left in axial/coronal views, A at left in sagittal
     views, and A/S at the top respectively. Pixel aspect is handled by the viewer.
     """
-    return np.take(values, index, axis=axis).T[::-1, ::-1]
+    # Basic indexing keeps this a view even for Fortran-ordered NIfTI data.
+    return np.moveaxis(values, axis, 0)[index].T[::-1, ::-1]

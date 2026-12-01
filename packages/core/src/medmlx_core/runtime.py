@@ -116,66 +116,18 @@ def probe_mlx_runtime() -> MlxHostReport:
 
     system = platform.system()
     machine = platform.machine()
-    python_version = platform.python_version()
-    macos_version = _macos_version(system)
-    apple_chip = _apple_chip(system, machine)
-    memory_bytes = _memory_bytes(system)
-    supported = (system, machine) == ("Darwin", "arm64")
-    mlx_version, import_reason = _mlx_version() if supported else (None, None)
-    if not supported:
-        return MlxHostReport(
-            available=False,
-            mlx_version=mlx_version,
-            macos_version=macos_version,
-            apple_chip=apple_chip,
-            memory_bytes=memory_bytes,
-            python_version=python_version,
-            platform_system=system,
-            platform_machine=machine,
-            reason=(
-                "MLX inference requires macOS on Apple Silicon with Metal; "
-                f"this host is {system} {machine}"
-            ),
-            hint=_UNSUPPORTED_HINT,
-        )
-    if mlx_version is None or import_reason is not None:
-        return MlxHostReport(
-            available=False,
-            mlx_version=mlx_version,
-            macos_version=macos_version,
-            apple_chip=apple_chip,
-            memory_bytes=memory_bytes,
-            python_version=python_version,
-            platform_system=system,
-            platform_machine=machine,
-            reason=import_reason or "mlx is not installed",
-            hint=_UNSUPPORTED_HINT,
-        )
-    metal_ok, metal_reason = _metal_available()
-    if not metal_ok:
-        return MlxHostReport(
-            available=False,
-            mlx_version=mlx_version,
-            macos_version=macos_version,
-            apple_chip=apple_chip,
-            memory_bytes=memory_bytes,
-            python_version=python_version,
-            platform_system=system,
-            platform_machine=machine,
-            reason=metal_reason or "MLX Metal GPU is not available",
-            hint=_UNSUPPORTED_HINT,
-        )
+    mx, version, reason = _inspect_backend(system, machine)
     return MlxHostReport(
-        available=True,
-        mlx_version=mlx_version,
-        macos_version=macos_version,
-        apple_chip=apple_chip,
-        memory_bytes=memory_bytes,
-        python_version=python_version,
+        available=mx is not None,
+        mlx_version=version,
+        macos_version=_macos_version(system),
+        apple_chip=_apple_chip(system, machine),
+        memory_bytes=_memory_bytes(system),
+        python_version=platform.python_version(),
         platform_system=system,
         platform_machine=machine,
-        reason=None,
-        hint=None,
+        reason=reason,
+        hint=_UNSUPPORTED_HINT if reason is not None else None,
     )
 
 
@@ -241,12 +193,26 @@ def _reduced_float32_matmul() -> bool:
     return product[0, 0].item() != 2.0 + 2.0**-14
 
 
-def _mlx_version() -> tuple[str | None, str | None]:
+def _inspect_backend(system: str, machine: str):
+    """Check the execution requirements without collecting host-report metadata."""
+    if (system, machine) != ("Darwin", "arm64"):
+        return None, None, (
+            "MLX inference requires macOS on Apple Silicon with Metal; "
+            f"this host is {system} {machine}"
+        )
     try:
         mx = _load_mlx_core()
     except ImportError:
-        return None, "mlx is not installed"
-    version = getattr(mx, "__version__", None)
+        return None, None, "mlx is not installed"
+    version, reason = _mlx_version(getattr(mx, "__version__", None))
+    if reason is not None:
+        return None, version, reason
+    if not hasattr(mx, "metal") or not mx.metal.is_available():
+        return None, version, "MLX Metal GPU is not available; refusing a CPU or host fallback"
+    return mx, version, None
+
+
+def _mlx_version(version: object) -> tuple[str | None, str | None]:
     if isinstance(version, str) and version.strip():
         return _checked_mlx_version(version)
     from importlib.metadata import PackageNotFoundError
@@ -332,14 +298,10 @@ def import_mlx():
             precision without an explicit opt-in (:func:`require_full_float32`).
     """
 
-    require_mlx_runtime()
-    mx = _load_mlx_core()
-    if not hasattr(mx, "metal") or not mx.metal.is_available():
-        raise MissingDependencyError(
-            "MLX Metal GPU is not available; refusing a CPU or host fallback",
-            extra=MLX_EXTRA,
-            hint=_UNSUPPORTED_HINT,
-        )
+    mx, _, reason = _inspect_backend(platform.system(), platform.machine())
+    if mx is None:
+        assert reason is not None
+        raise MissingDependencyError(reason, extra=MLX_EXTRA, hint=_UNSUPPORTED_HINT)
     mx.set_default_device(mx.gpu)
     current = str(mx.default_device()).casefold()
     if "gpu" not in current:
@@ -362,16 +324,6 @@ def mlx_default_device_name(mx: DeviceRuntime) -> str:
     """Return the live MLX default-device string."""
 
     return str(mx.default_device())
-
-
-def _metal_available() -> tuple[bool, str | None]:
-    try:
-        mx = _load_mlx_core()
-    except ImportError:
-        return False, "mlx is not installed"
-    if not hasattr(mx, "metal") or not mx.metal.is_available():
-        return False, "MLX Metal GPU is not available; refusing a CPU or host fallback"
-    return True, None
 
 
 __all__ = [

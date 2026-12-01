@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from functools import cache, partial
+from pathlib import Path
 from typing import TypedDict
 
 from medmlx_core.weights import (
@@ -138,10 +140,10 @@ def setup_model(
     Raises:
         ValueError: The model requires manual asset setup.
     """
-    return _prepare(
-        registry.get_model(model_id), progress,
-        refresh=refresh, download_progress=download_progress,
+    download = partial(
+        weights_dir, progress=progress, refresh=refresh, download_progress=download_progress,
     )
+    return _prepare(registry.get_model(model_id), download)
 
 
 def prepare(model_id: str) -> SetupResult:
@@ -156,10 +158,7 @@ def prepare(model_id: str) -> SetupResult:
     )
 
 
-def _prepare(
-    spec: registry.ModelSpec, progress: Callable[[str], None] | None, *, refresh: bool,
-    download_progress: Callable[[DownloadProgress], None] | None,
-) -> SetupResult:
+def _prepare(spec: registry.ModelSpec, download: Callable[[str], Path]) -> SetupResult:
     """Prepare one supported model without inventing a source for manual assets."""
     if not spec.setup_supported:
         raise ValueError(
@@ -170,10 +169,7 @@ def _prepare(
     if spec.weights_from:
         # Each argument gets the same folder its model's own runner would use.
         arguments: dict[str, JsonValue] = {
-            argument: str(weights_dir(
-                model_id, progress=progress, refresh=refresh, download_progress=download_progress,
-            ))
-            for argument, model_id in spec.weights_from
+            argument: str(download(model_id)) for argument, model_id in spec.weights_from
         }
         return {"model_id": spec.id, "arguments": arguments, "source_url": None, "revision": None}
     repo = weights_repo(spec.id)
@@ -181,9 +177,7 @@ def _prepare(
         raise ValueError(
             f"{spec.id} does not support automatic setup; see its runner instructions for assets"
         )
-    directory = weights_dir(
-        spec.id, progress=progress, refresh=refresh, download_progress=download_progress,
-    )
+    directory = download(spec.id)
     return {
         "model_id": spec.id,
         "arguments": {"weights_path": str(directory)},
@@ -201,19 +195,22 @@ def setup_all(
     All discovery errors and per-model failures are returned. ``complete`` is
     true only for a nonempty model list with no failures. Interrupts propagate
     immediately; completed model caches survive for the next attempt.
-    Both callbacks have the same meaning as in ``setup_model``.
+    Within the batch each successful download serves every model or workflow
+    that needs that weight ID. A later use retries a failed download. Both
+    callbacks have the same meaning as in ``setup_model``.
     """
     discovery = registry.discover()
     models = sorted(discovery.models.values(), key=lambda spec: spec.id)
     results: list[SetupResult] = []
     errors: list[SetupFailure] = []
+    download = cache(partial(
+        weights_dir, progress=progress, refresh=refresh, download_progress=download_progress,
+    ))
     for index, spec in enumerate(models, start=1):
         if progress:
             progress(f"Preparing {spec.id} · {index} of {len(models)}")
         try:
-            results.append(_prepare(
-                spec, progress, refresh=refresh, download_progress=download_progress,
-            ))
+            results.append(_prepare(spec, download))
         except Exception as error:
             errors.append({"model_id": spec.id, "error": str(error) or type(error).__name__})
     return {

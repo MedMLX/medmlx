@@ -12,9 +12,9 @@ receive host arrays. Both paths require an available MLX Metal runtime.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import closing
-from itertools import product
+from itertools import islice, product
 from typing import Literal, cast, overload
 
 import mlx.core as mx
@@ -24,7 +24,7 @@ from numpy.typing import DTypeLike, NDArray
 from medmlx_core._mlx_slab import MlxSlabAccumulator
 from medmlx_core.runtime import import_mlx
 from medmlx_core.typing import ArrayFactory, HostArray, MlxRuntime
-from medmlx_core.volume_workspace import SlabAccumulator, VolumeWorkspace
+from medmlx_core.volume_workspace import SlabAccumulator, SlabSink, VolumeWorkspace
 
 type FloatArray = NDArray[np.floating]
 
@@ -150,19 +150,38 @@ def compute_importance_map(
     if not patch or any(size < 1 for size in patch):
         raise ValueError("patch_size must contain positive sizes")
     if mode == "constant":
-        importance = np.ones(patch, dtype=np.float32)
-    elif mode == "gaussian":
-        importance = np.ones((), dtype=np.float32)
-        scales = _tuple_rep(sigma_scale, len(patch))
-        for axis, (size, scale) in enumerate(zip(patch, scales, strict=True)):
-            sigma = size * scale
-            x = np.arange(size, dtype=np.float32) - np.float32((size - 1) / 2)
-            x = np.exp(x**2 / np.float32(-2 * sigma**2))
-            importance = importance[..., None] * x[(None,) * axis] if axis else x
-    else:
+        return np.ones(patch, dtype=np.float32).astype(dtype, copy=False)
+    if mode != "gaussian":
         raise ValueError(f"Unsupported mode: {mode}; expected constant or gaussian")
+    importance = np.ones((), dtype=np.float32)
+    for size, scale in zip(patch, _tuple_rep(sigma_scale, len(patch)), strict=True):
+        sigma = size * scale
+        x = np.arange(size, dtype=np.float32) - np.float32((size - 1) / 2)
+        importance = importance[..., None] * np.exp(x**2 / np.float32(-2 * sigma**2))
     minimum = max(float(importance.min()), 1e-3)
-    return np.maximum(importance, np.float32(minimum)).astype(dtype)
+    np.maximum(importance, np.float32(minimum), out=importance)
+    return importance.astype(dtype, copy=False)
+
+
+def _window_batches(
+    windows: Sequence[tuple[slice, ...]], images: int, batch_size: int,
+) -> Iterator[list[list[slice]]]:
+    """Batch MONAI coordinates across image boundaries in patch order."""
+    coordinates = (
+        [slice(image, image + 1), slice(None), *window]
+        for image in range(images) for window in windows
+    )
+    limit = min(batch_size, images * len(windows))
+    while batch := list(islice(coordinates, limit)):
+        yield batch
+
+
+def _slab_sink(output: FloatArray) -> SlabSink:
+    """Write finalized planes into their image's cropped output."""
+    def store(image: int, first: int, values: FloatArray) -> None:
+        output[image, :, first : first + values.shape[1]] = values
+
+    return store
 
 
 def _pad_input(
@@ -348,29 +367,38 @@ def sliding_window_inference(
     amounts = _tuple_rep(overlap, len(spatial))
     if any(not 0 <= amount < 1 for amount in amounts):
         raise ValueError(f"overlap must be >= 0 and < 1, got {amounts}")
+    single_view = preserve_window_strides and sw_batch_size == 1
     padded, crop = _pad_input(host, roi, padding_mode, cval)
-    if preserve_window_strides and sw_batch_size == 1 and padded is not host:
+    if single_view and padded is not host:
         # Torch padding is contiguous even when the original input is not.
         padded = np.ascontiguousarray(padded)
     image_size = padded.shape[2:]
     intervals = _get_scan_interval(image_size, roi, len(spatial), amounts)
     windows = dense_patch_slices(image_size, roi, intervals)
-    importance = (
-        compute_importance_map(roi, mode, sigma_scale, host.dtype)
-        if roi_weight_map is None
-        else np.asarray(roi_weight_map, dtype=host.dtype)
-    )
+    batches = _window_batches(windows, host.shape[0], sw_batch_size)
+    unit_weights = roi_weight_map is None and mode == "constant"
+    if unit_weights:
+        importance = np.broadcast_to(np.ones((), dtype=host.dtype), roi)
+    elif roi_weight_map is None:
+        importance = compute_importance_map(roi, mode, sigma_scale, host.dtype)
+    else:
+        importance = np.asarray(roi_weight_map, dtype=host.dtype)
     if importance.shape not in (roi, (1, 1, *roi)):
         raise ValueError("roi_weight_map must have shape roi_size or (1, 1, *roi_size)")
     importance = importance.reshape(1, 1, *roi)
     # Admit Metal explicitly before invoking the predictor.
     runtime = cast(MlxRuntime, import_mlx())
     make_array = runtime.array
+
+    def call_predictor(batch: mx.array | HostArray, coordinates: list[list[slice]]) -> object:
+        if with_coord:
+            return predictor(batch, coordinates, *args, **kwargs)
+        return predictor(batch, *args, **kwargs)
+
     if accumulation == "mlx":
         with mx.stream(sw_device if sw_device is not None else mx.default_device()):
             return _mlx_sliding_window(
-                padded, crop, roi, windows, importance, sw_batch_size,
-                predictor, with_coord, preserve_window_strides, workspace, args, kwargs,
+                padded, crop, roi, batches, importance, call_predictor, single_view, workspace,
             )
     output = None
     counts = np.zeros((1, 1, *image_size), dtype=host.dtype) if workspace is None else None
@@ -379,30 +407,17 @@ def sliding_window_inference(
     if counts is not None:
         for window in windows:
             counts[(slice(None), slice(None), *window)] += importance
-    num_windows = len(windows)
 
-    def launch(start: int) -> tuple[list[list[slice]], mx.array | HostArray]:
-        coordinates = [
-            [
-                slice(index // num_windows, index // num_windows + 1),
-                slice(None),
-                *windows[index % num_windows],
-            ]
-            for index in range(start, min(start + sw_batch_size, num_windows * host.shape[0]))
-        ]
+    def launch(coordinates: list[list[slice]]) -> mx.array | HostArray:
         # Preserve the existing layout unless a stride-sensitive predictor opts in.
         patches = (
             padded[tuple(coordinates[0])]
-            if preserve_window_strides and sw_batch_size == 1
+            if single_view
             else np.concatenate([padded[tuple(coord)] for coord in coordinates], axis=0)
         )
         with mx.stream(sw_device if sw_device is not None else mx.default_device()):
             batch = patches if predictor_input == "numpy" else make_array(patches)
-            prediction = (
-                predictor(batch, coordinates, *args, **kwargs)
-                if with_coord
-                else predictor(batch, *args, **kwargs)
-            )
+            prediction = call_predictor(batch, coordinates)
             if predictor_input == "mlx":
                 if not isinstance(prediction, mx.array):
                     raise TypeError("predictor must return one MLX array")
@@ -410,29 +425,28 @@ def sliding_window_inference(
                     runtime.async_eval(prediction)
             elif not isinstance(prediction, np.ndarray):
                 raise TypeError("NumPy predictor must return one NumPy array")
-        return coordinates, cast(mx.array | HostArray, prediction)
+        return cast(mx.array | HostArray, prediction)
 
     def materialize(prediction: mx.array | HostArray) -> FloatArray:
         if isinstance(prediction, mx.array):
             runtime.eval(prediction)
-        # Weight only an owned copy, never the predictor's borrowed storage.
-        return cast(FloatArray, np.array(prediction, copy=True))
+        # The pipelined path takes a snapshot before launching the next prediction.
+        return cast(FloatArray, np.array(prediction, copy=True if overlap_prediction else None))
 
     def predictions() -> Generator[tuple[list[list[slice]], FloatArray]]:
         pending: tuple[list[list[slice]], mx.array | HostArray] | None = None
         try:
-            for start in range(0, num_windows * host.shape[0], sw_batch_size):
+            for coordinates in batches:
                 if not overlap_prediction:
-                    coordinates, prediction = launch(start)
-                    yield coordinates, materialize(prediction)
+                    yield coordinates, materialize(launch(coordinates))
                     continue
                 completed = None
                 if pending is not None:
-                    coordinates, prediction = pending
-                    completed = coordinates, materialize(prediction)
+                    prior_coordinates, prediction = pending
+                    completed = prior_coordinates, materialize(prediction)
                     pending = None
                     del prediction
-                pending = launch(start)
+                pending = coordinates, launch(coordinates)
                 if completed is not None:
                     yield completed
                     del completed
@@ -446,8 +460,8 @@ def sliding_window_inference(
             if pending is not None and isinstance(pending[1], mx.array):
                 runtime.eval(pending[1])
 
-    with closing(predictions()) as batches:
-        for coordinates, predicted in batches:
+    with closing(predictions()) as results:
+        for coordinates, predicted in results:
             if (
                 predicted.ndim != host.ndim
                 or predicted.shape[0] != len(coordinates)
@@ -464,25 +478,19 @@ def sliding_window_inference(
                 else:
                     output = workspace.empty((host.shape[0], predicted.shape[1], *spatial),
                                              host.dtype)
-                    destination = output
-
-                    def store(
-                        image: int,
-                        start: int,
-                        values: FloatArray,
-                        destination: FloatArray = destination,
-                    ) -> None:
-                        destination[image, :, start : start + values.shape[1]] = values
-
                     accumulator = SlabAccumulator(
                         image_size, roi, crop, predicted.shape[1], host.dtype,
-                        importance[0, 0], store,
+                        importance[0, 0], _slab_sink(output),
                     )
             elif predicted.shape[1] != output.shape[1]:
                 raise ValueError("predictor output channels must stay constant across windows")
-            # MONAI's in-place multiplication rounds to predictor dtype BEFORE the
-            # addition into the input-dtype accumulator. Keep these separate.
-            predicted *= importance
+            # Unit weights leave floats unchanged. Other weights round to the
+            # predictor dtype before addition, including NumPy's casting checks.
+            if not (unit_weights and predicted.dtype.kind == "f"):
+                predicted = np.multiply(
+                    predicted, importance,
+                    out=predicted if overlap_prediction else np.empty_like(predicted),
+                )
             for coord, patch in zip(coordinates, predicted, strict=True):
                 if accumulator is None:
                     output[tuple(coord)] += patch
@@ -504,15 +512,11 @@ def _mlx_sliding_window(
     padded: FloatArray,
     crop: tuple[slice, ...],
     roi: tuple[int, ...],
-    windows: list[tuple[slice, ...]],
+    batches: Iterator[list[list[slice]]],
     importance: HostArray,
-    sw_batch_size: int,
-    predictor: Callable[..., object],
-    with_coord: bool,
-    preserve_window_strides: bool,
+    predict: Callable[[mx.array, list[list[slice]]], object],
+    single_view: bool,
     workspace: VolumeWorkspace | None,
-    args: tuple[object, ...],
-    kwargs: dict[str, object],
 ) -> FloatArray:
     """Use device patches and ordered FP32 slabs after shared argument validation."""
     make_array = cast(ArrayFactory, mx.array)
@@ -522,21 +526,11 @@ def _mlx_sliding_window(
     runtime = cast(MlxRuntime, mx)
     output: FloatArray | None = None
     accumulator: MlxSlabAccumulator | None = None
-    num_windows = len(windows)
     spatial = tuple(section.stop - section.start for section in crop)
-    for start in range(0, num_windows * padded.shape[0], sw_batch_size):
-        coordinates = [
-            [slice(index // num_windows, index // num_windows + 1), slice(None),
-             *windows[index % num_windows]]
-            for index in range(start, min(start + sw_batch_size, num_windows * padded.shape[0]))
-        ]
+    for coordinates in batches:
         patches = [device_input[tuple(coord)] for coord in coordinates]
-        batch = (patches[0] if preserve_window_strides and sw_batch_size == 1
-                 else mx.concatenate(patches, axis=0))
-        prediction = (
-            predictor(batch, coordinates, *args, **kwargs) if with_coord
-            else predictor(batch, *args, **kwargs)
-        )
+        batch = patches[0] if single_view else mx.concatenate(patches, axis=0)
+        prediction = predict(batch, coordinates)
         if not isinstance(prediction, mx.array):
             raise TypeError("predictor must return one MLX array")
         if prediction.dtype != mx.float32:
@@ -548,16 +542,8 @@ def _mlx_sliding_window(
             shape = (padded.shape[0], prediction.shape[1], *spatial)
             output = (np.empty(shape, dtype=np.float32) if workspace is None
                       else workspace.empty(shape, np.float32))
-            destination = output
-
-            def store(
-                image: int, first: int, values: FloatArray,
-                destination: FloatArray = destination,
-            ) -> None:
-                destination[image, :, first : first + values.shape[1]] = values
-
             accumulator = MlxSlabAccumulator(
-                padded.shape[2:], roi, crop, prediction.shape[1], weights[0, 0], store
+                padded.shape[2:], roi, crop, prediction.shape[1], weights[0, 0], _slab_sink(output)
             )
         elif prediction.shape[1] != output.shape[1]:
             raise ValueError("predictor output channels must stay constant across windows")

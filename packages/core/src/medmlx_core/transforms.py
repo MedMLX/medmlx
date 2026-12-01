@@ -578,7 +578,6 @@ class _Axis:
     high: IntArray  # clamped to the input; ``outside`` marks where that clamp applied
     outside: BoolArray
     weights: tuple[Float64Array, Float64Array]  # ATen's (high - i, i - low)
-    nearest: IntArray
 
     def select(self, index: IntArray | tuple[IntArray, ...]) -> _Axis:
         """The same tables at the positions ``index``."""
@@ -587,7 +586,6 @@ class _Axis:
             self.high[index],
             self.outside[index],
             (self.weights[0][index], self.weights[1][index]),
-            self.nearest[index],
         )
 
 
@@ -595,13 +593,11 @@ def _axis(index: Float64Array, size: int) -> _Axis:
     """Corner tables for border-clipped continuous indices ``index`` on ``size`` voxels."""
     low = np.floor(index)
     high = low + 1
-    nearest = np.rint(index).astype(np.int64)  # std::nearbyint, ties to even
     return _Axis(
         low.astype(np.int64),
         np.minimum(high, size - 1).astype(np.int64),
         high >= size,
         (high - index, index - low),
-        nearest,
     )
 
 
@@ -620,22 +616,28 @@ def _grid_sample(data: Float32Array, plan: ResamplePlan, mode: Mode, argmax: boo
     planes = max(1, budget // (height * row_values))
     rows = height if planes > 1 else min(height, max(1, budget // row_values))
     sample: Callable[[slice, slice], Float32Array]
-    if plan.separable:
-        axes = tuple(
+    if not plan.separable:
+        sample = partial(_GeneralGrid(plan).sample, data, mode=mode, argmax=argmax)
+    elif mode == "nearest":
+        # ATen rounds border-clipped voxel coordinates to the nearest even integer on ties.
+        z, y, x = (np.rint(index).astype(np.int64) for index in plan.axis_indices())
+
+        def nearest(planes_: slice, rows_: slice) -> Float32Array:
+            picked = data[:, *np.ix_(z[planes_], y[rows_], x)]
+            return channel_argmax(picked) if argmax else picked
+
+        sample = nearest
+    else:
+        z_axis, y_axis, x_axis = (
             _axis(index, size)
             for index, size in zip(plan.axis_indices(), plan.in_shape, strict=True)
         )
         # The largest |value| of each channel's input planes, for the certification.
         plane_bound = np.maximum(data.max(axis=(2, 3)), -data.min(axis=(2, 3)))
 
-        def separable(planes_: slice, rows_: slice) -> Float32Array:
-            return _sample_separable(
-                data, plane_bound, (axes[0], axes[1], axes[2]), planes_, rows_, mode, argmax
-            )
-
-        sample = separable
-    else:
-        sample = partial(_GeneralGrid(plan).sample, data, mode=mode, argmax=argmax)
+        sample = partial(
+            _sample_separable_bilinear, data, plane_bound, (z_axis, y_axis, x_axis), argmax=argmax
+        )
 
     def fill(start: int, top: int) -> None:
         block = (slice(start, min(depth, start + planes)), slice(top, min(height, top + rows)))
@@ -655,13 +657,12 @@ def _grid_sample(data: Float32Array, plan: ResamplePlan, mode: Mode, argmax: boo
     return result
 
 
-def _sample_separable(
+def _sample_separable_bilinear(
     data: Float32Array,
     plane_bound: Float32Array,
     axes: tuple[_Axis, _Axis, _Axis],
     planes: slice,
     rows: slice,
-    mode: Mode,
     argmax: bool,
 ) -> Float32Array:
     """One output block of an axis-aligned grid from per-axis tables, or its argmax.
@@ -672,11 +673,6 @@ def _sample_separable(
     corner order does, so one side's gathers are live at a time.
     """
     z_axis, y_axis, x_axis = axes
-    if mode == "nearest":
-        region, y_start = _rows(data, y_axis.nearest[rows], y_axis.nearest[rows])
-        slab = region[:, z_axis.nearest[planes]]
-        picked = slab[:, :, y_axis.nearest[rows] - y_start][..., x_axis.nearest]
-        return channel_argmax(picked) if argmax else picked
     region, y_start = _rows(data, y_axis.low[rows], y_axis.high[rows])
     row_index = (y_axis.low[rows] - y_start, y_axis.high[rows] - y_start)
     y_outside = y_axis.outside[rows]
