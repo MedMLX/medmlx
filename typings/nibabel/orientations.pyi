@@ -8,7 +8,7 @@ def ornt_transform(
     start_ornt: NDArray[np.float64],
     end_ornt: NDArray[np.float64],
 ) -> NDArray[np.float64]: ...
-def apply_orientation(
-    arr: NDArray[np.float32],
+def apply_orientation[T: np.generic](
+    arr: NDArray[T],
     ornt: NDArray[np.float64],
-) -> NDArray[np.float32]: ...
+) -> NDArray[T]: ...

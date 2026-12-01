@@ -198,6 +198,16 @@ def test_unchanged_grid_returns_input(monai: _Monai) -> None:
     _assert_identical(values, cast(Float32Array, expected.numpy()))
 
 
+def test_channel_argmax_matches_monai_on_strided_score_planes(monai: _Monai) -> None:
+    # Wide planes, overlapping maxima and nonfinite channel scores on an oriented grid.
+    scores = np.rint(_image((513, 517, 3), channels=4)).transpose(0, 3, 1, 2)[:, :, ::-1]
+    scores[1:3, :, ::5, ::7] = np.nan
+    scores[2:, :, ::3, ::9] = np.inf
+    scores.flags.writeable = False
+    expected = monai.transform("AsDiscrete", argmax=True)(monai.tensor(scores, np.eye(4)))
+    _assert_identical(transforms.channel_argmax(scores), cast(Float32Array, expected.numpy()))
+
+
 @pytest.mark.parametrize("axcodes", ["RAS", "LPS", "PIR", "SAL"])
 def test_orientation_and_inverse_match_monai(monai: _Monai, axcodes: str) -> None:
     affine = _affine((0.7, 0.8, 2.5), angles=(0.1, 0.4, -0.3), flips=(-1, 1, -1))
@@ -245,11 +255,18 @@ def test_scale_intensity_range_computes_float64_input_in_float64(monai: _Monai) 
         )
 
 
-@pytest.mark.parametrize("margin", [0, 3, 20])
-def test_foreground_box_matches_monai(monai: _Monai, margin: int) -> None:
-    data = _image((12, 10, 9))
+@pytest.mark.parametrize("shape,margin", [
+    ((12, 10, 9), 0), ((12, 10, 9), 3), ((12, 10, 9), 20), ((80, 131, 113), (2, 0, 4)),
+])
+def test_foreground_box_matches_monai(
+    monai: _Monai, shape: tuple[int, int, int], margin: int | tuple[int, int, int],
+) -> None:
+    data = _image(shape)[:, ::-1]
     data[:, :3] = -1
     data[:, :, -2:] = 0
+    data[:, :2] = np.nan
+    data[-1, -2, -1, 1] = np.inf
+    data.flags.writeable = False
     box = monai.utility("generate_spatial_bounding_box")
     start, end = cast(tuple[list[int], list[int]], box(data, margin=margin, allow_smaller=True))
     assert transforms.foreground_box(data, margin) == (tuple(start), tuple(end))

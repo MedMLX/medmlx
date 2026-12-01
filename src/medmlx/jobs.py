@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -117,6 +117,8 @@ class Job:
     cancel_requested: bool = False
     version: str | None = None
     outputs_error: str | None = None
+    watcher_done: threading.Event = field(default_factory=threading.Event, init=False,
+                                          repr=False, compare=False)
 
     def to_payload(self) -> JobPayload:
         """Return the JSON-serializable job record sent to API and MCP clients.
@@ -269,17 +271,22 @@ class Jobs:
 
     def _wait(self, job: Job) -> None:
         """Finalize worker exit even when the client never polls the job."""
-        self._finalize(job, job.process.wait())
+        try:
+            self._finalize(job, job.process.wait())
+        finally:
+            job.watcher_done.set()
 
-    def get(self, job_id: str) -> Job:
-        """Return one job, finalizing it if its worker has exited."""
+    def get(self, job_id: str, *, wait_seconds: float | None = 0) -> Job:
+        """Return a job, optionally waiting up to the given time (None waits to completion)."""
 
         with self._lock:
             job = self._jobs.get(job_id)
         if job is None:
             raise LookupError(f"Unknown job_id {job_id!r}; jobs last only for this MCP session")
-        code = job.process.poll()
-        if code is not None:
+        if wait_seconds != 0 and job.state == "running":
+            timeout = None if wait_seconds is None else min(threading.TIMEOUT_MAX, wait_seconds)
+            job.watcher_done.wait(timeout)
+        if job.state == "running" and (code := job.process.poll()) is not None:
             self._finalize(job, code)
         return job
 

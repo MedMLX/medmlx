@@ -999,22 +999,51 @@ def foreground_box(
     margins = (margin,) * 3 if isinstance(margin, int) else tuple(margin)
     if len(margins) != 3 or any(value < 0 for value in margins):
         raise InvalidInputError(f"Foreground margin must be three nonnegative values: {margin}")
-    mask = cast(BoolArray, np.greater(data, 0).any(axis=0))
+    depth, height, width = data.shape[1:]
+    # Only the three axis projections are needed. Limit the working mask to
+    # about one MiB, or one plane if a plane is larger.
+    slab_depth = max(1, (1 << 20) // (height * width))
+    planes = np.empty(depth, dtype=np.bool_)
+    rows = np.zeros(height, dtype=np.bool_)
+    columns = np.zeros(width, dtype=np.bool_)
+    for first in range(0, depth, slab_depth):
+        slab = slice(first, first + slab_depth)
+        mask = data[0, slab] > 0
+        for channel in data[1:]:
+            mask |= channel[slab] > 0
+        occupied_rows = cast(BoolArray, mask.any(axis=2))
+        planes[slab] = occupied_rows.any(axis=1)
+        rows |= occupied_rows.any(axis=0)
+        columns |= mask.any(axis=(0, 1))
     start: list[int] = []
     end: list[int] = []
-    for axis in range(3):
-        profile = mask.any(axis=tuple(other for other in range(3) if other != axis))
+    for axis, profile in enumerate((planes, rows, columns)):
         hits = np.flatnonzero(profile)
         if hits.size == 0:
             return (0, 0, 0), (0, 0, 0)
         start.append(max(int(hits[0]) - margins[axis], 0))
-        end.append(min(int(hits[-1]) + margins[axis] + 1, mask.shape[axis]))
+        end.append(min(int(hits[-1]) + margins[axis] + 1, profile.size))
     return (start[0], start[1], start[2]), (end[0], end[1], end[2])
 
 
 def channel_argmax(data: npt.NDArray[np.generic]) -> Float32Array:
-    """``AsDiscrete(argmax=True)``: the first maximal channel as float32 ``(1, ...)``."""
-    return np.argmax(data, axis=0)[None].astype(np.float32)
+    """Return the first maximal channel as float32 labels, as in MONAI's AsDiscrete."""
+    if data.ndim < 2 or data.size <= _ARGMAX_BLOCK_VALUES:
+        return np.argmax(data, axis=0)[None].astype(np.float32)
+    # NumPy packs the reduction axis contiguously. Split along further spatial
+    # axes when even one plane would exceed the block budget.
+    labels = np.empty((1, *data.shape[1:]), dtype=np.float32)
+    axis = 1
+    plane_values = data.size // data.shape[axis]
+    while plane_values > _ARGMAX_BLOCK_VALUES and axis < data.ndim - 1:
+        axis += 1
+        plane_values //= data.shape[axis]
+    step = max(1, _ARGMAX_BLOCK_VALUES // plane_values)
+    for prefix in np.ndindex(data.shape[1:axis]):
+        for start in range(0, data.shape[axis], step):
+            slab = (*prefix, slice(start, start + step))
+            labels[(0, *slab)] = np.argmax(data[(slice(None), *slab)], axis=0)
+    return labels
 
 
 # --- helpers --------------------------------------------------------------------------

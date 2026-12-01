@@ -219,6 +219,19 @@ def test_output_summary_treats_many_uint16_values_as_an_image(tmp_path: Path) ->
     assert summary["value_range"] == [float(data.min()), float(data.max())]
 
 
+def test_multiframe_summary_and_preview_match_the_first_spatial_frame(tmp_path: Path) -> None:
+    first, series = tmp_path / "first.nii.gz", tmp_path / "series.nii.gz"
+    frame = np.arange(24, dtype=np.int16).reshape(2, 3, 4)
+    affine = np.array([[0, 0, -4, 12], [-2, 0, 0, 4], [0, 3, 0, 0], [0, 0, 0, 1.]])
+    nib.save(nib.Nifti1Image(frame, affine), first)
+    nib.save(nib.Nifti1Image(np.stack((frame, frame + 100), axis=-1), affine), series)
+
+    expected = medmlx.summarize_output(first)
+    expected["path"] = str(series.resolve())
+    assert medmlx.summarize_output(series) == expected
+    assert medmlx.preview_output(series) == medmlx.preview_output(first)
+
+
 def test_output_summary_rejects_a_mask_that_is_not_nifti(tmp_path: Path) -> None:
     # flexray writes its mask as a PNG; nibabel cannot identify that file type.
     mask = tmp_path / "mask.png"

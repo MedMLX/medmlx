@@ -10,6 +10,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import NDArray
 
 from medmlx_convert.boundary import Array, as_str_dict
 from medmlx_convert.provenance import BuildSource
@@ -73,8 +74,8 @@ class LabelRequirement:
     def agreement(self, actual: Array, reference: Array) -> float:
         """Compare NCHW/NCDHW class decisions or each independent zero-logit decision."""
         if self.mode == LabelMode.INDEPENDENT:
-            return float(((actual.astype(np.float64) > 0)
-                          == (reference.astype(np.float64) > 0)).mean())
+            return float(((actual.astype(np.float64, copy=False) > 0)
+                          == (reference.astype(np.float64, copy=False) > 0)).mean())
         if reference.ndim < 4 or reference.shape[1] < 2:
             raise ValueError("Multiclass agreement requires NCHW/NCDHW with >=2 classes")
         return float((actual.argmax(1) == reference.argmax(1)).mean())
@@ -137,6 +138,12 @@ class ExportEvidence:
     build_profile: str = "macos-fp32-reference"
 
 
+def _packed_float64(values: Array) -> NDArray[np.float64]:
+    # Packing strided/broadcast inputs preserves the axis order NumPy used for
+    # the original FP64 metric reductions. Dense C and Fortran inputs can be reused.
+    return values.astype(np.float64, copy=not values.flags.forc)
+
+
 def compare_output(
     framework: str, name: str, got: Array, want: Array, tolerance: float,
     label_requirement: LabelRequirement | None = None,
@@ -167,30 +174,35 @@ def compare_output(
         raise ValueError(f"{framework} {name}: output or reference contains NaN/Inf")
     if got.dtype != want.dtype:
         raise ValueError(f"{framework} {name}: output dtype differs: {got.dtype}, {want.dtype}")
-    actual, reference = got.astype(np.float64), want.astype(np.float64)
-    noise = actual - reference
-    diff = float(np.abs(noise).max())
+    reference = _packed_float64(want)
     scale = float(np.abs(reference).max())
+    noise = np.asarray(_packed_float64(got) - reference)
+    del reference
+    # Both PSNR metrics use squared error, so the sign is no longer needed.
+    np.abs(noise, out=noise)
+    diff = float(noise.max())
     # Apple's Core AI test metric: peak reference energy / mean noise energy,
     # regularized with 1e-5 and 0.99e-10. FP64 avoids overflow in finite FP32 outputs.
     # https://github.com/apple/coreai-models/blob/bd61eb182a02182b3bd550521e7130c5ef2bbee4/python/tests/_runner_infra/common/utils/test.py
     psnr = float(10 * np.log10((scale * scale + 1e-5) / (np.mean(noise * noise) + 0.99e-10)))
     # Peak normalization avoids the example's 50 dB ceiling for near-zero signals.
-    normalized_psnr = (None if scale == 0 else float(10 * np.log10(
-        (1 + 1e-5) / (np.mean((noise / scale) ** 2) + 0.99e-10)
-    )))
+    normalized_psnr = None
+    if scale != 0:
+        noise /= scale
+        np.square(noise, out=noise)
+        normalized_psnr = float(10 * np.log10((1 + 1e-5) / (noise.mean() + 0.99e-10)))
+    del noise
     agreement = None
-    if name == "logits" and want.ndim >= 4 and want.shape[1] > 1:
-        agreement = float((got.argmax(1) == want.argmax(1)).mean())
     if label_requirement is not None:
         if label_requirement.output != name:
             raise ValueError(f"Label requirement does not match output: {name}")
         agreement = label_requirement.agreement(got, want)
+    elif name == "logits" and want.ndim >= 4 and want.shape[1] > 1:
+        agreement = float((got.argmax(1) == want.argmax(1)).mean())
+    verdict = Verdict.PASS if diff <= tolerance else Verdict.FAIL
     return OutputComparison(
         framework, name, got.shape, str(got.dtype), diff, scale, tolerance, agreement,
-        Verdict.PASS if diff <= tolerance else Verdict.FAIL, psnr, normalized_psnr,
-        Verdict.PASS if diff <= tolerance else Verdict.FAIL,
-        label_requirement,
+        verdict, psnr, normalized_psnr, verdict, label_requirement,
     )
 
 

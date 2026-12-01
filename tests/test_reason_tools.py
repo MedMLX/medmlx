@@ -222,7 +222,7 @@ def test_axis_aligned_mask_edge_voxels_are_never_resampled(tmp_path: Path) -> No
     np.testing.assert_array_equal(read_nifti(tmp_path / "native.nii.gz").get_fdata(), labels)
 
 
-@pytest.mark.parametrize("fault", ["wrong_grid", "wrong_label", "outside_prompt"])
+@pytest.mark.parametrize("fault", ["wrong_grid", "wrong_label", "fractional", "outside_prompt"])
 def test_invalid_segmentations_cannot_be_measured(tmp_path: Path, fault: str) -> None:
     source, labels = image_fixture(tmp_path)
     scan = prepare_scan(source, tmp_path / "working.nii.gz")
@@ -233,11 +233,16 @@ def test_invalid_segmentations_cannot_be_measured(tmp_path: Path, fault: str) ->
         affine[0, 3] += 1
     elif fault == "wrong_label":
         labels *= 2
+    elif fault == "fractional":
+        labels = labels.astype(np.float32)
+        labels[2, 7, 4] = 0.5
     else:
         labels[:] = 0
         labels[8, 2, 4] = 1
     mask_path = tmp_path / "bad_mask.nii.gz"
-    nib.save(nib.Nifti1Image(labels, affine, scan.working.header), mask_path)
+    mask = nib.Nifti1Image(labels, affine)
+    mask.header.set_xyzt_units("mm")
+    nib.save(mask, mask_path)
     with pytest.raises(ValueError):
         restore_mask(scan, candidates[0], mask_path, tmp_path / "native.nii.gz")
     assert not (tmp_path / "native.nii.gz").exists()

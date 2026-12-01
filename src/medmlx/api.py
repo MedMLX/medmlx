@@ -11,7 +11,6 @@ import gzip
 import inspect
 import math
 import struct
-import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -1030,11 +1029,9 @@ class ModelRun:
             ModelRunError: The worker failed or was cancelled; it carries the
                 provider's reported error, category and hint, or the exit code.
         """
-        deadline = None if timeout is None else time.monotonic() + timeout
-        while (job := self._jobs.get(self.job_id)).state == "running":
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError(f"{job.model_id} is still running ({self.job_id})")
-            time.sleep(0.1)
+        job = self._jobs.get(self.job_id, wait_seconds=timeout)
+        if job.state == "running":
+            raise TimeoutError(f"{job.model_id} is still running ({self.job_id})")
         payload = job.to_payload()
         self.close()
         if payload["state"] != "completed":

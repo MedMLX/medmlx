@@ -27,3 +27,12 @@ def test_error_gate_preserves_declared_tolerance() -> None:
     decision = compare_output("coreai", "features", got, want, 0.125)
     assert decision.verdict == Verdict.FAIL
     assert decision.max_abs_diff == 0.25
+
+
+def test_broadcast_outputs_preserve_recorded_psnr() -> None:
+    rng = np.random.default_rng(3)
+    shape = (8, 8, 8)
+    got = np.broadcast_to(rng.normal(size=shape)[:, :1, :], shape)
+    want = np.broadcast_to(rng.normal(size=shape)[:1, :1, :], shape)
+    packed = compare_output("coreml", "features", got.copy(order="K"), want.copy(order="K"), 1)
+    assert compare_output("coreml", "features", got, want, 1) == packed

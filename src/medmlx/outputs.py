@@ -32,6 +32,7 @@ from medmlx.payloads import (
 if TYPE_CHECKING:
     import nibabel
     import numpy as np
+    import SimpleITK
     from numpy.typing import NDArray
 
 # Integer masks with more distinct values than this are treated as images.
@@ -62,7 +63,7 @@ def _resolve(path: str | Path, root: str | Path | None) -> Path:
 
 
 def _nifti(path: Path) -> nibabel.Nifti1Image:
-    """Load a NIfTI file reoriented to RAS, or raise a client-readable error."""
+    """Read the first spatial frame of a NIfTI file, reoriented to RAS."""
     try:
         import nibabel as nib
         from nibabel.filebasedimages import ImageFileError
@@ -77,16 +78,19 @@ def _nifti(path: Path) -> nibabel.Nifti1Image:
         raise ValueError(f"{path} is not a NIfTI image") from error
     if not isinstance(image, nib.Nifti1Image):
         raise ValueError(f"{path} is not a NIfTI image")
+    if len(image.shape) > 3:
+        # Reorienting a proxy can decode its entire array. Select the displayed
+        # frame on disk before reorienting, keeping spatial metadata and units.
+        first = (slice(None),) * 3 + (0,) * (len(image.shape) - 3)
+        image = type(image)(image.dataobj[first], image.affine, image.header)
     return nib.as_closest_canonical(image)
 
 
 def _volume(image: nibabel.Nifti1Image) -> NDArray[np.generic]:
-    """Return the image's array as at most three dimensions, keeping the first frame."""
+    """Return the canonical volume, giving a 2D image a singleton slice axis."""
     import numpy as np
 
     data = np.asanyarray(image.dataobj)
-    while data.ndim > 3:
-        data = data[..., 0]
     return data[:, :, None] if data.ndim == 2 else data
 
 
@@ -306,27 +310,27 @@ def preview_with_summary(
     return buffer.getvalue(), summary
 
 
-def _series(directory: Path) -> dict[str, list[str]]:
+def _series_reader() -> SimpleITK.ImageSeriesReader:
     try:
         import SimpleITK as sitk
     except ImportError as error:
         raise ImportError(_MISSING.format(name="SimpleITK", extra="dicom")) from error
-    reader = sitk.ImageSeriesReader()
-    return {
-        uid: list(reader.GetGDCMSeriesFileNames(str(directory), uid))
-        for uid in reader.GetGDCMSeriesIDs(str(directory))
-    }
+    return sitk.ImageSeriesReader()
 
 
-def _tag(file: str, tag: str) -> str | None:
+def _series_info(uid: str, files: tuple[str, ...]) -> DicomSeries:
+    """Read the first file's header once for the requested series metadata."""
     import SimpleITK as sitk
 
     reader = sitk.ImageFileReader()
-    reader.SetFileName(file)
+    reader.SetFileName(files[0])
     reader.ReadImageInformation()
-    if not reader.HasMetaDataKey(tag):
-        return None
-    return reader.GetMetaData(tag).strip() or None
+
+    def tag(key: str) -> str | None:
+        return (reader.GetMetaData(key).strip() or None) if reader.HasMetaDataKey(key) else None
+
+    return {"series_uid": uid, "modality": tag("0008|0060"),
+            "description": tag("0008|103e"), "files": len(files)}
 
 
 def list_dicom_series(
@@ -341,11 +345,9 @@ def list_dicom_series(
     folder = _resolve(directory, root)
     if not folder.is_dir():
         raise NotADirectoryError(folder)
-    return [
-        {"series_uid": uid, "modality": _tag(files[0], "0008|0060"),
-         "description": _tag(files[0], "0008|103e"), "files": len(files)}
-        for uid, files in sorted(_series(folder).items())
-    ]
+    reader = _series_reader()
+    return [_series_info(uid, reader.GetGDCMSeriesFileNames(str(folder), uid))
+            for uid in sorted(reader.GetGDCMSeriesIDs(str(folder)))]
 
 
 def convert_dicom(
@@ -374,7 +376,8 @@ def convert_dicom(
         raise ValueError("output_path must end in .nii or .nii.gz")
     if target.exists():
         raise FileExistsError(target)
-    series = _series(folder)
+    reader = _series_reader()
+    series = reader.GetGDCMSeriesIDs(str(folder))
     if not series:
         raise ValueError(f"No DICOM series in {folder}")
     if series_uid is None:
@@ -386,12 +389,12 @@ def convert_dicom(
         raise ValueError(f"Unknown series_uid {series_uid}")
     import SimpleITK as sitk
 
-    files = series[series_uid]
-    modality = _tag(files[0], "0008|0060")
+    files = reader.GetGDCMSeriesFileNames(str(folder), series_uid)
+    info = _series_info(series_uid, files)
+    modality = info["modality"]
     if modality in _NOT_IMAGES:
         raise ValueError(f"Series {series_uid} is a {modality} object, not an image; "
                          "choose an image series from list_dicom_series")
-    reader = sitk.ImageSeriesReader()
     reader.SetFileNames(files)
     image = reader.Execute()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -401,7 +404,7 @@ def convert_dicom(
         os.link(temporary, target)
     return {
         "output_path": target.as_posix(), "series_uid": series_uid,
-        "modality": modality, "description": _tag(files[0], "0008|103e"),
+        "modality": modality, "description": info["description"],
         "shape": [int(size) for size in image.GetSize()],
         "spacing_mm": [float(size) for size in image.GetSpacing()],
     }

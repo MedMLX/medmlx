@@ -160,8 +160,15 @@ def restore_mask(scan: Scan, candidate: Candidate, mask_path: Path, output: Path
         rtol=0,
     ):
         raise ValueError("MedSAM2 mask grid differs from its CT input")
-    values = mask.get_fdata(dtype=np.float32)
-    if not np.all(np.isin(values, [0, 1])) or not np.any(values):
+    decoded = np.asarray(mask.dataobj)
+    if decoded.dtype.kind in "bui":
+        values = decoded
+        binary = values.max() == 1 and (values.dtype.kind != "i" or values.min() >= 0)
+    else:
+        # Validate scaled/floating labels at the workflow's original float32 precision.
+        values = np.asarray(decoded, dtype=np.float32)
+        binary = np.any(values) and np.array_equal(values, values != 0)
+    if not binary:
         raise ValueError("MedSAM2 must return a nonempty binary mask")
     start, end = candidate.slice_range
     if np.any(values[:, :, :start]) or np.any(values[:, :, end + 1 :]):
@@ -175,7 +182,10 @@ def restore_mask(scan: Scan, candidate: Candidate, mask_path: Path, output: Path
     if not np.any(seed):
         raise ValueError("MedSAM2 seed mask does not overlap the detector prompt")
     if scan.resampled:
-        native = resample_from_to(mask, (scan.original.shape, scan.original_affine_mm), order=0)
+        # Nearest neighbors select the original decoded label. Casting before sampling
+        # avoids decoding the compressed mask again and bounds the resampled output.
+        source = type(mask)(np.asarray(decoded, dtype=np.uint8), mask.affine, mask.header)
+        native = resample_from_to(source, (scan.original.shape, scan.original_affine_mm), order=0)
         labels = np.asarray(native.dataobj, dtype=np.uint8)
     else:
         orientation = ornt_transform(
@@ -183,19 +193,25 @@ def restore_mask(scan: Scan, candidate: Candidate, mask_path: Path, output: Path
             io_orientation(scan.original_affine_mm),
         )
         labels = np.asarray(apply_orientation(values, orientation), dtype=np.uint8)
-    indices = np.argwhere(labels != 0)
-    if not len(indices):
+    counts_z = labels.sum(axis=(0, 1), dtype=np.int64)
+    voxel_count = int(counts_z.sum())
+    if not voxel_count:
         raise ValueError("The segmentation disappears on the source grid")
+    # Marginal counts give exact voxel-coordinate sums without a row per foreground voxel.
+    occupied = np.flatnonzero(counts_z)
+    xy = labels[:, :, occupied[0] : occupied[-1] + 1].sum(axis=2, dtype=np.int64)
+    marginals: tuple[NDArray[np.int64], ...] = (xy.sum(axis=1), xy.sum(axis=0), counts_z)
+    moments = [counts @ np.arange(counts.size, dtype=np.int64) for counts in marginals]
     voxel_volume = abs(float(np.linalg.det(scan.original_affine_mm[:3, :3])))
-    volume = len(indices) * voxel_volume
-    centroid = apply_affine(scan.original_affine_mm, indices.mean(axis=0))
+    volume = voxel_count * voxel_volume
+    centroid = apply_affine(scan.original_affine_mm, np.asarray(moments) / voxel_count)
     header = scan.original.header.copy()
     header.set_data_dtype(np.uint8)
     restored = type(scan.original)(labels, scan.original.affine, header)
     nib.save(restored, output)
     return Measurement(
         candidate_id=candidate.candidate_id,
-        voxel_count=len(indices),
+        voxel_count=voxel_count,
         volume_mm3=volume,
         equivalent_sphere_diameter_mm=float(np.cbrt(6 * volume / np.pi)),
         centroid_ras_mm=[float(value) for value in centroid],

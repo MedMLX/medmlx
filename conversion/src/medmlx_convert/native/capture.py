@@ -12,7 +12,7 @@ from __future__ import annotations
 import operator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import torch
@@ -34,6 +34,9 @@ from torch.fx import Node
 
 from medmlx_convert.boundary import as_sequence, as_tensors, attribute, function
 from medmlx_convert.native.torch_ops import OPERATORS, lower_call
+
+if TYPE_CHECKING:
+    import mlx.core as mx
 
 
 @dataclass(frozen=True)
@@ -94,9 +97,11 @@ def _call(node: Node) -> Call:
 
 
 def _state(program: torch.export.ExportedProgram,
-           inputs: tuple[torch.Tensor, ...]) -> tuple[tuple[Tensor, ...], dict[str, np.ndarray]]:
+           inputs: tuple[torch.Tensor, ...]) -> tuple[tuple[Tensor, ...], dict[str, mx.array]]:
+    from mlx.core import from_dlpack
+
     specs: list[Tensor] = []
-    arrays: dict[str, np.ndarray] = {}
+    arrays: dict[str, mx.array] = {}
     user_inputs = iter(inputs)
     nodes = {node.name: node for node in program.graph.nodes}
     roles = {InputKind.PARAMETER: Role.PARAMETER, InputKind.BUFFER: Role.BUFFER,
@@ -122,8 +127,9 @@ def _state(program: torch.export.ExportedProgram,
         dtype = DType(str(value.dtype).removeprefix("torch."))
         specs.append(Tensor(name, source, role, tuple(value.shape), dtype))
         if role != Role.INPUT:
-            array = value.detach().numpy().copy()
-            if not np.isfinite(array).all():
+            # Own the serialized values before the functional Torch program is replayed.
+            array = from_dlpack(value.detach(), copy=True)
+            if dtype == DType.FLOAT32 and not np.isfinite(np.asarray(array, np.float32)).all():
                 raise ValueError(f"Nonfinite captured tensor: {source}")
             arrays[name] = array
     return tuple(specs), arrays
@@ -182,7 +188,6 @@ def convert(model: torch.nn.Module, inputs: tuple[torch.Tensor, ...], folder: Pa
     import mlx.core as mx
 
     folder.mkdir(parents=True)
-    function(mx, "save_safetensors")(folder / "weights.safetensors",
-                                     {name: mx.array(value) for name, value in arrays.items()})
+    function(mx, "save_safetensors")(folder / "weights.safetensors", arrays)
     (folder / "graph.json").write_text(dumps(graph))
     return Conversion(graph, captured_outputs, functional_outputs)

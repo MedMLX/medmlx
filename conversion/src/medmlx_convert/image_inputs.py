@@ -29,26 +29,34 @@ def ct_input(
     source = nib.Nifti1Image.from_filename(os.environ.get(
         "MEDMLX_TEST_CT", str(cache / "hcc_063_ct.nii.gz"),
     ))
-    volume = np.asarray(source.dataobj, dtype=np.float32)
-    if volume.ndim != 3:
-        raise ValueError(f"Expected a 3D CT, got {volume.shape}")
+    if len(source.shape) != 3:
+        raise ValueError(f"Expected a 3D CT, got {source.shape}")
     spatial = shape[2:]
     starts = tuple(min(origin, max(size - wanted, 0)) for origin, size, wanted
-                   in zip((100, 210, 55), volume.shape, spatial, strict=True))
-    crop = volume[tuple(slice(start, start + wanted)
-                        for start, wanted in zip(starts, spatial, strict=True))]
-    indices = [np.arange(wanted) * size // wanted
-               for size, wanted in zip(crop.shape, spatial, strict=True)]
-    values = crop[np.ix_(*indices)]
+                   in zip((100, 210, 55), source.shape, spatial, strict=True))
+    region = tuple(slice(start, start + wanted)
+                   for start, wanted in zip(starts, spatial, strict=True))
+    # Axial planes are contiguous on disk. Crop x/y in memory to avoid thousands
+    # of short reads while decompressing a NIfTI acquisition.
+    values = np.asarray(source.dataobj[:, :, region[2]][region[:2]], dtype=np.float32)
+    if values.shape != spatial:
+        indices = [np.arange(wanted) * size // wanted
+                   for size, wanted in zip(values.shape, spatial, strict=True)]
+        values = values[np.ix_(*indices)]
+    result = np.empty(shape, dtype=np.float32)
+    first = result[0, 0]
     if hu_window is None:
-        values = values / np.float32(1024)
+        np.divide(values, np.float32(1024), out=first)
     else:
         lower, upper = hu_window
         if upper <= lower:
             raise ValueError("HU window must have increasing bounds")
-        values = np.clip((values - np.float32(lower)) / np.float32(upper - lower), 0, 1)
-    return np.stack([np.flip(values, axis=index % 3) if index else values
-                     for index in range(shape[0] * shape[1])]).reshape(shape).copy()
+        np.subtract(values, np.float32(lower), out=first)
+        first /= np.float32(upper - lower)
+        np.clip(first, 0, 1, out=first)
+    for index, channel in enumerate(result.reshape(-1, *spatial)[1:], start=1):
+        channel[:] = np.flip(first, axis=index % 3)
+    return result
 
 
 def chest_input(
@@ -61,14 +69,14 @@ def chest_input(
     cache = Path.home() / ".cache/medmlx/test-data"
     path = os.environ.get("MEDMLX_TEST_XRAY", str(cache / "chest_xray.jpg"))
     with Image.open(path) as source:
-        values = np.asarray(source.convert("L" if channels == 1 else "RGB").resize(size),
-                            dtype=np.float32)
+        values = np.asarray(source.convert("L" if channels == 1 else "RGB").resize(size))
     if channels == 1:
         values = values[..., None]
-    result = values.transpose(2, 0, 1)[None] / np.float32(255)
+    result = np.divide(values.transpose(2, 0, 1)[None], np.float32(255), order="C")
     if normalized:
-        result = result * np.float32(2) - np.float32(1)
-    return result.copy()
+        result *= np.float32(2)
+        result -= np.float32(1)
+    return result
 
 
 def ct_tensor(

@@ -83,9 +83,12 @@ class VolumeWorkspace:
         if type(block_voxels) is not int or block_voxels < 1:
             raise ValueError("block_voxels must be a positive integer")
         output = cast(Float32Array, self.empty(data.shape))
-        source, destination = data.reshape(-1), output.reshape(-1)
-        for start in range(0, source.size, block_voxels):
-            destination[start : start + block_voxels] = source[start : start + block_voxels]
+        with np.nditer(
+            [data, output], flags=["external_loop", "buffered"], order="C",
+            op_flags=[["readonly"], ["writeonly"]], buffersize=block_voxels,
+        ) as blocks:
+            for source, destination in blocks:
+                destination[...] = source
         return output
 
 
