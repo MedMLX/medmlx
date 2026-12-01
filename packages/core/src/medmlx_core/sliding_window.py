@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import closing
 from itertools import islice, product
+from math import prod
 from typing import Literal, cast, overload
 
 import mlx.core as mx
@@ -398,13 +399,20 @@ def sliding_window_inference(
     if accumulation == "mlx":
         with mx.stream(sw_device if sw_device is not None else mx.default_device()):
             return _mlx_sliding_window(
-                padded, crop, roi, batches, importance, call_predictor, single_view, workspace,
+                padded, crop, roi, batches, None if unit_weights else importance,
+                call_predictor, single_view, workspace,
             )
+    # The windows cover the padded image. Equal total volumes imply that
+    # every voxel receives exactly one contribution.
+    unit_tiles = unit_weights and len(windows) * prod(roi) == prod(image_size)
+    # Coordinate callbacks may change the placement of their patches.
+    write_once = unit_tiles and workspace is None and not with_coord
+    stitch_size = spatial if write_once else image_size
     output = None
-    counts = np.zeros((1, 1, *image_size), dtype=host.dtype) if workspace is None else None
+    counts = None
     accumulator: SlabAccumulator | None = None
-    # MONAI builds this once per spatial window, independently of image batch.
-    if counts is not None:
+    if workspace is None and not unit_tiles:
+        counts = np.zeros((1, 1, *stitch_size), dtype=host.dtype)
         for window in windows:
             counts[(slice(None), slice(None), *window)] += importance
 
@@ -472,9 +480,9 @@ def sliding_window_inference(
                     "predictor output must match the window batch and ROI spatial shape")
             if output is None:
                 if workspace is None:
-                    output = np.zeros(
-                        (host.shape[0], predicted.shape[1], *image_size), dtype=host.dtype
-                    )
+                    allocate = np.empty if write_once else np.zeros
+                    output = allocate((host.shape[0], predicted.shape[1], *stitch_size),
+                                      dtype=host.dtype)
                 else:
                     output = workspace.empty((host.shape[0], predicted.shape[1], *spatial),
                                              host.dtype)
@@ -492,7 +500,13 @@ def sliding_window_inference(
                     out=predicted if overlap_prediction else np.empty_like(predicted),
                 )
             for coord, patch in zip(coordinates, predicted, strict=True):
-                if accumulator is None:
+                if write_once:
+                    # A padded axis spans exactly one ROI. Store just its valid
+                    # region, retaining the accumulator's zero-add and cast.
+                    np.add(
+                        host.dtype.type(0), patch[(slice(None), *crop)], out=output[tuple(coord)]
+                    )
+                elif accumulator is None:
                     output[tuple(coord)] += patch
                 else:
                     accumulator.add(coord[0].start, coord[2:], patch)
@@ -503,9 +517,9 @@ def sliding_window_inference(
     if accumulator is not None:
         accumulator.finish()
         return output
-    assert counts is not None
-    output /= counts
-    return output[(slice(None), slice(None), *crop)]
+    if counts is not None:
+        output /= counts
+    return output if write_once else output[(slice(None), slice(None), *crop)]
 
 
 def _mlx_sliding_window(
@@ -513,7 +527,7 @@ def _mlx_sliding_window(
     crop: tuple[slice, ...],
     roi: tuple[int, ...],
     batches: Iterator[list[list[slice]]],
-    importance: HostArray,
+    importance: HostArray | None,
     predict: Callable[[mx.array, list[list[slice]]], object],
     single_view: bool,
     workspace: VolumeWorkspace | None,
@@ -522,7 +536,9 @@ def _mlx_sliding_window(
     make_array = cast(ArrayFactory, mx.array)
     device_input = make_array(padded)
     # Reuse the standard NumPy importance map to preserve Gaussian exp rounding.
-    weights = make_array(importance)
+    weights = (
+        mx.array(1, dtype=mx.float32) if importance is None else make_array(importance[0, 0])
+    )
     runtime = cast(MlxRuntime, mx)
     output: FloatArray | None = None
     accumulator: MlxSlabAccumulator | None = None
@@ -543,11 +559,11 @@ def _mlx_sliding_window(
             output = (np.empty(shape, dtype=np.float32) if workspace is None
                       else workspace.empty(shape, np.float32))
             accumulator = MlxSlabAccumulator(
-                padded.shape[2:], roi, crop, prediction.shape[1], weights[0, 0], _slab_sink(output)
+                padded.shape[2:], roi, crop, prediction.shape[1], weights, _slab_sink(output)
             )
         elif prediction.shape[1] != output.shape[1]:
             raise ValueError("predictor output channels must stay constant across windows")
-        weighted = prediction * weights
+        weighted = prediction if importance is None else prediction * weights
         runtime.eval(weighted)
         assert accumulator is not None
         for coord, patch in zip(coordinates, weighted, strict=True):

@@ -79,11 +79,8 @@ __all__ = [
 
 _LABELS = (("L", "R"), ("P", "A"), ("I", "S"))
 _THREADS = min(8, os.cpu_count() or 1)
-# Output values (voxels times channels) per resampling block. Each block in flight
-# holds, independent of the volume, about 45 bytes per value on an axis-aligned grid
-# and, with its per-voxel coordinate tables, 85 (three channels) to 190 (one channel)
-# on an oblique grid. Argmax blocks are larger: their result keeps one channel of
-# all, and their per-block reductions cost less over more voxels.
+# Values (voxels times channels) per resampling block. Argmax blocks are larger:
+# they keep one output channel and amortize the reductions over more voxels.
 _BLOCK_VALUES = 1 << 18
 _ARGMAX_BLOCK_VALUES = 1 << 20
 _SPLIT = 134217729.0  # 2**27 + 1, Veltkamp's splitting constant for float64
@@ -611,12 +608,15 @@ def _grid_sample(data: Float32Array, plan: ResamplePlan, mode: Mode, argmax: boo
     channels = data.shape[0]
     depth, height, width = plan.out_shape
     result = np.empty((1 if argmax else channels, depth, height, width), dtype=np.float32)
-    row_values = max(1, width * channels)
+    separable = plan.separable
+    # Bilinear gathers full source rows before it selects neighboring columns.
+    row_width = max(width, data.shape[3]) if separable and mode == "bilinear" else width
+    row_values = max(1, row_width * channels)
     budget = _ARGMAX_BLOCK_VALUES if argmax else _BLOCK_VALUES
     planes = max(1, budget // (height * row_values))
     rows = height if planes > 1 else min(height, max(1, budget // row_values))
     sample: Callable[[slice, slice], Float32Array]
-    if not plan.separable:
+    if not separable:
         sample = partial(_GeneralGrid(plan).sample, data, mode=mode, argmax=argmax)
     elif mode == "nearest":
         # ATen rounds border-clipped voxel coordinates to the nearest even integer on ties.
@@ -667,14 +667,13 @@ def _sample_separable_bilinear(
 ) -> Float32Array:
     """One output block of an axis-aligned grid from per-axis tables, or its argmax.
 
-    For each z side, the block's depth planes are gathered once and then reduced along
-    the axis (y or x) whose gather leaves the smaller array; each corner then takes
-    whole rows or columns of that. The z sides run one after the other, as ATen's
-    corner order does, so one side's gathers are live at a time.
+    Gather each depth/row pair once, then select its two neighboring columns.
+    Corners outside the grid contribute zero. Keep ATen's z, y, x sum order.
     """
     z_axis, y_axis, x_axis = axes
-    region, y_start = _rows(data, y_axis.low[rows], y_axis.high[rows])
-    row_index = (y_axis.low[rows] - y_start, y_axis.high[rows] - y_start)
+    y_index = (y_axis.low[rows], y_axis.high[rows])
+    x_index = (x_axis.low, x_axis.high)
+    z_outside = z_axis.outside[planes]
     y_outside = y_axis.outside[rows]
     x_outside = x_axis.outside
     y_weights = (y_axis.weights[0][rows], y_axis.weights[1][rows])
@@ -686,42 +685,30 @@ def _sample_separable_bilinear(
         for side_x in (0, 1)
     }
     shape = (data.shape[0], len(z_weights[0]), len(y_weights[0]), len(x_axis.low))
-    x_first = region.shape[2] * shape[3] <= shape[2] * region.shape[3]
     total = np.empty(shape, dtype=np.float64)
     term = np.empty(shape, dtype=np.float64)
-    values = np.empty(shape, dtype=np.float32)
     weight = np.empty(shape[1:], dtype=np.float64)
     for side_z, z_index in enumerate((z_axis.low[planes], z_axis.high[planes])):
-        slab = region[:, z_index]
-        if side_z:
-            # Corners beyond the input have weight zero; ATen skips them. A zero
-            # value adds an exact zero, which leaves every sum unchanged.
-            slab[:, z_axis.outside[planes]] = 0
-        if x_first:
-            gathered = [slab[..., x_axis.low], slab[..., x_axis.high]]
-            gathered[1][..., x_outside] = 0
-        else:
-            gathered = [slab[:, :, row_index[0]], slab[:, :, row_index[1]]]
-            gathered[1][:, :, y_outside] = 0
-        del slab
-        for _, side_y, side_x in _CORNERS[:4]:
-            if x_first:
-                np.take(gathered[side_x], row_index[side_y], axis=2, out=values)
-                if side_y:
-                    values[:, :, y_outside] = 0
-            else:
-                np.take(gathered[side_y], (x_axis.low, x_axis.high)[side_x], axis=3, out=values)
+        for side_y, y in enumerate(y_index):
+            slab = data[:, z_index[:, None], y[None, :], :]
+            if side_z:
+                slab[:, z_outside] = 0
+            if side_y:
+                slab[:, :, y_outside] = 0
+            for side_x, x in enumerate(x_index):
+                values = slab[..., x]
                 if side_x:
                     values[..., x_outside] = 0
-            np.multiply(
-                plane_weights[side_y, side_x][None], z_weights[side_z][:, None, None], out=weight
-            )
-            # Float32 values widen exactly: this is the product on MONAI's float64 copy.
-            first = not (side_z or side_y or side_x)
-            np.multiply(values, weight, out=total if first else term)
-            if not first:
-                total += term
-        del gathered
+                np.multiply(
+                    plane_weights[side_y, side_x][None], z_weights[side_z][:, None, None],
+                    out=weight,
+                )
+                first = not (side_z or side_y or side_x)
+                np.multiply(values, weight, out=total if first else term)
+                if not first:
+                    total += term
+                del values
+            del slab
     # The certification bound: the largest |value| of the input planes a block reads.
     bound = np.maximum(plane_bound[:, z_axis.low[planes]], plane_bound[:, z_axis.high[planes]])
 
@@ -737,19 +724,7 @@ def _sample_separable_bilinear(
             ),
         )
 
-    del values
     return _certify(total, term, bound[:, :, None, None], exact, argmax)
-
-
-def _rows(data: Float32Array, low: IntArray, high: IntArray) -> tuple[Float32Array, int]:
-    """The input rows a block reads, as a view, and the first row's index.
-
-    Gathers from the view copy only the block's rows, so a strided ``data`` (logits
-    cropped from a padded window) is never copied in full.
-    """
-    start = int(min(low.min(), high.min()))
-    stop = int(max(low.max(), high.max())) + 1
-    return data[:, :, start:stop], start
 
 
 class _GeneralGrid:

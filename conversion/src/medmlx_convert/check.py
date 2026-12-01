@@ -282,6 +282,12 @@ def _as_tuple(result: object) -> tuple[torch.Tensor, ...]:
     return (result,) if isinstance(result, torch.Tensor) else as_tensors(result, "model output")
 
 
+def _host_oracle(result: object) -> tuple[torch.Tensor, ...]:
+    """Snapshot eager outputs once for host comparisons; later replays may reuse their buffers."""
+    return tuple(value.detach().to("cpu", copy=True, memory_format=torch.contiguous_format)
+                 for value in _as_tuple(result))
+
+
 def _export_coreai(
     exported: torch.export.ExportedProgram,
     inputs: dict[str, torch.Tensor],
@@ -367,7 +373,7 @@ def check_source_outputs(
     reference_context = (f"PyTorch {profile} eager on {devices}"
                          if graph and profile == BuildProfile.FP16
                          else "PyTorch CPU FP32")
-    write_evidence(stem, {name: _numpy(t) for name, t in inputs.items()}, list(comparisons),
+    write_evidence(stem, inputs, list(comparisons),
                    reference=reference_context,
                    compute_policy=f"PyTorch {framework} on {devices}", build_profile=profile.value)
     require_transform_parity(comparisons, profile, graph=graph)
@@ -442,14 +448,9 @@ def _compare_native(
     coreml_profile: CoreMLProfile = Profile.COREML_ALL,
 ) -> list[OutputComparison]:
     """Execute both saved assets and retain each named source-output decision."""
-    results: dict[str, list[Array]] = {
-        "coreai": asyncio.run(_run_coreai(out_stem.with_suffix(".aimodel"), arrays, output_names)),
-        "coreml": _run_coreml(out_stem.with_suffix(".mlpackage"), arrays, output_names,
-                              coreml_profile),
-    }
-
     comparisons: list[OutputComparison] = []
-    for framework, outputs in results.items():
+
+    def record(framework: str, outputs: list[Array]) -> None:
         for name, got_raw, want_raw in zip(output_names, outputs, reference, strict=True):
             requirement = next((value for value in requirements if value.output == name), None)
             result = compare_output(framework, name, got_raw, want_raw,
@@ -466,6 +467,11 @@ def _compare_native(
             if result.label_agreement is not None:
                 line += f", label agreement {result.label_agreement:.6f}"
             print(f"{line}, {result.verdict.value.upper()}")
+
+    record("coreai", asyncio.run(
+        _run_coreai(out_stem.with_suffix(".aimodel"), arrays, output_names)))
+    record("coreml", _run_coreml(out_stem.with_suffix(".mlpackage"), arrays, output_names,
+                                 coreml_profile))
     return comparisons
 
 
@@ -499,7 +505,7 @@ def _precision_model(
     prepared = prepare_fp16(model, device, fp32_norm_types)
     moved = {name: value.to(device.value) for name, value in inputs.items()}
     with torch.no_grad(), _source_attention(BuildProfile.FP16, device.value):
-        outputs = tuple(value.detach().clone() for value in _as_tuple(prepared(*moved.values())))
+        outputs = _host_oracle(prepared(*moved.values()))
     comparisons = tuple(compare_output(f"{framework}_precision", name, _numpy(got),
                                       _numpy(want), tolerances[name], next((value for value
                                       in requirements if value.output == name), None))
@@ -510,8 +516,7 @@ def _precision_model(
     attention = "; SDPA math kernel" if device == SourceDevice.CPU else ""
     custom_norms = ", ".join(f"{value.__module__}.{value.__qualname__}"
                              for value in fp32_norm_types)
-    write_evidence(stem.with_name(f"{stem.name}_{framework}_precision"),
-                   {name: _numpy(value) for name, value in inputs.items()}, list(decisions),
+    write_evidence(stem.with_name(f"{stem.name}_{framework}_precision"), inputs, list(decisions),
                    compute_policy=f"PyTorch mixed FP16 eager on {device}{attention}; "
                    f"custom FP32 normalization types: {custom_norms or 'none'}",
                    build_profile=BuildProfile.FP16.value)
@@ -567,7 +572,7 @@ def _export_formats(
                            coreml_profile)
         else:
             _export_coreai(program, inputs, output_names, out_stem.with_suffix(suffix))
-        del prepared, program
+        del prepared, program, graph_inputs, graph_reference
 
 
 def _require_cpu_oracle(model: torch.nn.Module, inputs: dict[str, torch.Tensor]) -> None:
@@ -639,9 +644,7 @@ def export_and_check(
     inputs = {name: t.contiguous() for name, t in inputs.items()}
     arrays = runtime_inputs({name: _numpy(t) for name, t in inputs.items()})
     with torch.no_grad():
-        # Later capture/replay may reuse model buffers; keep the oracle independent.
-        source_outputs = tuple(t.detach().clone()
-                               for t in _as_tuple(model(*tuple(inputs.values()))))
+        source_outputs = _host_oracle(model(*inputs.values()))
         reference = [_numpy(t) for t in source_outputs]
     if len(reference) != len(output_names):
         raise ValueError(f"model returned {len(reference)} outputs for {output_names}")

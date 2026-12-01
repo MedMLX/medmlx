@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -11,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 from numpy.typing import NDArray
+from torch import Tensor
 
 from medmlx_convert.boundary import Array, as_str_dict
 from medmlx_convert.provenance import BuildSource
@@ -207,17 +209,18 @@ def compare_output(
 
 
 def write_evidence(
-    out_stem: Path, inputs: dict[str, Array], comparisons: list[OutputComparison],
+    out_stem: Path, inputs: Mapping[str, Array | Tensor], comparisons: list[OutputComparison],
     *, reference: str = "PyTorch CPU FP32",
     compute_policy: str = "Core ML ALL; Core AI default specialization",
     source: BuildSource | None = None, build_profile: str = "macos-fp32-reference",
 ) -> None:
-    """Persist numerical decisions and their execution context at the output stem."""
+    """Persist decisions and input metadata without reading or transferring input values."""
     evidence = ExportEvidence(
         schema_version=EXPORT_EVIDENCE_SCHEMA_VERSION,
         recorded_at=datetime.now(UTC).isoformat(),
         model=out_stem.name,
-        inputs=tuple(InputTensor(name, a.shape, str(a.dtype)) for name, a in inputs.items()),
+        inputs=tuple(InputTensor(name, tuple(a.shape), str(a.dtype).removeprefix("torch."))
+                     for name, a in inputs.items()),
         comparisons=tuple(comparisons),
         reference=reference,
         compute_policy=compute_policy,

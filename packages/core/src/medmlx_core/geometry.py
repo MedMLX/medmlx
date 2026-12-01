@@ -32,7 +32,7 @@ __all__ = [
 
 def to_affine_nd(rank: int, affine: npt.ArrayLike) -> Float64Array:
     """``monai.data.utils.to_affine_nd`` for an integer rank."""
-    source = np.array(affine, dtype=np.float64, copy=True)
+    source = np.asarray(affine, dtype=np.float64)
     result = np.eye(rank + 1, dtype=np.float64)
     size = max(min(len(result) - 1, len(source) - 1), 1)
     result[:size, :size] = source[:size, :size]
@@ -51,8 +51,8 @@ def affine_to_spacing(affine: Float64Array, rank: int) -> Float64Array:
 
 def zoom_affine(affine: Float64Array, scale: Float64Array) -> Float64Array:
     """``monai.data.utils.zoom_affine`` with ``diagonal=False``."""
-    affine = np.array(affine, dtype=float, copy=True)
-    scale_np = np.array(scale, dtype=float, copy=True)
+    affine = np.asarray(affine, dtype=float)
+    scale_np = np.asarray(scale, dtype=float)
     size = len(affine) - 1
     norm = affine_to_spacing(affine, size)
     if len(scale_np) < size:
@@ -84,7 +84,7 @@ def compute_shape_offset(
     corners = np.concatenate((corners, np.ones_like(corners[:1])))
     corners_out = np.linalg.solve(out_affine_, in_affine_) @ corners
     corners = in_affine_ @ corners
-    all_dist = corners_out[:-1].copy()
+    all_dist = corners_out[:-1]
     corners_out = corners_out[:-1] / corners_out[-1]
     out_shape = np.round(cast(Float64Array, np.ptp(corners_out, axis=1)) + 1.0)
     offset = None
@@ -169,9 +169,11 @@ def fma(left: npt.ArrayLike, right: npt.ArrayLike, addend: npt.ArrayLike) -> Flo
     addition round correctly. Exact for finite operands whose partial products
     neither overflow nor fall into the subnormal range.
     """
-    a, b, c = np.broadcast_arrays(
-        np.asarray(left, np.float64), np.asarray(right, np.float64), np.asarray(addend, np.float64)
-    )
+    # Split each operand at its own shape. The products broadcast those halves
+    # across voxels without repeating the split for every copy of a coordinate.
+    a = np.asarray(left, dtype=np.float64)
+    b = np.asarray(right, dtype=np.float64)
+    c = np.asarray(addend, dtype=np.float64)
     product = a * b
     a_high, a_low = _split(a)
     b_high, b_low = _split(b)
@@ -218,11 +220,13 @@ def linspace_from_neg_one(steps: int) -> Float64Array:
     if steps <= 1:
         return np.zeros(1, dtype=np.float64)
     step = (1.0 - (-1.0)) / (steps - 1)
-    index = np.arange(steps, dtype=np.float64)
-    values = np.where(
-        index < steps // 2, fma(step, index, -1.0), fma(-step, (steps - 1) - index, 1.0)
-    )
-    return values * (steps - 1) / steps
+    # The lower half is the exact negative of the upper half. For an odd
+    # length ATen evaluates the middle sample from the positive endpoint.
+    upper = fma(-step, np.arange((steps + 1) // 2, dtype=np.float64), 1.0)
+    values = np.concatenate((-upper[:steps // 2], upper[::-1]))
+    values *= steps - 1
+    values /= steps
+    return values
 
 
 _mm = torch_mm

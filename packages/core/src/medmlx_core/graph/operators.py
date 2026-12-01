@@ -76,12 +76,9 @@ def _conv(op: Op, p: Parameters) -> mx.array:
 def _norm(op: Op, p: Parameters) -> mx.array:
     x = array(p, "input")
     broadcast = (1, x.shape[1], *((1,) * (x.ndim - 2)))
-    if op != Op.INSTANCE_NORM:
-        if op == Op.BATCH_NORM and p["training"] is not False:
-            raise ValueError("Training BatchNorm is unsupported")
-        mean = mx.reshape(array(p, "running_mean"), broadcast)
-        variance = mx.reshape(array(p, "running_var"), broadcast)
-    elif p["use_input_stats"] is True:
+    if op == Op.BATCH_NORM and p["training"] is not False:
+        raise ValueError("Training BatchNorm is unsupported")
+    if op == Op.INSTANCE_NORM and p["use_input_stats"] is True:
         axes = tuple(range(2, x.ndim))
         mean = mx.mean(x, axis=axes, keepdims=True)
         variance = mx.mean(mx.square(x - mean), axis=axes, keepdims=True)

@@ -141,6 +141,8 @@ def assert_parity(actual: HostArray, expected: HostArray, *, exact: bool = False
         ((11, 9, 7), (8, 6, 4), 0.5, "gaussian", 3),
         ((3, 5, 2), (8, 8, 6), 0.5, "constant", 3),
         ((3, 5, 2), (8, 8, 6), 0.25, "gaussian", 1),
+        ((12, 3, 8), (6, 6, 4), 0.0, "constant", 3),
+        ((11, 3, 8), (6, 6, 4), 0.0, "constant", 3),
         ((13,), (5,), 0.5, "gaussian", 3),
         ((11, 7), (5, 4), 0.25, "constant", 1),
     ],

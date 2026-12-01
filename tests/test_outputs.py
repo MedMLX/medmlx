@@ -232,6 +232,22 @@ def test_multiframe_summary_and_preview_match_the_first_spatial_frame(tmp_path: 
     assert medmlx.preview_output(series) == medmlx.preview_output(first)
 
 
+def test_overlay_matches_a_scan_stored_with_a_reversed_slice_axis(tmp_path: Path) -> None:
+    mask, reference, native = (tmp_path / name for name in ("mask.nii", "ct.nii", "series.nii.gz"))
+    labels = np.zeros((5, 6, 7), dtype=np.uint8)
+    labels[1:3, 1:4, 1] = 1
+    affine = np.diag([2., 3., 4., 1.])
+    scan = ct_crop(labels.shape).astype(np.int16)
+    nib.save(nib.Nifti1Image(labels, affine), mask)
+    nib.save(nib.Nifti1Image(scan, affine), reference)
+    # The first storage axis runs superior to inferior, followed by x and y.
+    frame = scan[:, :, ::-1].transpose(2, 0, 1)
+    native_affine = np.array([[0, 2, 0, 0], [0, 0, 3, 0], [-4, 0, 0, 24], [0, 0, 0, 1.]])
+    nib.save(nib.Nifti1Image(np.stack([frame, -frame], axis=3), native_affine), native)
+    assert medmlx.preview_output(mask, image_path=native) == medmlx.preview_output(
+        mask, image_path=reference)
+
+
 def test_output_summary_rejects_a_mask_that_is_not_nifti(tmp_path: Path) -> None:
     # flexray writes its mask as a PNG; nibabel cannot identify that file type.
     mask = tmp_path / "mask.png"

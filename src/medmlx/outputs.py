@@ -63,7 +63,7 @@ def _resolve(path: str | Path, root: str | Path | None) -> Path:
 
 
 def _nifti(path: Path) -> nibabel.Nifti1Image:
-    """Read the first spatial frame of a NIfTI file, reoriented to RAS."""
+    """Open the NIfTI header and keep its on-disk voxel proxy."""
     try:
         import nibabel as nib
         from nibabel.filebasedimages import ImageFileError
@@ -78,6 +78,13 @@ def _nifti(path: Path) -> nibabel.Nifti1Image:
         raise ValueError(f"{path} is not a NIfTI image") from error
     if not isinstance(image, nib.Nifti1Image):
         raise ValueError(f"{path} is not a NIfTI image")
+    return image
+
+
+def _canonical_frame(image: nibabel.Nifti1Image) -> nibabel.Nifti1Image:
+    """Read the first spatial frame, reoriented to RAS."""
+    import nibabel as nib
+
     if len(image.shape) > 3:
         # Reorienting a proxy can decode its entire array. Select the displayed
         # frame on disk before reorienting, keeping spatial metadata and units.
@@ -156,7 +163,7 @@ def summarize_output(
         ImportError: nibabel is not installed.
     """
     file = _resolve(path, root)
-    image = _nifti(file)
+    image = _canonical_frame(_nifti(file))
     return _summarize(file, image, _volume(image), labels)
 
 
@@ -201,6 +208,54 @@ def _display(plane: NDArray[np.generic]) -> NDArray[np.generic]:
     return plane[::-1, ::-1].T
 
 
+def _most_foreground_slice(data: NDArray[np.generic]) -> int:
+    """Count foreground per axial slice in storage order, one plane at a time."""
+    import numpy as np
+
+    counts = np.zeros(data.shape[2], dtype=np.intp)
+    axis = int(np.argmax(np.abs(data.strides)))
+    for index, plane in enumerate(np.moveaxis(data, axis, 0)):
+        if axis == 2:
+            counts[index] = np.count_nonzero(plane)
+        else:
+            counts += np.count_nonzero(plane, axis=0)
+    return int(np.argmax(counts))
+
+
+def _scan_plane(
+    path: Path, output: nibabel.Nifti1Image, output_shape: tuple[int, ...], z: int,
+) -> NDArray[np.generic]:
+    """Check the physical grid and read the native slice for the requested axial plane."""
+    import numpy as np
+    from nibabel.orientations import apply_orientation, inv_ornt_aff, io_orientation
+
+    scan = _nifti(path)
+    if len(scan.shape) < 3:
+        # A 2D input has one displayed slice; preserve NiBabel's spatial-axis checks.
+        scan = _canonical_frame(scan)
+        scan = type(scan)(_volume(scan), scan.affine, scan.header)
+    affine = scan.affine
+    if affine is None or output.affine is None:
+        raise ValueError("Output affine differs from scan affine; overlay grids must match")
+    orientation = io_orientation(affine)
+    axis_order = np.argsort(orientation[:, 0])
+    shape = scan.shape[:3]
+    if len(shape) == 3:
+        shape = tuple(scan.shape[int(axis)] for axis in axis_order)
+    if shape != output_shape:
+        raise ValueError(f"Output grid {list(output_shape)} differs from scan grid {list(shape)}")
+    canonical_affine = affine @ inv_ornt_aff(orientation, scan.shape[:3])
+    if not np.allclose(output.affine[:3] * _millimetres_per_unit(output),
+                       canonical_affine[:3] * _millimetres_per_unit(scan), rtol=0, atol=1e-5):
+        raise ValueError("Output affine differs from scan affine; overlay grids must match")
+
+    axis = int(axis_order[2])
+    native_z = z if orientation[axis, 1] > 0 else scan.shape[axis] - 1 - z
+    selection: list[slice | int] = [slice(None)] * 3 + [0] * (len(scan.shape) - 3)
+    selection[axis] = slice(native_z, native_z + 1)
+    return apply_orientation(scan.dataobj[tuple(selection)], orientation)[:, :, 0]
+
+
 def preview_output(
     path: str | Path, *, image_path: str | Path | None = None, root: str | Path | None = None,
     labels: Mapping[int, str] | None = None, names_from: OutputNamesFrom = None,
@@ -240,26 +295,16 @@ def preview_with_summary(
     except ImportError as error:
         raise ImportError(_MISSING.format(name="Pillow", extra="all")) from error
     output = _resolve(path, root)
-    volume = _nifti(output)
+    volume = _canonical_frame(_nifti(output))
     data = _volume(volume)
     summary = _summarize(output, volume, data, labels)
     summary["names_from"] = names_from
     mask = summary["kind"] == "labels"
-    index = int(np.argmax((data != 0).sum(axis=(0, 1)))) if mask else data.shape[2] // 2
-    label_plane = _display(data[:, :, index]).astype(np.int64) if mask else None
+    index = _most_foreground_slice(data) if mask else data.shape[2] // 2
+    label_plane = _display(data[:, :, index]) if mask else None
     if image_path is not None:
-        scan_image = _nifti(_resolve(image_path, root))
-        scan = _volume(scan_image)
-        if scan.shape != data.shape:
-            raise ValueError(
-                f"Output grid {list(data.shape)} differs from scan grid {list(scan.shape)}")
-        output_affine, scan_affine = volume.affine, scan_image.affine
-        if output_affine is None or scan_affine is None or not np.allclose(
-            output_affine[:3] * _millimetres_per_unit(volume),
-            scan_affine[:3] * _millimetres_per_unit(scan_image), rtol=0, atol=1e-5,
-        ):
-            raise ValueError("Output affine differs from scan affine; overlay grids must match")
-        plane = _display(scan[:, :, index]).astype(np.float64)
+        scan = _scan_plane(_resolve(image_path, root), volume, data.shape, index)
+        plane = _display(scan).astype(np.float64)
     elif label_plane is not None:
         plane = np.zeros(label_plane.shape)
     else:
@@ -272,15 +317,16 @@ def preview_with_summary(
     else:
         low, high = 0.0, 1.0
     gray = np.clip((plane - low) / max(high - low, 1e-6), 0, 1)
-    rgb = np.repeat((gray * 255)[:, :, None], 3, axis=2)
+    gray *= 255
+    rgb = np.empty((*gray.shape, 3), dtype=np.uint8)
+    rgb[:] = gray[:, :, None]
     if label_plane is not None:
-        for value in np.unique(label_plane).tolist():
-            if value == 0:
-                continue
-            selected = label_plane == value
-            color = np.asarray(_PALETTE[int(value) % len(_PALETTE)], dtype=np.float64)
-            rgb[selected] = 0.45 * rgb[selected] + 0.55 * color
-    picture = Image.fromarray(np.uint8(np.clip(rgb, 0, 255)))
+        selected = label_plane != 0
+        values = label_plane[selected].astype(np.int64, copy=False)
+        colors = (0.55 * np.asarray(_PALETTE))[values % len(_PALETTE)]
+        colors += 0.45 * gray[selected, None]
+        rgb[selected] = colors
+    picture = Image.fromarray(rgb)
     # Keep the physical aspect: columns follow x spacing, rows follow y spacing.
     x_mm, y_mm = (float(size) for size in volume.header.get_zooms()[:2])
     width, height = picture.width * x_mm, picture.height * y_mm
