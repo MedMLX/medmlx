@@ -7,6 +7,8 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from fixture_cases import HostArray, load_fixture
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from numpy.typing import DTypeLike
 from real_images import real_image
 
@@ -19,6 +21,7 @@ import torch
 
 pytest.importorskip("monai")
 from monai.data.utils import compute_importance_map as monai_importance
+from monai.data.utils import dense_patch_slices as monai_patch_slices
 from monai.inferers import utils as monai_utils
 
 monai_inference = cast(
@@ -27,6 +30,7 @@ monai_inference = cast(
 )
 from medmlx_core.sliding_window import (  # noqa: E402
     compute_importance_map,
+    dense_patch_slices,
     sliding_window_inference,
 )
 
@@ -91,11 +95,14 @@ def test_float64_host_windows_preserve_sub_float32_values_against_monai() -> Non
         np.testing.assert_array_equal(streamed, actual)
 
 
-@pytest.mark.parametrize("layout", ["contiguous", "transposed"])
-def test_single_window_views_preserve_input_strides_without_copying(layout: str) -> None:
-    values = real_image((2, 2, 6, 7, 8))
-    if layout == "transposed":
-        values = values.swapaxes(2, 4)
+@given(axes=st.permutations((2, 3, 4)), reverse=st.booleans())
+@settings(deadline=None)
+def test_single_window_views_preserve_input_strides_without_copying(
+    axes: list[int], reverse: bool,
+) -> None:
+    values = real_image((2, 2, 6, 7, 8)).transpose((0, 1, *axes))
+    if reverse:
+        values = values[..., ::-1]
     calls = 0
 
     def predict(window: FloatArray, coordinates: Coordinates) -> FloatArray:
@@ -113,6 +120,34 @@ def test_single_window_views_preserve_input_strides_without_copying(layout: str)
     )
     assert calls > 1
     np.testing.assert_array_equal(result, values)
+
+
+@given(image=st.lists(st.integers(1, 12), min_size=1, max_size=3), data=st.data())
+@settings(max_examples=60, deadline=None)
+def test_dense_patch_grid_matches_monai(image: list[int], data: st.DataObject) -> None:
+    patch = [data.draw(st.integers(0, size + 2)) for size in image]
+    steps = [data.draw(st.integers(0, min(size, roi) if roi else size))
+             for size, roi in zip(image, patch, strict=True)]
+    expected = monai_patch_slices(image, patch, steps)
+    assert dense_patch_slices(image, patch, steps) == expected
+    assert dense_patch_slices(image, patch, steps, False) == [
+        tuple((section.start, section.stop) for section in window) for window in expected
+    ]
+
+
+@pytest.mark.parametrize("value", [0.25, 1.0, 2.0])
+def test_float16_blending_retains_sequential_count_saturation(value: float) -> None:
+    # Interior voxels receive up to 18**3 unit weights. Both the sequential
+    # float16 numerator and denominator stop increasing after 2048 additions.
+    volume = np.full((1, 1, 35, 35, 35), value, dtype=np.float16)
+
+    def identity(patch: FloatArray) -> FloatArray:
+        return patch
+
+    actual = sliding_window_inference(
+        volume, (18, 18, 18), 32, identity, overlap=0.95, predictor_input="numpy",
+    )
+    np.testing.assert_array_equal(actual, volume)
 
 
 def mlx_predict(patch: mx.array) -> mx.array:

@@ -98,6 +98,7 @@ model ID already says what it does. `task` describes the outputs:
 | `generation` | `image`, `mask` |
 | `feature-extraction` | `features` |
 | `report-generation` | `report` |
+| `correspondence` | forward and reverse warps, certainty fields, sampled matches |
 
 - `run` is exported from the package root (`from unest_mlx import run`) and is
   the function the declaration's `run` names or defaults to; discovery rejects

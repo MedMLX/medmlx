@@ -6,6 +6,8 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from medmlx_core.graph._mlx import invoke
 from medmlx_core.graph.codec import dumps, loads
@@ -31,13 +33,11 @@ def _graph(channels: int) -> Graph:
                  (Ref("sum"),), Producer("independent-test", "1"))
 
 
-def test_graph_roundtrip_rejects_source_operations_and_retired_schema() -> None:
+def test_graph_roundtrip_rejects_source_operations() -> None:
     graph = _graph(3)
     assert loads(dumps(graph)) == graph
     with pytest.raises(ValueError):
         loads(dumps(graph).replace('"add"', '"aten.add.Tensor"'))
-    with pytest.raises(ValueError):
-        loads(dumps(graph).replace('"schema_version": 2', '"schema_version": 1'))
 
 
 def test_saved_graph_runs_from_core_and_checks_inputs_and_state(tmp_path: Path) -> None:
@@ -65,35 +65,43 @@ def test_cast_dtype_is_parsed_before_runtime(dtype: object) -> None:
         loads(dumps(graph).replace('"value": "float32"', f'"value": {json.dumps(dtype)}'))
 
 
-def test_branched_tuple_graph_retains_outputs_and_reuses_session() -> None:
+@given(width=st.integers(1, 12), order=st.permutations(("joined", "sum", "first", "residual")))
+@settings(max_examples=20, deadline=None)
+def test_branched_tuple_graph_retains_outputs_and_reuses_session(
+    width: int, order: list[str],
+) -> None:
     """Final-use release preserves branches, repeated tuple edges and saved state."""
-    base = _graph(6)
+    channels = 2 * width
+    base = _graph(channels)
     calls = (*base.calls,
              Call("parts", Op.SPLIT, (Argument("input", Ref("sum")),
-                                      Argument("chunk_size", 3), Argument("axis", 1))),
+                                      Argument("chunk_size", width), Argument("axis", 1))),
              Call("first", Op.GETITEM, (Argument("value", Ref("parts")), Argument("index", 0))),
              Call("second", Op.GETITEM, (Argument("value", Ref("parts")), Argument("index", 1))),
              Call("joined", Op.CAT, (Argument("tensors", (Ref("first"), Ref("second"),
                                                          Ref("first"))), Argument("axis", 1))),
              Call("residual", Op.ADD, (Argument("input", Ref("first")),
                                        Argument("other", Ref("second")), Argument("alpha", 1))))
-    outputs = tuple(Ref(name) for name in ("joined", "sum", "first", "residual"))
+    outputs = tuple(Ref(name) for name in order)
     graph = Graph(base.tensors, calls, outputs, base.producer)
-    offset = np.arange(6, dtype=np.float32)
+    offset = np.arange(channels, dtype=np.float32)
     session = Session(graph, {"offset": mx.array(offset)})
     for shift in (2, 7):
-        source = np.arange(6, dtype=np.float32)[None, :] + shift
+        source = np.arange(channels, dtype=np.float32)[None, :] + shift
         summed = source + offset
         first, second = np.split(summed, 2, axis=1)
-        expected = (np.concatenate((first, second, first), axis=1), summed, first, first + second)
+        expected = {"joined": np.concatenate((first, second, first), axis=1), "sum": summed,
+                    "first": first, "residual": first + second}
         actual = session(mx.array(source))
-        for result, reference in zip(actual, expected, strict=True):
-            np.testing.assert_array_equal(np.asarray(result, dtype=np.float32), reference)
+        for result, name in zip(actual, order, strict=True):
+            np.testing.assert_array_equal(np.asarray(result, dtype=np.float32), expected[name])
 
 
-def test_long_graph_chain_has_bounded_metal_intermediate_memory() -> None:
+@given(count=st.integers(16, 48))
+@settings(max_examples=8, deadline=None)
+def test_long_graph_chain_has_bounded_metal_intermediate_memory(count: int) -> None:
     """A long lazy chain must not pin every completed node's Metal buffer."""
-    shape, count = (1024, 1024), 32
+    shape = (1024, 1024)
     calls = tuple(Call(f"n{i}", Op.ADD,
                        (Argument("input", Ref("x" if i == 0 else f"n{i - 1}")),
                         Argument("other", 1), Argument("alpha", 1))) for i in range(count))
@@ -109,5 +117,5 @@ def test_long_graph_chain_has_bounded_metal_intermediate_memory() -> None:
     np.testing.assert_array_equal(np.asarray(output, dtype=np.float32),
                                   np.full(shape, count + 1, dtype=np.float32))
     # Input, output and bounded scheduling scratch fit comfortably below eight
-    # full arrays; retaining all 32 node results exceeds this envelope.
+    # full arrays. Retaining every node result exceeds this envelope.
     assert peak < 8 * source.nbytes

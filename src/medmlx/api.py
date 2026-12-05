@@ -393,24 +393,6 @@ def summarize_job_output(
     return _named_summary(path, names, source, jobs.root)
 
 
-def preview_job_output(
-    jobs: Jobs, path: str | Path, *, job_id: str | None, model_id: str | None,
-    image_path: str | Path | None,
-) -> bytes:
-    """Render an output for the MCP server with ``summarize_job_output``'s names.
-
-    Raises:
-        LookupError: A job or model id is unknown.
-        ValueError: A file is not NIfTI, or grids differ.
-        FileNotFoundError: A path does not exist.
-        ImportError: nibabel or Pillow is not installed.
-    """
-    png, _ = preview_job_output_with_summary(
-        jobs, path, job_id=job_id, model_id=model_id, image_path=image_path,
-    )
-    return png
-
-
 def preview_job_output_with_summary(
     jobs: Jobs, path: str | Path, *, job_id: str | None, model_id: str | None,
     image_path: str | Path | None,

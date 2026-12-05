@@ -22,7 +22,7 @@ FIRST = {"id": "shared-first", "label": "First", "task": "segmentation",
 SECOND = dict(FIRST, id="shared-second", label="Second")
 MISNAMED = {"id": "misnamed", "label": "Misnamed", "task": "segmentation",
             "run": "fakemlx:sleep", "requires_weights": False}
-DEFAULTED = {"id": "defaulted", "label": "Defaulted", "task": "segmentation",
+DEFAULTED = {"id": "defaulted", "label": "Defaulted", "task": "correspondence",
              "requires_weights": False}
 '''
 

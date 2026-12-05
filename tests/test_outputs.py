@@ -6,6 +6,7 @@ import base64
 import io
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import cast
 
 import anyio
@@ -13,6 +14,8 @@ import nibabel as nib
 import numpy as np
 import pytest
 import SimpleITK as sitk
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from mcp import Client
 from PIL import Image
 
@@ -248,13 +251,16 @@ def test_overlay_matches_a_scan_stored_with_a_reversed_slice_axis(tmp_path: Path
         mask, image_path=reference)
 
 
-def test_output_summary_rejects_a_mask_that_is_not_nifti(tmp_path: Path) -> None:
-    # flexray writes its mask as a PNG; nibabel cannot identify that file type.
-    mask = tmp_path / "mask.png"
-    Image.fromarray(np.zeros((4, 4), dtype=np.uint8)).save(mask)
-
-    with pytest.raises(ValueError, match="is not a NIfTI image"):
-        medmlx.summarize_output(mask)
+@given(height=st.integers(1, 32), width=st.integers(1, 32), label=st.integers(0, 255))
+@settings(max_examples=24, deadline=None)
+def test_output_summary_rejects_a_mask_that_is_not_nifti(
+    height: int, width: int, label: int,
+) -> None:
+    with TemporaryDirectory() as directory:
+        mask = Path(directory) / "mask.png"
+        Image.fromarray(np.full((height, width), label, dtype=np.uint8)).save(mask)
+        with pytest.raises(ValueError, match="is not a NIfTI image"):
+            medmlx.summarize_output(mask)
 
 
 @pytest.mark.parametrize("difference", ["origin", "spacing", "shear", "units"])
@@ -301,12 +307,23 @@ def test_output_summary_and_preview_use_physical_millimetres(
         assert picture.format == "PNG"
 
 
-def test_output_summary_uses_voxel_volume_for_sheared_affines(tmp_path: Path) -> None:
-    affine = np.diag([2.0, 3.0, 4.0, 1.0])
-    affine[0, 1] = 4  # Column lengths change; each voxel still occupies 24 mm^3.
-    path = tmp_path / "sheared-mask.nii"
-    nib.save(nib.Nifti1Image(np.ones((2, 2, 2), np.uint8), affine), path)
-    assert medmlx.summarize_output(path)["labels"][0]["volume_ml"] == 0.192
+@given(
+    scale=st.tuples(st.integers(1, 8), st.integers(1, 8), st.integers(1, 8)),
+    shear=st.sampled_from([-8, -4, -1, 1, 4, 8]),
+)
+@settings(max_examples=32, deadline=None)
+def test_output_summary_uses_voxel_volume_for_sheared_affines(
+    scale: tuple[int, int, int], shear: int,
+) -> None:
+    x, y, z = scale
+    affine = np.diag((float(x), float(y), float(z), 1.0))
+    affine[0, 1] = shear  # The triangular affine's determinant stays x * y * z.
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "sheared-mask.nii"
+        nib.save(nib.Nifti1Image(np.ones((2, 2, 2), np.uint8), affine), path)
+        row = medmlx.summarize_output(path)["labels"][0]
+        assert row["voxels"] == 8
+        assert row["volume_ml"] == round(8 * x * y * z / 1000, 3)
 
 
 @pytest.fixture

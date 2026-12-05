@@ -56,6 +56,25 @@ def _get_scan_interval(
     )
 
 
+def _patch_axes[T](
+    image_size: Sequence[int],
+    patch_size: Sequence[int],
+    scan_interval: Sequence[int],
+    make_window: Callable[[int, int], T],
+) -> tuple[tuple[T, ...], ...]:
+    """Store each axis independently, in the order used for the Cartesian grid."""
+    axes: list[tuple[T, ...]] = []
+    for size, requested, step in zip(image_size, patch_size, scan_interval, strict=True):
+        roi = min(size, requested) if requested else size
+        if size < 1 or roi < 1 or step < 0:
+            raise ValueError("Image/patch sizes must be positive and strides nonnegative")
+        edge = size - roi
+        count = (edge + step - 1) // step + 1 if step else 1
+        starts = (min(index * step, edge) for index in range(count))
+        axes.append(tuple(make_window(start, start + roi) for start in starts))
+    return tuple(axes)
+
+
 @overload
 def dense_patch_slices(
     image_size: Sequence[int],
@@ -83,25 +102,15 @@ def dense_patch_slices(
     scan_interval: Sequence[int],
     return_slice: bool = True,
 ) -> list[tuple[slice, ...]] | list[tuple[tuple[int, int], ...]]:
-    """Enumerate MONAI's row-major windows, shifting the last to the edge."""
-    patch = tuple(
-        min(size, roi) if roi else size for size, roi in zip(image_size, patch_size, strict=True)
-    )
-    starts: list[list[int]] = []
-    for size, roi, step in zip(image_size, patch, scan_interval, strict=True):
-        if size < 1 or roi < 1 or step < 0:
-            raise ValueError("Image/patch sizes must be positive and strides nonnegative")
-        count = (size - roi + step - 1) // step + 1 if step else 1
-        starts.append([min(index * step, size - roi) for index in range(count)])
+    """Enumerate row-major windows, shifting the last to the edge on axes with positive strides.
+
+    A zero stride emits one window starting at zero. Use a stride between one and
+    the clipped patch size on every axis where multiple windows must cover the image.
+    """
     if return_slice:
-        return [
-            tuple(slice(start, start + roi) for start, roi in zip(origin, patch, strict=True))
-            for origin in product(*starts)
-        ]
-    return [
-        tuple((start, start + roi) for start, roi in zip(origin, patch, strict=True))
-        for origin in product(*starts)
-    ]
+        return list(product(*_patch_axes(image_size, patch_size, scan_interval, slice)))
+    bounds = _patch_axes(image_size, patch_size, scan_interval, lambda start, end: (start, end))
+    return list(product(*bounds))
 
 
 @overload
@@ -165,16 +174,49 @@ def compute_importance_map(
 
 
 def _window_batches(
-    windows: Sequence[tuple[slice, ...]], images: int, batch_size: int,
+    axes: tuple[tuple[slice, ...], ...], images: int, batch_size: int,
 ) -> Iterator[list[list[slice]]]:
     """Batch MONAI coordinates across image boundaries in patch order."""
     coordinates = (
         [slice(image, image + 1), slice(None), *window]
-        for image in range(images) for window in windows
+        for image in range(images) for window in product(*axes)
     )
-    limit = min(batch_size, images * len(windows))
+    limit = min(batch_size, images * prod(map(len, axes)))
     while batch := list(islice(coordinates, limit)):
         yield batch
+
+
+def _unit_counts(
+    axes: tuple[tuple[slice, ...], ...], image_size: tuple[int, ...], dtype: np.dtype[np.floating],
+) -> FloatArray:
+    """Multiply per-axis coverage counts for unit weights, with sequential sum rounding."""
+    factors: list[NDArray[np.intp]] = []
+    for windows, size in zip(axes, image_size, strict=True):
+        starts = np.fromiter(
+            (window.start for window in windows), dtype=np.intp, count=len(windows),
+        )
+        stops = starts + (windows[0].stop - windows[0].start)
+        # Starts within one axis are unique. A stop may coincide with another start.
+        change = np.zeros(size + 1, dtype=np.intp)
+        change[starts] = 1
+        change[stops] -= 1
+        factors.append(np.cumsum(change[:-1]))
+
+    # Adding ones in the accumulation dtype stalls at the first integer where
+    # rounding to nearest even rounds n + 1 back to n (2048 for float16).
+    limit = 1 << (np.finfo(dtype).nmant + 1)
+    counts = np.empty(image_size, dtype=dtype)
+    plane = factors[-1]
+    for factor in reversed(factors[1:-1]):
+        plane = np.multiply.outer(factor, plane)
+    if len(factors) == 1:
+        np.minimum(plane, limit, out=counts)
+    else:
+        scratch = np.empty_like(plane)
+        for count, output in zip(factors[0], counts, strict=True):
+            np.multiply(count, plane, out=scratch)
+            np.minimum(scratch, limit, out=output)
+    return counts.reshape(1, 1, *image_size)
 
 
 def _slab_sink(output: FloatArray) -> SlabSink:
@@ -375,8 +417,8 @@ def sliding_window_inference(
         padded = np.ascontiguousarray(padded)
     image_size = padded.shape[2:]
     intervals = _get_scan_interval(image_size, roi, len(spatial), amounts)
-    windows = dense_patch_slices(image_size, roi, intervals)
-    batches = _window_batches(windows, host.shape[0], sw_batch_size)
+    axes = _patch_axes(image_size, roi, intervals, slice)
+    batches = _window_batches(axes, host.shape[0], sw_batch_size)
     unit_weights = roi_weight_map is None and mode == "constant"
     if unit_weights:
         importance = np.broadcast_to(np.ones((), dtype=host.dtype), roi)
@@ -404,7 +446,7 @@ def sliding_window_inference(
             )
     # The windows cover the padded image. Equal total volumes imply that
     # every voxel receives exactly one contribution.
-    unit_tiles = unit_weights and len(windows) * prod(roi) == prod(image_size)
+    unit_tiles = unit_weights and prod(map(len, axes)) * prod(roi) == prod(image_size)
     # Coordinate callbacks may change the placement of their patches.
     write_once = unit_tiles and workspace is None and not with_coord
     stitch_size = spatial if write_once else image_size
@@ -412,9 +454,12 @@ def sliding_window_inference(
     counts = None
     accumulator: SlabAccumulator | None = None
     if workspace is None and not unit_tiles:
-        counts = np.zeros((1, 1, *stitch_size), dtype=host.dtype)
-        for window in windows:
-            counts[(slice(None), slice(None), *window)] += importance
+        if unit_weights:
+            counts = _unit_counts(axes, image_size, host.dtype)
+        else:
+            counts = np.zeros((1, 1, *image_size), dtype=host.dtype)
+            for window in product(*axes):
+                counts[(slice(None), slice(None), *window)] += importance
 
     def launch(coordinates: list[list[slice]]) -> mx.array | HostArray:
         # Preserve the existing layout unless a stride-sensitive predictor opts in.

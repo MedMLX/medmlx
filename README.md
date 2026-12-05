@@ -90,6 +90,7 @@ Model IDs are what `medmlx run` and `medmlx describe` take.
 | `flexible-unet` | Surgical tools | Endoscopy frames | segment |
 | `lung-nodule` | Lung nodule detection | Chest CT | vision |
 | `radimagenet-*` | Radiology image features | 2D images | vision |
+| `mlxradiomics` | Radiomics features and voxel maps | Image and label mask | vision |
 | `mlx-reason-ct` | CT reports and question answering | CT | generate |
 | `reason-ct-tools` | Reason-CT with nodule detection and MedSAM2 masks | Chest CT | reason-tools |
 | `mlx-generate-ctmr-ct`, `-mr`, `-mr-brain` | Synthetic CT and MRI | Label maps or anatomy | generate |
@@ -146,7 +147,7 @@ assistant list models, check inputs and run jobs in that folder. For Claude Code
 
 ```sh
 mkdir -p ~/medmlx-work
-claude mcp add --scope user medmlx -- "$(uv tool dir --bin)/medmlx" serve --root "$HOME/medmlx-work"
+claude mcp add --scope user medmlx -- "$(uv tool dir --bin --color never)/medmlx" serve --root "$HOME/medmlx-work"
 ```
 
 For clients configured with JSON, use absolute paths:

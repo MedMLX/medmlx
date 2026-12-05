@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import huggingface_hub
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from medmlx_core import _download_progress
 from tqdm.auto import tqdm
 
@@ -68,6 +70,22 @@ def test_inline_arguments_reject_unknown_ill_typed_and_repeated_values(
 ) -> None:
     with pytest.raises(ValueError):
         cli.inline_arguments("threshold", [pair, "image_path=image.json"])
+
+
+def test_inline_arguments_preserve_finite_values_with_lazy_return_annotation(
+    model_site: Path,
+) -> None:
+    @given(level=st.floats(allow_nan=False, allow_infinity=False, width=64))
+    @settings(max_examples=30, deadline=None)
+    def check(level: float) -> None:
+        arguments = cli.inline_arguments(
+            "threshold", ["image_path=image=case.json", f"level={level!r}"],
+        )
+        assert arguments["image_path"] == "image=case.json"
+        parsed = arguments["level"]
+        assert isinstance(parsed, float) and parsed.hex() == level.hex()
+
+    check()
 
 
 @pytest.mark.parametrize(

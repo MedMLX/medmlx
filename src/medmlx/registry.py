@@ -81,7 +81,10 @@ _REFERENCE = re.compile(r"^[A-Za-z_][\w.]*:[A-Za-z_][\w.]*$")
 _REQUIRED = ("id", "label", "task")
 
 #: Tasks a model declaration may name; ``task`` describes the outputs, not the runner.
-TASKS = ("segmentation", "detection", "generation", "feature-extraction", "report-generation")
+TASKS = (
+    "segmentation", "detection", "generation", "feature-extraction", "report-generation",
+    "correspondence",
+)
 #: The function name every model's ``run`` reference and cohort method must use.
 RUNNER = "run"
 #: Orchestration declarations, whose runner name is free.
