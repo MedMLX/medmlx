@@ -74,7 +74,7 @@ ban-relative-imports = "all"
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 
 [tool.uv]
-constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.2.1", "certifi>=2026.10.19", "urllib3>=2.8.0"]
+constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.3.0", "certifi>=2026.10.19", "urllib3>=2.8.0"]
 
 [tool.uv.sources]
 medmlx-core = { path = "../packages/core", editable = true }

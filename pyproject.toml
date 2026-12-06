@@ -107,7 +107,7 @@ dev = ["pyright==1.1.414", "pytest>=8.4,<10", "ruff>=0.13,<1", "hypothesis>=6.14
 
 [tool.uv]
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
-constraint-dependencies = ["certifi>=2026.10.19", "pillow>=13,<14", "urllib3>=2.8.0"]
+constraint-dependencies = ["certifi>=2026.10.19", "filelock>=4.3.0", "pillow>=13,<14", "urllib3>=2.8.0"]
 [tool.uv.workspace]
 members = ["packages/core"]
 exclude = ["conversion"]
