@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.13.0
+
+### New
+
+**The `segment` and `all` extras now use [nnunet-mlx 0.11](https://github.com/MedMLX/nnunet-mlx/releases/tag/v0.11.0) and [totalsegmentator-mlx 0.4.2](https://github.com/MedMLX/totalsegmentator-mlx/releases/tag/v0.4.2).** `nnunet-mlx` 0.11 adds native MLX nnU-Net training with warm-start and resume, and requires [`medmlx-core` 0.3.3](https://github.com/MedMLX/medmlx/releases/tag/core-v0.3.3).
+
+**Model declarations accept an optional `train` entry point and the `correspondence` task.** Model discovery, `describe_model()`, and `list_models()` expose `train` when a runtime declares one.
+
 ## 0.12.0
 
 The `vision` and `all` extras now use [MLX-Radiomics 1.3](https://github.com/MedMLX/mlx-radiomics/releases/tag/v1.3.0). Radiomics 1.3.0 adds ten 3D ROI moment invariants and connected-lesion extraction in its Python API, and changes some numerical results for existing features and filters.

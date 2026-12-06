@@ -585,7 +585,7 @@ wheels = [
 
 [[package]]
 name = "medmlx"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "." }
 dependencies = [
     { name = "medmlx-core" },
@@ -711,8 +711,8 @@ requires-dist = [
     { name = "nibabel", marker = "extra == 'all'", specifier = ">=5.4.2,<6" },
     { name = "nibabel", marker = "extra == 'generate'", specifier = ">=5.4.2,<6" },
     { name = "nibabel", marker = "extra == 'reason-tools'", specifier = ">=5.4.2,<6" },
-    { name = "nnunet-mlx", marker = "extra == 'all'", specifier = ">=0.10.0,<0.11" },
-    { name = "nnunet-mlx", marker = "extra == 'segment'", specifier = ">=0.10.0,<0.11" },
+    { name = "nnunet-mlx", marker = "extra == 'all'", specifier = ">=0.11.0,<0.12" },
+    { name = "nnunet-mlx", marker = "extra == 'segment'", specifier = ">=0.11.0,<0.12" },
     { name = "numpy", marker = "extra == 'all'", specifier = ">=2.3,<3" },
     { name = "numpy", marker = "extra == 'reason-tools'", specifier = ">=2.3,<3" },
     { name = "packaging", specifier = ">=24" },
@@ -735,8 +735,8 @@ requires-dist = [
     { name = "swin-unetr-mlx", marker = "extra == 'segment'", specifier = ">=0.4.0,<0.5" },
     { name = "synthseg-mlx", marker = "extra == 'all'", specifier = ">=0.5.0,<0.6" },
     { name = "synthseg-mlx", marker = "extra == 'segment'", specifier = ">=0.5.0,<0.6" },
-    { name = "totalsegmentator-mlx", marker = "extra == 'all'", specifier = ">=0.4.0,<0.5" },
-    { name = "totalsegmentator-mlx", marker = "extra == 'segment'", specifier = ">=0.4.0,<0.5" },
+    { name = "totalsegmentator-mlx", marker = "extra == 'all'", specifier = ">=0.4.2,<0.5" },
+    { name = "totalsegmentator-mlx", marker = "extra == 'segment'", specifier = ">=0.4.2,<0.5" },
     { name = "unest-mlx", marker = "extra == 'all'", specifier = ">=0.4.0,<0.5" },
     { name = "unest-mlx", marker = "extra == 'segment'", specifier = ">=0.4.0,<0.5" },
     { name = "uv", specifier = ">=0.8,<1" },
@@ -1007,7 +1007,7 @@ wheels = [
 
 [[package]]
 name = "nnunet-mlx"
-version = "0.10.1"
+version = "0.11.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "blosc2" },
@@ -1024,9 +1024,9 @@ dependencies = [
     { name = "tifffile" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/be/02/f0ea884474f659066ab43a539d7431420ecb35b4b247982f135f398f6bb0/nnunet_mlx-0.10.1.tar.gz", hash = "sha256:425bd1b4297c3f1daae0cc54e67d0fdb12522502bf5f6908bc92ba8401553cf4", size = 171278, upload-time = "2026-11-27T01:27:01.325Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3c/54/df096a061dacdc939698d2f67188a73f1ac6e39998f9f02855eea3d9eb4a/nnunet_mlx-0.11.0.tar.gz", hash = "sha256:bccfa9ab267396aa41c7112aebaa7fa3f3617547e7e5fda336dcab00801304ae", size = 211426, upload-time = "2026-12-06T19:38:38.019Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5a/7e/628d3b8e452cb9caa1d1d796864fb41cadc04696338144d9db502e53b8b5/nnunet_mlx-0.10.1-py3-none-any.whl", hash = "sha256:1234960840b2d69874c1a685eddfe5f32176ea92f9d10304ea1a382cf8e90990", size = 214329, upload-time = "2026-11-27T01:27:00.193Z" },
+    { url = "https://files.pythonhosted.org/packages/77/98/502fa432e07a4b551001e8ad0a382f92523edcd901795513a2aca7e3492f/nnunet_mlx-0.11.0-py3-none-any.whl", hash = "sha256:5072b4b97a0bd4b53b43735f357388ed39870f60c482527fc72e41161402589c", size = 261471, upload-time = "2026-12-06T19:38:36.859Z" },
 ]
 
 [[package]]
@@ -1543,7 +1543,7 @@ wheels = [
 
 [[package]]
 name = "totalsegmentator-mlx"
-version = "0.4.1"
+version = "0.4.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "medmlx-core", extra = ["nifti"] },
@@ -1553,9 +1553,9 @@ dependencies = [
     { name = "numpy" },
     { name = "scipy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/fd/c3/5923dcfaf52a9a4354b8c0ae4b74084662b807e6a93794a4d75dc372d2e5/totalsegmentator_mlx-0.4.1.tar.gz", hash = "sha256:791e8bbdbb036d354c4e02de2b6b76532a6a3fb1e0c56963f00c13094bbd1abf", size = 32532, upload-time = "2026-11-27T01:36:18.247Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/01/af/9898ccb28d44ba878e81746bda06429ef68847c56d016e53678303146bb1/totalsegmentator_mlx-0.4.2.tar.gz", hash = "sha256:ef87ad9f3b7333ca1077f438cec4b0c426e7987610001d6df9ed9ca7d46b0684", size = 32525, upload-time = "2026-12-06T21:05:01.168Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e0/0b/667dc5c3e43278ffd0e0b54357bfd1bbbb399518244e564f574fa5aa1b8c/totalsegmentator_mlx-0.4.1-py3-none-any.whl", hash = "sha256:5e91adc999d97e236644a9473c31b9625504c7e2f2e97469241e9b897d93feb5", size = 39905, upload-time = "2026-11-27T01:36:17.394Z" },
+    { url = "https://files.pythonhosted.org/packages/9d/54/80a7584f2880b075ffcae255eb7d46fec7b3e577e478a536f64b1189568f/totalsegmentator_mlx-0.4.2-py3-none-any.whl", hash = "sha256:c66ef303f5ae5cdbbdc3eaf45a934e14ad94037d0664177d5d68a5870d9a51d3", size = 39904, upload-time = "2026-12-06T21:05:00.195Z" },
 ]
 
 [[package]]
