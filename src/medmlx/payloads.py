@@ -130,6 +130,7 @@ class ModelPayload(TypedDict):
     entry_point: str
     requires_weights: bool
     cohort: NotRequired[str]
+    train: NotRequired[str]
 
 
 class ModelListItem(ModelPayload):

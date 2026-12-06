@@ -63,3 +63,28 @@ def test_an_omitted_run_is_the_entry_point_modules_run(shared_site: Path) -> Non
     assert described["run"] == "fakemlx:run"
     assert [row["name"] for row in described["parameters"]] == [
         "image_path", "output_path", "level"]
+
+
+def test_optional_train_reference_is_discovered_without_warnings(model_site: Path) -> None:
+    module = model_site / "fakemlx" / "__init__.py"
+    module.write_text(
+        module.read_text()
+        + '\nTRAINABLE = {"id": "trainable", "label": "Trainable", "task": "segmentation",'
+        ' "run": "fakemlx:run", "train": "fakemlx:train", "requires_weights": True}\n'
+        'BAD_TRAIN = {"id": "bad-train", "label": "Bad", "task": "segmentation",'
+        ' "run": "fakemlx:run", "train": "not_a_reference", "requires_weights": True}\n'
+    )
+    add_distribution(
+        model_site,
+        "train-mlx",
+        "[medmlx.models]\ntrainable = fakemlx:TRAINABLE\nbad-train = fakemlx:BAD_TRAIN\n",
+    )
+    listed = api.list_models()
+    assert not listed["discovery_warnings"]
+    found = {model["id"]: model for model in listed["models"]}
+    assert found["trainable"].get("train") == "fakemlx:train"
+    assert "bad-train" not in found
+    assert any(
+        "field 'train' must be a 'module:attribute' reference" in error["error"]
+        for error in listed["discovery_errors"]
+    )

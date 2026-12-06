@@ -91,7 +91,7 @@ RUNNER = "run"
 WORKFLOW_TASK = "workflow"
 #: A runner keyword MedMLX fills with the declaration's model ID.
 MODEL_ARGUMENT = "model"
-_OPTIONAL = ("run", "readiness", "summary", "cohort")
+_OPTIONAL = ("run", "readiness", "summary", "cohort", "train")
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +116,8 @@ class ModelSpec:
     weights_from: tuple[tuple[str, str], ...] = ()
     #: The package's load_model: returns an object with the task's operation and close().
     cohort: str | None = None
+    #: Optional module:attribute trainer entry point for trainable models.
+    train: str | None = None
 
     def label_names(self) -> dict[int, str]:
         """Return the declared output label names by integer value."""
@@ -143,6 +145,8 @@ class ModelSpec:
         }
         if self.cohort is not None:
             payload["cohort"] = self.cohort
+        if self.train is not None:
+            payload["train"] = self.train
         return payload
 
 
@@ -324,7 +328,7 @@ def _spec(entry_point: EntryPoint) -> tuple[ModelSpec, list[str]]:
     model_id = cast(str, fields["id"])
     if not _ID.match(model_id):
         raise ValueError(f"id {model_id!r} must be lowercase letters, digits, '.', '_', or '-'")
-    for key in ("run", "readiness", "cohort"):
+    for key in ("run", "readiness", "cohort", "train"):
         reference = fields[key]
         if reference is not None and not _REFERENCE.match(reference):
             raise ValueError(f"field {key!r} must be a 'module:attribute' reference")
@@ -356,6 +360,7 @@ def _spec(entry_point: EntryPoint) -> tuple[ModelSpec, list[str]]:
         setup_supported=setup_supported,
         weights_from=weights_from,
         cohort=fields["cohort"],
+        train=fields["train"],
     )
     return spec, unknown
 
