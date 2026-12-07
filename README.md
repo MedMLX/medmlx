@@ -12,7 +12,7 @@ Run TotalSegmentator, nnU-Net, MedSAM2, SynthSeg and more through their independ
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX)
 [![MCP](https://img.shields.io/badge/MCP-server-A51C30)](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md)
 
-[Models](#models) · [Setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/setup.md) · [MCP guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) · [Website](https://medmlx.org)
+[Models](#models) · [Setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/setup.md) · [MCP guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) · [Website](https://medmlx.org) · [Paper](https://www.medrxiv.org/content/10.64898/2026.10.28.26366762v1)
 
 <img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/gallery.jpg" alt="Outputs across CT, PET/CT, radiographs, endoscopy and MRI" width="100%">
 
@@ -214,6 +214,21 @@ case. Leaving the context early cancels the worker and its child processes.
 - Development: [declaring models](https://github.com/MedMLX/medmlx/blob/main/docs/declaring-models.md),
   [checkpoint conversion](https://github.com/MedMLX/medmlx/blob/main/conversion/README.md)
   and the [shared core runtime](https://github.com/MedMLX/medmlx/blob/main/packages/core/docs/technical.md).
+
+## Citation
+
+Sandoval J, Sandoval A Jr, Saleem A. MedMLX: On-Device Medical Imaging AI for Apple Silicon. *medRxiv*. 2026. [doi:10.64898/2026.10.28.26366762](https://www.medrxiv.org/content/10.64898/2026.10.28.26366762v1)
+
+```bibtex
+@article{sandoval2026medmlx,
+  title   = {MedMLX: On-Device Medical Imaging AI for Apple Silicon},
+  author  = {Sandoval, Joseph and Sandoval, Jr., Alfredo and Saleem, Arsalan},
+  journal = {medRxiv},
+  year    = {2026},
+  doi     = {10.64898/2026.10.28.26366762},
+  url     = {https://www.medrxiv.org/content/10.64898/2026.10.28.26366762v1}
+}
+```
 
 ## License
 
