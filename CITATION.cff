@@ -1,0 +1,44 @@
+cff-version: 1.2.0
+message: If you use this software, please cite it as below.
+title: MedMLX
+abstract: MedMLX Python API, CLI, and MCP for independent medical imaging runtimes on Apple Silicon.
+type: software
+version: 0.13.0
+date-released: 2026-12-06
+license: Apache-2.0
+repository-code: https://github.com/MedMLX/medmlx
+url: https://medmlx.org
+authors:
+  - family-names: Sandoval
+    given-names: Joseph
+    orcid: https://orcid.org/0009-0008-9971-7103
+    affiliation: University of Texas Medical Branch
+  - family-names: Sandoval
+    given-names: Alfredo
+    name-suffix: Jr.
+    orcid: https://orcid.org/0000-0002-7230-8325
+    affiliation: University of Texas Medical Branch
+keywords:
+  - medical-imaging
+  - mlx
+  - apple-silicon
+  - mcp
+  - segmentation
+  - radiology
+preferred-citation:
+  type: article
+  title: "MedMLX: On-Device Medical Imaging AI for Apple Silicon"
+  authors:
+    - family-names: Sandoval
+      given-names: Joseph
+      orcid: https://orcid.org/0009-0008-9971-7103
+    - family-names: Sandoval
+      given-names: Alfredo
+      name-suffix: Jr.
+      orcid: https://orcid.org/0000-0002-7230-8325
+    - family-names: Saleem
+      given-names: Arsalan
+  journal: medRxiv
+  year: 2026
+  doi: 10.64898/2026.10.28.26366762
+  url: https://www.medrxiv.org/content/10.64898/2026.10.28.26366762v1
