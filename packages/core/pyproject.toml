@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "medmlx-core"
-version = "0.3.3"
+version = "0.3.4"
 description = "Shared MLX runtime for MedMLX model packages"
 readme = "README.md"
 requires-python = ">=3.13,<3.15"
@@ -20,7 +20,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://medmlx.org"
-Documentation = "https://github.com/MedMLX/medmlx/blob/core-v0.3.3/packages/core/README.md"
+Documentation = "https://github.com/MedMLX/medmlx/blob/core-v0.3.4/packages/core/README.md"
 Repository = "https://github.com/MedMLX/medmlx"
 Issues = "https://github.com/MedMLX/medmlx/issues"
 
