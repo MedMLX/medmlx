@@ -88,109 +88,109 @@ class _HubSource:
 _SOURCES = {
     "musclemap": _HubSource(
         "MedMLX/musclemap-mlx",
-        revision="a798b3073e3b2c449987c13aa193626aaacc3092",
+        revision="52bb2c3c4c5c0a9eb1e130cfa36b51d103ef0ab4",
     ),
     # Model card linked by biomedparse-mlx/README.md@v0.1.5.
     "biomedparse-v2": _HubSource(
         "MedMLX/biomedparse-v2-mlx",
-        revision="1c251c6561aa143cd79ff0ccdfa53a1a6e60c7f0",
+        revision="399dc37a7b0ce73f5d72269148309d7759afad4a",
     ),
     # Model card linked by flexible-unet-mlx/README.md@v0.2.6.
     "flexible-unet": _HubSource(
         "MedMLX/flexible-unet-effnetb2-mlx",
-        revision="ccbbc596f2a9da8477e25cba0d7548cbb2191feb",
+        revision="a0291cba83c0fec747beb5962731243aad921679",
     ),
     # Holds all five ensemble members; members/flux0375 and ensemble.json are
     # unchanged from 722d834, which held only that flagship.
     "flexray": _HubSource(
         "MedMLX/flexray-mlx",
-        revision="7023348e0c0e004d54bae3bac6c02d775a3aff23",
+        revision="0d3ce0d9055b7fcb245a16b66d0acb8c4f6fa4ae",
     ),
     # Model card linked by lesiondiffusion-mlx/README.md@v0.2.6.post2.
     "lesiondiffusion": _HubSource(
         "MedMLX/lesiondiffusion-mlx",
-        revision="d00bbb8ad1c7170062f60b4386a38c3a4178f7ce",
+        revision="82d0ac55e5091ba654f39e5f71b336f90a6d4c4a",
     ),
     # lung-nodule-mlx/src/lung_nodule_mlx/medmlx.py@v0.2.6.
     "lung-nodule": _HubSource(
         "MedMLX/retinanet-lung-nodule-mlx",
-        revision="d2d635fbac34254f14192ac348a05d275a949317",
+        revision="e4ed62af47430b28cec5baae290f11fac83ff20c",
     ),
     # Model card linked by medsam2-mlx/README.md@v0.2.8.
     "medsam2": _HubSource(
         "MedMLX/medsam2-ct-lesion-mlx",
-        revision="22f5e6dc4850a71abf92ef1a8fea0db14c34d460",
+        revision="2ff9749e8b79f41e0ed913b38b1b9e6e6534413d",
     ),
     # Includes ct/configs and ct/datasets (added in fa7fbef) for learned paired CT;
     # ct/ and mask/ model.safetensors are unchanged from 63018cd.
     "mlx-generate-ctmr-ct": _HubSource(
         "MedMLX/mlx-generate-ctmr", "ct", "model.safetensors",
-        revision="080ba618be71f268927962bd911384942072fcb0", companion_subfolder="mask",
+        revision="08f664c9b31245001cd0536e0ba91447ae77428d", companion_subfolder="mask",
     ),
     # mlx-generate-ctmr/README.md@v0.5.2.post2.
     "mlx-generate-ctmr-mr": _HubSource(
         "MedMLX/mlx-generate-ctmr", "mr", "model.safetensors",
-        revision="63018cdac46394b3c12619bc9fd1cbe096c23b20",
+        revision="08f664c9b31245001cd0536e0ba91447ae77428d",
     ),
     # mlx-generate-ctmr/README.md@v0.5.2.post2.
     "mlx-generate-ctmr-mr-brain": _HubSource(
         "MedMLX/mlx-generate-ctmr", "mr-brain", "model.safetensors",
-        revision="63018cdac46394b3c12619bc9fd1cbe096c23b20",
+        revision="08f664c9b31245001cd0536e0ba91447ae77428d",
     ),
     # mlx-reason-ct/README.md@v0.4.0.
     "mlx-reason-ct": _HubSource(
         "MedMLX/MLX-Reason-CT",
-        revision="5e5b5202fd04ac9f63ede203ebc9327aa676ae94",
+        revision="e76cd726e3b355e6d0fc6981810d35d89327d26e",
     ),
     # mlx-segment-ct/src/mlx_segment_ct/medmlx.py@v0.3.5.
     "mlx-segment-ct": _HubSource(
         "MedMLX/vista3d-ct-mlx",
-        revision="e6f45856b4a59212ca10b44a9ade2e2d672f412b",
+        revision="eb01771f17f66bb4e0e3c6a62db7615d9991b74c",
     ),
     # Model card linked by mlx-segment-ct/README.md@v0.3.5.
     "mlx-segment-ctmr": _HubSource(
         "MedMLX/vista3d-ctmr-mlx",
-        revision="5965596ca734e3c62c30a93cde8d43d2edc8fb56",
+        revision="f94d15a85b45c9fd4f179d21989a771f2b226d2d",
     ),
     # Model card linked by nnunet-mlx/README.md@v0.7.0.
     "nnunet-autopet": _HubSource(
         "MedMLX/nnunet-autopet-mlx",
-        revision="459d23802ae289be0f6539d40ca70c7facb1a9de",
+        revision="64e9347665d1a5c17b3b0a3417569f3f23cbb17c",
     ),
     # Model card linked by nnunet-mlx/README.md@v0.7.0.
     "nnunet-brats2021": _HubSource(
         "MedMLX/nnunet-brats-mlx",
-        revision="7632a1f3c74d350eb6f2daeb35b43b75ef7601bd",
+        revision="5c409d77a739d32d64fd06f15e51616fbc599212",
     ),
     # nnunet-mlx/README.md@v0.7.0.
     "nnunet-liver": _HubSource(
         "MedMLX/nnunet-liver-mlx",
-        revision="574a9c601b9b1a9e906ce985fbd46b106c5b7caa",
+        revision="efdb43a4944f5e9deb7890b8a122218972685fee",
     ),
     # Model card linked by nnunet-mlx/README.md@v0.7.0.
     "nnunet-pancreas": _HubSource(
         "MedMLX/nnunet-pancreas-mlx",
-        revision="b2d5f14bb31f9793e3d9ab2c24096427eea983ae",
+        revision="d343c069000c65e20bf74cb8cba3f4867cbcb557",
     ),
     # radimagenet-mlx/README.md@v0.3.3.
     "radimagenet-densenet121": _HubSource(
         "MedMLX/radimagenet-mlx", filename="RadImageNet-DenseNet121_notop.safetensors",
-        revision="fd1c2663266360c899211c9a23ffc24f805d282a",
+        revision="7e0beddaf850a22e11e2fc0c34cb32d0c58632be",
     ),
     # radimagenet-mlx/README.md@v0.3.3.
     "radimagenet-inceptionresnetv2": _HubSource(
         "MedMLX/radimagenet-mlx", filename="RadImageNet-IRV2_notop.safetensors",
-        revision="fd1c2663266360c899211c9a23ffc24f805d282a",
+        revision="7e0beddaf850a22e11e2fc0c34cb32d0c58632be",
     ),
     # radimagenet-mlx/README.md@v0.3.3.
     "radimagenet-inceptionv3": _HubSource(
         "MedMLX/radimagenet-mlx", filename="RadImageNet-InceptionV3_notop.safetensors",
-        revision="fd1c2663266360c899211c9a23ffc24f805d282a",
+        revision="7e0beddaf850a22e11e2fc0c34cb32d0c58632be",
     ),
     # radimagenet-mlx/README.md@v0.3.3.
     "radimagenet-resnet50": _HubSource(
         "MedMLX/radimagenet-mlx", filename="RadImageNet-ResNet50_notop.safetensors",
-        revision="fd1c2663266360c899211c9a23ffc24f805d282a",
+        revision="7e0beddaf850a22e11e2fc0c34cb32d0c58632be",
     ),
     # sam3-mlx/README.md@v0.2.4.
     "sam3": _HubSource(
@@ -200,27 +200,27 @@ _SOURCES = {
     # Model card linked by segresnet-mlx/README.md@v0.3.3.
     "segresnet-renal-cect": _HubSource(
         "MedMLX/segresnet-renal-cect-mlx",
-        revision="fa67ec6dca88f1dbbf6f52d6061b34ddefe45057",
+        revision="56338646d0f56ae39e565aabfaaec9f9aca05e70",
     ),
     # Model card linked by swin-unetr-mlx/README.md@v0.2.6.
     "swin-unetr": _HubSource(
         "MedMLX/swin-unetr-mlx",
-        revision="0052abb4bfb1c56bd7d52d5353267393399b8743",
+        revision="2b7c03e11a20a8822c8db1bdbcff6eda06d72a19",
     ),
     # synthseg-mlx/README.md@v0.3.4.
     "synthseg": _HubSource(
         "MedMLX/synthseg-mlx",
-        revision="b4fa99020571cd5921f2205834dd5028fa804046",
+        revision="107699f8aa8d069640bff56ff92de022636e2cb6",
     ),
     # totalsegmentator-mlx/README.md@v0.1.6.
     "totalsegmentator": _HubSource(
         "MedMLX/totalsegmentator-mlx",
-        revision="6c03d6f90ccf53f224c3985cbdecf1eaa96555af",
+        revision="f38adf6b3104510cf60040ec9f4647c277f38c2b",
     ),
     # Model card linked by unest-mlx/README.md@v0.2.7.
     "unest": _HubSource(
         "MedMLX/unest-renal-ct-mlx",
-        revision="dea2e468a364f5f1675af372147077c5b6d74c85",
+        revision="356ff220f6802d88f2ed549532077a11a45e18f4",
     ),
 }
 _NO_AUTOMATIC_WEIGHTS = frozenset({"medgemma", "mrsegmentator"})
@@ -370,7 +370,8 @@ def _allow_patterns(source: _HubSource) -> list[str] | None:
     if source.companion_subfolder:
         # CT's learned mask model is a sibling of its image weights.
         patterns.append(f"{source.companion_subfolder}/**")
-    return [*patterns, "README.md", "LICENSE*", "NOTICE", "SOURCE_LICENSE",
+    # Include root config.json so Hub download telemetry counts subset fetches too.
+    return [*patterns, "config.json", "README.md", "LICENSE*", "NOTICE", "SOURCE_LICENSE",
             "UPSTREAM_NOTICES.md", ".gitattributes"]
 
 

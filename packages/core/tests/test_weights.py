@@ -32,26 +32,26 @@ from medmlx_core.weights import (
 )
 
 REVISION = "a" * 40
-CTMR_REVISION = "63018cdac46394b3c12619bc9fd1cbe096c23b20"
-CT_REVISION = "080ba618be71f268927962bd911384942072fcb0"
-FLEXIBLE_UNET_REVISION = "ccbbc596f2a9da8477e25cba0d7548cbb2191feb"
+CTMR_REVISION = "08f664c9b31245001cd0536e0ba91447ae77428d"
+CT_REVISION = CTMR_REVISION
+FLEXIBLE_UNET_REVISION = "a0291cba83c0fec747beb5962731243aad921679"
 
 # Expected commits from the runtime release documents and their linked model cards.
 PINNED_BUNDLES = [
     ("musclemap", "MedMLX/musclemap-mlx",
-     "a798b3073e3b2c449987c13aa193626aaacc3092"),
+     "52bb2c3c4c5c0a9eb1e130cfa36b51d103ef0ab4"),
     ("biomedparse-v2", "MedMLX/biomedparse-v2-mlx",
-     "1c251c6561aa143cd79ff0ccdfa53a1a6e60c7f0"),
+     "399dc37a7b0ce73f5d72269148309d7759afad4a"),
     ("flexible-unet", "MedMLX/flexible-unet-effnetb2-mlx",
      FLEXIBLE_UNET_REVISION),
     ("flexray", "MedMLX/flexray-mlx",
-     "7023348e0c0e004d54bae3bac6c02d775a3aff23"),
+     "0d3ce0d9055b7fcb245a16b66d0acb8c4f6fa4ae"),
     ("lesiondiffusion", "MedMLX/lesiondiffusion-mlx",
-     "d00bbb8ad1c7170062f60b4386a38c3a4178f7ce"),
+     "82d0ac55e5091ba654f39e5f71b336f90a6d4c4a"),
     ("lung-nodule", "MedMLX/retinanet-lung-nodule-mlx",
-     "d2d635fbac34254f14192ac348a05d275a949317"),
+     "e4ed62af47430b28cec5baae290f11fac83ff20c"),
     ("medsam2", "MedMLX/medsam2-ct-lesion-mlx",
-     "22f5e6dc4850a71abf92ef1a8fea0db14c34d460"),
+     "2ff9749e8b79f41e0ed913b38b1b9e6e6534413d"),
     ("mlx-generate-ctmr-ct", "MedMLX/mlx-generate-ctmr",
      CT_REVISION),
     ("mlx-generate-ctmr-mr", "MedMLX/mlx-generate-ctmr",
@@ -59,39 +59,39 @@ PINNED_BUNDLES = [
     ("mlx-generate-ctmr-mr-brain", "MedMLX/mlx-generate-ctmr",
      CTMR_REVISION),
     ("mlx-reason-ct", "MedMLX/MLX-Reason-CT",
-     "5e5b5202fd04ac9f63ede203ebc9327aa676ae94"),
+     "e76cd726e3b355e6d0fc6981810d35d89327d26e"),
     ("mlx-segment-ct", "MedMLX/vista3d-ct-mlx",
-     "e6f45856b4a59212ca10b44a9ade2e2d672f412b"),
+     "eb01771f17f66bb4e0e3c6a62db7615d9991b74c"),
     ("mlx-segment-ctmr", "MedMLX/vista3d-ctmr-mlx",
-     "5965596ca734e3c62c30a93cde8d43d2edc8fb56"),
+     "f94d15a85b45c9fd4f179d21989a771f2b226d2d"),
     ("nnunet-autopet", "MedMLX/nnunet-autopet-mlx",
-     "459d23802ae289be0f6539d40ca70c7facb1a9de"),
+     "64e9347665d1a5c17b3b0a3417569f3f23cbb17c"),
     ("nnunet-brats2021", "MedMLX/nnunet-brats-mlx",
-     "7632a1f3c74d350eb6f2daeb35b43b75ef7601bd"),
+     "5c409d77a739d32d64fd06f15e51616fbc599212"),
     ("nnunet-liver", "MedMLX/nnunet-liver-mlx",
-     "574a9c601b9b1a9e906ce985fbd46b106c5b7caa"),
+     "efdb43a4944f5e9deb7890b8a122218972685fee"),
     ("nnunet-pancreas", "MedMLX/nnunet-pancreas-mlx",
-     "b2d5f14bb31f9793e3d9ab2c24096427eea983ae"),
+     "d343c069000c65e20bf74cb8cba3f4867cbcb557"),
     ("radimagenet-densenet121", "MedMLX/radimagenet-mlx",
-     "fd1c2663266360c899211c9a23ffc24f805d282a"),
+     "7e0beddaf850a22e11e2fc0c34cb32d0c58632be"),
     ("radimagenet-inceptionresnetv2", "MedMLX/radimagenet-mlx",
-     "fd1c2663266360c899211c9a23ffc24f805d282a"),
+     "7e0beddaf850a22e11e2fc0c34cb32d0c58632be"),
     ("radimagenet-inceptionv3", "MedMLX/radimagenet-mlx",
-     "fd1c2663266360c899211c9a23ffc24f805d282a"),
+     "7e0beddaf850a22e11e2fc0c34cb32d0c58632be"),
     ("radimagenet-resnet50", "MedMLX/radimagenet-mlx",
-     "fd1c2663266360c899211c9a23ffc24f805d282a"),
+     "7e0beddaf850a22e11e2fc0c34cb32d0c58632be"),
     ("sam3", "mlx-community/sam3-image",
      "b72a14d8127e17e6f2a3d2e075bbbf4307ba146e"),
     ("segresnet-renal-cect", "MedMLX/segresnet-renal-cect-mlx",
-     "fa67ec6dca88f1dbbf6f52d6061b34ddefe45057"),
+     "56338646d0f56ae39e565aabfaaec9f9aca05e70"),
     ("swin-unetr", "MedMLX/swin-unetr-mlx",
-     "0052abb4bfb1c56bd7d52d5353267393399b8743"),
+     "2b7c03e11a20a8822c8db1bdbcff6eda06d72a19"),
     ("synthseg", "MedMLX/synthseg-mlx",
-     "b4fa99020571cd5921f2205834dd5028fa804046"),
+     "107699f8aa8d069640bff56ff92de022636e2cb6"),
     ("totalsegmentator", "MedMLX/totalsegmentator-mlx",
-     "6c03d6f90ccf53f224c3985cbdecf1eaa96555af"),
+     "f38adf6b3104510cf60040ec9f4647c277f38c2b"),
     ("unest", "MedMLX/unest-renal-ct-mlx",
-     "dea2e468a364f5f1675af372147077c5b6d74c85"),
+     "356ff220f6802d88f2ed549532077a11a45e18f4"),
 ]
 BUNDLE_LAYOUTS = {
     "mlx-generate-ctmr-ct": ("ct", "model.safetensors"),
@@ -371,13 +371,15 @@ def test_nested_generation_bundle_returns_its_variant_folder(
 def test_ct_download_includes_separate_mask_bundle_for_offline_setup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    names = ("ct/model.safetensors", "ct/configs/label_dict_124_to_132.json",
+    names = ("config.json", "ct/model.safetensors", "ct/configs/label_dict_124_to_132.json",
              "mask/model.safetensors", "mr/model.safetensors")
     hub(monkeypatch, files(*names, expected_revision=CT_REVISION),
         "MedMLX/mlx-generate-ctmr", revision=CT_REVISION)
     ct = weights_dir("mlx-generate-ctmr-ct")
     assert (ct / "model.safetensors").is_file()
-    # Learned paired CT reads its label remap from the managed download.
+    # Learned paired CT reads its label remap from the managed download, and root
+    # config.json stays in the allowlist so Hub download telemetry counts subset fetches.
+    assert (ct.parent / "config.json").is_file()
     assert (ct / "configs" / "label_dict_124_to_132.json").is_file()
     assert (ct.parent / "mask" / "model.safetensors").is_file()
     assert not (ct.parent / "mr" / "model.safetensors").exists()
