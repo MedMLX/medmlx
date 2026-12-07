@@ -56,9 +56,11 @@ from medmlx_core.runtime import (
     import_mlx,
     mlx_default_device_name,
     probe_mlx_runtime,
+    request_tf32,
     require_full_float32,
     require_mlx_device,
     require_mlx_runtime,
+    require_tf32,
 )
 from medmlx_core.upsample import deconv2x_ncdhw
 from medmlx_core.weights import DownloadProgress, weights_dir, weights_revision
@@ -100,10 +102,12 @@ __all__ = [
     "mlx_default_device_name",
     "pad_spatial_trailing_ncdhw",
     "probe_mlx_runtime",
+    "request_tf32",
     "require_full_float32",
     "require_mlx_device",
     "require_mlx_runtime",
     "require_ncdhw",
+    "require_tf32",
     "silu",
     "sliding_window_inference",
     "split_conv3d_ncdhw",

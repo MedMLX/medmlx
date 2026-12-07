@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Protocol
 if TYPE_CHECKING:
     from mlx.core import Device
 
-from medmlx_core.errors import MissingDependencyError
+from medmlx_core.errors import InvalidInputError, MissingDependencyError
 
 # mlx is a base dependency (platform-conditional on Darwin arm64 in pyproject.toml),
 # never a pip extra, so no extra name can fix a missing or unsupported install;
@@ -59,6 +59,34 @@ def require_full_float32() -> None:
             extra=MLX_EXTRA,
             hint=f"Set {TF32_VARIABLE}=0 before the process runs any MLX operation, "
             f"or set {TF32_VARIABLE}=1 to accept reduced precision.",
+        )
+
+
+def request_tf32(enabled: bool = True) -> None:
+    """Opt into MLX TF32 float32 products before the process's first float32 matmul.
+
+    MLX reads ``MLX_ENABLE_TF32`` when the process runs its first float32 matrix
+    multiplication and fixes that choice for the process lifetime. Calling this
+    with ``enabled=True`` sets ``MLX_ENABLE_TF32=1``; ``enabled=False`` leaves
+    the environment unchanged.
+    """
+    if enabled:
+        os.environ[TF32_VARIABLE] = "1"
+
+
+def require_tf32() -> None:
+    """Require reduced-precision TF32 float32 products to be active in this process.
+
+    Raises:
+        InvalidInputError: The host or process is running full-precision float32
+            products instead of TF32 (e.g. non-M5 hardware or an earlier float32
+            product fixed ``MLX_ENABLE_TF32=0``).
+    """
+    if not _reduced_float32_matmul():
+        raise InvalidInputError(
+            "precision='tf32' is not active: it requires an Apple M5 or newer GPU on "
+            "macOS 26.2 or newer and MLX started with MLX_ENABLE_TF32=1 before the "
+            "process's first float32 product."
         )
 
 
@@ -332,6 +360,8 @@ __all__ = [
     "import_mlx",
     "mlx_default_device_name",
     "probe_mlx_runtime",
+    "request_tf32",
     "require_mlx_device",
     "require_mlx_runtime",
+    "require_tf32",
 ]

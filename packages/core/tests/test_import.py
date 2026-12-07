@@ -24,9 +24,12 @@ def _run_blocked(blocked: set[str], code: str) -> None:
 def test_package_and_metadata_helpers_import_without_mlx_or_source_frameworks() -> None:
     _run_blocked({"mlx", "torch", "monai"}, """
 import medmlx_core
+from medmlx_core import nax_conv, small_channel_conv
 from medmlx_core.maisi import validate_maisi_geometry
 from medmlx_core.prompts import medsam2_prompt_payload
 validate_maisi_geometry((256, 256, 128), (1.5, 1.5, 2.0))
+assert nax_conv.DISABLE_ENV == 'MEDMLX_NAX_CONV'
+assert callable(small_channel_conv.small_channel_conv3d)
 assert not {'mlx', 'torch', 'monai'} & sys.modules.keys()
 """)
 

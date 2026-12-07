@@ -134,3 +134,18 @@ assert product[0, 0].item() == 64.0 + 2.0**-9
 """
     environment = {k: v for k, v in os.environ.items() if k != "MLX_ENABLE_TF32"}
     subprocess.run([sys.executable, "-c", code], check=True, env=environment)
+
+
+def test_request_and_require_tf32(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(runtime.TF32_VARIABLE, "0")
+    runtime.request_tf32(False)
+    assert os.environ[runtime.TF32_VARIABLE] == "0"
+    runtime.request_tf32(True)
+    assert os.environ[runtime.TF32_VARIABLE] == "1"
+    with (
+        patch.object(runtime, "_reduced_float32_matmul", return_value=False),
+        pytest.raises(errors.InvalidInputError, match="precision='tf32'"),
+    ):
+        runtime.require_tf32()
+    with patch.object(runtime, "_reduced_float32_matmul", return_value=True):
+        runtime.require_tf32()
