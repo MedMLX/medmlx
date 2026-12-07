@@ -7,6 +7,7 @@ Run TotalSegmentator, nnU-Net, MedSAM2, SynthSeg and more through their independ
 
 [![PyPI](https://img.shields.io/pypi/v/medmlx)](https://pypi.org/project/medmlx/)
 [![Python](https://img.shields.io/badge/python-3.13-blue)](https://pypi.org/project/medmlx/)
+[![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/medmlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/medmlx/blob/main/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX)

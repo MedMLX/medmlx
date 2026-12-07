@@ -4,6 +4,8 @@ Shared MLX building blocks for MedMLX medical imaging models on Apple Silicon.
 
 [Models and weights](https://huggingface.co/MedMLX)
 
+[![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/medmlx-core.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
+
 - 3D convolutions, resampling and sliding-window inference
 - Tensor layouts, precision helpers and checkpoint conversion
 - Saved-graph inference and registration geometry
