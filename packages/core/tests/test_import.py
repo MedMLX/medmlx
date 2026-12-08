@@ -22,7 +22,7 @@ def _run_blocked(blocked: set[str], code: str) -> None:
 
 
 def test_package_and_metadata_helpers_import_without_mlx_or_source_frameworks() -> None:
-    _run_blocked({"mlx", "torch", "monai", "nibabel"}, """
+    _run_blocked({"mlx", "torch", "monai", "nibabel", "imagecodecs"}, """
 import medmlx_core
 from medmlx_core import metal_resample, nax_conv, small_channel_conv, volumes
 from medmlx_core.maisi import validate_maisi_geometry
@@ -32,7 +32,7 @@ assert nax_conv.DISABLE_ENV == 'MEDMLX_NAX_CONV'
 assert callable(small_channel_conv.small_channel_conv3d)
 assert callable(metal_resample.sample_volume)
 assert callable(volumes.save_nifti)
-assert not {'mlx', 'torch', 'monai', 'nibabel'} & sys.modules.keys()
+assert not {'mlx', 'torch', 'monai', 'nibabel', 'imagecodecs'} & sys.modules.keys()
 """)
 
 

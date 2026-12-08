@@ -391,3 +391,50 @@ def test_rounded_source_softmax_tie_restores_first_class() -> None:
             softmax=probabilities, argmax=True,
         )
         np.testing.assert_array_equal(labels, np.zeros((1, 5, 7, 9), dtype=np.float32))
+
+
+@pytest.mark.parametrize("grid", ["anisotropic", "oblique"])
+def test_paired_fused_matches_cpu_round_and_fused_midpoint_ties(
+    monai: _Monai, grid: str,
+) -> None:
+    from medmlx_core.metal_resample import bundle_resample
+
+    shape, affine, pixdim = GRIDS[grid]
+    data = np.rint(_image(shape, channels=3) * np.float32(4096))
+    target, out_shape = transforms.spacing_grid(affine, shape, pixdim)
+    plan = transforms.resample_plan(affine, target, shape, out_shape, arithmetic="paired-fused")
+    assert plan is not None
+    metal_values, metal_affine = bundle_resample(
+        data, affine, target, out_shape, arithmetic="paired-fused"
+    )
+    _assert_identical(metal_affine, plan.affine)
+
+    expected = np.full(metal_values.shape, np.nan, dtype=np.float32)
+    coords = plan.axis_indices() if plan.separable else None
+    transforms.resolve_sample_rounding(
+        expected, data, plan, coords, (0, 0, 0), "bilinear", False, None
+    )
+    _assert_identical(metal_values, expected)
+
+    # Exact float32 midpoint where unfused 8-corner accumulation differs by 1 ULP from fused FMA.
+    tie_data = np.broadcast_to(
+        np.array([-528.2138061523438, -508.7498474121094], dtype=np.float32),
+        (1, 2, 2, 2),
+    ).copy()
+    tie_grid = np.array(
+        [127.2 - 127 - 0.5, 272.7935916750003 - 272 - 0.5, 464.4863858250004 - 464 - 0.5],
+        dtype=np.float64,
+    )
+    tie_affine = np.eye(4)
+    tie_affine[:3, 3] = tie_grid[::-1] + 0.5
+    if grid == "oblique":
+        tie_affine[0, 1] = 0.125
+    tie_out, _ = bundle_resample(
+        tie_data, np.eye(4), tie_affine, (1, 1, 1), arithmetic="paired-fused"
+    )
+    torch_expected = monai.transform("SpatialResample", padding_mode="border")(
+        monai.tensor(tie_data, np.eye(4)),
+        dst_affine=monai.array(tie_affine),
+        spatial_size=(1, 1, 1),
+    )
+    _assert_identical(tie_out, cast(Float32Array, torch_expected.numpy()))

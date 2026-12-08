@@ -60,7 +60,7 @@ type IntArray = npt.NDArray[np.int64]
 type BoolArray = npt.NDArray[np.bool_]
 type Shape3 = tuple[int, int, int]
 type Mode = Literal["bilinear", "nearest"]
-type GridArithmetic = Literal["aten", "paired", "small-bmm", "unfused-paired"]
+type GridArithmetic = Literal["aten", "paired", "paired-fused", "small-bmm", "unfused-paired"]
 # The callback receives (C, N) gathered logits and their original spatial offsets.
 # Some Torch softmax kernels use a different exponential in the final SIMD tail.
 type SourceSoftmax = Callable[[Float32Array, IntArray], Float32Array]
@@ -384,8 +384,9 @@ class ResamplePlan:
         in_shape: Input spatial shape ``(D, H, W)``.
         out_shape: Output spatial shape.
         arithmetic: Recorded float64 evaluation order. ATen uses fused sequential sums.
-            SwinUNETR uses paired grid terms, UNesT switches to a small matrix product
-            on tiny grids, and VISTA uses unfused paired terms and fused unnormalization.
+            SwinUNETR uses paired grid terms, SegResNet uses paired grid terms with
+            fused corner accumulation, UNesT switches to a small matrix product on
+            tiny grids, and VISTA uses unfused paired terms and fused unnormalization.
     """
 
     theta: Float64Array
@@ -953,7 +954,7 @@ def resolve_sample_rounding(
             )
             continue
         axes = tuple(_axis(a, n) for a, n in zip(idx, plan.in_shape, strict=True))
-        if plan.arithmetic == "aten" and softmax is None:
+        if plan.arithmetic in ("aten", "paired-fused") and softmax is None:
             channels = range(data.shape[0]) if argmax else (c,)
             scores = [
                 _fused_lanes(data, np.broadcast_to(ch, c.shape), (axes[0], axes[1], axes[2]))
@@ -973,7 +974,7 @@ def resolve_sample_rounding(
             for ax, s in zip(axes, sides, strict=True):
                 if s:
                     term[:, ax.outside] = 0
-            if plan.arithmetic == "aten":
+            if plan.arithmetic in ("aten", "paired-fused"):
                 finite = np.isfinite(values) & np.isfinite(total)
                 fused = fma(values, weight, total)
                 # Outside corners are skipped even for non-finite source values.

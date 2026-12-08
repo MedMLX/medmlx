@@ -26,6 +26,7 @@ from collections.abc import Buffer
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from importlib import import_module
+from math import prod
 from pathlib import Path
 from typing import Protocol, cast, overload, runtime_checkable
 
@@ -46,6 +47,9 @@ _UNIT_TO_MM = {0: 1.0, 1: 1000.0, 2: 1.0, 3: 0.001}
 _DEFLATE_CHUNK = 1 << 20
 _DEFLATE_WINDOW = 1 << 15
 _DEFLATE_WORKERS = min(8, os.cpu_count() or 1)
+_MIN_FAST_GZIP_BYTES = 4 << 20
+_MAX_FAST_GZIP_BYTES = 256 << 20
+_MAX_FAST_PAYLOAD_BYTES = 512 << 20
 
 @runtime_checkable
 class NiftiHeader(Protocol):
@@ -108,6 +112,22 @@ class NiftiHeader(Protocol):
         ...
 
 
+class _Codec(Protocol):
+    @property
+    def available(self) -> bool:
+        """Return whether the codec is available at runtime."""
+        ...
+
+
+class _Imagecodecs(Protocol):
+    GZIP: _Codec
+    DeflateError: type[Exception]
+
+    def gzip_decode(self, data: bytes, /, *, out: bytearray) -> memoryview:
+        """Decode a single gzip member into ``out``."""
+        ...
+
+
 class _ArrayProxy(Protocol):
     def __array__(self, dtype: None = None, copy: None = None) -> HostArray:
         """Decode the voxels with the header's slope and intercept applied."""
@@ -155,6 +175,10 @@ class _Image(Protocol):
 
     def set_filename(self, filename: str) -> None:
         """Record the file path on the image's file map."""
+        ...
+
+    def from_bytes(self, bin_: bytearray) -> _Image:
+        """Construct an image of the same class from uncompressed NIfTI bytes."""
         ...
 
 
@@ -285,7 +309,7 @@ def read_volume(
         raise InvalidInputError(f"{role} voxel sizes must be finite and positive")
 
     try:
-        data = np.asanyarray(image.dataobj)
+        data = _read_nifti_data(file, image, (nib.Nifti1Image, nib.Nifti2Image), read_errors)
     except read_errors as error:
         raise InvalidInputError(f"{role} voxels cannot be read: {file}: {error}") from error
     if data.dtype.kind == "f":
@@ -297,12 +321,16 @@ def read_volume(
             if low < -limit or high > limit:
                 raise InvalidInputError(f"{role} contains voxels outside the float32 range")
     # A memmap would keep the file mapped; copy it out (the one required copy).
-    detach = isinstance(data, np.memmap)
+    memmap = isinstance(data, np.memmap)
     if dtype is None:
         # The dtype kind was checked above, so the stored scalars are integer or floating.
-        values = cast(NDArray[StoredScalar], np.array(data) if detach else data)
+        values = cast(NDArray[StoredScalar], np.array(data) if memmap else data)
     else:
-        values = np.array(data, dtype=dtype, order="C", copy=True if detach else None)
+        detach = memmap or not data.flags.writeable
+        if data.dtype == dtype and data.flags.c_contiguous and not detach:
+            values = cast(NDArray[np.float32] | NDArray[np.float64], data)
+        else:
+            values = np.ascontiguousarray(data.astype(dtype, copy=detach))
 
     sform = header.get_sform(coded=False).astype(np.float64)
     qform = header.get_qform(coded=False).astype(np.float64)
@@ -320,6 +348,42 @@ def read_volume(
         qform_code=int(header["qform_code"]),
         header=header,
     )
+
+
+def _read_nifti_data(
+    file: Path,
+    image: _Image,
+    nifti_classes: tuple[type[_Image], ...],
+    read_errors: tuple[type[Exception], ...],
+) -> HostArray:
+    """Decode single-member ``.nii.gz`` payloads with optional imagecodecs when faster."""
+    if file.name.lower().endswith(".nii.gz") and type(image) in nifti_classes:
+        compressed_bytes = file.stat().st_size
+        offset = getattr(image.dataobj, "offset", None)
+        if (
+            isinstance(offset, int)
+            and not isinstance(offset, bool)
+            and _MIN_FAST_GZIP_BYTES <= compressed_bytes <= _MAX_FAST_GZIP_BYTES
+        ):
+            shape = image.header.get_data_shape()
+            payload_bytes = offset + prod(shape) * image.header.get_data_dtype().itemsize
+            if 0 < payload_bytes <= _MAX_FAST_PAYLOAD_BYTES:
+                try:
+                    codecs = cast(_Imagecodecs, import_module("imagecodecs"))
+                except ImportError:
+                    codecs = None
+                if codecs is not None and codecs.GZIP.available:
+                    try:
+                        with file.open("rb") as stream:
+                            compressed = stream.read(compressed_bytes)
+                        payload = bytearray(payload_bytes)
+                        decoded = codecs.gzip_decode(compressed, out=payload)
+                    except (*read_errors, codecs.DeflateError):
+                        pass
+                    else:
+                        if len(decoded) == payload_bytes:
+                            return np.asanyarray(image.from_bytes(payload).dataobj)
+    return np.asanyarray(image.dataobj)
 
 
 def write_volume(

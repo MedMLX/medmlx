@@ -115,7 +115,7 @@ for (int j = 0; j < 8; ++j) {
 }
 int begin = LABELS ? 0 : i / count;
 int end = LABELS ? src_shape[0] : begin + 1;
-float best = -INFINITY, runner = -INFINITY;
+float best = -INFINITY, runner = -INFINITY, best_err = 0, runner_hi = -INFINITY;
 int winner = 0;
 bool uncertain = false;
 for (int c = begin; c < end; ++c) {
@@ -129,35 +129,57 @@ for (int c = begin; c < end; ++c) {
             v = exp(v - peaks[j]) / sums[j];
         bound = max(bound, abs(v));
         // Metal flushes subnormal operands; preserve them through the reference lane.
-        uint bits = as_type<uint>(v) & 0x7fffffffu;
-        uncertain |= bits != 0 && bits < 0x00800000u;
+        if (!LABELS || SOFTMAX) {
+            uint bits = as_type<uint>(v) & 0x7fffffffu;
+            uncertain |= bits != 0 && bits < 0x00800000u;
+        }
         acc = ds_add(acc, ds_mul(float2(v, 0), weights[j]));
     }
     float v = acc.x;
     uncertain |= !isfinite(v);
-    if (!SOFTMAX && bound > 0) {
-        // Each two-word product/sum has O(u^2) error (u=2^-24).
-        // Include binary64 reference rounding and Metal's flush-to-zero range.
-        float err = max(bound * (0x1p-40f + 2.1f * grid_error), 0x1p-119f);
-        float direction = acc.y < 0 ? -INFINITY : INFINITY;
-        float half_ulp = abs(nextafter(v, direction) - v) * 0.5f;
-        uncertain |= half_ulp - abs(acc.y) <= err;
-    }
     if (!LABELS) {
+        if (!SOFTMAX && bound > 0) {
+            // Each two-word product/sum has O(u^2) error (u=2^-24).
+            // Include binary64 reference rounding and Metal's flush-to-zero range.
+            float err = max(bound * (0x1p-40f + 2.1f * grid_error), 0x1p-119f);
+            float direction = acc.y < 0 ? -INFINITY : INFINITY;
+            float half_ulp = abs(nextafter(v, direction) - v) * 0.5f;
+            uncertain |= half_ulp - abs(acc.y) <= err;
+        }
         out[i] = uncertain ? NAN : v;
         return;
     }
-    if (v > best) {
-        runner = best;
-        best = v;
-        winner = c;
-    } else
-        runner = max(runner, v);
+    if (SOFTMAX) {
+        if (v > best) {
+            runner = best;
+            best = v;
+            winner = c;
+        } else
+            runner = max(runner, v);
+    } else {
+        float ch_err = 0.0f;
+        if (bound > 0) {
+            float err = max(bound * (0x1p-40f + 2.1f * grid_error), 0x1p-119f);
+            float ulp = abs(nextafter(v, v >= 0 ? INFINITY : -INFINITY) - v);
+            ch_err = 2.0f * (ulp + abs(acc.y) + err);
+        }
+        if (c == begin || v > best) {
+            if (c != begin)
+                runner_hi = max(runner_hi, best + best_err);
+            best = v;
+            best_err = ch_err;
+            winner = c;
+        } else {
+            runner_hi = max(runner_hi, v + ch_err);
+        }
+    }
 }
 // exp and the sequential float32 channel sum can round differently on the CPU.
 // Only decide on Metal when both probability intervals establish the same winner.
 if (SOFTMAX)
     uncertain |= best - runner <= (16.f + 4.f * src_shape[0]) * 0x1p-23f + 4.f * grid_error;
+else if (end - begin > 1 && !(best_err == 0.0f && best == runner_hi))
+    uncertain |= best - best_err <= runner_hi;
 out[i] = uncertain ? NAN : float(winner);
 """
 

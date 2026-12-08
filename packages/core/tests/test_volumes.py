@@ -355,3 +355,28 @@ def test_write_volume_and_write_like_produce_single_gzip_member(tmp_path: Path) 
     _ = decoder.decompress(like_path.read_bytes())
     assert decoder.eof and not decoder.unused_data
     np.testing.assert_array_equal(read_volume(like_path, dtype=None).data, labels * 2)
+
+
+def test_read_volume_handles_large_single_and_multimember_nii_gz(tmp_path: Path) -> None:
+    # >4 MiB compressed single-member volume (triggers fast imagecodecs decode when present)
+    # and a concatenated multi-member .nii.gz stream (must fall back safely without truncation).
+    rng = np.random.default_rng(0)
+    data = rng.integers(-1024, 3072, size=(256, 256, 48), dtype=np.int16)
+    affine = np.diag([0.8, 0.8, 1.5, 1.0])
+    single = tmp_path / "single.nii.gz"
+    save_nifti(nib.Nifti1Image(data, affine), single)
+    loaded = read_volume(single)
+    assert loaded.data.dtype == np.float32
+    assert loaded.data.flags.c_contiguous and loaded.data.flags.writeable
+    np.testing.assert_array_equal(loaded.data, data.astype(np.float32))
+
+    # Multi-member gzip stream matching >4 MiB total compressed bytes.
+    raw = gzip.decompress(single.read_bytes())
+    mid = len(raw) // 2
+    multi = tmp_path / "multi.nii.gz"
+    multi.write_bytes(
+        gzip.compress(raw[:mid], compresslevel=1) + gzip.compress(raw[mid:], compresslevel=1)
+    )
+    loaded_multi = read_volume(multi)
+    assert loaded_multi.data.flags.c_contiguous and loaded_multi.data.flags.writeable
+    np.testing.assert_array_equal(loaded_multi.data, data.astype(np.float32))
