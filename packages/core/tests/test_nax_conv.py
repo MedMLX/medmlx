@@ -264,3 +264,61 @@ def test_nax_helpers_and_disable_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert nax_conv3d_beneficial((64, 64, 64), 96, 192, stride=2, fused=True)
     assert nax_conv3d_beneficial((16, 16, 16), 320, 320)
     assert not nax_conv3d_beneficial((16, 16, 16), 320, 320, dtype_bits=16)
+
+
+@pytest.mark.parametrize("layout", ["ncdhw", "ndhwc"])
+@pytest.mark.parametrize("dtype_name", ["float32", "float16"])
+def test_nax_conv3d_batch_invariant_and_fp16_cache(layout: ConvLayout, dtype_name: str) -> None:
+    mx = cast("MlxRuntime", import_mlx())
+    if not nax_available(mx):
+        pytest.skip("NAX convolution requires an M5-class GPU on macOS 26.2+")
+
+    rng = np.random.default_rng(41)
+    dtype = mx.float16 if dtype_name == "float16" else mx.float32
+    np_dtype = np.float16 if dtype_name == "float16" else np.float32
+    cache = PackedWeightCache()
+
+    # Exercise both split==1 (32->32) and split>1 (256->256) plus upsample=True across B=4,2,1.
+    for in_ch, out_ch, spatial, upsample in [
+        (32, 32, (4, 6, 6), False),
+        (256, 256, (2, 4, 4), False),
+        (32, 32, (3, 4, 4), True),
+    ]:
+        w_nc = (
+            rng.standard_normal((out_ch, in_ch, 3, 3, 3)) / np.sqrt(27 * in_ch)
+        ).astype(np.float32)
+        b = rng.standard_normal(out_ch).astype(np.float32)
+        w_mx = mx.array(w_nc if layout == "ncdhw" else np.moveaxis(w_nc, 1, -1))
+        b_mx = mx.array(b.astype(np_dtype))
+
+        packed = cache.get(w_mx, layout=layout, upsample=upsample, dtype=dtype, mx=mx)
+        assert packed.dtype == mx.float16
+        assert cache.get(w_mx, layout=layout, upsample=upsample, dtype=dtype, mx=mx) is packed
+
+        outputs: list[NDArray[np.float32]] = []
+        for batch in (4, 2, 1):
+            x_nc = rng.standard_normal((batch, in_ch, *spatial)).astype(np.float32)
+            x_host = (x_nc if layout == "ncdhw" else np.moveaxis(x_nc, 1, -1)).astype(np_dtype)
+            x_mx = mx.array(x_host)
+            y = nax_conv3d(x_mx, packed, b_mx, layout=layout, upsample=upsample, mx=mx)
+            mx.eval(y)
+            outputs.append(np.asarray(y, dtype=np.float32))
+
+        x4 = rng.standard_normal((4, in_ch, *spatial)).astype(np.float32)
+        x4_mx = mx.array((x4 if layout == "ncdhw" else np.moveaxis(x4, 1, -1)).astype(np_dtype))
+        y4 = np.asarray(
+            nax_conv3d(x4_mx, packed, b_mx, layout=layout, upsample=upsample, mx=mx),
+            dtype=np.float64,
+        )
+        y2 = np.asarray(
+            nax_conv3d(x4_mx[:2], packed, b_mx, layout=layout, upsample=upsample, mx=mx),
+            dtype=np.float64,
+        )
+        y1 = np.asarray(
+            nax_conv3d(x4_mx[3:4], packed, b_mx, layout=layout, upsample=upsample, mx=mx),
+            dtype=np.float64,
+        )
+        tol = 5e-3 if dtype_name == "float16" else 2e-5
+        np.testing.assert_allclose(y2, y4[:2], rtol=0, atol=tol)
+        np.testing.assert_allclose(y1, y4[3:4], rtol=0, atol=tol)
+        assert outputs[-1].shape[0] == 1

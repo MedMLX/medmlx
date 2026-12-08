@@ -296,7 +296,7 @@ for (short i = 0; i < 4; i++) {
   const ulong index = CHANNELS_LAST
       ? (ulong(b) * SO + o) * OUT + col0 + fn
       : ulong(b * OUT + col0 + fn) * SO + o;
-  const ulong plane = ulong(split) * NB * OUT * SO;
+  const ulong plane = ulong(split) * uint(x_shape[0]) * OUT * SO;
   for (short j = 0; j < 4; j++) {
     for (short half_index = 0; half_index < TN / 16; half_index++) {
       const uint col = col0 + half_index * 16 + fn + j;
@@ -320,8 +320,10 @@ for (short i = 0; i < 4; i++) {
 """
 
 _REDUCE = r"""
-const uint i = thread_position_in_grid.x * 4;
-if (i >= N) return;
+const ulong n_elems = ulong(partials_shape[1]) * partials_shape[2] * partials_shape[3]
+                    * partials_shape[4] * partials_shape[5];
+const ulong i = ulong(thread_position_in_grid.x) * 4;
+if (i >= n_elems) return;
 float4 sum;
 if (CHANNELS_LAST) {
   const uint o = i % OUT, b = i / (SPATIAL * OUT);
@@ -336,7 +338,7 @@ if (CHANNELS_LAST) {
   sum = float4(float(bias[(BATCH_BIAS ? b * OUT : 0) + o]));
 }
 for (uint k = 0; k < SPLIT; k++) {
-  sum += *reinterpret_cast<const device float4*>(partials + ulong(k) * N + i);
+  sum += *reinterpret_cast<const device float4*>(partials + ulong(k) * n_elems + i);
 }
 if (SCALED) sum *= output_scale[0];
 if (RESIDUAL) sum += float4(res[i], res[i + 1], res[i + 2], res[i + 3]);
@@ -496,14 +498,21 @@ class PackedWeightCache:
         *,
         layout: ConvLayout = "ncdhw",
         upsample: bool = False,
+        dtype: Dtype | None = None,
         mx: MlxRuntime,
     ) -> Array:
-        """Return the cached packed weight for ``weight``, packing once on miss."""
-        key = (id(weight), layout, upsample, weight.dtype)
+        """Return the cached packed weight for ``weight``, packing once on miss.
+
+        When ``dtype`` is given, the cache keys and packs the converted weight
+        under that dtype while keeping its weakref attached to ``weight``.
+        """
+        target_dtype = weight.dtype if dtype is None else dtype
+        key = (id(weight), layout, upsample, target_dtype)
         hit = self._entries.get(key)
         if hit is not None and hit[0]() is weight:
             return hit[1]
-        packed = (pack_upsample_weight if upsample else pack_weight)(weight, mx, layout=layout)
+        source = weight if weight.dtype == target_dtype else weight.astype(target_dtype)
+        packed = (pack_upsample_weight if upsample else pack_weight)(source, mx, layout=layout)
         self._entries[key] = (weakref.ref(weight, lambda _: self._entries.pop(key, None)), packed)
         return packed
 
@@ -733,7 +742,6 @@ def nax_conv3d(
                 ("C", channels),
                 ("O", width),
                 ("OUT", out_channels),
-                ("NB", batch),
                 ("D", part_grid[0]),
                 ("H", part_grid[1]),
                 ("W", part_grid[2]),
@@ -772,7 +780,6 @@ def nax_conv3d(
                 scale_arr,
             ],
             template=[
-                ("N", size),
                 ("SPATIAL", math.prod(part_grid)),
                 ("OUT", out_channels),
                 ("CHANNELS_LAST", channels_last),

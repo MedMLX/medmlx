@@ -83,3 +83,22 @@ def test_small_channel_conv3d_matches_float64(
     if layout == "ndhwc":
         host = np.moveaxis(host, -1, 1)
     np.testing.assert_allclose(host, expected, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("layout", ["ndhwc", "ncdhw"])
+@pytest.mark.parametrize("in_channels", [1, 3])
+def test_small_channel_conv3d_batch_invariant(layout: ConvLayout, in_channels: int) -> None:
+    mx = cast("MlxRuntime", import_mlx())
+    rng = np.random.default_rng(300 + in_channels)
+    x_nc = rng.standard_normal((4, in_channels, 5, 6, 7)).astype(np.float32)
+    w_nc = rng.standard_normal((16, in_channels, 3, 3, 3)).astype(np.float32)
+    x_mx = mx.array(x_nc if layout == "ncdhw" else np.moveaxis(x_nc, 1, -1))
+    w_mx = mx.array(w_nc if layout == "ncdhw" else np.moveaxis(w_nc, 1, -1))
+
+    y4 = small_channel_conv3d(x_mx, w_mx, layout=layout, mx=mx)
+    y2 = small_channel_conv3d(x_mx[:2], w_mx, layout=layout, mx=mx)
+    y1 = small_channel_conv3d(x_mx[3:4], w_mx, layout=layout, mx=mx)
+    mx.eval(y4, y2, y1)
+    h4 = np.asarray(y4, dtype=np.float32)
+    np.testing.assert_array_equal(np.asarray(y2, dtype=np.float32), h4[:2])
+    np.testing.assert_array_equal(np.asarray(y1, dtype=np.float32), h4[3:4])

@@ -13,7 +13,7 @@ from numpy.typing import DTypeLike
 from real_images import real_image
 
 from medmlx_core.sliding_window import FloatArray
-from medmlx_core.typing import ArrayEvaluator
+from medmlx_core.typing import ArrayEvaluator, IndexedUpdates
 from medmlx_core.volume_workspace import VolumeWorkspace
 
 pytest.importorskip("torch")
@@ -29,8 +29,10 @@ monai_inference = cast(
     vars(monai_utils)["sliding_window_inference"],
 )
 from medmlx_core.sliding_window import (  # noqa: E402
+    INVALID_LABEL,
     compute_importance_map,
     dense_patch_slices,
+    reduce_label_slab,
     sliding_window_inference,
 )
 
@@ -183,6 +185,7 @@ def assert_parity(actual: HostArray, expected: HostArray, *, exact: bool = False
     ],
 )
 @pytest.mark.parametrize("accumulation", ["numpy", "mlx"])
+@pytest.mark.parametrize("overlap_prediction", [False, True])
 def test_patch_dependent_blending_matches_monai(
     shape: tuple[int, ...],
     roi: tuple[int, ...],
@@ -190,6 +193,7 @@ def test_patch_dependent_blending_matches_monai(
     mode: Mode,
     sw_batch_size: int,
     accumulation: Literal["numpy", "mlx"],
+    overlap_prediction: bool,
 ) -> None:
     # Two images expose batch-crossing window groups; two channels expose channel placement.
     inputs = (real_image((2, 2, shape[0], 1))[..., 0] if len(shape) == 1
@@ -199,13 +203,14 @@ def test_patch_dependent_blending_matches_monai(
     expected = monai_inference(from_numpy(inputs), roi, sw_batch_size, torch_predict, **options)
     assert isinstance(expected, torch.Tensor)
     actual = sliding_window_inference(
-        inputs, roi, sw_batch_size, mlx_predict, **options, accumulation=accumulation
+        inputs, roi, sw_batch_size, mlx_predict, **options,
+        accumulation=accumulation, overlap_prediction=overlap_prediction,
     )
     assert_parity(actual, expected.numpy(), exact=mode == "constant")
     with VolumeWorkspace() as workspace:
         streamed = sliding_window_inference(
             inputs, roi, sw_batch_size, mlx_predict, **options, workspace=workspace,
-            accumulation=accumulation,
+            accumulation=accumulation, overlap_prediction=overlap_prediction,
         )
         np.testing.assert_array_equal(streamed, actual)
     assert np.array_equal(inputs, original)
@@ -414,7 +419,6 @@ def test_gpu_device_forms_are_explicitly_admitted(
         ({"device": "gpu"}, ValueError),
         ({"sw_device": mx.cpu}, ValueError),
         ({"accumulation": "mlx", "predictor_input": "numpy"}, ValueError),
-        ({"accumulation": "mlx", "overlap_prediction": True}, ValueError),
     ],
 )
 def test_invalid_or_unimplemented_options_fail_before_prediction(
@@ -447,3 +451,90 @@ def test_unsupported_predictor_outputs_fail_explicitly(
     with pytest.raises(error):
         sliding_window_inference(real_image((1, 1, 4, 4)), 3, 1, predictor,
                                   overlap_prediction=overlap_prediction)
+
+
+@pytest.mark.parametrize("accumulation", ["numpy", "mlx"])
+@pytest.mark.parametrize("overlap_prediction", [False, True])
+def test_check_finite_rejects_nonfinite_predictor_outputs(
+    accumulation: Literal["numpy", "mlx"], overlap_prediction: bool,
+) -> None:
+    inputs = real_image((1, 1, 7, 5, 5))
+    valid = sliding_window_inference(
+        inputs, (4, 4, 4), 2, mlx_predict, accumulation=accumulation,
+        overlap_prediction=overlap_prediction, check_finite=True,
+    )
+    assert np.isfinite(valid).all()
+
+    batch_index = 0
+
+    def bad_on_second(patch: mx.array) -> mx.array:
+        nonlocal batch_index
+        out = mlx_predict(patch)
+        if batch_index == 1:
+            return cast(IndexedUpdates, out.at)[:, :1, :1, :1, :1].add(float("nan"))
+        batch_index += 1
+        return out
+
+    with pytest.raises(ValueError, match="non-finite"):
+        sliding_window_inference(
+            inputs, (4, 4, 4), 2, bad_on_second, accumulation=accumulation,
+            overlap_prediction=overlap_prediction, check_finite=True,
+        )
+
+
+@pytest.mark.parametrize("channel_axis", [0, 1])
+@pytest.mark.parametrize("positive_only", [False, True])
+def test_reduce_label_slab_matches_numpy_ties_thresholds_and_invalid_guards(
+    channel_axis: Literal[0, 1], positive_only: bool,
+) -> None:
+    scores_dchw = np.array(
+        [
+            [[[1.0, 2.0], [-0.5, 0.0]], [[1.0, 4.0], [-0.2, 0.0]], [[0.5, 3.0], [-1.0, -2.0]]],
+            [[[2.0, -3.0], [5.0, 6.0]], [[2.0, -1.0], [1.0, 9.0]], [[3.0, -2.0], [2.0, 4.0]]],
+        ],
+        dtype=np.float32,
+    )  # shape (D=2, C=3, H=2, W=2)
+    counts_dhw = np.array([[[2.0, 2.0], [1.0, 1.0]], [[1.0, 4.0], [2.0, 3.0]]], dtype=np.float32)
+    class_ids = np.array([10, 300, 500], dtype=np.uint16)
+
+    norm = scores_dchw / counts_dhw[:, None, :, :]
+    max_val = norm.max(axis=1)
+    max_idx = norm.argmax(axis=1)
+    expected = class_ids[max_idx]
+    if positive_only:
+        expected = np.where(max_val > 0.0, expected, np.uint16(0))
+
+    scores_in = (
+        np.moveaxis(scores_dchw, 1, 0) if channel_axis == 0 else scores_dchw
+    )
+    actual = reduce_label_slab(
+        mx.array(scores_in),
+        mx.array(counts_dhw),
+        mx.array(class_ids),
+        positive_only=positive_only,
+        channel_axis=channel_axis,
+    )
+    eval_arrays(actual)
+    np.testing.assert_array_equal(np.asarray(actual, dtype=np.uint16), expected)
+
+    # NaN in a non-winning channel and zero/non-finite count must yield INVALID_LABEL.
+    bad_scores = scores_in.copy()
+    if channel_axis == 1:
+        bad_scores[0, 2, 0, 1] = np.nan
+    else:
+        bad_scores[2, 0, 0, 1] = np.nan
+    bad_counts = counts_dhw.copy()
+    bad_counts[1, 1, 0] = 0.0
+    flagged = np.asarray(
+        reduce_label_slab(
+            mx.array(bad_scores),
+            mx.array(bad_counts),
+            mx.array(class_ids),
+            positive_only=positive_only,
+            channel_axis=channel_axis,
+        ),
+        dtype=np.uint16,
+    )
+    assert flagged[0, 0, 1] == INVALID_LABEL
+    assert flagged[1, 1, 0] == INVALID_LABEL
+    assert flagged[0, 0, 0] == expected[0, 0, 0]

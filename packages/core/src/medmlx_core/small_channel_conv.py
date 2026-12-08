@@ -27,7 +27,7 @@ type ConvLayout = Literal["ncdhw", "ndhwc"]
 # mx.conv3d on MLX 0.32.5 when HAS_BIAS is false).
 _SOURCE_1CH = r"""
     uint voxel = thread_position_in_grid.x;
-    if (voxel >= B * D * H * W) return;
+    if (voxel >= uint(values_shape[0]) * D * H * W) return;
     uint oc_base = threadgroup_position_in_grid.y * OC_BLK;
     uint oc_end = min(oc_base + OC_BLK, uint(O));
     int x = int(voxel % W);
@@ -66,7 +66,7 @@ _SOURCE_1CH = r"""
 # each inner channel loops over 27 taps in registers without register spill.
 _SOURCE_MULTI = r"""
     uint voxel = thread_position_in_grid.x;
-    if (voxel >= B * D * H * W) return;
+    if (voxel >= uint(values_shape[0]) * D * H * W) return;
     uint oc_base = threadgroup_position_in_grid.y * OC_BLK;
     uint oc_count = min(uint(OC_BLK), uint(O) - oc_base);
     int x = int(voxel % W);
@@ -230,7 +230,6 @@ def small_channel_conv3d(
         return kernel_1ch(
             inputs=[values, weight, bias_arr],
             template=[
-                ("B", batch),
                 ("D", depth),
                 ("H", height),
                 ("W", width),
@@ -250,7 +249,6 @@ def small_channel_conv3d(
     return kernel_multi(
         inputs=[values, weight, bias_arr],
         template=[
-            ("B", batch),
             ("D", depth),
             ("H", height),
             ("W", width),
