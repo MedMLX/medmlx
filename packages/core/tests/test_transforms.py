@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from types import ModuleType
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 
 import nibabel as nib
 import numpy as np
@@ -114,19 +114,24 @@ def _assert_identical(actual: npt.NDArray[np.generic], expected: npt.NDArray[np.
 
 @pytest.mark.parametrize("mode", ["bilinear", "nearest"])
 @pytest.mark.parametrize("grid", sorted(GRIDS))
-def test_spacing_and_inverse_match_monai(monai: _Monai, grid: str, mode: str) -> None:
+@pytest.mark.parametrize("backend", ["numpy", "metal"])
+def test_spacing_and_inverse_match_monai(
+    monai: _Monai, grid: str, mode: str, backend: Literal["numpy", "metal"],
+) -> None:
     shape, affine, pixdim = GRIDS[grid]
     data = _image(shape)
     spacing = monai.transform("Spacing", pixdim=pixdim, mode=mode, padding_mode="border")
     expected = spacing(monai.tensor(data, affine))
     resample_mode: transforms.Mode = "nearest" if mode == "nearest" else "bilinear"
-    values, out_affine = transforms.spacing(data, affine, pixdim, mode=resample_mode)
+    values, out_affine = transforms.spacing(
+        data, affine, pixdim, mode=resample_mode, backend=backend
+    )
     _assert_identical(values, cast(Float32Array, expected.numpy()))
     _assert_identical(out_affine, cast(Float64Array, expected.affine.numpy()))
     # Invertd replays SpatialResample back to the recorded affine and shape.
     restored = spacing.inverse(expected)
     back, back_affine = transforms.spatial_resample(
-        values, out_affine, affine, shape, mode=resample_mode
+        values, out_affine, affine, shape, mode=resample_mode, backend=backend
     )
     _assert_identical(back, cast(Float32Array, restored.numpy()))
     _assert_identical(back_affine, cast(Float64Array, restored.affine.numpy()))
@@ -134,7 +139,10 @@ def test_spacing_and_inverse_match_monai(monai: _Monai, grid: str, mode: str) ->
 
 @pytest.mark.parametrize("grid", ["anisotropic", "oblique"])
 @pytest.mark.parametrize("mode", ["bilinear", "nearest"])
-def test_resampled_argmax_matches_monai(monai: _Monai, grid: str, mode: transforms.Mode) -> None:
+@pytest.mark.parametrize("backend", ["numpy", "metal"])
+def test_resampled_argmax_matches_monai(
+    monai: _Monai, grid: str, mode: transforms.Mode, backend: Literal["numpy", "metal"],
+) -> None:
     shape, affine, pixdim = GRIDS[grid]
     target, out_shape = transforms.spacing_grid(affine, shape, pixdim)
     # Few distinct values make many channel ties and float32 rounding ties.
@@ -144,7 +152,9 @@ def test_resampled_argmax_matches_monai(monai: _Monai, grid: str, mode: transfor
         monai.tensor(data, affine), dst_affine=monai.array(target), spatial_size=out_shape
     )
     expected = monai.transform("AsDiscrete", argmax=True)(sampled)
-    labels, _ = transforms.spatial_resample(data, affine, target, out_shape, mode=mode, argmax=True)
+    labels, _ = transforms.spatial_resample(
+        data, affine, target, out_shape, mode=mode, argmax=True, backend=backend
+    )
     _assert_identical(labels, cast(Float32Array, expected.numpy()))
     _assert_identical(transforms.channel_argmax(cast(Float32Array, sampled.numpy())), labels)
 
@@ -152,7 +162,10 @@ def test_resampled_argmax_matches_monai(monai: _Monai, grid: str, mode: transfor
 @pytest.mark.parametrize(
     "special", [np.nan, np.inf, -np.inf, None], ids=["nan", "inf", "-inf", "mixed"]
 )
-def test_non_finite_inputs_resample_like_monai(monai: _Monai, special: float | None) -> None:
+@pytest.mark.parametrize("backend", ["numpy", "metal"])
+def test_non_finite_inputs_resample_like_monai(
+    monai: _Monai, special: float | None, backend: Literal["numpy", "metal"],
+) -> None:
     """NaN and infinite voxels among finite ones reach values and labels as in ATen."""
     rng = np.random.default_rng(0)
     for grid in ("anisotropic", "oblique"):
@@ -163,26 +176,29 @@ def test_non_finite_inputs_resample_like_monai(monai: _Monai, special: float | N
             data[(index % 3, *(int(rng.integers(1, size - 1)) for size in shape))] = value
         spacing = monai.transform("Spacing", pixdim=pixdim, padding_mode="border")
         expected = spacing(monai.tensor(data, affine))
-        values, out_affine = transforms.spacing(data, affine, pixdim)
+        values, out_affine = transforms.spacing(data, affine, pixdim, backend=backend)
         _assert_identical(values, cast(Float32Array, expected.numpy()))
-        back, _ = transforms.spatial_resample(values, out_affine, affine, shape)
+        back, _ = transforms.spatial_resample(values, out_affine, affine, shape, backend=backend)
         _assert_identical(back, cast(Float32Array, spacing.inverse(expected).numpy()))
         labels = monai.transform("AsDiscrete", argmax=True)(expected)
         target, out_shape = transforms.spacing_grid(affine, shape, pixdim)
         _assert_identical(
-            transforms.spatial_resample(data, affine, target, out_shape, argmax=True)[0],
+            transforms.spatial_resample(
+                data, affine, target, out_shape, argmax=True, backend=backend
+            )[0],
             cast(Float32Array, labels.numpy()),
         )
 
 
-def test_near_ties_resample_exactly(monai: _Monai) -> None:
+@pytest.mark.parametrize("backend", ["numpy", "metal"])
+def test_near_ties_resample_exactly(monai: _Monai, backend: Literal["numpy", "metal"]) -> None:
     """Halving the spacing samples midpoints of integers: exact float32 rounding ties."""
     shape = (9, 8, 7)
     affine = _affine((2.0, 2.0, 2.0))
     data = np.rint(_image(shape, channels=3) * np.float32(4096))
     spacing = monai.transform("Spacing", pixdim=(1.0, 1.0, 1.0), padding_mode="border")
     expected = spacing(monai.tensor(data, affine))
-    values, _ = transforms.spacing(data, affine, (1.0, 1.0, 1.0))
+    values, _ = transforms.spacing(data, affine, (1.0, 1.0, 1.0), backend=backend)
     _assert_identical(values, cast(Float32Array, expected.numpy()))
 
 
@@ -354,3 +370,24 @@ def test_unsupported_inputs_raise() -> None:
         transforms.spacing(data, np.eye(4), (2.0,), mode=cast(transforms.Mode, "bicubic"))
     with pytest.raises(InvalidInputError):
         transforms.orient(data, np.eye(4), "RAR")
+
+
+def test_rounded_source_softmax_tie_restores_first_class() -> None:
+    from medmlx_core.metal_resample import bundle_resample
+
+    # Channel one has higher logits, but the float32 exponential rounds to one.
+    logits = np.zeros((4, 5, 7, 9), dtype=np.float32)
+    logits[1] = 1e-9
+
+    def probabilities(values: Float32Array, _: npt.NDArray[np.int64]) -> Float32Array:
+        exponent = np.exp(values - values.max(axis=0))
+        return exponent / exponent.sum(axis=0, dtype=np.float32)
+
+    target = np.eye(4)
+    for shear in (0.0, 0.17):
+        target[1, 0] = shear
+        labels, _ = bundle_resample(
+            logits, np.eye(4), target, (5, 7, 9), arithmetic="paired",
+            softmax=probabilities, argmax=True,
+        )
+        np.testing.assert_array_equal(labels, np.zeros((1, 5, 7, 9), dtype=np.float32))

@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 _NAMESPACES = count()
 
-_HEADER = r"""
+DOUBLE_FLOAT_METAL_HEADER = r"""
 #include <metal_stdlib>
 #pragma clang fp contract(off)
 #pragma clang fp reassociate(off)
@@ -44,6 +44,9 @@ inline float2 ds_mul(float2 a, float2 b) {
     e += a.y * b.y;
     return ds_add(float2(p, 0), float2(e, 0));
 }
+"""
+
+_HEADER = DOUBLE_FLOAT_METAL_HEADER + r"""
 inline float2 ds_div(float2 a, float b) {
     float q = a.x / b;
     float2 r = ds_sub(a, ds_mul(float2(q, 0), float2(b, 0)));

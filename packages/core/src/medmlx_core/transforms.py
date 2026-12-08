@@ -1,4 +1,4 @@
-"""Host NumPy ports of the MONAI 1.6 transforms that MedMLX model bundles share.
+"""MONAI 1.6 volume transforms shared by MedMLX model bundles.
 
 These functions reproduce, without Torch, MONAI or nibabel:
 
@@ -16,6 +16,7 @@ Conventions: images are channel first, ``(C, D, H, W)``, whose spatial axes are 
 array's storage axes (``D``, ``H``, ``W`` are Torch's names for axes 1, 2 and 3).
 Affines are float64 4x4 voxel-to-world matrices; MONAI ignores units and so do these
 functions, which the runtimes use in millimeters. Resampled images are float32.
+Spacing and affine sampling accept an explicit Metal backend for segmentation runtimes.
 
 Exactness: the reference is MONAI 1.6.1 with PyTorch 2.14.1 on macOS arm64 (CPU,
 Accelerate BLAS). Orientation, scaling, boxes, argmax and header correction are
@@ -42,6 +43,7 @@ import numpy.typing as npt
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.geometry import (
     AFFINE_TOL,
+    _bmm,
     affine_to_spacing,
     compute_shape_offset,
     fma,
@@ -58,6 +60,12 @@ type IntArray = npt.NDArray[np.int64]
 type BoolArray = npt.NDArray[np.bool_]
 type Shape3 = tuple[int, int, int]
 type Mode = Literal["bilinear", "nearest"]
+type GridArithmetic = Literal["aten", "paired", "small-bmm", "unfused-paired"]
+# The callback receives (C, N) gathered logits and their original spatial offsets.
+# Some Torch softmax kernels use a different exponential in the final SIMD tail.
+type SourceSoftmax = Callable[[Float32Array, IntArray], Float32Array]
+type Coordinates = tuple[Float64Array, Float64Array, Float64Array]
+
 type HeaderFloat = type[np.float32] | type[np.float64]
 
 __all__ = [
@@ -375,12 +383,16 @@ class ResamplePlan:
         affine: The output affine MONAI records, ``src_affine @ xform``.
         in_shape: Input spatial shape ``(D, H, W)``.
         out_shape: Output spatial shape.
+        arithmetic: Recorded float64 evaluation order. ATen uses fused sequential sums.
+            SwinUNETR uses paired grid terms, UNesT switches to a small matrix product
+            on tiny grids, and VISTA uses unfused paired terms and fused unnormalization.
     """
 
     theta: Float64Array
     affine: Float64Array
     in_shape: Shape3
     out_shape: Shape3
+    arithmetic: GridArithmetic = "aten"
 
     @property
     def separable(self) -> bool:
@@ -397,9 +409,12 @@ class ResamplePlan:
         """
         if not self.separable:
             raise InvalidInputError("Per-axis sampling indices need an axis-aligned plan")
+        source_index = (
+            _source_index if self.arithmetic in ("aten", "unfused-paired") else _unfused_index
+        )
         indices = [
             # With zero off-diagonal terms the fused grid sum is ``base * t + offset``.
-            _source_index(
+            source_index(
                 linspace_from_neg_one(self.out_shape[axis]) * self.theta[2 - axis, 2 - axis]
                 + self.theta[2 - axis, 3],
                 self.in_shape[axis],
@@ -422,11 +437,29 @@ class ResamplePlan:
             linspace_from_neg_one(self.out_shape[1])[np.asarray(h)],
             linspace_from_neg_one(self.out_shape[0])[np.asarray(d)],
         )
-        x, y, z = (
-            _source_index(_grid_row(self.theta[row], *bases), self.in_shape[2 - row])
-            for row in range(3)
-        )
+        x_base, y_base, z_base = bases
+
+        def index(row: int) -> Float64Array:
+            t = self.theta[row]
+            size = self.in_shape[2 - row]
+            if self.arithmetic == "aten":
+                return _source_index(_grid_row(t, *bases), size)
+            if self.arithmetic == "unfused-paired":
+                grid = (x_base * t[0] + z_base * t[2]) + (y_base * t[1] + t[3])
+                return _source_index(grid, size)
+            if self.arithmetic == "small-bmm" and np.prod(self.out_shape) * 12 < 400:
+                grid = ((x_base * t[0] + y_base * t[1]) + z_base * t[2]) + t[3]
+            else:
+                grid = fma(z_base, t[2], x_base * t[0]) + (y_base * t[1] + t[3])
+            return _unfused_index(grid, size)
+
+        x, y, z = (index(row) for row in range(3))
         return z, y, x
+
+
+def _unfused_index(coordinate: Float64Array, size: int) -> Float64Array:
+    """Uncontracted source-index arithmetic in the SwinUNETR and UNesT recordings."""
+    return np.clip(((coordinate + 1) * size - 1) / 2, 0, size - 1)
 
 
 def _grid_row(
@@ -452,6 +485,8 @@ def resample_plan(
     dst_affine: npt.ArrayLike,
     in_shape: Sequence[int],
     out_shape: Sequence[int],
+    *,
+    arithmetic: GridArithmetic = "aten",
 ) -> ResamplePlan | None:
     """MONAI ``spatial_resample``'s transform from ``dst_affine`` voxels to ``src_affine``
     voxels, or ``None`` when MONAI returns the input unresampled.
@@ -477,16 +512,18 @@ def resample_plan(
     ):
         return None
     full = np.array(src_affine, dtype=np.float64, copy=True)
-    affine = torch_mm(full, to_affine_nd(len(full) - 1, xform))
+    affine_product = _bmm if arithmetic == "unfused-paired" else torch_mm
+    affine = affine_product(full, to_affine_nd(len(full) - 1, xform))
     # ``to_norm_affine``: Torch batched products of the normalizing transforms.
-    theta = torch_bmm(
-        torch_bmm(_normalize_transform(source_shape), xform),
+    multiply = torch_bmm if arithmetic == "aten" else _bmm
+    theta = multiply(
+        multiply(_normalize_transform(source_shape), xform),
         np.asarray(np.linalg.inv(_normalize_transform(target_shape)), dtype=np.float64),
     )
     reverse = [2, 1, 0]
     theta[:3] = theta[reverse]
     theta[:, :3] = theta[:, reverse]
-    return ResamplePlan(theta[:3].copy(), affine, source_shape, target_shape)
+    return ResamplePlan(theta[:3].copy(), affine, source_shape, target_shape, arithmetic)
 
 
 def _normalize_transform(shape: Shape3) -> Float64Array:
@@ -507,6 +544,7 @@ def spatial_resample(
     *,
     mode: Mode = "bilinear",
     argmax: bool = False,
+    backend: Literal["numpy", "metal"] = "numpy",
 ) -> tuple[Float32Array, Float64Array]:
     """MONAI ``SpatialResample`` (border padding, ``align_corners=False``, float64).
 
@@ -517,6 +555,7 @@ def spatial_resample(
         dst_affine: The output grid's affine.
         spatial_size: The output spatial shape.
         mode: ``"bilinear"`` (trilinear) or ``"nearest"`` (round half to even).
+        backend: Use host NumPy or explicitly sample on Metal in bounded output blocks.
         argmax: Return ``channel_argmax`` of the float32 result instead, computed block
             by block so the resampled channels are never stored together.
 
@@ -536,10 +575,16 @@ def spatial_resample(
         raise InvalidInputError(f"Resampling takes float32 images, got {data.dtype}")
     if mode not in ("bilinear", "nearest"):
         raise InvalidInputError(f"Unsupported resampling mode: {mode!r}")
+    if backend not in ("numpy", "metal"):
+        raise InvalidInputError(f"Unsupported resampling backend: {backend!r}")
     plan = resample_plan(src_affine, dst_affine, data.shape[1:], spatial_size)
     if plan is None:
         values = channel_argmax(data) if argmax else data
         return values, np.array(src_affine, dtype=np.float64, copy=True)
+    if backend == "metal":
+        from medmlx_core.metal_resample import sample_volume
+
+        return sample_volume(data, plan, mode=mode, argmax=argmax), plan.affine
     return _grid_sample(data, plan, mode, argmax), plan.affine
 
 
@@ -550,6 +595,7 @@ def spacing(
     *,
     mode: Mode = "bilinear",
     spatial_size: Sequence[int] | None = None,
+    backend: Literal["numpy", "metal"] = "numpy",
 ) -> tuple[Float32Array, Float64Array]:
     """``Spacing(pixdim, mode)``: ``spacing_grid`` then ``spatial_resample``.
 
@@ -560,7 +606,8 @@ def spacing(
     _require_volume(data)
     target, shape = spacing_grid(affine, data.shape[1:], pixdim)
     return spatial_resample(
-        data, affine, target, shape if spatial_size is None else spatial_size, mode=mode
+        data, affine, target, shape if spatial_size is None else spatial_size, mode=mode,
+        backend=backend,
     )
 
 
@@ -876,6 +923,68 @@ def _certify(
         voxels = np.unravel_index(np.unique(uncertain % labels.size), labels.shape)
         labels[voxels] = np.argmax(high[(slice(None), *voxels)], axis=0)
     return labels[None].astype(np.float32)
+
+
+def resolve_sample_rounding(
+    slab: Float32Array,
+    data: Float32Array,
+    plan: ResamplePlan,
+    coords: Coordinates | None,
+    origin: Shape3,
+    mode: Mode,
+    argmax: bool,
+    softmax: SourceSoftmax | None,
+) -> None:
+    """Recompute ambiguous lanes in the bundle's original order, including special values."""
+    bad = np.flatnonzero(np.isnan(slab))
+    # Bound the sparse path even for all ties or non-finite input.
+    chunk = max(1, (1 << 16) // (data.shape[0] if argmax else 1))
+    for first in range(0, bad.size, chunk):
+        selection = bad[first : first + chunk]
+        c, d, h, w = np.unravel_index(selection, slab.shape)
+        if coords is None:
+            idx = plan.source_indices(d + origin[0], h + origin[1], w + origin[2])
+        else:
+            idx = (coords[0][d], coords[1][h], coords[2][w])
+        if mode == "nearest":
+            indices = tuple(np.rint(a).astype(np.int64) for a in idx)
+            slab.ravel()[selection] = (
+                data[:, *indices].argmax(axis=0) if argmax else data[c, *indices]
+            )
+            continue
+        axes = tuple(_axis(a, n) for a, n in zip(idx, plan.in_shape, strict=True))
+        if plan.arithmetic == "aten" and softmax is None:
+            channels = range(data.shape[0]) if argmax else (c,)
+            scores = [
+                _fused_lanes(data, np.broadcast_to(ch, c.shape), (axes[0], axes[1], axes[2]))
+                for ch in channels
+            ]
+            slab.ravel()[selection] = np.argmax(scores, axis=0) if argmax else scores[0]
+            continue
+        total = np.zeros((data.shape[0] if argmax else 1, c.size), dtype=np.float64)
+        for z, y, x in product((0, 1), repeat=3):
+            sides = (z, y, x)
+            indices = tuple(ax.high if s else ax.low for ax, s in zip(axes, sides, strict=True))
+            weight = (axes[2].weights[x] * axes[1].weights[y]) * axes[0].weights[z]
+            values = data[:, *indices] if argmax else data[c, *indices][None]
+            if softmax is not None:
+                values = softmax(values, np.ravel_multi_index(indices, plan.in_shape))
+            term = values * weight
+            for ax, s in zip(axes, sides, strict=True):
+                if s:
+                    term[:, ax.outside] = 0
+            if plan.arithmetic == "aten":
+                finite = np.isfinite(values) & np.isfinite(total)
+                fused = fma(values, weight, total)
+                # Outside corners are skipped even for non-finite source values.
+                for ax, side in zip(axes, sides, strict=True):
+                    if side:
+                        fused[:, ax.outside] = total[:, ax.outside]
+                total = np.where(finite, fused, total + term)
+            else:
+                total += term
+        rounded = total.astype(np.float32)
+        slab.ravel()[selection] = rounded.argmax(axis=0) if argmax else rounded[0]
 
 
 def _fused_lanes(
