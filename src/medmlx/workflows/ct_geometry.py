@@ -14,6 +14,7 @@ from pathlib import Path
 
 import nibabel as nib
 import numpy as np
+from medmlx_core.volumes import save_nifti
 from mlx_reason_ct.nifti import load_ct
 from nibabel.affines import apply_affine, voxel_sizes
 from nibabel.orientations import apply_orientation, io_orientation, ornt_transform
@@ -70,7 +71,7 @@ def prepare_scan(source: Path, output: Path, *, assume_mm: bool = False) -> Scan
         else canonical
     )
     working.header.set_xyzt_units("mm")
-    nib.save(working, output)
+    save_nifti(working, output)
     # Use the serialized transform for prompts, matching the models' own loader.
     working = read_nifti(output)
     return Scan(source, original, affine, working, output, resampled, units == "unknown")
@@ -208,7 +209,7 @@ def restore_mask(scan: Scan, candidate: Candidate, mask_path: Path, output: Path
     header = scan.original.header.copy()
     header.set_data_dtype(np.uint8)
     restored = type(scan.original)(labels, scan.original.affine, header)
-    nib.save(restored, output)
+    save_nifti(restored, output)
     return Measurement(
         candidate_id=candidate.candidate_id,
         voxel_count=voxel_count,

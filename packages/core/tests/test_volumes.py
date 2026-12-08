@@ -6,8 +6,11 @@ a scanner or converter would write them.
 
 from __future__ import annotations
 
+import gzip
 import struct
+import zlib
 from pathlib import Path
+from typing import Protocol, cast
 
 import numpy as np
 import pytest
@@ -15,8 +18,18 @@ from numpy.typing import NDArray
 
 pytest.importorskip("nibabel")
 
+import nibabel as nib
+
 from medmlx_core.errors import InvalidInputError
-from medmlx_core.volumes import read_volume, write_like, write_volume
+from medmlx_core.volumes import NiftiHeader, read_volume, save_nifti, write_like, write_volume
+
+
+class _NibabelIO(Protocol):
+    def load(self, filename: Path) -> nib.Nifti1Image: ...
+    def save(self, img: nib.Nifti1Image, filename: Path) -> None: ...
+
+
+_NIB = cast(_NibabelIO, nib)
 
 # NIfTI-1 datatype code and bits per voxel.
 _DATATYPES: dict[type[np.generic], tuple[int, int]] = {
@@ -252,3 +265,93 @@ def test_write_like_keeps_the_reference_header_and_units(tmp_path: Path) -> None
 
     with pytest.raises(InvalidInputError):
         write_like(tmp_path / "bad.nii", mask[:2], reference, dtype=np.uint8)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("suffix", [".nii.gz", ".nii"])
+@pytest.mark.parametrize("payload", ["small", "empty_tail", "multi_chunk"])
+@pytest.mark.parametrize("as_str", [False, True])
+def test_save_nifti_matches_nibabel_bit_for_bit_across_formats_and_sizes(
+    tmp_path: Path, version: int, suffix: str, payload: str, as_str: bool
+) -> None:
+    if payload == "small":
+        data: NDArray[np.generic] = np.arange(60, dtype=np.uint8).reshape(3, 4, 5)
+    elif payload == "empty_tail":
+        # Exact 1 MiB (chunk size) total stream size so finish() flushes an empty final block.
+        shape = (10919, 16, 6) if version == 1 else (1213, 27, 32)
+        data = (
+            (np.arange(int(np.prod(shape)), dtype=np.uint32) % 251)
+            .astype(np.uint8)
+            .reshape(shape)
+        )
+    else:
+        # >8 MiB so 8 parallel deflate workers hit bounded backpressure across >4 MiB chunks.
+        data = np.random.default_rng(0).normal(-200.0, 400.0, size=(128, 128, 144)).astype(
+            np.float32
+        )
+
+    affine = np.diag([0.75, 0.85, 2.5, 1.0])
+    affine[:3, 3] = [-12.5, 34.0, -50.0]
+    image = nib.Nifti1Image(data, affine) if version == 1 else nib.Nifti2Image(data, affine)
+    cast(NiftiHeader, image.header).set_xyzt_units("mm")
+
+    ref_path = tmp_path / f"ref{suffix}"
+    out_path = tmp_path / f"out{suffix}"
+    _NIB.save(image, ref_path)
+    save_nifti(image, str(out_path) if as_str else out_path)
+
+    raw_out = out_path.read_bytes()
+    raw_ref = ref_path.read_bytes()
+    if suffix == ".nii.gz":
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        decompressed = decoder.decompress(raw_out)
+        assert decoder.eof and not decoder.unused_data
+        assert decompressed == gzip.decompress(raw_ref)
+        assert gzip.decompress(raw_out) == decompressed
+    else:
+        assert raw_out == raw_ref
+
+    via_nib = _NIB.load(out_path)
+    assert type(via_nib) is (nib.Nifti1Image if version == 1 else nib.Nifti2Image)
+    np.testing.assert_array_equal(np.asarray(via_nib.dataobj), data)
+    via_core = read_volume(out_path, dtype=None)
+    np.testing.assert_array_equal(via_core.data, data)
+    np.testing.assert_allclose(via_core.affine, affine, atol=1e-5)
+
+
+def test_save_nifti_falls_back_for_file_backed_proxy(tmp_path: Path) -> None:
+    data = np.arange(240, dtype=np.int16).reshape(4, 6, 10)
+    affine = np.diag([1.0, 2.0, 3.0, 1.0])
+    src = tmp_path / "proxy_src.nii.gz"
+    dst = tmp_path / "proxy_dst.nii.gz"
+    _NIB.save(nib.Nifti1Image(data, affine), src)
+
+    proxy_image = _NIB.load(src)
+    assert not isinstance(proxy_image.dataobj, np.ndarray)
+    save_nifti(proxy_image, dst)
+    save_nifti(proxy_image, src)
+
+    for path in (dst, src):
+        loaded = read_volume(path, dtype=None)
+        np.testing.assert_array_equal(loaded.data, data)
+        np.testing.assert_allclose(loaded.affine, affine)
+
+
+def test_write_volume_and_write_like_produce_single_gzip_member(tmp_path: Path) -> None:
+    labels = (np.arange(60, dtype=np.int16).reshape(3, 4, 5) % 4).astype(np.uint8)
+    affine = np.diag([0.8, 0.8, 2.0, 1.0])
+    vol_path = tmp_path / "volume.nii.gz"
+    write_volume(vol_path, labels, affine, dtype=np.uint8)
+
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    _ = decoder.decompress(vol_path.read_bytes())
+    assert decoder.eof and not decoder.unused_data
+    ref = read_volume(vol_path, dtype=None)
+    np.testing.assert_array_equal(ref.data, labels)
+
+    like_path = tmp_path / "like.nii.gz"
+    write_like(like_path, labels * 2, ref, dtype=np.uint8)
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    _ = decoder.decompress(like_path.read_bytes())
+    assert decoder.eof and not decoder.unused_data
+    np.testing.assert_array_equal(read_volume(like_path, dtype=None).data, labels * 2)

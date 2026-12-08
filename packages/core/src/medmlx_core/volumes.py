@@ -3,9 +3,10 @@
 ``read_volume`` is the single reader for model inputs: it rejects anything that is
 not a real, finite, three-dimensional NIfTI-1 or NIfTI-2 volume on a valid
 millimeter grid, and reports the header geometry that callers need for MONAI-style
-header correction, resampling and writing. ``write_volume`` writes a
-new NIfTI-1 file and ``write_like`` writes on a reference volume's grid with its
-header. Both writers write straight to ``path``; the runner passes a
+header correction, resampling and writing. ``save_nifti`` streams array-backed
+``.nii.gz`` files as a single gzip member using parallel deflate, ``write_volume``
+writes a new NIfTI-1 file and ``write_like`` writes on a reference volume's grid
+with its header. Both writers write straight to ``path``; the runner passes a
 private staging path from ``medmlx_core.files.publish``, which handles overwrite
 and atomic replacement.
 
@@ -16,7 +17,13 @@ needs.
 
 from __future__ import annotations
 
+import io
+import os
+import struct
 import zlib
+from collections import deque
+from collections.abc import Buffer
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
@@ -36,6 +43,9 @@ type StoredScalar = np.integer | np.floating
 # NIfTI spatial unit code (low three bits of ``xyzt_units``) -> millimeters per unit.
 # 0 is unspecified, taken as millimeters; 1 is meter, 2 millimeter, 3 micron.
 _UNIT_TO_MM = {0: 1.0, 1: 1000.0, 2: 1.0, 3: 0.001}
+_DEFLATE_CHUNK = 1 << 20
+_DEFLATE_WINDOW = 1 << 15
+_DEFLATE_WORKERS = min(8, os.cpu_count() or 1)
 
 @runtime_checkable
 class NiftiHeader(Protocol):
@@ -104,6 +114,25 @@ class _ArrayProxy(Protocol):
         ...
 
 
+class _NiftiImageWriter(Protocol):
+    @property
+    def dataobj(self) -> object:
+        """Return the image array or lazy data proxy."""
+        ...
+
+    def to_filename(self, filename: Path) -> None:
+        """Write the image to a filename using its format."""
+        ...
+
+    def to_stream(self, io_obj: io.IOBase) -> None:
+        """Serialize the complete single-file NIfTI to a stream."""
+        ...
+
+    def set_filename(self, filename: str) -> None:
+        """Record the file path on the image's file map."""
+        ...
+
+
 @runtime_checkable
 class _Image(Protocol):
     header: NiftiHeader
@@ -116,6 +145,18 @@ class _Image(Protocol):
         """Wrap voxels and an affine, optionally with a header."""
         ...
 
+    def to_filename(self, filename: Path) -> None:
+        """Write the image to a filename using its format."""
+        ...
+
+    def to_stream(self, io_obj: io.IOBase) -> None:
+        """Serialize the complete single-file NIfTI to a stream."""
+        ...
+
+    def set_filename(self, filename: str) -> None:
+        """Record the file path on the image's file map."""
+        ...
+
 
 class _Nibabel(Protocol):
     Nifti1Image: type[_Image]
@@ -124,10 +165,6 @@ class _Nibabel(Protocol):
 
     def load(self, filename: str) -> object:
         """Load an image whose class follows the file contents."""
-        ...
-
-    def save(self, img: _Image, filename: str) -> None:
-        """Write an image; a ``.gz`` suffix selects gzip compression."""
         ...
 
 
@@ -308,7 +345,7 @@ def write_volume(
     image.header.set_xyzt_units("mm")
     image.header.set_sform(matrix, 1)
     image.header.set_qform(matrix, 1)
-    nib.save(image, str(path))
+    save_nifti(image, path)
 
 
 def write_like[S: np.generic](
@@ -340,7 +377,86 @@ def write_like[S: np.generic](
     image_class = nib.Nifti2Image if isinstance(header, nib.Nifti2Header) else nib.Nifti1Image
     # The image affine must be the header's own, or nibabel rewrites the forms from it.
     image = image_class(array, header.get_best_affine(), header)
-    nib.save(image, str(path))
+    save_nifti(image, path)
+
+
+def _deflate_chunk(chunk: bytes, window: bytes, *, final: bool) -> bytes:
+    """Compress a byte-aligned part of the gzip member's raw deflate stream."""
+    compressor = zlib.compressobj(1, zlib.DEFLATED, -zlib.MAX_WBITS, zdict=window)
+    return compressor.compress(chunk) + compressor.flush(
+        zlib.Z_FINISH if final else zlib.Z_SYNC_FLUSH
+    )
+
+
+class _ParallelGzip(io.RawIOBase):
+    """Stream one gzip member with bounded in-flight 1 MiB deflate chunks."""
+
+    def __init__(self, stream: io.BufferedWriter, pool: ThreadPoolExecutor) -> None:
+        self._stream = stream
+        self._pool = pool
+        self._pending: deque[Future[bytes]] = deque()
+        self._buffer = bytearray()
+        self._window = b""
+        self._checksum = 0
+        self._size = 0
+        # Match NiBabel's level 1 header with zero mtime and no filename.
+        stream.write(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x04\xff")
+
+    def writable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._size
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET, /) -> int:
+        """Let NiBabel handle forward padding when a seek needs to move."""
+        if whence == io.SEEK_SET and offset == self._size:
+            return offset
+        raise io.UnsupportedOperation("gzip writes are sequential")
+
+    def write(self, b: Buffer, /) -> int:
+        """Fill fixed-size chunks that can be compressed independently."""
+        data = memoryview(b).cast("B")
+        size = len(data)
+        while data:
+            count = min(len(data), _DEFLATE_CHUNK - len(self._buffer))
+            self._buffer.extend(data[:count])
+            data = data[count:]
+            if len(self._buffer) == _DEFLATE_CHUNK:
+                self._submit(final=False)
+        self._size += size
+        return size
+
+    def _submit(self, *, final: bool) -> None:
+        chunk = bytes(self._buffer)
+        self._buffer.clear()
+        # The previous 32 KiB lets deflate matches cross chunk boundaries.
+        self._pending.append(self._pool.submit(_deflate_chunk, chunk, self._window, final=final))
+        self._window = chunk[-_DEFLATE_WINDOW:]
+        self._checksum = zlib.crc32(chunk, self._checksum)
+        if len(self._pending) == _DEFLATE_WORKERS:
+            self._stream.write(self._pending.popleft().result())
+
+    def finish(self) -> None:
+        """Finish the deflate stream and write its required gzip trailer."""
+        self._submit(final=True)
+        while self._pending:
+            self._stream.write(self._pending.popleft().result())
+        self._stream.write(struct.pack("<II", self._checksum, self._size & 0xFFFFFFFF))
+
+
+def save_nifti(image: _NiftiImageWriter, path: PathLike) -> None:
+    """Write a NIfTI image, streaming array-backed ``.nii.gz`` files as one gzip member."""
+    target = Path(path)
+    # NiBabel reads a file-backed proxy before opening the destination for writing.
+    if not target.name.lower().endswith(".nii.gz") or not isinstance(image.dataobj, np.ndarray):
+        image.to_filename(target)
+        return
+    with target.open("wb") as stream, ThreadPoolExecutor(max_workers=_DEFLATE_WORKERS) as pool:
+        compressor = _ParallelGzip(stream, pool)
+        image.to_stream(compressor)
+        compressor.finish()
+    image.set_filename(str(target))
 
 
 def _cast_volume(data: HostArray, dtype: type[np.generic]) -> HostArray:
@@ -361,4 +477,12 @@ def _nibabel() -> _Nibabel:
         ) from error
 
 
-__all__ = ["NiftiHeader", "StoredScalar", "Volume", "read_volume", "write_like", "write_volume"]
+__all__ = [
+    "NiftiHeader",
+    "StoredScalar",
+    "Volume",
+    "read_volume",
+    "save_nifti",
+    "write_like",
+    "write_volume",
+]
