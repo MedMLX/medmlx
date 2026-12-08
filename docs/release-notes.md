@@ -4,56 +4,63 @@
 
 ## 0.13.0
 
-### New
+Updates segmentation extras with native MLX nnU-Net training, adds training entry points to model discovery, and updates the job preview API.
 
-**The `segment` and `all` extras now use [nnunet-mlx 0.11](https://github.com/MedMLX/nnunet-mlx/releases/tag/v0.11.0) and [totalsegmentator-mlx 0.4.2](https://github.com/MedMLX/totalsegmentator-mlx/releases/tag/v0.4.2).** `nnunet-mlx` 0.11 adds native MLX nnU-Net training with warm-start and resume, and requires [`medmlx-core` 0.3.3](https://github.com/MedMLX/medmlx/releases/tag/core-v0.3.3).
+### Highlights
+- **Updated segmentation extras with native MLX nnU-Net training.** The `segment` and `all` extras now install [`nnunet-mlx` 0.11](https://github.com/MedMLX/nnunet-mlx/releases/tag/v0.11.0) and [`totalsegmentator-mlx` 0.4.2](https://github.com/MedMLX/totalsegmentator-mlx/releases/tag/v0.4.2). `nnunet-mlx` 0.11 adds native nnU-Net training with warm-start and resume, plus direct inference for v1 SafeTensors model folders.
+- **Training entry points and `correspondence` task in model declarations.** Runtimes can declare an optional `train` entry point and the `correspondence` task. Model discovery, `describe_model()`, and `list_models()` expose `train` when declared.
 
-**Model declarations accept an optional `train` entry point and the `correspondence` task.** Model discovery, `describe_model()`, and `list_models()` expose `train` when a runtime declares one.
+### Upgrade notes
+- **Replaced `preview_job_output` with `preview_job_output_with_summary`.** Update callers of the removed helper to use the new summary-enabled function.
+- Requires [`medmlx-core` 0.3.3](https://github.com/MedMLX/medmlx/releases/tag/core-v0.3.3) and `filelock>=4.3.0` (4.3.3).
 
 ## 0.12.0
 
-The `vision` and `all` extras now use [MLX-Radiomics 1.3](https://github.com/MedMLX/mlx-radiomics/releases/tag/v1.3.0). Radiomics 1.3.0 adds ten 3D ROI moment invariants and connected-lesion extraction in its Python API, and changes some numerical results for existing features and filters.
+The `vision` and `all` extras now use [MLX-Radiomics 1.3](https://github.com/MedMLX/mlx-radiomics/releases/tag/v1.3.0). MLX-Radiomics 1.3.0 adds ten 3D ROI moment invariants and connected-lesion extraction to its Python API, and changes some numerical results for existing features and filters.
 
 ## 0.11.0
 
-### Breaking changes
+Simplifies the Python and CLI run interfaces, speeds up follow-up decisions in `reason-ct-tools`, adds result-level summaries and previews, and standardizes mask and precision arguments across runtimes.
 
-**Requires [`mlx-reason-ct` 0.9](https://github.com/MedMLX/mlx-reason-ct/releases/tag/v0.9.0).**
-`mlx-reason-ct` answers run to 1,024 tokens by default instead of 512, and
-`mlx_reason_ct.load_model` takes `prefill_reuse` in place of `reuse_prefix`.
+### Highlights
+- **Faster follow-up decisions in `reason-ct-tools`.** Decisions after the first take about 2 s instead of 12 s on an M5 Max (LUNA16 chest CT with two segmented candidates) by reusing the CT decoder state via `prefill_reuse="fast"`.
+- **Result-level summaries and previews.** `RunResult` and cohort `CaseResult` now provide `result.summarize("mask")` and `result.preview("mask")`. Both label regions from the run's artifacts and resolve relative paths against `root`.
+- **Automatic unit conversion for meter and micron NIfTI headers.** `segresnet-renal-cect`, `totalsegmentator`, `musclemap`, and `fdg-pet-ct` now convert meter and micron headers to millimeters instead of rejecting them.
+- **Simpler, typed runtime declarations.** Model declarations can omit `run` (defaulting to the module's `run` function; workflows still declare it). Annotating `MODEL: ModelDeclaration` lets type checkers catch misspelled or mistyped fields before runtime.
 
-**`medmlx.run` and `start` take the runner's arguments as keywords.** The
-`arguments=` dict is gone, and `root` is now reserved: no runner may name a
-parameter `root`.
+### Fixes
+- **`medmlx run` works with type-only annotations.** Runtimes such as `biomedparse-v2` failed with `NameError: name 'PathLike' is not defined` because the CLI evaluated every parameter annotation; it now evaluates only annotations for arguments passed on the command line.
+- **`mlx-generate-ctmr-ct` downloads files needed for learned paired CT.** The updated weights revision adds the anatomy config files so `anatomy` runs no longer fail asking for `mask_label_dict_path`; existing caches keep their weights and fetch only those two files.
+- **`flexray` downloads all five ensemble members.** The updated weights revision adds the four remaining members alongside the `flux0375` flagship (2.0 GB total) so `ensemble=True` needs no separate snapshot; existing caches fetch only the new members.
+- **`reason-ct-tools` readiness and download progress.** Readiness now inspects each model in `weights_from` (fixing `run_ready=false` on cached weights) and stops listing explicit weight folders as unchecked inputs; setup progress now reports download bytes for workflow models.
+- **`reason-ct-tools` completes longer interpretations.** Raised its default `max_new_tokens` from 512 to 1024 so longer reports (such as an 813-token LUNA16 chest CT interpretation) no longer stop incomplete.
+- **Tilde expansion in `root` paths.** Python calls accepting `root` (run, cohort, summary, preview, and DICOM helpers) now expand `~` consistently instead of rejecting `"~/..."` or looking for a literal `~` folder.
+- **Consistent error type for non-NIfTI outputs.** `summarize_output` and `preview_output` now raise `ValueError` instead of nibabel's `ImageFileError` on non-NIfTI files. This covers PNG and `.npy` masks from runtimes such as `flexray` and `sam3`.
+- **Fixed MCP smoke walkthrough.** Updated the walkthrough to pass `label_map_path` instead of `labels_path` and read the PET output from `outputs["image"]`.
+
+### Upgrade notes
+- **Pass runner arguments as keywords to `medmlx.run` and `start`.** The `arguments=` dict is removed, and `root` is reserved so no runner may name a parameter `root`:
 
 ```diff
 -medmlx.run("mlx-segment-ct", arguments={"image_path": "ct.nii.gz", "output_dir": "seg"})
 +medmlx.run("mlx-segment-ct", image_path="ct.nii.gz", output_dir="seg")
 ```
 
-**`medmlx run` takes `KEY=VALUE` pairs after the model ID, without `--arg`.**
-`KEY:=JSON` and `--arguments FILE` work as before.
+- **Drop `--arg` in `medmlx run`.** Pass `KEY=VALUE` pairs directly after the model ID; `KEY:=JSON` and `--arguments FILE` work as before:
 
 ```diff
 -medmlx run mlx-segment-ct --arg image_path=ct.nii.gz output_dir=seg
 +medmlx run mlx-segment-ct image_path=ct.nii.gz output_dir=seg
 ```
 
-**Checking one run moved from readiness to `check`.** `model_readiness(model_ids)`,
-`medmlx readiness` and the `model_readiness` MCP tool now only check that models
-are installed and Metal works. The new `medmlx.check_run(model_id, **arguments)`,
-`medmlx check MODEL_ID KEY=VALUE ...` and `check_run` MCP tool check one run's
-arguments, paths, weights and NIfTI headers. Rows no longer carry `ready` (use
-`runtime_ready`), `inputs_validated` or `weights_validated`.
+- **Single-run validation moved to `check`.** Readiness commands now verify only model installation and Metal availability, dropping `ready` (use `runtime_ready`), `inputs_validated`, and `weights_validated`. Validate one run's arguments, paths, weights, and NIfTI headers via `medmlx check`, `medmlx.check_run()`, or the `check_run` MCP tool:
 
 ```diff
 -medmlx readiness mlx-segment-ct --arg image_path=ct.nii.gz output_dir=seg
 +medmlx check mlx-segment-ct image_path=ct.nii.gz output_dir=seg
 ```
 
-**Several models renamed a mask argument or their `precision` values.** Masks are
-named for their role, and `precision` values read `<arithmetic>-<dtype>`.
-`totalsegmentator` reports `source-fp32` in `details["precision"]`.
+- **Standardized mask argument names and `precision` values.** Masks are named for their role, `precision` values use `<arithmetic>-<dtype>`, and `totalsegmentator` reports `source-fp32` in `details["precision"]`:
 
 | Model | Before | Now |
 | :--- | :--- | :--- |
@@ -64,123 +71,37 @@ named for their role, and `precision` values read `<arithmetic>-<dtype>`.
 | `mlx-reason-ct` | `precision="bfloat16_fast"`, `"bfloat16"` | `precision="fast-bf16"`, `"source-bf16"` |
 | `mlx-generate-ctmr-ct`, `-mr`, `-mr-brain` | `precision="fast"`, `"source"` | `precision="fast-fp32"`, `"source-fp32"` |
 
-**The `prepare_model` MCP tool is now `setup_model`.** It matches `medmlx.setup_model`
-and `medmlx setup`; its argument and job result are unchanged.
+- **Renamed MCP tool `prepare_model` to `setup_model`.** Its argument and job result are unchanged:
 
 ```diff
 -prepare_model {"model_id": "lung-nodule"}
 +setup_model {"model_id": "lung-nodule"}
 ```
 
-**`medmlx checkpoints` takes the model ID as a positional argument.**
+- **`medmlx checkpoints` takes the model ID positionally:**
 
 ```diff
 -medmlx checkpoints --model-id nnunet-autopet
 +medmlx checkpoints nnunet-autopet
 ```
 
-**`medmlx setup` reports a failure on stderr, like every other command.** It printed
-`{"error": ...}` on stdout; now stdout stays empty and stderr reads
-`medmlx: <message>`, still with exit status 1. `medmlx setup --all` keeps its per-model
-`errors` in the JSON result.
-
-**`summarize_output` and `preview_output` no longer take `job_id` or `jobs`.** Name a
-run's labels with `result.summarize(role)` and `result.preview(role)` instead. The MCP
-tools keep their `job_id` argument.
+- **`medmlx setup` writes errors to stderr.** Failed runs now leave stdout empty and print `medmlx: <message>` to stderr with exit status 1; `medmlx setup --all` keeps per-model `errors` in its JSON result.
+- **Removed `job_id` and `jobs` from `summarize_output` and `preview_output`.** Call `result.summarize(role)` and `result.preview(role)` on the returned result instead; MCP tools keep `job_id`:
 
 ```diff
 -medmlx.summarize_output("segment-ct/mask.nii.gz", job_id=job_id, jobs=jobs)
 +result.summarize("mask")
 ```
 
-### Fixes
-
-**`medmlx run` no longer fails for runtimes whose signatures name type-only imports.**
-The CLI evaluated every annotation of the runner, including ones a runtime imports
-only for type checking, so `medmlx run biomedparse-v2` stopped with
-`NameError: name 'PathLike' is not defined`. It now evaluates only the annotations
-of the arguments given on the command line.
-
-**`mlx-generate-ctmr-ct` downloads the files learned paired CT needs.** The pinned
-weights revision predated `ct/configs/label_dict_124_to_132.json` and
-`ct/datasets/all_anatomy_size_conditions.json`, so `anatomy` runs stopped asking for
-`mask_label_dict_path`. The new revision has the same model weights; existing caches
-keep them and fetch only the two files.
-
-**`flexray` downloads all five ensemble members.** The pinned weights revision held
-only the `flux0375` flagship, so `ensemble=True` needed a separate upstream snapshot.
-The new revision adds the other four members (2.0 GB in total). The flagship is
-unchanged; existing caches keep it and fetch the four new members on the next run.
-
-**The MCP smoke walkthrough runs as written.** It passed `labels_path` instead of
-`label_map_path` and read the PET from `outputs["pet"]` instead of `outputs["image"]`.
-
-**Readiness sees the weights `reason-ct-tools` uses.** It looked for a cache under the
-workflow's own ID, so it always said the weights would be downloaded and never
-returned `run_ready=true`, even when `medmlx setup reason-ct-tools` had cached all
-three models. It now checks each model in `weights_from`, and weight folders passed
-as arguments are no longer listed as unchecked inputs.
-
-**Setting up `reason-ct-tools` reports download bytes.** `medmlx setup --progress`,
-`setup_model(download_progress=...)` and the `setup_model` MCP job printed only
-status lines for workflows; byte events now arrive for each model they download.
-
-**Python calls that take `root` expand `~` in it, as readiness does.**
-`medmlx.run`, `start` and `start_cohort` refused `root="~/medmlx-work"` as a missing
-directory, and `summarize_output`, `preview_output`, `list_dicom_series` and
-`convert_dicom` looked for a folder literally named `~` in the current directory.
-
-**`reason-ct-tools` no longer fails when its interpretation runs past 512 tokens.** Its
-`max_new_tokens` default is now 1024. On a LUNA16 chest CT the interpretation needed 813
-tokens, so the run stopped as incomplete after detection and segmentation had finished.
-
-**`summarize_output` and `preview_output` raise `ValueError` for a file that is not
-NIfTI.** A PNG or `.npy` mask, such as the ones `flexray` and `sam3` write, raised
-nibabel's `ImageFileError` instead of the documented error.
-
-### New
-
-**Model declarations can omit `run`.** It defaults to the `run` function of the
-module the `medmlx.models` entry point names; `workflow` declarations still give it.
-
-**Run results summarize and preview their own outputs.** `result.summarize("mask")`
-and `result.preview("mask")` on a `RunResult` or a cohort's `CaseResult` name labels
-from that run's `artifacts` and resolve relative paths against the run's `root`.
-
-**`medmlx_core.ModelDeclaration` types a `MODEL` declaration.** Annotating
-`MODEL: ModelDeclaration` lets a type checker catch a misspelled or mistyped field
-that discovery would only report at runtime.
-
-**`segresnet-renal-cect`, `totalsegmentator`, `musclemap` and `fdg-pet-ct` read NIfTI
-headers in meters or microns.** They convert them to millimeters; the previous
-releases rejected them.
-
-### Faster
-
-**`reason-ct-tools` decisions take about 2 s instead of 12 s.** Measured on an M5 Max
-for the decisions after the first, on a LUNA16 chest CT with two segmented candidates.
-The workflow keeps the CT's decoder state between decisions with `mlx-reason-ct` 0.8's
-`prefill_reuse="fast"`, and reads the tool calls that release parses instead of
-parsing `report.txt` itself.
-
-### Requirements
-
-Requires `medmlx-core` 0.3.2. The extras install the runtime releases built on it:
-[`nnunet-mlx` 0.10](https://github.com/MedMLX/nnunet-mlx/releases/tag/v0.10.0),
-[`totalsegmentator-mlx` 0.4](https://github.com/MedMLX/totalsegmentator-mlx/releases/tag/v0.4.0),
-[`segresnet-mlx` 0.6](https://github.com/MedMLX/segresnet-mlx/releases/tag/v0.6.0),
-[`mlx-generate-ctmr` 0.8](https://github.com/MedMLX/mlx-generate-ctmr/releases/tag/v0.8.0),
-`mlxradiomics` 1.2, and the matching minor releases of every other runtime.
+- **`mlx-reason-ct` 0.9 defaults and API change.** Answers now default to 1,024 tokens instead of 512, and `mlx_reason_ct.load_model` takes `prefill_reuse` instead of `reuse_prefix`.
+- Requires `medmlx-core` 0.3.2 and [`mlx-reason-ct` 0.9](https://github.com/MedMLX/mlx-reason-ct/releases/tag/v0.9.0); extras install [`nnunet-mlx` 0.10](https://github.com/MedMLX/nnunet-mlx/releases/tag/v0.10.0), [`totalsegmentator-mlx` 0.4](https://github.com/MedMLX/totalsegmentator-mlx/releases/tag/v0.4.0), [`segresnet-mlx` 0.6](https://github.com/MedMLX/segresnet-mlx/releases/tag/v0.6.0), [`mlx-generate-ctmr` 0.8](https://github.com/MedMLX/mlx-generate-ctmr/releases/tag/v0.8.0), `mlxradiomics` 1.2, and matching minor releases of every other runtime.
 
 ## 0.10.0
 
-### Breaking changes
+Unifies every runtime around a top-level `run` entry point, standardized argument and output names, `load_model` reuse, and a shared `RunResult` return type.
 
-**Every model runs through one function named `run`, and runtimes that use
-other names are not discovered.** `run_ct`, `renal_cect` and the per-backbone
-RadImageNet functions are gone. Each runtime exports `run` from the package root
-and lists the same arguments in `medmlx describe`. This needs `medmlx-core` 0.3
-and the runtime releases built on it.
+### Upgrade notes
+- **Every runtime exports a single top-level `run` function.** Runtimes using other names are no longer discovered, and `run_ct`, `renal_cect`, and per-backbone RadImageNet functions are removed. Each runtime exposes the same arguments listed by `medmlx describe`:
 
 ```diff
 -from totalsegmentator_mlx.medmlx import run
@@ -191,9 +112,7 @@ and the runtime releases built on it.
 +from nnunet_mlx.named_models.liver import run
 ```
 
-**Several arguments are renamed to the shared names.** Multi-image models take
-`image_paths` as a map from channel name to file, so channel order can no longer
-be swapped by mistake.
+- **Standardized input arguments and named channel maps.** Multi-image models now accept `image_paths` as a channel-to-path mapping so channel order cannot be swapped by mistake:
 
 | Model | Before | Now |
 | --- | --- | --- |
@@ -210,11 +129,8 @@ be swapped by mistake.
 | `radimagenet-*` | `backbone` | removed; the model ID selects the backbone |
 | `biomedparse-v2` | `tokenizer_path` | removed; the tokenizer is read from `weights_path` |
 
-**`weights_path` is always a folder.** Passing the weights file itself is refused;
-pass the folder that holds it. MedSAM2 picks another checkpoint in that folder with
-`checkpoint="MedSAM2_latest.safetensors"`.
-
-**Output roles name their content.**
+- **`weights_path` must be a folder.** Passing a weights file directly is refused. For MedSAM2, pick another file inside that folder with `checkpoint="MedSAM2_latest.safetensors"`.
+- **Standardized output role names.** Output roles now describe their content:
 
 | Model | Before | Now |
 | --- | --- | --- |
@@ -229,8 +145,7 @@ pass the folder that holds it. MedSAM2 picks another checkpoint in that folder w
 | `mlx-reason-ct` | `run` | `metadata` |
 | `biomedparse-v2` | `receipt` | `metadata` |
 
-**Single-mask runtimes write `mask` files directly in `output_dir`.** Other output
-file names are unchanged.
+- **Single-mask runtimes write directly to `output_dir`.** Other output file names are unchanged:
 
 | Model | Before | Now |
 | --- | --- | --- |
@@ -240,18 +155,8 @@ file names are unchanged.
 | `medsam2` | `medsam2_mask.nii.gz`, `medsam2_overlay.png` | `mask.nii.gz`, `preview.png` |
 | `mlx-segment-ct`, `mlx-segment-ctmr` | `mlx_segment_ct_mask.nii.gz` | `mask.nii.gz` |
 
-**Loaded-model reuse uses `load_model`.** Cohorts of `nnunet-liver`,
-`totalsegmentator`, `flexible-unet` and the RadImageNet models load the model once
-through the runtime's `load_model`; `prepare`, `PreparedModel`, `FeatureSession`
-and `prepare_liver` are removed. `mlx_reason_ct.load_model(image_path=...)` keeps
-one CT encoded for follow-up questions, which are now passed explicitly as
-`history`. LesionDiffusion's repeated draws on one CT and lesion mask use
-`lesiondiffusion_mlx.load_model()` in place of `generate(prepared=PreparedGeneration())`.
-
-**`medmlx.run()` and `ModelRun.wait()` return a `RunResult`.** It holds the
-checked `outputs` and `artifacts` by role, the runtime's `details`, the raw
-`result` and the final `job`, so callers no longer read `job["result"]["outputs"]`.
-A cohort's cases come back as `RunResult.cases`, one `CaseResult` per case.
+- **Model reuse standardized on `load_model`.** Cohort reuse for `nnunet-liver`, `totalsegmentator`, `flexible-unet`, and RadImageNet now uses `load_model`, removing `prepare`, `PreparedModel`, `FeatureSession`, and `prepare_liver`. `mlx_reason_ct.load_model(image_path=...)` keeps one CT encoded for follow-up questions passed via `history`, and LesionDiffusion uses `lesiondiffusion_mlx.load_model()` in place of `generate(prepared=PreparedGeneration())`.
+- **`medmlx.run()` and `ModelRun.wait()` return `RunResult`.** Read checked outputs from `result.outputs` alongside the run's artifacts, details, raw result, and job. Cohort cases return as `CaseResult` entries in `RunResult.cases`:
 
 ```diff
  result = medmlx.run("nnunet-liver", arguments={"image_path": "ct.nii.gz", "output_dir": "out"})
@@ -259,18 +164,11 @@ A cohort's cases come back as `RunResult.cases`, one `CaseResult` per case.
 +mask = result.outputs["mask"]
 ```
 
-### Requirements
-
-Requires `medmlx-core` 0.3.1. The extras install the runtime releases built on it:
-`nnunet-mlx` 0.9, `totalsegmentator-mlx` 0.3, `segresnet-mlx` 0.5,
-`mlx-reason-ct` and `mlx-generate-ctmr` 0.7, `mlxradiomics` 1.1, and the matching
-minor releases of every other runtime.
+- Requires `medmlx-core` 0.3.1; extras install `nnunet-mlx` 0.9, `totalsegmentator-mlx` 0.3, `segresnet-mlx` 0.5, `mlx-reason-ct` 0.7, `mlx-generate-ctmr` 0.7, `mlxradiomics` 1.1, and matching minor releases of every other runtime.
 
 ## 0.9.1
 
-Adds MuscleMap v1.4 to the `segment` and `all` extras. `musclemap` segments
-113 muscle and bone structures in MRI and CT, downloads its reviewed weights
-automatically and restores the original image grid and anatomical IDs.
+Adds MuscleMap v1.4 (`musclemap`) to the `segment` and `all` extras to segment 113 muscle and bone structures in MRI and CT with automatic reviewed weight downloads and original image grids and anatomical IDs preserved. Set up and run it through the CLI, Python, or MCP:
 
 ```sh
 medmlx setup musclemap
@@ -279,207 +177,124 @@ medmlx run musclemap --arg image_path=scan.nii.gz output_dir=musclemap-out
 
 ## 0.9.0
 
-### Breaking changes
-
-**`segresnet-brats` is removed, and `medmlx` requires [`segresnet-mlx` 0.4](https://github.com/MedMLX/segresnet-mlx/releases/tag/v0.4.0).** Use `nnunet-brats2021` for BraTS brain tumor segmentation. `segresnet-renal-cect` is unchanged.
+Removes `segresnet-brats` and requires [`segresnet-mlx` 0.4](https://github.com/MedMLX/segresnet-mlx/releases/tag/v0.4.0). Use `nnunet-brats2021` for BraTS brain tumor segmentation.
 
 ## 0.8.0
 
-### Breaking changes
-
-**MedGemma answers can run to 2000 new tokens by default, up from 256.** The `medgemma` default for `max_new_tokens` now follows Google's MedGemma 1.5 model card, which uses 2000 in its examples, and matches `mc-medgemma` 0.2.0 on CUDA. Answers that ended on their own before 256 tokens are unchanged; longer answers continue instead of stopping at 256. Pass `max_new_tokens=256` to keep the old limit.
+Raises the default `max_new_tokens` for `medgemma` from 256 to 2000 to match Google's MedGemma 1.5 model card, so longer answers continue instead of stopping at 256 tokens. Pass `max_new_tokens=256` to keep the previous limit.
 
 ## 0.7.0
 
-### Breaking changes
+Adds `tf32` and `bf16` precision modes for `sam3`, speeds up Reason-CT reports with lower peak memory, and updates the Reason-CT and SAM 3 runtimes.
 
-**Requires [`mlx-reason-ct` 0.6](https://github.com/MedMLX/mlx-reason-ct/releases/tag/v0.6.0).** Reports generated without a prompt change, because the request now uses the NV-Reason-CT model card's wording ("Write a structured abdominal CT report." instead of "write a structured abdomen CT report"). Reason-CT runs in `bfloat16_fast` by default and the `float32` and `bfloat16_fp32` profiles are removed; the CT agent now uses that default instead of `float32`.
-
-**Requires [`sam3-mlx` 0.3](https://github.com/MedMLX/sam3-mlx/releases/tag/v0.3.0).** `sam3` results can change slightly: float images in [0, 1] are converted to 8-bit as upstream SAM 3 does, and attention arithmetic changed at FP32 rounding level. A `sam3` run in a process started with `MLX_ENABLE_TF32=1` now stops with an error unless it asks for `precision=tf32`.
-
-### New
-
-**`sam3` takes `precision`: `fp32` (default), `tf32` or `bf16`.** On an M5 Max, one image with one text prompt took 0.48-0.53 of the FP32 time with `tf32` (M5 or later) and 0.74-0.76 with `bf16`, with the same detections as upstream on sam3-mlx's medical test images. Its declared peak is now 5.4 GB instead of 12 GB.
+### Highlights
+- **Faster `sam3` precision modes and lower peak memory.** Adds `tf32` (M5 or later) and `bf16` alongside the `fp32` default, lowering declared peak memory from 12 GB to 5.4 GB. On an M5 Max, single-image runs take 0.48–0.53 of FP32 time in `tf32` and 0.74–0.76 in `bf16` with matching medical-image detections:
 
 ```sh
 medmlx run sam3 --arg image_path=scan.png text_prompt=liver output_dir=out precision=tf32
 ```
 
+- **Faster Reason-CT reports with less memory.** On an M5 Max with a LUNA16 chest CT, a full report takes 12.4 s instead of 17.9 s, and readiness declares a 12.5 GB peak instead of 14.5 GB.
+
 ### Fixes
+- **Exact prompt formatting in `reason-ct-tools`.** Tool-use prompts now match NV-Reason-CT's processor token for token instead of sorting tool schema keys or escaping special characters, preventing unintended changes to model answers.
+- **CLI setup hint in readiness output.** Readiness now suggests `medmlx setup` when weights are not cached instead of naming only the `prepare_model` MCP tool.
 
-**`reason-ct-tools` prompts match NV-Reason-CT's processor token for token.** `mlx-reason-ct` 0.4.x sorted tool schema keys and escaped `<`, `>`, `&` and `'`, which could change the model's answer.
-
-**Readiness names `medmlx setup` when a model's weights are not cached.** It used to name only the `prepare_model` MCP tool.
-
-### Faster
-
-**Reason-CT reports take less time and memory.** On an M5 Max with a LUNA16 chest CT, a full report takes 12.4 s instead of 17.9 s, and readiness declares a 12.5 GB peak instead of 14.5 GB.
+### Upgrade notes
+- **Reason-CT default prompt and precision changes.** Promptless reports now use the NV-Reason-CT model card wording ("Write a structured abdominal CT report." instead of "write a structured abdomen CT report"). Reason-CT and the CT agent default to `bfloat16_fast`, and `float32` and `bfloat16_fp32` are removed.
+- **`sam3` numerical parity and TF32 guard.** Float images in [0, 1] are converted to 8-bit as in upstream SAM 3 and attention rounding changed slightly, so outputs can shift slightly. Runs in processes started with `MLX_ENABLE_TF32=1` now error unless `precision=tf32` is requested.
+- Requires [`mlx-reason-ct` 0.6](https://github.com/MedMLX/mlx-reason-ct/releases/tag/v0.6.0) and [`sam3-mlx` 0.3](https://github.com/MedMLX/sam3-mlx/releases/tag/v0.3.0).
 
 ## 0.5.0
 
-### Breaking changes
+Adds inline CLI arguments, multi-case cohort runs, detailed memory metrics, and much lower peak memory for CT and MR-Brain generation, while making memory checks advisory.
 
-**Memory no longer refuses a run.** Readiness still reports a model's peak, the available memory and `fits`, and adds a reason when the model does not fit, but `run` and `start` go ahead either way. The `insufficient_memory` error code is gone.
-
-**Requires [`nnunet-mlx` 0.8](https://github.com/MedMLX/nnunet-mlx/releases/tag/v0.8.0), [`totalsegmentator-mlx` 0.2](https://github.com/MedMLX/totalsegmentator-mlx/releases/tag/v0.2.0) and [`mlx-generate-ctmr` 0.6](https://github.com/MedMLX/mlx-generate-ctmr/releases/tag/v0.6.0).** nnU-Net and TotalSegmentator labels can change at voxels where two classes nearly tie, because restoration now rounds as nnU-Net 2.8.1 does. `mlx-generate-ctmr-mr` now rejects T2 and FLAIR; use `mlx-generate-ctmr-mr-brain` for those contrasts.
-
-### New
-
-**`medmlx run` and `medmlx readiness` take a model's arguments on the command line.** `--arg` accepts the names `medmlx describe` lists, converts each value to its declared type, and takes lists and objects as `KEY:=JSON`. `--arguments FILE` still works, and `--arg` overrides its keys.
+### Highlights
+- **Inline CLI arguments in `medmlx run` and `medmlx readiness`.** Pass typed model arguments with `--arg` (or `KEY:=JSON` for lists and objects) using the names listed by `medmlx describe`. `--arguments FILE` still works, with `--arg` overriding its keys:
 
 ```sh
 medmlx run mlx-segment-ct --arg image_path=ct.nii.gz output_dir=segment-ct
 ```
 
-**`medmlx.start_cohort` runs up to 256 cases through one loaded model.** Each case reports its own result or error, and the model is closed when the cohort finishes or is cancelled. `nnunet-liver` supports it.
-
-**Successful runs report `memory_metrics`.** They give the worker's peak RSS and MLX active, peak and cache counters in bytes; `measured_peak_memory_gb` keeps its MLX-only meaning.
-
-**Automatic weight bundles are pinned to the revisions documented by each runtime's latest release, including their Hugging Face model cards.** SAM 3 keeps its existing pin, and unlisted model IDs still resolve `MedMLX/<model_id>` at `main` on first use. The nnU-Net pins keep these `dataset.json` foreground labels (background is 0):
-
-| Model ID | Weight revision and label source | Labels |
-| --- | --- | --- |
-| `nnunet-autopet` | [459d23802ae289be0f6539d40ca70c7facb1a9de](https://huggingface.co/MedMLX/nnunet-autopet-mlx/blob/459d23802ae289be0f6539d40ca70c7facb1a9de/dataset.json) | 1 tumor |
-| `nnunet-brats2021` | [7632a1f3c74d350eb6f2daeb35b43b75ef7601bd](https://huggingface.co/MedMLX/nnunet-brats-mlx/blob/7632a1f3c74d350eb6f2daeb35b43b75ef7601bd/dataset.json) | 1 edema, 2 nonenhancing, 3 empty, 4 enhancing |
-| `nnunet-liver` | [574a9c601b9b1a9e906ce985fbd46b106c5b7caa](https://huggingface.co/MedMLX/nnunet-liver-mlx/blob/574a9c601b9b1a9e906ce985fbd46b106c5b7caa/dataset.json) | 1 liver, 2 cancer |
-| `nnunet-pancreas` | [b2d5f14bb31f9793e3d9ab2c24096427eea983ae](https://huggingface.co/MedMLX/nnunet-pancreas-mlx/blob/b2d5f14bb31f9793e3d9ab2c24096427eea983ae/dataset.json) | 1 pancreas, 2 cancer |
-
-**Automatic weight setup reuses verified cached files instead of downloading them again.** Unmarked or outdated caches are checked against the selected Hub commit's LFS SHA-256 or Git blob hashes; verified files are kept, including files from the older top-level layout, which are copied into the current layout. Only missing or mismatched files are downloaded. `cached_weights` stays offline and read-only, and `refresh=True` still forces a download.
+- **Batch cohort execution via `medmlx.start_cohort`.** Runs up to 256 cases through one loaded model (supported by `nnunet-liver`), reporting per-case results or errors and closing the model when finished or canceled.
+- **Lower peak memory for CT and MR-Brain generation.** Through `mlx-generate-ctmr` 0.6.0 (M5 Max, MLX 0.32.4), peak MLX memory is 10.3 GiB for 256³ CT from a mask and 9.5 GiB for the default MR-Brain grid. Declared peaks drop from 30 GB and 26 GB to 11.1 GB and 10.2 GB.
+- **Detailed `memory_metrics` on successful runs.** Reports worker peak RSS alongside MLX active, peak, and cache counters in bytes, while `measured_peak_memory_gb` keeps its MLX-only value.
 
 ### Fixes
+- **Accurate label volumes for sheared affines and non-millimeter headers.** Output summaries now compute volumes from the image affine and declared spatial units instead of multiplying header voxel sizes as millimeters, fixing errors on sheared affines and files in meters or microns.
+- **Stable live tracking in `memory_status`.** `memory_status` no longer drops an active run while its record is being written.
 
-**Output summaries compute label volumes from the image affine and honor declared spatial units.** Volumes were the product of header voxel sizes, assuming millimetres, which overstated them for sheared affines and was wrong for files in metres or microns.
-
-**`memory_status` no longer drops a live run while its record is being written.**
-
-### Lower memory
-
-**Generation peaks at 10.3 GiB for CT from a mask and 9.5 GiB for MR-Brain**, through `mlx-generate-ctmr` 0.6.0, measured at 256³ CT and the default MR-Brain grid on an M5 Max with MLX 0.32.4. Readiness now declares 11.1 GB and 10.2 GB for these models, down from 30 GB and 26 GB.
+### Upgrade notes
+- **Memory checks no longer block runs.** `run` and `start` now proceed even when a model exceeds available memory, and the `insufficient_memory` error code is removed. Readiness still reports peak estimates, available memory, and `fits`.
+- **Updated nnU-Net rounding and MR contrast validation.** nnU-Net and TotalSegmentator labels can change at near-tie voxels to match nnU-Net 2.8.1 rounding. `mlx-generate-ctmr-mr` now rejects T2 and FLAIR; use `mlx-generate-ctmr-mr-brain` for those contrasts.
+- Requires [`nnunet-mlx` 0.8](https://github.com/MedMLX/nnunet-mlx/releases/tag/v0.8.0), [`totalsegmentator-mlx` 0.2](https://github.com/MedMLX/totalsegmentator-mlx/releases/tag/v0.2.0), and [`mlx-generate-ctmr` 0.6](https://github.com/MedMLX/mlx-generate-ctmr/releases/tag/v0.6.0).
 
 ## 0.4.8
 
-Fixes installation of the `all` and `vision` extras, which selected the obsolete
-MLXRadiomics development release in 0.4.7. These extras now install
-[`mlxradiomics` 1.0.0](https://github.com/MedMLX/mlx-radiomics/releases/tag/v1.0.0)
-or a compatible 1.0.x update.
+Fixes installation of the `all` and `vision` extras after 0.4.7 selected an obsolete MLXRadiomics development release. Both extras now install [`mlxradiomics` 1.0.0](https://github.com/MedMLX/mlx-radiomics/releases/tag/v1.0.0) or a compatible 1.0.x update.
 
 ## 0.4.7
 
-### Breaking changes
+Adds pre-run memory checks across most models, fixes MedGemma 4-bit checkpoint loading and `mlx-reason-ct` memory estimates, and updates `medsam2` slice propagation defaults.
 
-**`medsam2` propagation stops after 8 consecutive empty slices in each direction,
-with [`medsam2-mlx`
-0.3.0](https://github.com/MedMLX/medsam2-mlx/releases/tag/v0.3.0).** Pass
-`"stop_after_empty": null` in the run arguments to track through the whole volume as
-before.
+### Highlights
+- **Pre-run peak memory checks across models.** Most models now declare their peak memory (listed in the README) so `medmlx` refuses runs that will not fit before starting. Updated runtime releases also reduce memory use, speed up BioMedParse and MedSAM2, and harden output writing.
 
 ### Fixes
+- **4-bit MedGemma checkpoint loading.** Documented 4-bit MedGemma 1.5 4B and MedGemma 4B folders contain one `model.safetensors` beside a two-shard index, causing 0.4.6 to fail with "Missing checkpoint shard"; the bridge now rejects a folder only when indexed shards are partially missing.
+- **Accurate `mlx-reason-ct` memory estimate.** With [`mlx-reason-ct` 0.4.1](https://github.com/MedMLX/mlx-reason-ct/releases/tag/v0.4.1), declared peak memory drops from a stale 22.7 GB to 14.4 GB so chest and abdominal CT reports run on Macs with about 15 to 23 GB of free memory.
 
-**MedGemma runs from the documented 4-bit MedGemma 1.5 4B and MedGemma 4B
-checkpoints.** Their folders hold one `model.safetensors` beside an index naming two
-shards, so 0.4.6 refused them with "Missing checkpoint shard". The bridge now
-refuses only a folder where some indexed shards are present and others are missing.
-
-**`mlx-reason-ct` is no longer refused on Macs with about 15 to 23 GB of free
-memory, with [`mlx-reason-ct`
-0.4.1](https://github.com/MedMLX/mlx-reason-ct/releases/tag/v0.4.1).** It declared a
-stale 22.7 GB peak; a chest or abdominal CT report peaks at 14.4 GB.
-
-### New
-
-**Most models now declare their peak memory, so `medmlx` refuses a run that would
-not fit before it starts.** The README lists every model's peak. The runtime
-releases also add memory reductions, faster BioMedParse and MedSAM2 runs, and safer
-output writing; see each runtime's release notes.
-
+### Upgrade notes
+- **`medsam2` stops tracking after 8 consecutive empty slices.** With [`medsam2-mlx` 0.3.0](https://github.com/MedMLX/medsam2-mlx/releases/tag/v0.3.0), propagation stops after 8 empty slices in each direction. Pass `"stop_after_empty": null` in the run arguments to track through the full volume as before.
 
 ## 0.4.6
 
-### New
+Switches runtime extras to compatible minor-version ranges for easier upgrades and brings faster, lower-memory Reason-CT reports via `mlx-reason-ct` 0.4.0.
 
-**Runtime updates now reach `medmlx` users without a new `medmlx` release.** Each
-extra accepts later releases of a runtime up to its next minor version, such as
-`nnunet-mlx>=0.7.0,<0.8`, instead of one exact version, and `medmlx` accepts
-`medmlx-core>=0.2.6,<0.3`. Run `uv tool upgrade medmlx` to pick up new runtime
-releases; pin exact versions in your own lockfile to hold a set fixed.
-
-### Faster
-
-**Reason-CT is faster and uses less memory with [`mlx-reason-ct`
-0.4.0](https://github.com/MedMLX/mlx-reason-ct/releases/tag/v0.4.0).** A `float32`
-chest report takes about 0.6x the time on an M5 Max with identical text, and
-one-shot reports no longer balloon process memory. The new
-`precision="bfloat16_fast"` is faster still, but its text can differ from
-`float32`.
+### Highlights
+- **Minor-compatible runtime updates.** Extras now accept runtime updates up to the next minor version (such as `nnunet-mlx>=0.7.0,<0.8`) and `medmlx` accepts `medmlx-core>=0.2.6,<0.3`. Run `uv tool upgrade medmlx` to pick up new runtime patches, or pin exact versions in your lockfile.
+- **Faster, lower-memory Reason-CT reports.** With [`mlx-reason-ct` 0.4.0](https://github.com/MedMLX/mlx-reason-ct/releases/tag/v0.4.0), a `float32` chest report takes about 0.6x the time on an M5 Max with identical text and bounded process memory. A faster `precision="bfloat16_fast"` mode is also available; its output text can differ from `float32`.
 
 ## 0.4.5
 
-Updates the nnU-Net and TotalSegmentator models to
-[`nnunet-mlx` 0.7.0](https://github.com/MedMLX/nnunet-mlx/releases/tag/v0.7.0) and
-[`totalsegmentator-mlx` 0.1.7](https://github.com/MedMLX/totalsegmentator-mlx/releases/tag/v0.1.7).
+Updates nnU-Net and TotalSegmentator with faster 3D inference, 5-fold BraTS ensembling by default, standardized `mask` outputs, and safer output writing.
 
-### Breaking changes
+### Highlights
+- **Faster 3D nnU-Net inference.** A full liver CT (AMOS22, M5 Max) runs in 466 s instead of 634 s with identical labels.
 
-**nnU-Net runs return the label map as `mask`.** `nnunet-liver` and
-`nnunet-autopet` returned it as `segmentation`; the other nnU-Net models already
-used `mask`.
+### Fixes
+- **Safer TotalSegmentator probability output writing.** Outputs are staged privately and renamed into place so TotalSegmentator no longer writes probability outputs through an existing symlink. A dangling symlink at an output path counts as an existing file.
 
-**`nnunet-brats2021` averages all five released folds by default.** Pass
-`fold=0` for the old result. Downloads from before November 2 hold only fold 0,
-so refresh them first:
+### Upgrade notes
+- **Standardized nnU-Net output key to `mask`.** `nnunet-liver` and `nnunet-autopet` now return their label map under `mask` instead of `segmentation`, matching the other nnU-Net models.
+- **`nnunet-brats2021` averages all five folds by default.** Pass `fold=0` for the previous single-fold result. Bundles downloaded before November 2 hold only fold 0; refresh them first:
 
 ```sh
 medmlx setup nnunet-brats2021 --refresh
 medmlx setup nnunet-autopet --refresh   # AutoPET's folds 1-4
 ```
 
-### Fixes
-
-**TotalSegmentator no longer writes probability outputs through an existing
-symlink.** Outputs are staged privately and renamed into place, and a dangling
-symlink at an output path counts as an existing file.
-
-### Faster
-
-**Native 3-D nnU-Net inference is faster.** A full liver CT (AMOS22, M5 Max)
-takes 466 s instead of 634 s, with identical labels.
+- Updates the nnU-Net and TotalSegmentator runtimes to [`nnunet-mlx` 0.7.0](https://github.com/MedMLX/nnunet-mlx/releases/tag/v0.7.0) and [`totalsegmentator-mlx` 0.1.7](https://github.com/MedMLX/totalsegmentator-mlx/releases/tag/v0.1.7).
 
 ## 0.4.4
 
-Fixes MedGemma's first run, which failed in 0.4.2 and 0.4.3 because they tried
-to install `med-vlm-mlx` 0.2.3, a version that isn't on PyPI. MedGemma now uses
-[`med-vlm-mlx` 0.3.3](https://github.com/MedMLX/med-vlm-mlx/releases/tag/v0.3.3),
-which also adds security fixes to its HTTP server.
+Fixes MedGemma's first run after 0.4.2 and 0.4.3 failed trying to install unavailable `med-vlm-mlx` 0.2.3 from PyPI. MedGemma now installs [`med-vlm-mlx` 0.3.3](https://github.com/MedMLX/med-vlm-mlx/releases/tag/v0.3.3) with HTTP server security fixes.
 
 ## 0.4.3
 
-- Pins `lesiondiffusion-mlx` 0.2.7. On its reference 160×160×128 crop, peak MLX
-  memory falls from 14.49 GB to 3.46 GB in source mode and from 5.14 GB to 3.29 GB
-  in conditioned mode, with bitwise-identical outputs. Its declared
-  `peak_memory_gb` falls from 18.74 to 3.46, so the memory guard admits it on Macs
-  with less free memory.
-- Otherwise identical to 0.4.2, and still requires `medmlx-core` 0.2.6.
+Cuts LesionDiffusion peak MLX memory on its reference 160×160×128 crop from 14.49 GB to 3.46 GB in source mode and from 5.14 GB to 3.29 GB in conditioned mode with bitwise-identical outputs by pinning `lesiondiffusion-mlx` 0.2.7. Its declared peak drops from 18.74 GB to 3.46 GB so the memory guard admits it on Macs with less free memory.
 
 ## 0.4.2
 
-- Requires `medmlx-core` 0.2.6. Provider extras pin the current MedMLX runtime
-  releases, which also require `medmlx-core` 0.2.6.
-- 48-channel full-resolution convolutions use 24-column tiles.
-- `medmlx setup` and `medmlx setup MODEL_ID --plan` report `cached` and `revision`
-  without downloading weights. Weight-free and manual models report `null` for both.
-- `medmlx_core.weights.cached_weights(model_id)` checks completed downloads
-  without network access, locks or cache writes.
-- `medmlx setup --progress` reports downloaded bytes and totals on stderr as
-  JSON lines. Status messages keep their existing format.
-- Python setup calls accept `download_progress` for typed byte events. MCP setup
-  jobs include these events in their log tail.
-- Workflows declare `weights_from`, mapping each weight argument to the model
-  whose automatic weights it uses. `reason-ct-tools` uses `mlx-reason-ct`,
-  `lung-nodule` and `medsam2`: omitted weight paths resolve to those models'
-  downloads, and `medmlx setup reason-ct-tools` prepares all three. Setup plans
-  list them in `weights_from`. Explicit paths are still used as given, and the
-  detector and MedSAM2 paths may be a model folder or its checkpoint file.
+Adds offline cache inspection, streaming byte-level download progress for setup, and multi-model automatic weight resolution for workflows.
 
+### Highlights
+- **Offline cache inspection in `medmlx setup`.** Setup plans (`--plan`) report `cached` and `revision` without downloading weights, using `null` for weight-free and manual models. `medmlx_core.weights.cached_weights(model_id)` checks completed downloads with no network access, locks, or cache writes.
+- **Byte-level download progress for CLI, Python, and MCP.** `medmlx setup --progress` streams downloaded bytes and totals on stderr as JSON lines alongside existing status lines. Python setup accepts `download_progress` for typed byte events, and MCP setup jobs include those events in their log tail.
+- **Automatic multi-model weights for workflows.** Workflows declare `weights_from` to map weight arguments to model downloads, so `medmlx setup reason-ct-tools` prepares `mlx-reason-ct`, `lung-nodule`, and `medsam2` together. Omitted weight paths resolve to those caches, while explicit folder or checkpoint paths remain supported for the detector and MedSAM2.
+
+### Upgrade notes
+- Requires `medmlx-core` 0.2.6, along with the matching MedMLX runtime releases pinned by provider extras.
 ## 0.4.1
 
 - Refresh provider extras to the current MedMLX package releases.
