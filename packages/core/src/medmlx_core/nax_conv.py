@@ -577,6 +577,92 @@ def _resolve_columns(width: int, tile_width: int, simdgroup_rows: int) -> int:
     return 1
 
 
+def _slab_depth(
+    batch: int,
+    depth: int,
+    height: int,
+    width: int,
+    in_channels: int,
+    *,
+    exact: bool,
+    stride: int | tuple[int, int, int],
+    upsample: bool,
+    channels_last: bool,
+    out_channels: int | None,
+) -> tuple[int, bool]:
+    """Return ``(slab_depth, runs_single_slab)`` for ``nax_conv3d``."""
+    steps = (stride, stride, stride) if isinstance(stride, int) else tuple(int(s) for s in stride)
+    if len(steps) != 3 or any(s <= 0 for s in steps):
+        raise ValueError(f"Invalid stride {stride!r}")
+    if upsample and steps != (1, 1, 1):
+        raise ValueError("upsample=True requires stride=1")
+    channels = in_channels + -in_channels % 16
+    q = width + 2
+    grid = tuple((n - 1) // s + 1 for n, s in zip((depth, height, width), steps, strict=True))
+    if out_channels is None:
+        width_out = channels
+    elif out_channels <= 16:
+        width_out = 16
+    elif out_channels == 48:
+        width_out = 48
+    else:
+        width_out = out_channels + -out_channels % 32
+    tile_width = 16 if width_out in (16, 48) else 32
+    scale = 2 if upsample else 1
+
+    def threadgroup_count(simdgroup_rows: int, columns: int) -> int:
+        tiles = -(-math.prod(grid) // (simdgroup_rows * 32))
+        return width_out // (tile_width * columns) * tiles * batch * scale**3
+
+    simdgroup_rows = _SIMDGROUP_ROWS
+    columns = _resolve_columns(width_out, tile_width, simdgroup_rows)
+    if threadgroup_count(simdgroup_rows, columns) < _SMALL_GRID_THREADGROUPS:
+        simdgroup_rows = _SMALL_GRID_SIMDGROUP_ROWS
+        columns = _resolve_columns(width_out, tile_width, simdgroup_rows)
+    threadgroups = threadgroup_count(simdgroup_rows, columns)
+    resolved_out = channels if out_channels is None else out_channels
+    can_split = (resolved_out % 4 == 0) if channels_last else (math.prod(grid) % 4 == 0)
+    split = 1
+    if not upsample and channels >= _SPLIT_MIN_CHANNELS and can_split:
+        while split < 9 and threadgroups * split < _SPLIT_TARGET_THREADGROUPS:
+            split *= 3
+
+    plane_bytes = max(1, batch) * (height + 2) * q * channels * (2 if exact else 1) * 2
+    slab = max(1, _SLAB_PACK_BYTES // plane_bytes - 2)
+    if split > 1 and not channels_last:
+        step_d = 4 // math.gcd(4, grid[1] * grid[2])
+        slab = max(step_d, (slab // step_d) * step_d)
+    return slab, (steps != (1, 1, 1) or upsample or depth <= slab)
+
+
+def nax_single_slab(
+    batch: int,
+    depth: int,
+    height: int,
+    width: int,
+    in_channels: int,
+    *,
+    exact: bool = True,
+    stride: int | tuple[int, int, int] = 1,
+    upsample: bool = False,
+    channels_last: bool = False,
+    out_channels: int | None = None,
+) -> bool:
+    """Whether ``nax_conv3d`` executes in a single slab without calling ``mx.eval``."""
+    return _slab_depth(
+        batch,
+        depth,
+        height,
+        width,
+        in_channels,
+        exact=exact,
+        stride=stride,
+        upsample=upsample,
+        channels_last=channels_last,
+        out_channels=out_channels,
+    )[1]
+
+
 def nax_conv3d(
     x: Array,
     packed: Array,
@@ -801,12 +887,19 @@ def nax_conv3d(
             output_dtypes=[dtype],
         )[0]
 
-    plane_bytes = max(1, batch) * (h + 2) * q * channels * (2 if exact else 1) * 2
-    slab = max(1, _SLAB_PACK_BYTES // plane_bytes - 2)
-    if split > 1 and not channels_last:
-        step_d = 4 // math.gcd(4, grid[1] * grid[2])
-        slab = max(step_d, (slab // step_d) * step_d)
-    if steps != (1, 1, 1) or upsample or d <= slab:
+    slab, single_slab = _slab_depth(
+        batch,
+        d,
+        h,
+        w,
+        in_channels,
+        exact=exact,
+        stride=steps,
+        upsample=upsample,
+        channels_last=channels_last,
+        out_channels=out_channels,
+    )
+    if single_slab:
         return convolve(0, d, grid[0], residual)
     depth_axis = 1 if channels_last else 2
     output = mx.zeros(output_shape, dtype=dtype)

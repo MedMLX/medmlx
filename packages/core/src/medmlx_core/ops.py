@@ -81,7 +81,7 @@ def group_norm_ncdhw(
     require_ncdhw(array, name="group_norm input")
     batch = int(array.shape[0])
     channels = int(array.shape[1])
-    if num_groups < 0:
+    if num_groups <= 0:
         raise ValueError(f"group_norm num_groups must be positive; got {num_groups}")
     if channels % num_groups != 0:
         raise ValueError(

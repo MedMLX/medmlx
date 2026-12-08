@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from functools import lru_cache
 from importlib import import_module
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from medmlx_core.errors import InvalidInputError
-from medmlx_core.runtime import import_mlx, request_tf32, require_tf32
+from medmlx_core.runtime import import_mlx, request_tf32, require_tf32, tf32_active
 from medmlx_core.typing import MlxRuntime
 
 if TYPE_CHECKING:
@@ -36,9 +35,10 @@ def parse_precision(value: object) -> Precision:
 
 def reduced_float32_matmul(mx: MlxRuntime | None = None) -> bool:
     """Whether float32 matmuls currently run in reduced TF32 precision."""
-    runtime = cast(MlxRuntime, import_mlx()) if mx is None else mx
-    value = runtime.full((2, 2), 1.0 + 2.0**-15, dtype=runtime.float32)
-    product = runtime.matmul(value, runtime.ones((2, 2), dtype=runtime.float32))
+    if mx is None or cast(object, mx) is import_module("mlx.core"):
+        return tf32_active()
+    value = mx.full((2, 2), 1.0 + 2.0**-15, dtype=mx.float32)
+    product = mx.matmul(value, mx.ones((2, 2), dtype=mx.float32))
     return product[0, 0].item() != 2.0 + 2.0**-14
 
 
@@ -71,12 +71,14 @@ def require_runtime(
     fp32_error: str = _DEFAULT_FP32_ERROR,
 ) -> None:
     """Verify Metal availability and process-wide float32/TF32 precision state."""
+    parsed = parse_precision(precision)
+    if parsed == "tf32":
+        # Opt into TF32 before import_mlx() runs any Metal float32 probe.
+        request_tf32(True)
     runtime = cast(MlxRuntime, import_mlx()) if mx is None else mx
     if not runtime.metal.is_available():
         raise RuntimeError(metal_error)
-    parsed = parse_precision(precision)
     if parsed == "tf32":
-        request_tf32(True)
         require_tf32()
         return
     if parsed == "source-fp32" and os.environ.get("MLX_ENABLE_TF32") != "0":
@@ -87,11 +89,10 @@ def require_runtime(
 def cast_visual_input(
     images: Array, precision: Precision, *, mx: MlxRuntime | None = None
 ) -> Array:
-    """Cast normalized visual input to ``bfloat16`` for ``"fast-bf16"`` once at entry."""
-    runtime = cast(MlxRuntime, import_mlx()) if mx is None else mx
-    if precision == "fast-bf16" and images.dtype != runtime.bfloat16:
-        return images.astype(runtime.bfloat16)
-    return images
+    """Cast normalized visual input to ``bfloat16`` or ``float32`` once at entry."""
+    runtime = cast(MlxRuntime, import_module("mlx.core")) if mx is None else mx
+    target = runtime.bfloat16 if precision == "fast-bf16" else runtime.float32
+    return images if images.dtype == target else images.astype(target)
 
 
 def copy_layer[T](source: T, implementation: type[T]) -> T:
@@ -160,18 +161,24 @@ def _float32_subclass(
     return type(name, (base,), {"__call__": __call__})
 
 
-@lru_cache(maxsize=4)
+_PRECISION_LAYERS_CACHE: dict[tuple[int, int], PrecisionLayers] = {}
+
+
 def precision_layers(
     nn_module: object | None = None, *, mx: MlxRuntime | None = None
 ) -> PrecisionLayers:
     """Build and cache ``Autocast*`` / ``Float32*`` layer subclasses for ``nn_module``."""
     nn = import_module("mlx.nn") if nn_module is None else nn_module
     runtime = cast(MlxRuntime, import_mlx()) if mx is None else mx
+    cache_key = (id(nn), id(runtime))
+    cached = _PRECISION_LAYERS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
 
     def cls(attr: str) -> type[object]:
         return cast(type[object], getattr(nn, attr))
 
-    return PrecisionLayers(
+    built = PrecisionLayers(
         linear=_autocast_subclass("AutocastLinear", cls("Linear")),
         conv2d=_autocast_subclass("AutocastConv2d", cls("Conv2d")),
         conv_transpose2d=_autocast_subclass("AutocastConvTranspose2d", cls("ConvTranspose2d")),
@@ -186,6 +193,10 @@ def precision_layers(
         ),
         gelu=_float32_subclass("Float32GELU", cls("GELU"), cast_back=True, mx=runtime),
     )
+    if len(_PRECISION_LAYERS_CACHE) >= 8:
+        _PRECISION_LAYERS_CACHE.clear()
+    _PRECISION_LAYERS_CACHE[cache_key] = built
+    return built
 
 
 __all__ = [

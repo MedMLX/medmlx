@@ -57,8 +57,12 @@ from __future__ import annotations
 import importlib
 import inspect
 import json
+import math
+import os
 import re
+import sys
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from importlib.metadata import EntryPoint, entry_points
 from typing import cast
@@ -158,12 +162,48 @@ class Discovery:
     errors: list[DiscoveryError]
     warnings: list[DiscoveryWarning] = field(default_factory=list[DiscoveryWarning])
 
+    def copy(self) -> Discovery:
+        """Give each caller its own mutable model index and diagnostics."""
+        return Discovery(dict(self.models), [row.copy() for row in self.errors],
+                         [row.copy() for row in self.warnings])
+
     def get_model(self, model_id: str) -> ModelSpec:
         """Look up an id among the models found by this discovery."""
         if model_id not in self.models:
             known = ", ".join(sorted(self.models)) or "none installed"
             raise LookupError(f"Unknown MedMLX model {model_id!r}; known models: {known}")
         return self.models[model_id]
+
+
+_ORIG_ENTRY_POINTS = entry_points
+type _DiscoveryKey = tuple[tuple[str, tuple[int, int, int] | None], ...]
+_DISCOVERY_CACHE: dict[_DiscoveryKey, Discovery] = {}
+_DISCOVERY_CACHE_LIMIT = 16
+
+
+def clear_cache() -> None:
+    """Clear the cached ``medmlx.models`` discovery results."""
+    _DISCOVERY_CACHE.clear()
+
+
+def _path_stamp(path: str) -> tuple[int, int, int] | None:
+    target = path or os.getcwd()
+    try:
+        dir_mtime = os.stat(target).st_mtime_ns
+        meta_mtime = 0
+        dist_count = 0
+        with os.scandir(target) as entries:
+            for entry in entries:
+                if entry.name.endswith((".dist-info", ".egg-info")):
+                    dist_count += 1
+                    meta_mtime = max(meta_mtime, entry.stat().st_mtime_ns)
+                    for meta_name in ("entry_points.txt", "METADATA"):
+                        with suppress(OSError):
+                            meta_path = os.path.join(entry.path, meta_name)
+                            meta_mtime = max(meta_mtime, os.stat(meta_path).st_mtime_ns)
+    except OSError:
+        return None
+    return (dir_mtime, meta_mtime, dist_count)
 
 
 def discover() -> Discovery:
@@ -176,6 +216,13 @@ def discover() -> Discovery:
     provider. Entry points are visited in order of distribution name, then entry
     point name.
     """
+
+    cache_key: _DiscoveryKey | None = None
+    if entry_points is _ORIG_ENTRY_POINTS:
+        cache_key = tuple((path, _path_stamp(path)) for path in sys.path)
+        cached = _DISCOVERY_CACHE.get(cache_key)
+        if cached is not None:
+            return cached.copy()
 
     models: dict[str, ModelSpec] = {}
     errors: list[DiscoveryError] = []
@@ -209,7 +256,12 @@ def discover() -> Discovery:
                     "error": f"Model id {model_id!r} is declared more than once",
                 }
             )
-    return Discovery(models=models, errors=errors, warnings=warnings)
+    discovery = Discovery(models=models, errors=errors, warnings=warnings)
+    if cache_key is not None:
+        if len(_DISCOVERY_CACHE) >= _DISCOVERY_CACHE_LIMIT:
+            _DISCOVERY_CACHE.pop(next(iter(_DISCOVERY_CACHE)))
+        _DISCOVERY_CACHE[cache_key] = discovery.copy()
+    return discovery
 
 
 def get_model(model_id: str) -> ModelSpec:
@@ -414,12 +466,22 @@ def _labels(value: object) -> tuple[tuple[int, str], ...]:
     if not isinstance(value, Mapping):
         raise ValueError("field 'labels' must map integer label values to names")
     labels: list[tuple[int, str]] = []
+    seen: set[int] = set()
     for key, name in cast(Mapping[object, object], value).items():
-        if isinstance(key, bool) or not isinstance(key, int | str) or not str(key).isdigit():
+        if (
+            isinstance(key, bool)
+            or not isinstance(key, int | str)
+            or (isinstance(key, int) and key < 0)
+            or (isinstance(key, str) and (not key.isascii() or not key.isdigit()))
+        ):
             raise ValueError("field 'labels' keys must be non-negative integers")
+        parsed = int(key)
+        if parsed in seen:
+            raise ValueError(f"field 'labels' has duplicate integer key {parsed}")
         if not isinstance(name, str) or not name.strip():
             raise ValueError("field 'labels' names must be non-empty text")
-        labels.append((int(key), name))
+        seen.add(parsed)
+        labels.append((parsed, name))
     return tuple(sorted(labels))
 
 
@@ -427,8 +489,13 @@ def _peak(value: object) -> float | None:
     """Validate an optional positive ``peak_memory_gb`` number."""
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int | float) or not value > 0:
-        raise ValueError("field 'peak_memory_gb' must be a positive number")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(float(value))
+        or not value > 0
+    ):
+        raise ValueError("field 'peak_memory_gb' must be a finite positive number")
     return float(value)
 
 

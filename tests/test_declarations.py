@@ -56,6 +56,9 @@ def test_a_runner_not_named_for_its_task_is_a_discovery_error(shared_site: Path)
     assert "misnamed" not in {model["id"] for model in listed["models"]}
     assert any("must name the package's run function, not sleep" in error["error"]
                for error in listed["discovery_errors"])
+    original = [error.copy() for error in listed["discovery_errors"]]
+    listed["discovery_errors"][0]["error"] = "edited by caller"
+    assert api.list_models()["discovery_errors"] == original
 
 
 def test_an_omitted_run_is_the_entry_point_modules_run(shared_site: Path) -> None:

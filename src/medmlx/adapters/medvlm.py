@@ -26,6 +26,7 @@ from medmlx_core.errors import (
     MissingDependencyError,
     ModelExecutionError,
 )
+from medmlx_core.files import write_atomic
 from medmlx_core.weights import weights_dir, weights_revision
 
 if TYPE_CHECKING:
@@ -114,13 +115,7 @@ def _install_runtime(prefix: Path) -> Path:
                     "MedGemma runtime installation failed. Retry to resume it: "
                     + completed.stderr.strip(),
                 )
-        with tempfile.NamedTemporaryFile(mode="w", dir=prefix, delete=False) as handle:
-            temporary = Path(handle.name)
-            handle.write(f"{_RUNTIME_VERSION}\n")
-        try:
-            temporary.replace(ready)
-        finally:
-            temporary.unlink(missing_ok=True)
+        write_atomic(ready, lambda tmp: tmp.write_text(f"{_RUNTIME_VERSION}\n", encoding="utf-8"))
     return executable
 
 
@@ -243,17 +238,9 @@ def _run(
               "qualification": "not_assessed_by_adapter",
               "weights_revision": weights_revision(model)}
     text = json.dumps(report, allow_nan=False, indent=2)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=destination.parent, delete=False) as handle:
-        temporary = Path(handle.name)
-        handle.write(text)
-    try:
-        if overwrite:
-            os.replace(temporary, destination)
-        else:
-            os.link(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
+    write_atomic(
+        destination, lambda tmp: tmp.write_text(text, encoding="utf-8"), overwrite=overwrite
+    )
     return {"outputs": {"report": str(destination)},
             "details": {"adapter_status": "provisional", "qualification": "not_assessed_by_adapter",
                         "model_id": model_id, "versions": result.get("versions"),

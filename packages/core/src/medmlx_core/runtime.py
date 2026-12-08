@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import os
 import platform
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING, Protocol
+
+from packaging.specifiers import SpecifierSet
+from packaging.version import InvalidVersion
 
 if TYPE_CHECKING:
     from mlx.core import Device
@@ -21,6 +25,7 @@ _UNSUPPORTED_HINT = (
     "Install medmlx-core on macOS Apple Silicon with Metal available, then call import_mlx()."
 )
 TF32_VARIABLE = "MLX_ENABLE_TF32"
+_MLX_VERSIONS = SpecifierSet(">=0.32.4,<0.33", prereleases=False)
 
 
 def default_full_float32() -> None:
@@ -72,6 +77,11 @@ def request_tf32(enabled: bool = True) -> None:
     """
     if enabled:
         os.environ[TF32_VARIABLE] = "1"
+
+
+def tf32_active() -> bool:
+    """Return the cached process-wide TF32 float32 matmul status."""
+    return _reduced_float32_matmul()
 
 
 def require_tf32() -> None:
@@ -253,13 +263,9 @@ def _mlx_version(version: object) -> tuple[str | None, str | None]:
 
 
 def _checked_mlx_version(version: str) -> tuple[str, str | None]:
-    parts = version.split(".")
-    if (
-        len(parts) == 3
-        and all(part.isdigit() for part in parts)
-        and (0, 32, 4) <= tuple(int(part) for part in parts) < (0, 33, 0)
-    ):
-        return version, None
+    with suppress(InvalidVersion):
+        if version in _MLX_VERSIONS:
+            return version, None
     return version, (
         f"MLX >=0.32.4,<0.33 is required; found {version}. Upgrade MLX before inference."
     )
@@ -364,4 +370,5 @@ __all__ = [
     "require_mlx_device",
     "require_mlx_runtime",
     "require_tf32",
+    "tf32_active",
 ]

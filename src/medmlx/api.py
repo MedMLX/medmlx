@@ -11,12 +11,13 @@ import gzip
 import inspect
 import math
 import struct
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from types import NoneType, TracebackType, UnionType
-from typing import Literal, Self, TypeAliasType, Union, cast, get_args, get_origin
+from types import TracebackType
+from typing import Literal, Self, cast, get_args, get_origin
 
+from medmlx_core.cli import annotation_members, evaluate_annotation
 from medmlx_core.outputs import Artifact, validate_outputs
 from medmlx_core.weights import cached_weights, weights_repo
 from packaging.utils import canonicalize_name
@@ -222,29 +223,10 @@ def text_arguments(model_id: str, text: Mapping[str, str]) -> dict[str, JsonValu
             raise ValueError(
                 f"{model_id} has no argument {name!r}; choose: {', '.join(declared)}"
             )
-        converted[name] = _text_value(name, value, _evaluated(runner, parameter.annotation))
+        converted[name] = _text_value(
+            name, value, evaluate_annotation(runner, parameter.annotation)
+        )
     return converted
-
-
-def _evaluated(runner: Callable[..., object], annotation: object) -> object:
-    """Evaluate one string annotation in the runner's module, as ``eval_str`` does."""
-    if not isinstance(annotation, str):
-        return annotation
-    namespace = cast(dict[str, object], getattr(inspect.unwrap(runner), "__globals__", {}))
-    return eval(annotation, namespace)
-
-
-def _annotation_members(annotation: object) -> list[object]:
-    """Flatten aliases, ``NewType`` and unions into their non-``None`` members."""
-    if isinstance(annotation, TypeAliasType):
-        return _annotation_members(annotation.__value__)
-    supertype: object = getattr(annotation, "__supertype__", None)
-    if supertype is not None:
-        return _annotation_members(supertype)
-    if get_origin(annotation) in (Union, UnionType):
-        return [member for argument in get_args(annotation)
-                for member in _annotation_members(argument)]
-    return [] if annotation is NoneType else [annotation]
 
 
 def _is_text(member: object) -> bool:
@@ -257,7 +239,7 @@ def _is_text(member: object) -> bool:
 
 
 def _text_value(name: str, value: str, annotation: object) -> JsonValue:
-    members = _annotation_members(annotation)
+    members, _ = annotation_members(annotation)
     if any(_is_text(member) for member in members):
         # In a union such as ``str | int``, "3" could mean either member.
         scalars = [member for member in members if member in _SCALARS]
@@ -428,11 +410,12 @@ def summarize_output(
 
 def preview_output(
     path: str | Path, *, model_id: str | None = None, image_path: str | Path | None = None,
-    root: str | Path | None = None,
+    root: str | Path | None = None, labels: Mapping[int, str] | None = None,
 ) -> bytes:
     """Render a NIfTI slice as PNG bytes with a label legend, over ``image_path`` when given.
 
-    Labels are named as in ``summarize_output``. PNG text fields contain
+    A model declaration or an explicit ``labels`` map supplies the legend names,
+    as in ``summarize_output``. PNG text fields contain
     ``labels`` as JSON and ``names_from`` as ``declaration`` or ``null``.
 
     Raises:
@@ -441,7 +424,7 @@ def preview_output(
         FileNotFoundError: A path does not exist.
         ImportError: nibabel or Pillow is not installed.
     """
-    names, source = _declared_names(model_id, None)
+    names, source = _declared_names(model_id, labels)
     return outputs.preview_output(
         path, image_path=image_path, labels=names, names_from=source, root=root,
     )
@@ -717,10 +700,18 @@ def nifti_shape(path: str | Path) -> list[int]:
     with opener(path, "rb") as stream:
         header = stream.read(540)
     for order in "<>":
-        if len(header) >= 348 and struct.unpack(f"{order}i", header[:4])[0] == 348:
+        if (
+            len(header) >= 348
+            and struct.unpack(f"{order}i", header[:4])[0] == 348
+            and header[344:348] in (b"n+1\0", b"ni1\0")
+        ):
             dims = struct.unpack(f"{order}8h", header[40:56])
             break
-        if len(header) >= 540 and struct.unpack(f"{order}i", header[:4])[0] == 540:
+        if (
+            len(header) >= 540
+            and struct.unpack(f"{order}i", header[:4])[0] == 540
+            and header[4:8] in (b"n+2\0", b"ni2\0")
+        ):
             dims = struct.unpack(f"{order}8q", header[16:80])
             break
     else:
@@ -743,25 +734,59 @@ def _path_values(value: object) -> list[object]:
     return [value]
 
 
+_PATH_KEY_SUFFIXES = ("_path", "_paths", "_dir", "_dirs", "_file", "_files")
+_PATH_KEYS = frozenset({"mask", "checkpoint"})
+
+
+def _iter_nested_paths(value: object) -> list[str]:
+    """Collect non-empty string path candidates recursively through mappings and sequences."""
+    found: list[str] = []
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped:
+            found.append(stripped)
+    elif isinstance(value, Mapping):
+        for item in cast(Mapping[object, object], value).values():
+            found.extend(_iter_nested_paths(item))
+    elif isinstance(value, list | tuple):
+        for item in cast(Sequence[object], value):
+            found.extend(_iter_nested_paths(item))
+    return found
+
+
+def _collect_outside(value: object, root: Path, outside: list[str], *, check_all: bool) -> None:
+    if isinstance(value, Mapping):
+        for key, item in cast(Mapping[object, object], value).items():
+            key_str = str(key)
+            is_path_key = key_str.endswith(_PATH_KEY_SUFFIXES) or key_str in _PATH_KEYS
+            if check_all or is_path_key:
+                for text in _iter_nested_paths(item):
+                    candidate = Path(text).expanduser()
+                    resolved = (
+                        candidate.resolve()
+                        if candidate.is_absolute()
+                        else (root / candidate).resolve()
+                    )
+                    if not resolved.is_relative_to(root):
+                        outside.append(resolved.as_posix())
+            elif isinstance(item, Mapping | list | tuple):
+                _collect_outside(cast(object, item), root, outside, check_all=False)
+    elif isinstance(value, list | tuple):
+        for item in cast(Sequence[object], value):
+            if isinstance(item, Mapping | list | tuple):
+                _collect_outside(cast(object, item), root, outside, check_all=check_all)
+
+
 def paths_outside(arguments: dict[str, JsonValue], root: Path) -> list[str]:
     """Return argument paths, outputs included, that resolve outside ``root``.
 
-    Path arguments are the same conventionally named parameters readiness checks
-    (``*_path``, ``*_paths``, ``*_dir``, ``*_dirs``); a ``*_paths`` value may be a
-    list or a map from channel names to paths. Symlinks are resolved first.
+    Checks path-named arguments (``*_path``, ``*_paths``, ``*_dir``, ``*_dirs``,
+    ``*_file``, ``*_files``, ``mask``, ``checkpoint``) at any nesting depth, resolving
+    symlinks and stripping whitespace before comparing against ``root``.
     """
     root = root.resolve()
     outside: list[str] = []
-    for name, value in arguments.items():
-        if not name.endswith(("_path", "_paths", "_dir", "_dirs")) or value is None:
-            continue
-        for item in _path_values(value):
-            if not isinstance(item, str) or not item.strip():
-                continue
-            path = Path(item).expanduser()
-            path = path.resolve() if path.is_absolute() else (root / path).resolve()
-            if not path.is_relative_to(root):
-                outside.append(path.as_posix())
+    _collect_outside(arguments, root, outside, check_all=False)
     return outside
 
 

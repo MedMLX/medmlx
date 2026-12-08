@@ -161,14 +161,12 @@ def restore_mask(scan: Scan, candidate: Candidate, mask_path: Path, output: Path
         rtol=0,
     ):
         raise ValueError("MedSAM2 mask grid differs from its CT input")
-    decoded = np.asarray(mask.dataobj)
-    if decoded.dtype.kind in "bui":
-        values = decoded
+    values = np.asarray(mask.dataobj)
+    if values.dtype.kind in "bui":
         binary = values.max() == 1 and (values.dtype.kind != "i" or values.min() >= 0)
     else:
-        # Validate scaled/floating labels at the workflow's original float32 precision.
-        values = np.asarray(decoded, dtype=np.float32)
-        binary = np.any(values) and np.array_equal(values, values != 0)
+        # Check decoded values before narrowing: probabilities just below 1 can round to 1.
+        binary = values.dtype.kind == "f" and np.any(values) and np.array_equal(values, values != 0)
     if not binary:
         raise ValueError("MedSAM2 must return a nonempty binary mask")
     start, end = candidate.slice_range
@@ -185,7 +183,7 @@ def restore_mask(scan: Scan, candidate: Candidate, mask_path: Path, output: Path
     if scan.resampled:
         # Nearest neighbors select the original decoded label. Casting before sampling
         # avoids decoding the compressed mask again and bounds the resampled output.
-        source = type(mask)(np.asarray(decoded, dtype=np.uint8), mask.affine, mask.header)
+        source = type(mask)(np.asarray(values, dtype=np.uint8), mask.affine, mask.header)
         native = resample_from_to(source, (scan.original.shape, scan.original_affine_mm), order=0)
         labels = np.asarray(native.dataobj, dtype=np.uint8)
     else:

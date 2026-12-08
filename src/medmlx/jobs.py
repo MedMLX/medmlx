@@ -338,10 +338,14 @@ class Jobs:
             memory.release(job.job_id)
             response_path = job.control_dir / "response.json"
             if response_path.is_file():
-                # The worker owns this packet's serialization and schema.
-                job.response = cast(
-                    WorkerResponse, json.loads(response_path.read_text(encoding="utf-8"))
-                )
+                # The worker owns this packet's serialization and schema; a corrupt
+                # packet must fail the job rather than stranding it in running state.
+                try:
+                    loaded: object = json.loads(response_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    loaded = None
+                if isinstance(loaded, dict):
+                    job.response = cast(WorkerResponse, loaded)
             job.exit_code = code
             job.finished_at = _now()
             if job.cancel_requested:

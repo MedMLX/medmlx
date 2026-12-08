@@ -29,7 +29,7 @@
 (pop)
 
 ; 3. Fused zero-bit-decrement guard: decrementing odd == 0.0 must never underflow exponent to NaN;
-; only strictly nonzero finite floats allow raw uint32 - 1 decrement while preserving finiteness.
+; only strictly nonzero finite floats allow raw int64 - 1 decrement while preserving finiteness.
 (declare-const odd_is_zero Bool)
 (declare-const do_bit_decrement Bool)
 (assert (= do_bit_decrement (not odd_is_zero)))

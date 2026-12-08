@@ -1,5 +1,12 @@
 # medmlx-core release notes
 
+## 0.3.6 (local candidate)
+
+LesionDiffusion and the CT/MR generator can check whether a 3D convolution fits in one slab before compiling a model block. Their model-specific NAX settings also apply to flash attention.
+
+- Runtime readiness accepts supported local and post-release MLX builds, including `0.32.5+metal` and `0.32.5.post1`.
+- Install `medmlx-core[postprocess]` to use SciPy for largest-component filtering. The filter now handles nonstandard in-memory boolean representations.
+
 ## 0.3.5
 
 Sliding-window inference can now overlap Metal prediction with stitching, and models can resample 3D volumes and restore segmentation labels on Metal.

@@ -34,10 +34,11 @@ def _darwin_arm64(backend: SimpleNamespace) -> Generator[None]:
         yield
 
 
-def test_simulated_darwin_arm64_selects_metal_and_refuses_cpu_fallback() -> None:
+@pytest.mark.parametrize("version", ["0.32.4", "0.32.5.post1", "0.32.5+metal", "0.32.5.0"])
+def test_simulated_darwin_arm64_selects_metal_and_refuses_cpu_fallback(version: str) -> None:
     selected: list[str] = []
     backend = SimpleNamespace(
-        __version__="0.32.4", metal=SimpleNamespace(is_available=lambda: True), gpu="gpu",
+        __version__=version, metal=SimpleNamespace(is_available=lambda: True), gpu="gpu",
         default_device=lambda: "Device(gpu, 0)", set_default_device=selected.append,
     )
     with _darwin_arm64(backend):
@@ -82,7 +83,7 @@ def test_report_serializes_without_backend_objects() -> None:
     assert json.loads(json.dumps(payload)) == payload
 
 
-@pytest.mark.parametrize("version", ["0.32.3", "0.33.0", "unknown"])
+@pytest.mark.parametrize("version", ["0.32.3", "0.32.5rc1", "0.33.0", "unknown"])
 def test_unsupported_mlx_versions_fail_before_backend_execution(version: str) -> None:
     with (
         patch.object(runtime.platform, "system", return_value="Darwin"),

@@ -339,7 +339,9 @@ for (short i = 0; i < 2; i++) {
 """
 
 
-def flash_eligible(q: Array, k: Array, heads: int, mx: MlxRuntime) -> bool:
+def flash_eligible(
+    q: Array, k: Array, heads: int, mx: MlxRuntime, *, disable_env: str | None = None
+) -> bool:
     """Whether projections ``(B, L, heads * 32)`` fit the 32-wide flash-attention kernels."""
     if q.ndim != 3 or k.ndim != 3 or heads <= 0:
         return False
@@ -347,7 +349,11 @@ def flash_eligible(q: Array, k: Array, heads: int, mx: MlxRuntime) -> bool:
         q.dtype == k.dtype
         and (
             q.dtype == mx.float32
-            or (q.dtype == mx.float16 and q.shape[1] == k.shape[1] and nax_available(mx))
+            or (
+                q.dtype == mx.float16
+                and q.shape[1] == k.shape[1]
+                and nax_available(mx, disable_env=disable_env)
+            )
         )
         and int(q.shape[-1]) == heads * 32
         and int(k.shape[-1]) == heads * 32
@@ -390,7 +396,14 @@ def _split(x: Array, mx: MlxRuntime) -> tuple[Array, Array]:
 
 
 def flash_attention(
-    q: Array, k: Array, v: Array, *, heads: int, scale: float, mx: MlxRuntime
+    q: Array,
+    k: Array,
+    v: Array,
+    *,
+    heads: int,
+    scale: float,
+    mx: MlxRuntime,
+    disable_env: str | None = None,
 ) -> Array:
     """Multi-head attention for 32-wide heads in projection layout ``(B, L, heads * 32)``."""
     batch, length = int(q.shape[0]), int(q.shape[1])
@@ -409,7 +422,7 @@ def flash_attention(
             output_dtypes=[mx.float16],
         )[0]
 
-    if nax_available(mx):
+    if nax_available(mx, disable_env=disable_env):
         (qh, ql), (kh, kl), (vh, vl) = (
             _split(q * (scale * math.log2(math.e)), mx),
             _split(k, mx),

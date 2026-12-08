@@ -55,7 +55,7 @@ def _source_revisions(root: Path, model: Model) -> tuple[SourceRevision, ...]:
     if root.is_absolute():
         raise ValueError("Use a repository-relative MLX checkout root")
     sources: list[SourceRevision] = []
-    for repo in ("medmlx-core", _PORTS[model]):
+    for repo in ("medmlx/packages/core", _PORTS[model]):
         directory = root / repo
         if not (directory / "src").is_dir():
             raise FileNotFoundError(f"Missing MLX source checkout: {directory}")

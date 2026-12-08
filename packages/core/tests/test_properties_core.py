@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import os
+import subprocess
+import sys
 import typing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -40,10 +43,9 @@ def _softmax(x: np.ndarray, _offsets: np.ndarray) -> np.ndarray:
     return (exp / exp.sum(axis=0, keepdims=True)).astype(np.float32)
 
 
-@given(pixdim=st.just(()))
-def test_spacing_grid_rejects_empty_pixdim(pixdim: tuple[float, ...]) -> None:
+def test_spacing_grid_rejects_empty_pixdim() -> None:
     with pytest.raises(InvalidInputError):
-        transforms.spacing_grid(np.eye(4), (4, 4, 4), pixdim)
+        transforms.spacing_grid(np.eye(4), (4, 4, 4), ())
 
 
 @given(
@@ -173,11 +175,11 @@ def test_ops_group_norm_rejects_negative_groups(neg_groups: int) -> None:
         ops.group_norm_ncdhw(x, w, b, num_groups=neg_groups, eps=1e-5, mx=_MX)
 
 
-def test_ops_group_norm_zero_groups_raises_zero_division() -> None:
+def test_ops_group_norm_zero_groups_raises_value_error() -> None:
     x = mx.zeros((1, 4, 2, 2, 2), dtype=mx.float32)
     w = mx.ones((4,), dtype=mx.float32)
     b = mx.zeros((4,), dtype=mx.float32)
-    with pytest.raises(ZeroDivisionError):
+    with pytest.raises(ValueError, match="positive"):
         ops.group_norm_ncdhw(x, w, b, num_groups=0, eps=1e-5, mx=_MX)
 
 
@@ -311,6 +313,29 @@ def test_upsample_concat2d_matches_numpy_reference(
         expected_up = np.repeat(np.repeat(x_np, 2, axis=1), 2, axis=2)
         up_slice = out_np[..., 2:] if (with_skip and skip_first) else out_np[..., :3]
         np.testing.assert_array_equal(up_slice, expected_up)
+    else:
+        fy = np.minimum(
+            np.arange(2 * h, dtype=np.float32) * np.float32((h - 1) / (2 * h - 1)),
+            h - 1,
+        )
+        fx = np.minimum(
+            np.arange(2 * w, dtype=np.float32) * np.float32((w - 1) / (2 * w - 1)),
+            w - 1,
+        )
+        y0 = np.floor(fy).astype(np.intp)
+        y1 = np.ceil(fy).astype(np.intp)
+        x0 = np.floor(fx).astype(np.intp)
+        x1 = np.ceil(fx).astype(np.intp)
+        wy = (fy - y0)[:, None, None]
+        wx = (fx - x0)[None, :, None]
+        expected_up = (
+            (1.0 - wy) * (1.0 - wx) * x_np[:, y0][:, :, x0]
+            + (1.0 - wy) * wx * x_np[:, y0][:, :, x1]
+            + wy * (1.0 - wx) * x_np[:, y1][:, :, x0]
+            + wy * wx * x_np[:, y1][:, :, x1]
+        ).astype(np.float32)
+        up_slice = out_np[..., 2:] if (with_skip and skip_first) else out_np[..., :3]
+        np.testing.assert_allclose(up_slice, expected_up, atol=1e-5, rtol=1e-5)
 
 
 @settings(max_examples=8, deadline=None)
@@ -365,6 +390,54 @@ def test_read_monai_volume_and_precision_tiers_and_cli_members() -> None:
     assert layers.linear.__name__ == "AutocastLinear"
 
 
+def test_precision_tiers_cast_and_tf32_opt_in() -> None:
+    bf16 = _MX.ones((1, 3, 4, 4), dtype=_MX.bfloat16)
+    assert precision_tiers.cast_visual_input(bf16, "source-fp32", mx=_MX).dtype == _MX.float32
+    assert precision_tiers.cast_visual_input(bf16, "tf32", mx=_MX).dtype == _MX.float32
+    fp32 = _MX.ones((1, 3, 4, 4), dtype=_MX.float32)
+    assert precision_tiers.cast_visual_input(fp32, "fast-bf16", mx=_MX).dtype == _MX.bfloat16
+
+    env = os.environ.copy()
+    env.pop("MLX_ENABLE_TF32", None)
+    code = (
+        "from medmlx_core.precision_tiers import require_runtime, reduced_float32_matmul\n"
+        "try:\n"
+        "    require_runtime('tf32')\n"
+        "except Exception as exc:\n"
+        "    assert 'not active' in str(exc), exc\n"
+        "else:\n"
+        "    assert reduced_float32_matmul()\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_nax_single_slab_and_flash_disable_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert not nax_conv.nax_single_slab(1, 160, 160, 128, 96, exact=True)
+    assert nax_conv.nax_single_slab(1, 16, 16, 16, 32, exact=True)
+
+    q = _MX.zeros((1, 32, 32), dtype=_MX.float16)
+    k = _MX.zeros((1, 32, 32), dtype=_MX.float16)
+    monkeypatch.setenv("TEST_DISABLE_FLASH_NAX", "0")
+    assert not flash_attention.flash_eligible(q, k, 1, _MX, disable_env="TEST_DISABLE_FLASH_NAX")
+
+
+def test_keep_largest_component_handles_zero_dim_and_noncanonical_bool_bytes() -> None:
+    noncanonical = np.array([2, 1], dtype=np.uint8).view(np.bool_)
+    np.testing.assert_array_equal(
+        postprocess.keep_largest_component(noncanonical),
+        np.array([True, True], dtype=np.bool_),
+    )
+    zero_dim = postprocess.keep_largest_component(np.array(True, dtype=np.bool_))
+    assert zero_dim.shape == () and bool(zero_dim) is True
+
+
 @pytest.mark.parametrize("stride", [3, 4])
 @pytest.mark.parametrize("transposed", [False, True])
 def test_strided_chunks_match_full_anisotropic_convolution(stride: int, transposed: bool) -> None:
@@ -383,4 +456,15 @@ def test_strided_chunks_match_full_anisotropic_convolution(stride: int, transpos
 
     np.testing.assert_array_equal(
         np.asarray(convolve(2), dtype=np.float32), np.asarray(convolve(1), dtype=np.float32)
+    )
+
+
+def test_precision_layers_returns_identical_classes_across_call_forms() -> None:
+    from importlib import import_module
+
+    nn = import_module("mlx.nn")
+    assert (
+        precision_tiers.precision_layers()
+        is precision_tiers.precision_layers(mx=_MX)
+        is precision_tiers.precision_layers(nn, mx=_MX)
     )

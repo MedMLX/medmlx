@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import traceback
 from pathlib import Path
@@ -15,6 +14,7 @@ from medmlx_core.errors import (
     MissingDependencyError,
     ModelExecutionError,
 )
+from medmlx_core.files import write_atomic
 
 from medmlx._json import require_string_keys
 from medmlx._worker_memory import WorkerMemory
@@ -94,9 +94,7 @@ def main(argv: list[str] | None = None) -> int:
         text = json.dumps({"ok": False, "error": worker_error(error)})
         exit_code = 1
     # Replace atomically so the supervisor never reads a partially written response.
-    temporary = response_path.with_name(f".{response_path.name}.tmp")
-    temporary.write_text(text, encoding="utf-8")
-    os.replace(temporary, response_path)
+    write_atomic(response_path, lambda tmp: tmp.write_text(text, encoding="utf-8"))
     return exit_code
 
 

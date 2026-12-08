@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
@@ -170,7 +171,7 @@ def test_run_results_name_their_own_outputs_and_python_falls_back_to_declaration
 
 
 @pytest.mark.parametrize("dtype", [np.uint64, np.float64])
-def test_output_summary_preserves_labels_above_signed_int64(
+def test_output_summary_and_preview_preserve_labels_above_signed_int64(
     tmp_path: Path, dtype: type[np.uint64] | type[np.float64],
 ) -> None:
     label = 2**63 + 2048
@@ -189,6 +190,11 @@ def test_output_summary_preserves_labels_above_signed_int64(
         {"value": 7, "name": "small label", "voxels": 1, "volume_ml": 0.02},
         {"value": label, "name": "large label", "voxels": 2, "volume_ml": 0.04},
     ]
+    with Image.open(io.BytesIO(medmlx.preview_output(path, labels={label: "large label"}))) as png:
+        pixels = np.asarray(png)
+        # The voxel at (0, 0) is at the bottom right; its legend swatch is below the slice.
+        swatch = pixels[png.width + 8, 8]
+        np.testing.assert_array_equal(pixels[png.width - 1, -1], (0.55 * swatch).astype(np.uint8))
 
 
 @pytest.mark.parametrize(("dtype", "label"), [(np.uint8, 255), (np.uint16, 65535)])
@@ -233,6 +239,33 @@ def test_multiframe_summary_and_preview_match_the_first_spatial_frame(tmp_path: 
     expected["path"] = str(series.resolve())
     assert medmlx.summarize_output(series) == expected
     assert medmlx.preview_output(series) == medmlx.preview_output(first)
+
+
+def test_reoriented_2d_mask_and_overlay_match_a_single_slice_volume(tmp_path: Path) -> None:
+    flat, volume = tmp_path / "slice.nii", tmp_path / "volume.nii"
+    plane = np.arange(12, dtype=np.int16).reshape((3, 4))
+    affine = np.array([[0, 3, 0, 10], [-2, 0, 0, 20], [0, 0, 4, 30], [0, 0, 0, 1.]])
+    nib.save(nib.Nifti1Image(plane, affine), flat)
+    nib.save(nib.Nifti1Image(plane[:, :, None], affine), volume)
+    expected = medmlx.summarize_output(volume)
+    expected["path"] = str(flat.resolve())
+    assert medmlx.summarize_output(flat) == expected
+    assert medmlx.preview_output(flat, image_path=flat) == medmlx.preview_output(
+        volume, image_path=volume)
+
+
+def test_summary_and_preview_use_the_same_grid_as_the_selected_sform(tmp_path: Path) -> None:
+    path = tmp_path / "registered.nii"
+    affine = np.diag([2., 3., 4., 1.])
+    nib.save(nib.Nifti1Image(np.ones((2, 2, 2), dtype=np.uint8), affine), path)
+    raw = bytearray(path.read_bytes())
+    struct.pack_into("<3f", raw, 80, 1., 1., 1.)  # Native pixdim, independent of coded sform.
+    path.write_bytes(raw)
+    summary = medmlx.summarize_output(path)
+    assert summary["spacing_mm"] == [2., 3., 4.]
+    assert summary["labels"][0]["volume_ml"] == 0.192
+    with Image.open(io.BytesIO(medmlx.preview_output(path))) as png:
+        assert png.width == round(png.height * 2 / 3)
 
 
 def test_overlay_matches_a_scan_stored_with_a_reversed_slice_axis(tmp_path: Path) -> None:

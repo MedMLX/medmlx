@@ -10,6 +10,7 @@ from types import ModuleType
 
 import huggingface_hub
 import pytest
+from medmlx_core import weights
 
 import medmlx
 from medmlx import cli, registry, setup
@@ -23,9 +24,13 @@ def spec(
                               "fake", "1.0", "fake = fake:MODEL", requires_weights, setup_supported)
 
 
+_LUNG_NODULE_REVISION = weights.pinned_revision("lung-nodule")
+assert _LUNG_NODULE_REVISION is not None
+
+
 @pytest.mark.parametrize(
     ("marker", "cached"),
-    [(None, False), ("d2d635fbac34254f14192ac348a05d275a949317", True), ("a" * 40, False)],
+    [(None, False), (_LUNG_NODULE_REVISION, True), ("a" * 40, False)],
     ids=["absent", "cached", "stale-revision"],
 )
 def test_setup_plans_report_the_local_cache_in_the_api_and_cli(

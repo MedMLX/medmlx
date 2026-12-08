@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import textwrap
 from collections import Counter
@@ -63,7 +64,7 @@ def _resolve(path: str | Path, root: str | Path | None) -> Path:
 
 
 def _nifti(path: Path) -> nibabel.Nifti1Image:
-    """Open the NIfTI header and keep its on-disk voxel proxy."""
+    """Open a spatial NIfTI, promoting 2D images to one slice before reorientation."""
     try:
         import nibabel as nib
         from nibabel.filebasedimages import ImageFileError
@@ -78,6 +79,15 @@ def _nifti(path: Path) -> nibabel.Nifti1Image:
         raise ValueError(f"{path} is not a NIfTI image") from error
     if not isinstance(image, nib.Nifti1Image):
         raise ValueError(f"{path} is not a NIfTI image")
+    if len(image.shape) < 2:
+        raise ValueError(f"Expected at least a 2D NIfTI volume; got {len(image.shape)}D")
+    zooms = image.header.get_zooms()[:3]
+    if not all(math.isfinite(size) and size > 0 for size in zooms):
+        raise ValueError(f"{path} has invalid spatial zooms {zooms}")
+    if len(image.shape) == 2:
+        import numpy as np
+
+        return type(image)(np.asanyarray(image.dataobj)[:, :, None], image.affine, image.header)
     return image
 
 
@@ -91,14 +101,6 @@ def _canonical_frame(image: nibabel.Nifti1Image) -> nibabel.Nifti1Image:
         first = (slice(None),) * 3 + (0,) * (len(image.shape) - 3)
         image = type(image)(image.dataobj[first], image.affine, image.header)
     return nib.as_closest_canonical(image)
-
-
-def _volume(image: nibabel.Nifti1Image) -> NDArray[np.generic]:
-    """Return the canonical volume, giving a 2D image a singleton slice axis."""
-    import numpy as np
-
-    data = np.asanyarray(image.dataobj)
-    return data[:, :, None] if data.ndim == 2 else data
 
 
 def _millimetres_per_unit(image: nibabel.Nifti1Image) -> float:
@@ -162,9 +164,11 @@ def summarize_output(
         ValueError: ``path`` is not a NIfTI image.
         ImportError: nibabel is not installed.
     """
+    import numpy as np
+
     file = _resolve(path, root)
     image = _canonical_frame(_nifti(file))
-    return _summarize(file, image, _volume(image), labels)
+    return _summarize(file, image, np.asanyarray(image.dataobj), labels)
 
 
 def _summarize(
@@ -173,14 +177,18 @@ def _summarize(
 ) -> OutputSummary:
     """Measure the canonical volume used for both the report and the preview."""
     import numpy as np
+    from nibabel.affines import voxel_sizes
 
     scale = _millimetres_per_unit(image)
-    zooms = [float(size) * scale for size in image.header.get_zooms()[:3]]
     affine = image.affine
     if affine is None:
         raise ValueError(f"{file} has no spatial affine")
+    # The selected sform can describe a different grid from the header's pixdim.
+    zooms = [float(size) * scale for size in voxel_sizes(affine)]
     # Multiplying axis lengths overstates voxel volume when the affine has shear.
     voxel_ml = abs(float(np.linalg.det(affine[:3, :3]))) * scale**3 / 1000.0
+    if not math.isfinite(voxel_ml) or voxel_ml <= 0:
+        raise ValueError(f"{file} has an invalid affine voxel volume")
     summary: OutputSummary = {
         "path": file.as_posix(), "shape": [int(size) for size in data.shape],
         "spacing_mm": zooms, "dtype": str(data.dtype), "kind": "image",
@@ -199,7 +207,10 @@ def _summarize(
         # Conversion of real extrema to float preserves their order. Other dtypes
         # retain the float64 conversion used for NIfTI image intensity ranges.
         values = data if data.dtype.kind in "buif" else data.astype(np.float64)
-        summary["value_range"] = [float(np.nanmin(values)), float(np.nanmax(values))]
+        low = float(np.fmin.reduce(values, axis=None))
+        high = float(np.fmax.reduce(values, axis=None))
+        if math.isfinite(low) and math.isfinite(high):
+            summary["value_range"] = [low, high]
     return summary
 
 
@@ -230,18 +241,12 @@ def _scan_plane(
     from nibabel.orientations import apply_orientation, inv_ornt_aff, io_orientation
 
     scan = _nifti(path)
-    if len(scan.shape) < 3:
-        # A 2D input has one displayed slice; preserve NiBabel's spatial-axis checks.
-        scan = _canonical_frame(scan)
-        scan = type(scan)(_volume(scan), scan.affine, scan.header)
     affine = scan.affine
     if affine is None or output.affine is None:
         raise ValueError("Output affine differs from scan affine; overlay grids must match")
     orientation = io_orientation(affine)
     axis_order = np.argsort(orientation[:, 0])
-    shape = scan.shape[:3]
-    if len(shape) == 3:
-        shape = tuple(scan.shape[int(axis)] for axis in axis_order)
+    shape = tuple(scan.shape[int(axis)] for axis in axis_order)
     if shape != output_shape:
         raise ValueError(f"Output grid {list(output_shape)} differs from scan grid {list(shape)}")
     canonical_affine = affine @ inv_ornt_aff(orientation, scan.shape[:3])
@@ -296,7 +301,7 @@ def preview_with_summary(
         raise ImportError(_MISSING.format(name="Pillow", extra="all")) from error
     output = _resolve(path, root)
     volume = _canonical_frame(_nifti(output))
-    data = _volume(volume)
+    data = np.asanyarray(volume.dataobj)
     summary = _summarize(output, volume, data, labels)
     summary["names_from"] = names_from
     mask = summary["kind"] == "labels"
@@ -317,19 +322,23 @@ def preview_with_summary(
     else:
         low, high = 0.0, 1.0
     gray = np.clip((plane - low) / max(high - low, 1e-6), 0, 1)
+    np.nan_to_num(gray, copy=False)
     gray *= 255
     rgb = np.empty((*gray.shape, 3), dtype=np.uint8)
     rgb[:] = gray[:, :, None]
     if label_plane is not None:
         selected = label_plane != 0
-        values = label_plane[selected].astype(np.int64, copy=False)
-        colors = (0.55 * np.asarray(_PALETTE))[values % len(_PALETTE)]
+        # Reduce in the label's own dtype so even values above int64 match the legend.
+        indices = np.remainder(label_plane[selected], len(_PALETTE)).astype(np.intp)
+        colors = (0.55 * np.asarray(_PALETTE))[indices]
         colors += 0.45 * gray[selected, None]
         rgb[selected] = colors
     picture = Image.fromarray(rgb)
     # Keep the physical aspect: columns follow x spacing, rows follow y spacing.
-    x_mm, y_mm = (float(size) for size in volume.header.get_zooms()[:2])
+    x_mm, y_mm = summary["spacing_mm"][:2]
     width, height = picture.width * x_mm, picture.height * y_mm
+    if not (math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0):
+        raise ValueError(f"{output} has invalid spatial zooms ({x_mm}, {y_mm})")
     scale = _PREVIEW_SIZE / max(width, height)
     size = (max(1, round(width * scale)), max(1, round(height * scale)))
     sharp = label_plane is not None and image_path is None

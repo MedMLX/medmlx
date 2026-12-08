@@ -37,7 +37,7 @@ from medmlx.payloads import (
 from medmlx.probe import runtime_info as probe_runtime
 
 _MAX_WAIT_SECONDS = 60.0
-_POLL_SECONDS = 0.25
+_WAIT_SLICE_SECONDS = 0.25
 
 _INSTRUCTIONS = """\
 MedMLX runs medical imaging models natively on this Mac with MLX and Metal. It is
@@ -304,11 +304,20 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         """Return a job's state, log tail, and its result or error once finished."""
 
         with _tool_errors(missing="unknown_job"):
-            deadline = anyio.current_time() + wait_seconds
-            job = _jobs(ctx).get(job_id)
-            while job.state == "running" and anyio.current_time() < deadline:
-                await anyio.sleep(_POLL_SECONDS)
-                job = _jobs(ctx).get(job_id)
+            jobs = _jobs(ctx)
+            if wait_seconds > 0:
+                deadline = anyio.current_time() + wait_seconds
+                job = jobs.get(job_id)
+                while job.state == "running":
+                    remaining = deadline - anyio.current_time()
+                    if remaining <= 0:
+                        break
+                    step = min(_WAIT_SLICE_SECONDS, remaining)
+                    job = await to_thread.run_sync(
+                        lambda step=step: jobs.get(job_id, wait_seconds=step)
+                    )
+            else:
+                job = jobs.get(job_id)
             return job.to_payload()
 
     def list_jobs(ctx: Context[Jobs, object]) -> JobListPayload:

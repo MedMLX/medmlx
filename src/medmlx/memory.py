@@ -29,8 +29,9 @@ from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import mkstemp
 from typing import Literal, cast
+
+from medmlx_core.files import write_atomic
 
 from medmlx.payloads import ActiveRun, MemoryCheck, MemoryPeak, MemoryStatus
 
@@ -112,14 +113,8 @@ def record_peak(model_id: str, version: str | None, peak_memory_gb: float) -> No
         peaks = _read_peaks(path)
         versions = peaks.setdefault(model_id, {})
         versions[version] = max(versions.get(version, 0), peak_memory_gb)
-        descriptor, name = mkstemp(dir=path.parent, prefix=f".{path.name}.")
-        temporary_path = Path(name)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as temporary:
-                json.dump(peaks, temporary, allow_nan=False)
-            os.replace(temporary_path, path)
-        finally:
-            temporary_path.unlink(missing_ok=True)
+        payload = json.dumps(peaks, allow_nan=False)
+        write_atomic(path, lambda tmp: tmp.write_text(payload, encoding="utf-8"))
 
 
 def _write_record(path: Path, record: object) -> None:
@@ -128,14 +123,8 @@ def _write_record(path: Path, record: object) -> None:
     ``active_runs`` reads records without the admission lock, so an in-place
     write could expose truncated JSON and hide a live run from the report.
     """
-    descriptor, name = mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    temporary_path = Path(name)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as temporary:
-            json.dump(record, temporary)
-        os.replace(temporary_path, path)
-    finally:
-        temporary_path.unlink(missing_ok=True)
+    payload = json.dumps(record)
+    write_atomic(path, lambda tmp: tmp.write_text(payload, encoding="utf-8"))
 
 
 def registry() -> Path:

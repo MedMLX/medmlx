@@ -8,6 +8,8 @@ from typing import Protocol, cast
 import numpy as np
 from numpy.typing import NDArray
 
+from medmlx_core.errors import MissingDependencyError
+
 
 class _Ndimage(Protocol):
     def find_objects(self, input_: NDArray[np.uint8]) -> list[tuple[slice, ...] | None]: ...
@@ -33,9 +35,18 @@ def keep_largest_component(
     mask = np.asarray(binary_image, dtype=np.bool_)
     if mask.size == 0 or not bool(np.any(mask)):
         return np.zeros_like(mask, dtype=np.bool_)
+    if mask.ndim == 0:
+        return mask.copy()
 
-    ndimage = cast(_Ndimage, import_module("scipy.ndimage"))
-    raw = mask.view(np.uint8) if mask.flags.c_contiguous else mask.astype(np.uint8)
+    try:
+        ndimage = cast(_Ndimage, import_module("scipy.ndimage"))
+    except ModuleNotFoundError as error:
+        raise MissingDependencyError(
+            "keep_largest_component requires scipy",
+            extra="postprocess",
+            hint="Install medmlx-core[postprocess].",
+        ) from error
+    raw = mask.astype(np.uint8)
     boxes = ndimage.find_objects(raw)
     if not boxes or boxes[0] is None:
         return np.zeros_like(mask, dtype=np.bool_)

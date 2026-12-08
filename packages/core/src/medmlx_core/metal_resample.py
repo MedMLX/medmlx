@@ -340,7 +340,9 @@ class _ObliqueGrid:
             stream=mx.gpu,
         )[0]
         active_axes = [ax for ax, bits in enumerate(self.bits) if bits > 0]
-        if active_axes and bool(mx.any(packed[:, 3] < 0).item()):
+        if active_axes and bool(
+            mx.any(mx.reshape(packed, (3, count, 4))[mx.array(active_axes), :, 3] < 0).item()
+        ):
             packed_np = np.array(packed, dtype=np.float32, copy=True)
             del packed
             bad_mask = (packed_np[:, 3] < 0).reshape(3, count)

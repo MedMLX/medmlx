@@ -14,13 +14,20 @@
 (check-sat)
 (pop)
 
-; 2. Affine kernel positive radius: radius > 0 ensures at least one valid tap in [-radius, +radius]
+; 2. Affine kernel exact fallback guard: radius > 0 triggers fallback (-1) only inside
+; [0, radius] or [unit - radius, unit]; radius == 0 never sets error = -1.
 (declare-const radius Int)
-(declare-const valid_loop Bool)
-(assert (= valid_loop (> radius 0)))
-(echo "valid affine kernel window requires positive radius")
+(declare-const residual Int)
+(declare-const unit Int)
+(declare-const fallback Bool)
+(assert (>= radius 0))
+(assert (>= unit 1))
+(assert (and (>= residual 0) (< residual unit)))
+(define-fun min_dist () Int (ite (<= residual (- unit residual)) residual (- unit residual)))
+(assert (= fallback (and (> radius 0) (<= min_dist radius))))
+(echo "radius == 0 never triggers fallback and fallback requires near-boundary residual")
 (push)
-(assert (and valid_loop (<= (+ (* 2 radius) 1) 1)))
+(assert (or (and (= radius 0) fallback) (and fallback (> min_dist radius))))
 (check-sat)
 (pop)
 
