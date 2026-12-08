@@ -135,6 +135,9 @@ METAL_FUNC float apply_pack_activation(float y, uint act, float slope) {
 """
 
 _PACK_NCDHW = r"""
+const uint D0 = dims[0], DF = dims[1], H = dims[2], ROWS = dims[3];
+const uint ID = dims[4], IH = dims[5], IW = dims[6];
+const uint Q = W + 2;
 const uint line = threadgroup_position_in_grid.x, c0 = threadgroup_position_in_grid.y * CB;
 const uint b = threadgroup_position_in_grid.z, tid = thread_position_in_threadgroup.x;
 const uint d = line / (H + 2), h = line % (H + 2);
@@ -179,6 +182,7 @@ for (uint e = tid; e < Q * (CB / 8); e += TG) {
 """
 
 _PACK_NDHWC = r"""
+const uint D0 = dims[0], DF = dims[1], H = dims[2], W = dims[3], Q = dims[4], ROWS = dims[5];
 const uint line = threadgroup_position_in_grid.x, c0 = threadgroup_position_in_grid.y * CB;
 const uint b = threadgroup_position_in_grid.z, tid = thread_position_in_threadgroup.x;
 const uint d = line / (H + 2), h = line % (H + 2);
@@ -214,6 +218,7 @@ for (uint e = tid; e < Q * (CB / 8); e += TG) {
 """
 
 _SOURCE = r"""
+const uint D = dims[0], H = dims[1], W = dims[2], P = dims[3], Q = dims[4], ROWS = dims[5];
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint qid = lane >> 2;
@@ -223,7 +228,7 @@ const uint z = threadgroup_position_in_grid.z;
 const uint row0 = threadgroup_position_in_grid.y * (WM * 32) + (sg / WN) * 32;
 // TN: simdgroup tile width, 32 columns, or 16 when O' is 16 or 48.
 const uint col0 = threadgroup_position_in_grid.x * (WN * TN) + (sg % WN) * TN;
-constexpr uint S = D * H * W;
+const uint S = D * H * W;
 const uint split = z % SPLIT, zb = z / SPLIT;
 const uint b = UP ? zb / 8 : zb, phase = UP ? zb % 8 : 0;
 const uint pd = phase >> 2, ph = (phase >> 1) & 1, pw = phase & 1;
@@ -281,7 +286,7 @@ for (uint tap = split * SPLIT_TAPS; tap < (split + 1) * SPLIT_TAPS; tap++) {
   }
 }
 
-constexpr uint SO = UP ? 8 * S : S;
+const uint SO = UP ? 8 * S : S;
 const auto bias_b = bias + (BATCH_BIAS ? b * OUT : 0);
 for (short i = 0; i < 4; i++) {
   const uint v = row0 + fm + i * 8;
@@ -320,6 +325,7 @@ for (short i = 0; i < 4; i++) {
 """
 
 _REDUCE = r"""
+const uint SPATIAL = dims[0];
 const ulong n_elems = ulong(partials_shape[1]) * partials_shape[2] * partials_shape[3]
                     * partials_shape[4] * partials_shape[5];
 const ulong i = ulong(thread_position_in_grid.x) * 4;
@@ -523,38 +529,44 @@ class PackedWeightCache:
             del self._entries[key]
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=4)
 def _kernels(mx: MlxRuntime) -> tuple[MetalKernel, MetalKernel, MetalKernel, MetalKernel]:
     """Compile and reuse the pack, NAX conv, and split-reduce Metal kernels."""
     return (
         mx.fast.metal_kernel(
             name="medmlx_nax_conv_pack_ncdhw",
-            input_names=["x", "affine", "slope"],
+            input_names=["x", "affine", "slope", "dims"],
             output_names=["out"],
             source=_PACK_NCDHW,
             header=_PACK_HEADER,
         ),
         mx.fast.metal_kernel(
             name="medmlx_nax_conv_pack_ndhwc",
-            input_names=["x", "affine", "slope"],
+            input_names=["x", "affine", "slope", "dims"],
             output_names=["out"],
             source=_PACK_NDHWC,
             header=_PACK_HEADER,
         ),
         mx.fast.metal_kernel(
             name="medmlx_nax_conv3x3x3",
-            input_names=["x", "w", "bias", "res", "output_scale"],
+            input_names=["x", "w", "bias", "res", "output_scale", "dims"],
             output_names=["out"],
             source=_SOURCE,
             header=NAX_MMA_HEADER,
         ),
         mx.fast.metal_kernel(
             name="medmlx_nax_conv_reduce",
-            input_names=["partials", "bias", "res", "output_scale"],
+            input_names=["partials", "bias", "res", "output_scale", "dims"],
             output_names=["out"],
             source=_REDUCE,
         ),
     )
+
+
+@lru_cache(maxsize=4)
+def _scalars(mx: MlxRuntime) -> tuple[Array, Array]:
+    """Return cached scalar ``0.0f`` and ``1.0f`` arrays per MLX runtime."""
+    return mx.zeros((1,), dtype=mx.float32), mx.ones((1,), dtype=mx.float32)
 
 
 def _resolve_columns(width: int, tile_width: int, simdgroup_rows: int) -> int:
@@ -601,6 +613,8 @@ def nax_conv3d(
     steps = (stride, stride, stride) if isinstance(stride, int) else tuple(int(s) for s in stride)
     if len(steps) != 3 or any(s <= 0 for s in steps):
         raise ValueError(f"Invalid stride {stride!r}")
+    if upsample and steps != (1, 1, 1):
+        raise ValueError("upsample=True requires stride=1")
 
     if channels_last:
         batch, d, h, w, in_channels = (int(size) for size in x.shape)
@@ -673,16 +687,13 @@ def nax_conv3d(
         while split < 9 and threadgroups * split < _SPLIT_TARGET_THREADGROUPS:
             split *= 3
 
+    zero_arr, one_arr = _scalars(mx)
     scaled = output_scale != 1.0
     slope_arr = (
-        mx.array([leaky_slope], dtype=mx.float32)
-        if activation == "leaky_relu"
-        else mx.zeros((1,), dtype=mx.float32)
+        mx.array([leaky_slope], dtype=mx.float32) if activation == "leaky_relu" else zero_arr
     )
-    scale_arr = (
-        mx.array([output_scale], dtype=mx.float32) if scaled else mx.ones((1,), dtype=mx.float32)
-    )
-    affine_in = affine if affine is not None else mx.zeros((1,), dtype=mx.float32)
+    scale_arr = mx.array([output_scale], dtype=mx.float32) if scaled else one_arr
+    affine_in = affine if affine is not None else zero_arr
     act_code = _ACTIVATIONS[activation]
     pack_kernel = pack_ndhwc if channels_last else pack_ncdhw
 
@@ -692,30 +703,22 @@ def nax_conv3d(
             ("T", x.dtype),
             ("C", channels),
             ("CIN", in_channels),
-            ("D", depth),
-            ("D0", start),
-            ("DF", d),
-            ("H", h),
-            ("W", w),
-            ("Q", q),
-            ("ROWS", rows),
             ("CB", chunk),
             ("TG", _PACK_THREADS),
             ("AFFINE", affine is not None),
             ("ACT", act_code),
             ("EXACT", exact),
         ]
-        if not channels_last:
-            pack_template.extend(
-                [
-                    ("TRILINEAR", trilinear),
-                    ("ID", source_dims[0]),
-                    ("IH", source_dims[1]),
-                    ("IW", source_dims[2]),
-                ]
+        if channels_last:
+            pack_dims = mx.array([start, d, h, w, q, rows], dtype=mx.uint32)
+        else:
+            pack_template.extend([("W", w), ("TRILINEAR", trilinear)])
+            pack_dims = mx.array(
+                [start, d, h, rows, source_dims[0], source_dims[1], source_dims[2]],
+                dtype=mx.uint32,
             )
         flat = pack_kernel(
-            inputs=[x, affine_in, slope_arr],
+            inputs=[x, affine_in, slope_arr, pack_dims],
             template=pack_template,
             grid=(_PACK_THREADS * (depth + 2) * (h + 2), channels // chunk, batch),
             threadgroup=(_PACK_THREADS, 1, 1),
@@ -723,6 +726,9 @@ def nax_conv3d(
             output_dtypes=[mx.float16],
         )[0]
         part_grid = (out_depth, grid[1], grid[2])
+        part_split = (
+            split if (channels_last or math.prod(part_grid) % 4 == 0) else 1
+        )
         part_spatial = tuple(scale * n for n in part_grid)
         part_shape = (
             (batch, *part_spatial, out_channels)
@@ -730,6 +736,10 @@ def nax_conv3d(
             else (batch, out_channels, *part_spatial)
         )
         tiles = tile_count(math.prod(part_grid), simdgroup_rows)
+        conv_dims = mx.array(
+            [part_grid[0], part_grid[1], part_grid[2], p, q, rows],
+            dtype=mx.uint32,
+        )
         output = conv_kernel(
             inputs=[
                 flat,
@@ -737,24 +747,19 @@ def nax_conv3d(
                 bias,
                 part_residual if part_residual is not None else flat,
                 scale_arr,
+                conv_dims,
             ],
             template=[
                 ("C", channels),
                 ("O", width),
                 ("OUT", out_channels),
-                ("D", part_grid[0]),
-                ("H", part_grid[1]),
-                ("W", part_grid[2]),
-                ("P", p),
-                ("Q", q),
-                ("ROWS", rows),
                 ("SD", steps[0]),
                 ("SH", steps[1]),
                 ("SW", steps[2]),
                 ("K", 2 if upsample else 3),
                 ("UP", upsample),
                 ("CHANNELS_LAST", channels_last),
-                ("SPLIT", split),
+                ("SPLIT", part_split),
                 ("BATCH_BIAS", bias.ndim == 2),
                 ("RESIDUAL", part_residual is not None),
                 ("SCALED", scaled),
@@ -764,26 +769,27 @@ def nax_conv3d(
                 ("EXACT", exact),
                 ("OT", dtype),
             ],
-            grid=(32 * simdgroup_rows * width // tile_width, tiles, batch * scale**3 * split),
+            grid=(32 * simdgroup_rows * width // tile_width, tiles, batch * scale**3 * part_split),
             threadgroup=(32 * simdgroup_rows * columns, 1, 1),
-            output_shapes=[(split, *part_shape) if split > 1 else part_shape],
-            output_dtypes=[mx.float32 if split > 1 else dtype],
+            output_shapes=[(part_split, *part_shape) if part_split > 1 else part_shape],
+            output_dtypes=[mx.float32 if part_split > 1 else dtype],
         )[0]
-        if split == 1:
+        if part_split == 1:
             return output
         size = math.prod(part_shape)
+        reduce_dims = mx.array([math.prod(part_grid)], dtype=mx.uint32)
         return reduce_kernel(
             inputs=[
                 output,
                 bias,
                 part_residual if part_residual is not None else output,
                 scale_arr,
+                reduce_dims,
             ],
             template=[
-                ("SPATIAL", math.prod(part_grid)),
                 ("OUT", out_channels),
                 ("CHANNELS_LAST", channels_last),
-                ("SPLIT", split),
+                ("SPLIT", part_split),
                 ("BATCH_BIAS", bias.ndim == 2),
                 ("RESIDUAL", part_residual is not None),
                 ("SCALED", scaled),
@@ -795,8 +801,11 @@ def nax_conv3d(
             output_dtypes=[dtype],
         )[0]
 
-    plane_bytes = (h + 2) * q * channels * (2 if exact else 1) * 2
+    plane_bytes = max(1, batch) * (h + 2) * q * channels * (2 if exact else 1) * 2
     slab = max(1, _SLAB_PACK_BYTES // plane_bytes - 2)
+    if split > 1 and not channels_last:
+        step_d = 4 // math.gcd(4, grid[1] * grid[2])
+        slab = max(step_d, (slab // step_d) * step_d)
     if steps != (1, 1, 1) or upsample or d <= slab:
         return convolve(0, d, grid[0], residual)
     depth_axis = 1 if channels_last else 2

@@ -7,6 +7,8 @@ a scanner or converter would write them.
 from __future__ import annotations
 
 import gzip
+import multiprocessing
+import signal
 import struct
 import zlib
 from pathlib import Path
@@ -317,6 +319,23 @@ def test_save_nifti_matches_nibabel_bit_for_bit_across_formats_and_sizes(
     via_core = read_volume(out_path, dtype=None)
     np.testing.assert_array_equal(via_core.data, data)
     np.testing.assert_allclose(via_core.affine, affine, atol=1e-5)
+
+
+def _write_in_fork(path: Path) -> None:
+    signal.alarm(10)
+    save_nifti(nib.Nifti1Image(np.ones((3, 4, 5), dtype=np.uint8), np.eye(4)), path)
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
+def test_forked_writer_after_parent_compression(tmp_path: Path) -> None:
+    data = np.ones((3, 4, 5), dtype=np.uint8)
+    save_nifti(nib.Nifti1Image(data, np.eye(4)), tmp_path / "parent.nii.gz")
+    target = tmp_path / "child.nii.gz"
+    child = multiprocessing.get_context("fork").Process(target=_write_in_fork, args=(target,))
+    child.start()
+    child.join()
+    assert child.exitcode == 0
+    np.testing.assert_array_equal(np.asarray(_NIB.load(target).dataobj), data)
 
 
 def test_save_nifti_falls_back_for_file_backed_proxy(tmp_path: Path) -> None:

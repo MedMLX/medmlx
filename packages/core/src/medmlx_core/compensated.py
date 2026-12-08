@@ -12,16 +12,14 @@ from __future__ import annotations
 import math
 import struct
 from collections.abc import Sequence
-from itertools import count
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from medmlx_core.layout import require_ncdhw
-from medmlx_core.typing import MlxRuntime
+from medmlx_core.typing import MetalKernel, MlxRuntime
 
 if TYPE_CHECKING:
     from mlx.core import array as Array
-
-_NAMESPACES = count()
 
 DOUBLE_FLOAT_METAL_HEADER = r"""
 #include <metal_stdlib>
@@ -257,6 +255,28 @@ Y[i] = sum.x + sum.y;
 """
 
 
+@lru_cache(maxsize=4)
+def _compensated_kernels(mx: MlxRuntime) -> dict[str, MetalKernel]:
+    return {
+        name: mx.fast.metal_kernel(
+            name=f"medmlx_compensated_{name}",
+            input_names=inputs,
+            output_names=["Y"],
+            source=source,
+            header=_HEADER,
+        )
+        for name, inputs, source in [
+            ("conv", ["X", "W", "BIAS"], _CONV),
+            ("deconv", ["X", "W", "BIAS"], _DECONV),
+            ("norm", ["X", "W", "B", "EPS"], _NORM),
+            ("batch_norm", ["X", "MEAN", "VAR", "W", "B", "EPS"], _BN),
+            ("elu", ["X"], _ELU),
+            ("softmax", ["X"], _SOFTMAX),
+            ("gaussian", ["X", "W"], _GAUSSIAN),
+        ]
+    }
+
+
 class CompensatedFloat32Operators:
     """Accuracy-oriented NCDHW operators using compensated FP32 arithmetic.
 
@@ -283,25 +303,7 @@ class CompensatedFloat32Operators:
         self._carry = False
         high = struct.unpack("f", struct.pack("f", eps))[0]
         self.eps = mx.array([high, eps - high], dtype=mx.float32)
-        namespace = next(_NAMESPACES)
-        self.kernels = {
-            name: mx.fast.metal_kernel(
-                name=f"medmlx_compensated_{namespace}_{name}",
-                input_names=inputs,
-                output_names=["Y"],
-                source=source,
-                header=_HEADER,
-            )
-            for name, inputs, source in [
-                ("conv", ["X", "W", "BIAS"], _CONV),
-                ("deconv", ["X", "W", "BIAS"], _DECONV),
-                ("norm", ["X", "W", "B", "EPS"], _NORM),
-                ("batch_norm", ["X", "MEAN", "VAR", "W", "B", "EPS"], _BN),
-                ("elu", ["X"], _ELU),
-                ("softmax", ["X"], _SOFTMAX),
-                ("gaussian", ["X", "W"], _GAUSSIAN),
-            ]
-        }
+        self.kernels = _compensated_kernels(mx)
 
     def _run(
         self,
@@ -486,6 +488,23 @@ ds_store(Y, i, OUTPUT_SIZE, value, true);
 """
 
 
+@lru_cache(maxsize=4)
+def _paired_kernels(mx: MlxRuntime) -> dict[str, MetalKernel]:
+    return {
+        name: mx.fast.metal_kernel(
+            name=f"medmlx_paired_{name}",
+            input_names=inputs,
+            output_names=["Y"],
+            source=source,
+            header=_HEADER,
+        )
+        for name, inputs, source in [
+            ("add", ["X", "OTHER"], _PAIRED_ADD),
+            ("relu", ["X"], _PAIRED_RELU),
+        ]
+    }
+
+
 class CompensatedFloat48Operators(CompensatedFloat32Operators):
     """Carry both FP32 words between linear, normalization and residual layers.
 
@@ -500,18 +519,7 @@ class CompensatedFloat48Operators(CompensatedFloat32Operators):
         """Bind the runtime and compile the paired addition and ReLU kernels."""
         super().__init__(mx, groups, eps)
         self._carry = True
-        namespace = next(_NAMESPACES)
-        for name, inputs, source in [
-            ("add", ["X", "OTHER"], _PAIRED_ADD),
-            ("relu", ["X"], _PAIRED_RELU),
-        ]:
-            self.kernels[name] = mx.fast.metal_kernel(
-                name=f"medmlx_paired_{namespace}_{name}",
-                input_names=inputs,
-                output_names=["Y"],
-                source=source,
-                header=_HEADER,
-            )
+        self.kernels = {**self.kernels, **_paired_kernels(mx)}
 
     def pack(self, values: Array) -> Array:
         """Represent an FP32 input exactly with a zero low word."""

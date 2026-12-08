@@ -93,7 +93,8 @@ bool inside[8];
 for (int j = 0; j < 8; ++j) {
     int z = j >> 2, y = (j >> 1) & 1, x = j & 1;
     inside[j] =
-        low[0] + z < src_shape[1] && low[1] + y < src_shape[2] && low[2] + x < src_shape[3];
+        low[0] + z >= 0 && low[0] + z < src_shape[1] && low[1] + y >= 0
+        && low[1] + y < src_shape[2] && low[2] + x >= 0 && low[2] + x < src_shape[3];
     if (!inside[j])
         continue;
     offsets[j] =
@@ -116,11 +117,13 @@ for (int j = 0; j < 8; ++j) {
 int begin = LABELS ? 0 : i / count;
 int end = LABELS ? src_shape[0] : begin + 1;
 float best = -INFINITY, runner = -INFINITY, best_err = 0, runner_hi = -INFINITY;
+float runner_err = 0;
 int winner = 0;
 bool uncertain = false;
 for (int c = begin; c < end; ++c) {
     float2 acc(0, 0);
     float bound = 0;
+    bool ch_sub = false;
     for (int j = 0; j < 8; ++j) {
         if (!inside[j])
             continue;
@@ -129,16 +132,17 @@ for (int c = begin; c < end; ++c) {
             v = exp(v - peaks[j]) / sums[j];
         bound = max(bound, abs(v));
         // Metal flushes subnormal operands; preserve them through the reference lane.
-        if (!LABELS || SOFTMAX) {
-            uint bits = as_type<uint>(v) & 0x7fffffffu;
-            uncertain |= bits != 0 && bits < 0x00800000u;
-        }
+        uint bits = as_type<uint>(v) & 0x7fffffffu;
+        bool is_sub = bits != 0 && bits < 0x00800000u;
+        ch_sub |= is_sub;
+        if (!LABELS || SOFTMAX)
+            uncertain |= is_sub;
         acc = ds_add(acc, ds_mul(float2(v, 0), weights[j]));
     }
     float v = acc.x;
     uncertain |= !isfinite(v);
     if (!LABELS) {
-        if (!SOFTMAX && bound > 0) {
+        if (!SOFTMAX && (bound > 0 || ch_sub)) {
             // Each two-word product/sum has O(u^2) error (u=2^-24).
             // Include binary64 reference rounding and Metal's flush-to-zero range.
             float err = max(bound * (0x1p-40f + 2.1f * grid_error), 0x1p-119f);
@@ -158,19 +162,32 @@ for (int c = begin; c < end; ++c) {
             runner = max(runner, v);
     } else {
         float ch_err = 0.0f;
-        if (bound > 0) {
+        if (bound > 0 || ch_sub) {
             float err = max(bound * (0x1p-40f + 2.1f * grid_error), 0x1p-119f);
             float ulp = abs(nextafter(v, v >= 0 ? INFINITY : -INFINITY) - v);
             ch_err = 2.0f * (ulp + abs(acc.y) + err);
         }
         if (c == begin || v > best) {
-            if (c != begin)
-                runner_hi = max(runner_hi, best + best_err);
+            if (c != begin) {
+                float cand_hi = best + best_err;
+                if (cand_hi > runner_hi) {
+                    runner_hi = cand_hi;
+                    runner_err = best_err;
+                } else if (cand_hi == runner_hi) {
+                    runner_err = max(runner_err, best_err);
+                }
+            }
             best = v;
             best_err = ch_err;
             winner = c;
         } else {
-            runner_hi = max(runner_hi, v + ch_err);
+            float cand_hi = v + ch_err;
+            if (cand_hi > runner_hi) {
+                runner_hi = cand_hi;
+                runner_err = ch_err;
+            } else if (cand_hi == runner_hi) {
+                runner_err = max(runner_err, ch_err);
+            }
         }
     }
 }
@@ -178,7 +195,7 @@ for (int c = begin; c < end; ++c) {
 // Only decide on Metal when both probability intervals establish the same winner.
 if (SOFTMAX)
     uncertain |= best - runner <= (16.f + 4.f * src_shape[0]) * 0x1p-23f + 4.f * grid_error;
-else if (end - begin > 1 && !(best_err == 0.0f && best == runner_hi))
+else if (end - begin > 1 && !(best_err == 0.0f && runner_err == 0.0f && best == runner_hi))
     uncertain |= best - best_err <= runner_hi;
 out[i] = uncertain ? NAN : float(winner);
 """
@@ -241,7 +258,7 @@ def _affine_kernel() -> MetalKernel:
                 float high = float(residual);
                 frac = ldexp(float2(high, float(residual - long(high))), int2(-bits));
                 error = ldexp(float(radius), -bits);
-                if (min(residual, unit - residual) <= radius)
+                if (radius > 0 && min(residual, unit - residual) <= radius)
                     error = -1;
             }
         }
@@ -313,7 +330,7 @@ class _ObliqueGrid:
             *self.bits,
         ]
         count = math.prod(shape)
-        return _affine_kernel()(
+        packed = _affine_kernel()(
             inputs=[self.terms, self.radii, mx.array(params, dtype=mx.uint32), self.exact],
             template=[("NEAREST", self.nearest)],
             grid=(3 * count, 1, 1),
@@ -322,13 +339,33 @@ class _ObliqueGrid:
             output_dtypes=[mx.float32],
             stream=mx.gpu,
         )[0]
+        active_axes = [ax for ax, bits in enumerate(self.bits) if bits > 0]
+        if active_axes and bool(mx.any(packed[:, 3] < 0).item()):
+            packed_np = np.array(packed, dtype=np.float32, copy=True)
+            del packed
+            bad_mask = (packed_np[:, 3] < 0).reshape(3, count)
+            voxels = np.flatnonzero(bad_mask[active_axes].any(axis=0))
+            if voxels.size > 0:
+                hw = shape[1] * shape[2]
+                exact = self.plan.source_indices(
+                    voxels // hw + origin[0],
+                    (voxels // shape[2]) % shape[1] + origin[1],
+                    voxels % shape[2] + origin[2],
+                )
+                for ax in active_axes:
+                    ax_sel = bad_mask[ax, voxels] & np.isfinite(exact[ax])
+                    if ax_sel.any():
+                        packed_np[ax * count + voxels[ax_sel]] = _pack(
+                            exact[ax][ax_sel], self.nearest
+                        )
+                del exact
+            del bad_mask, voxels
+            return mx.array(packed_np)
+        return packed
 
 
 def _tiles(
-    plan: ResamplePlan,
-    origin: Shape3,
-    shape: Shape3,
-    channels: int,
+    plan: ResamplePlan, origin: Shape3, shape: Shape3, channels: int
 ) -> Iterator[tuple[Shape3, Shape3, tuple[slice, ...]]]:
     """Bound source residency even when the output depth axis spans the input width."""
     ends = [np.array([a, a + n - 1]) for a, n in zip(origin, shape, strict=True)]

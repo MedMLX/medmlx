@@ -33,6 +33,7 @@ _THREADS = 256
 
 
 _PARTIAL = r"""
+const uint SIZE = dims[0], CHUNKS = dims[1];
 const uint chunk = threadgroup_position_in_grid.x, bg = threadgroup_position_in_grid.y;
 const uint tid = thread_position_in_threadgroup.x;
 const ulong base = ulong(bg) * SIZE;
@@ -61,6 +62,7 @@ if (tid == 0) {
 """
 
 _AFFINE = r"""
+const uint B = dims[0], G = dims[1], C = dims[2], SIZE = dims[3], CHUNKS = dims[4];
 const uint bg = thread_position_in_grid.x;
 if (bg >= B * G) return;
 float count = 0.0f, mean = 0.0f, m2 = 0.0f;
@@ -86,6 +88,7 @@ for (uint j = 0; j < C / G; j++) {
 """
 
 _APPLY = r"""
+const uint SPATIAL = dims[0];
 const uint vector = thread_position_in_grid.x;
 const uint bc = thread_position_in_grid.y;
 if (vector * 4 >= SPATIAL) return;
@@ -97,37 +100,47 @@ if (SILU) y = y / (1.0f + metal::precise::exp(-y));
 """
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=4)
 def _kernels(mx: MlxRuntime) -> tuple[MetalKernel, MetalKernel, MetalKernel]:
     return (
         mx.fast.metal_kernel(
             name="medmlx_group_norm_partial",
-            input_names=["x"],
+            input_names=["x", "dims"],
             output_names=["partials"],
             source=_PARTIAL,
         ),
         mx.fast.metal_kernel(
             name="medmlx_group_norm_affine",
-            input_names=["x", "partials", "weight", "bias", "epsilon"],
+            input_names=["x", "partials", "weight", "bias", "epsilon", "dims"],
             output_names=["affine"],
             source=_AFFINE,
         ),
         mx.fast.metal_kernel(
             name="medmlx_group_norm_apply",
-            input_names=["x", "affine"],
+            input_names=["x", "affine", "dims"],
             output_names=["out"],
             source=_APPLY,
         ),
     )
 
 
+@lru_cache(maxsize=16)
+def _epsilon(eps: float, mx: MlxRuntime) -> array:
+    return mx.array([eps], dtype=mx.float32)
+
+
 def native_group_norm_eligible(x: array, groups: int) -> bool:
     """Whether NCDHW ``x`` fits the vectorized kernels: rank 5, ``groups | C``, ``4 | DHW``."""
-    return (
-        x.ndim == 5
-        and int(x.shape[1]) % groups == 0
-        and math.prod(int(size) for size in x.shape[2:]) % 4 == 0
-    )
+    if x.ndim != 5 or groups <= 0:
+        return False
+    if str(x.dtype) not in ("mlx.core.float16", "mlx.core.float32"):
+        return False
+    batch, channels = int(x.shape[0]), int(x.shape[1])
+    spatial = math.prod(int(size) for size in x.shape[2:])
+    if batch <= 0 or channels <= 0 or spatial <= 0 or channels % groups != 0 or spatial % 4 != 0:
+        return False
+    size = (channels // groups) * spatial
+    return size <= 2**24 or size % _CHUNK == 0
 
 
 def group_norm_affine(
@@ -154,13 +167,12 @@ def group_norm_affine(
     size = channels // groups * spatial
     chunks = -(-size // _CHUNK)
     partial_kernel, affine_kernel, _ = _kernels(mx)
+    partial_dims = mx.array([size, chunks], dtype=mx.uint32)
     partials = partial_kernel(
-        inputs=[x],
+        inputs=[x, partial_dims],
         template=[
             ("T", x.dtype),
-            ("SIZE", size),
             ("CHUNK", _CHUNK),
-            ("CHUNKS", chunks),
             ("TG", _THREADS),
         ],
         grid=(_THREADS * chunks, batch * groups, 1),
@@ -168,17 +180,11 @@ def group_norm_affine(
         output_shapes=[(batch * groups * chunks * 2,)],
         output_dtypes=[mx.float32],
     )[0]
-    epsilon = mx.array([eps], dtype=mx.float32)
+    epsilon = _epsilon(float(eps), mx)
+    affine_dims = mx.array([batch, groups, channels, size, chunks], dtype=mx.uint32)
     return affine_kernel(
-        inputs=[x, partials, weight, bias, epsilon],
-        template=[
-            ("B", batch),
-            ("G", groups),
-            ("C", channels),
-            ("SIZE", size),
-            ("CHUNK", _CHUNK),
-            ("CHUNKS", chunks),
-        ],
+        inputs=[x, partials, weight, bias, epsilon, affine_dims],
+        template=[("CHUNK", _CHUNK)],
         grid=(batch * groups, 1, 1),
         threadgroup=(min(32, batch * groups), 1, 1),
         output_shapes=[(batch * channels * 2,)],
@@ -209,9 +215,10 @@ def native_group_norm(
     x = mx.contiguous(x)
     affine = group_norm_affine(x, weight, bias, groups=groups, eps=eps, mx=mx)
     spatial = math.prod(int(size) for size in x.shape[2:])
+    apply_dims = mx.array([spatial], dtype=mx.uint32)
     return _kernels(mx)[2](
-        inputs=[x, affine],
-        template=[("T", x.dtype), ("SPATIAL", spatial), ("SILU", silu)],
+        inputs=[x, affine, apply_dims],
+        template=[("T", x.dtype), ("SILU", silu)],
         grid=(spatial // 4, int(x.shape[0]) * int(x.shape[1]), 1),
         threadgroup=(_THREADS, 1, 1),
         output_shapes=[tuple(x.shape)],

@@ -1,0 +1,46 @@
+; Run with z3. Every check-sat must evaluate to UNSAT.
+; Invariants for precision_welford and group_norm eligibility.
+(set-logic QF_NIA)
+
+; 1. Group partition: groups > 0 divides channels > 0 -> every group is nonempty
+(declare-const batch Int)
+(declare-const channels Int)
+(declare-const groups Int)
+(declare-const spatial Int)
+(assert (and (> batch 0) (> channels 0) (> groups 0) (> spatial 0)))
+(assert (= (mod channels groups) 0))
+(assert (= (mod spatial 4) 0))
+
+(echo "Each channel group has at least 1 channel and multiple-of-4 size")
+(declare-const group_c Int)
+(declare-const group_size Int)
+(assert (= group_c (div channels groups)))
+(assert (= group_size (* group_c spatial)))
+(push)
+(assert (or (< group_c 1) (not (= (mod group_size 4) 0)) (<= group_size 0)))
+(check-sat)
+(pop)
+
+; 2. Welford merge count conservation
+(declare-const c_left Int)
+(declare-const c_right Int)
+(declare-const c_total Int)
+(assert (and (> c_left 0) (> c_right 0) (= c_total (+ c_left c_right))))
+(echo "Merged Welford block count is strictly positive and exact sum")
+(push)
+(assert (or (<= c_total c_left) (<= c_total c_right)))
+(check-sat)
+(pop)
+
+; 3. Native group norm chunk ceiling covers every element in [0, size)
+(declare-const CHUNK Int)
+(declare-const size Int)
+(declare-const chunks Int)
+(assert (= CHUNK 16384))
+(assert (>= size 1))
+(assert (= chunks (div (+ size (- CHUNK 1)) CHUNK)))
+(echo "Chunk count covers full size without zero chunks")
+(push)
+(assert (or (< chunks 1) (< (* chunks CHUNK) size)))
+(check-sat)
+(pop)

@@ -40,9 +40,7 @@ type ArrayTree = Tree[array]
 class ArrayConstructor(Protocol):
     """Callable that constructs an MLX array from host data, as ``mx.array`` does."""
 
-    def __call__(self, val: ArrayInput, /, dtype: Dtype | None = None) -> array:
-        """Build an array from host data, converting when a dtype is requested."""
-        ...
+    def __call__(self, val: ArrayInput, /, dtype: Dtype | None = None) -> array: ...
 
 
 ArrayFactory = ArrayConstructor
@@ -51,9 +49,7 @@ ArrayFactory = ArrayConstructor
 class ArrayEvaluator(Protocol):
     """Callable that materializes lazy arrays on the compute device."""
 
-    def __call__(self, *args: ArrayTree) -> None:
-        """Schedule every argument, and its dependencies, for evaluation."""
-        ...
+    def __call__(self, *args: ArrayTree) -> None: ...
 
 
 class MetalKernel(Protocol):
@@ -71,74 +67,43 @@ class MetalKernel(Protocol):
         init_value: float | None = None,
         verbose: bool = False,
         stream: StreamOrDevice = None,
-    ) -> list[array]:
-        """Launch the kernel and return one array per declared output."""
-        ...
+    ) -> list[array]: ...
 
 
 class ArrayLayer(Protocol):
     """Callable that maps one MLX array to another, such as an activation or a pooling layer."""
 
-    def __call__(self, x: array, /) -> array:
-        """Apply the layer to ``x``."""
-        ...
+    def __call__(self, x: array, /) -> array: ...
 
 
 class IndexedUpdate(Protocol):
     """The scatter operations of ``array.at[indices]``; each returns a new array."""
 
-    def add(self, value: ArrayOperand | HostArray) -> array:
-        """Add ``value`` at the selected indices, accumulating repeated indices."""
-        ...
-
-    def subtract(self, value: ArrayOperand | HostArray) -> array:
-        """Subtract ``value`` at the selected indices, accumulating repeated indices."""
-        ...
-
-    def multiply(self, value: ArrayOperand | HostArray) -> array:
-        """Multiply by ``value`` at the selected indices, accumulating repeated indices."""
-        ...
-
-    def divide(self, value: ArrayOperand | HostArray) -> array:
-        """Divide by ``value`` at the selected indices, accumulating repeated indices."""
-        ...
-
-    def maximum(self, value: ArrayOperand | HostArray) -> array:
-        """Take the elementwise maximum with ``value`` at the selected indices."""
-        ...
-
-    def minimum(self, value: ArrayOperand | HostArray) -> array:
-        """Take the elementwise minimum with ``value`` at the selected indices."""
-        ...
+    def add(self, value: ArrayOperand | HostArray) -> array: ...
+    def subtract(self, value: ArrayOperand | HostArray) -> array: ...
+    def multiply(self, value: ArrayOperand | HostArray) -> array: ...
+    def divide(self, value: ArrayOperand | HostArray) -> array: ...
+    def maximum(self, value: ArrayOperand | HostArray) -> array: ...
+    def minimum(self, value: ArrayOperand | HostArray) -> array: ...
 
 
 class IndexedUpdates(Protocol):
     """The object ``array.at``; indexing it selects the elements an update applies to."""
 
-    def __getitem__(self, indices: object, /) -> IndexedUpdate:
-        """Select the elements to update."""
-        ...
+    def __getitem__(self, indices: object, /) -> IndexedUpdate: ...
 
 
 class MetalRuntime(Protocol):
     """The part of ``mx.metal`` used to check backend availability."""
 
-    def is_available(self) -> bool:
-        """Return whether the Metal backend is present on this host."""
-        ...
+    def is_available(self) -> bool: ...
 
 
 class RandomRuntime(Protocol):
     """The part of ``mx.random`` used for seeded sampling."""
 
-    def key(self, seed: int) -> array:
-        """Create an explicit random key from a seed."""
-        ...
-
-    def seed(self, seed: int) -> None:
-        """Set the default random seed."""
-        ...
-
+    def key(self, seed: int) -> array: ...
+    def seed(self, seed: int) -> None: ...
     def uniform(
         self,
         low: Scalar | array = 0,
@@ -147,9 +112,7 @@ class RandomRuntime(Protocol):
         dtype: Dtype | None = ...,
         key: array | None = None,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Draw uniformly distributed values in ``[low, high)``."""
-        ...
+    ) -> array: ...
 
     def normal(
         self,
@@ -159,9 +122,7 @@ class RandomRuntime(Protocol):
         scale: Scalar | array | None = None,
         key: array | None = None,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Draw normally distributed values with the given mean and standard deviation."""
-        ...
+    ) -> array: ...
 
 
 class FastRuntime(Protocol):
@@ -175,9 +136,7 @@ class FastRuntime(Protocol):
         eps: float,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Normalize the last axis, then scale and shift with optional parameters."""
-        ...
+    ) -> array: ...
 
     def scaled_dot_product_attention(
         self,
@@ -190,9 +149,7 @@ class FastRuntime(Protocol):
         sinks: array | None = None,
         force_fused: bool = False,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Compute fused attention over queries, keys and values."""
-        ...
+    ) -> array: ...
 
     def metal_kernel(
         self,
@@ -204,9 +161,7 @@ class FastRuntime(Protocol):
         ensure_row_contiguous: bool = True,
         atomic_outputs: bool = False,
         compile_options: Mapping[str, str] | None = None,
-    ) -> MetalKernel:
-        """Compile Metal source into a kernel callable with the declared arguments."""
-        ...
+    ) -> MetalKernel: ...
 
 
 class NeuralRuntime(Protocol):
@@ -221,38 +176,20 @@ class NeuralRuntime(Protocol):
         kernel_size: int | tuple[int, int],
         stride: int | tuple[int, int] | None = None,
         padding: int | tuple[int, int] | None = 0,
-    ) -> ArrayLayer:
-        """Build a 2-D max pooling layer over channels-last input."""
-        ...
+    ) -> ArrayLayer: ...
 
     def MaxPool3d(
         self,
         kernel_size: int | tuple[int, int, int],
         stride: int | tuple[int, int, int] | None = None,
         padding: int | tuple[int, int, int] | None = 0,
-    ) -> ArrayLayer:
-        """Build a 3-D max pooling layer over channels-last input."""
-        ...
+    ) -> ArrayLayer: ...
 
-    def relu(self, x: array) -> array:
-        """Apply the rectified linear unit."""
-        ...
-
-    def leaky_relu(self, x: array, negative_slope: float = 0.01) -> array:
-        """Apply leaky ReLU with the selected negative slope."""
-        ...
-
-    def gelu(self, x: array) -> array:
-        """Apply the exact Gaussian error linear unit."""
-        ...
-
-    def elu(self, x: array, alpha: float = 1.0) -> array:
-        """Apply the exponential linear unit."""
-        ...
-
-    def silu(self, x: array) -> array:
-        """Apply the sigmoid linear unit."""
-        ...
+    def relu(self, x: array) -> array: ...
+    def leaky_relu(self, x: array, negative_slope: float = 0.01) -> array: ...
+    def gelu(self, x: array) -> array: ...
+    def elu(self, x: array, alpha: float = 1.0) -> array: ...
+    def silu(self, x: array) -> array: ...
 
 
 class UtilsRuntime(Protocol):
@@ -265,9 +202,7 @@ class UtilsRuntime(Protocol):
         prefix: str = "",
         is_leaf: Callable[[object], bool] | None = None,
         destination: None = None,
-    ) -> list[tuple[str, T]]:
-        """Flatten a tree into ``(dotted path, leaf)`` pairs."""
-        ...
+    ) -> list[tuple[str, T]]: ...
 
     @overload
     def tree_flatten[T](
@@ -276,14 +211,9 @@ class UtilsRuntime(Protocol):
         prefix: str,
         is_leaf: Callable[[object], bool] | None,
         destination: dict[str, T],
-    ) -> dict[str, T]:
-        """Flatten a tree into the given dictionary keyed by dotted path."""
-        ...
+    ) -> dict[str, T]: ...
 
-    def tree_unflatten[T](self, tree: list[tuple[str, T]] | dict[str, T]) -> Tree[T]:
-        """Rebuild the nested tree from dotted-path leaves."""
-        ...
-
+    def tree_unflatten[T](self, tree: list[tuple[str, T]] | dict[str, T]) -> Tree[T]: ...
     def tree_map_with_path[T, R](
         self,
         fn: Callable[..., R],
@@ -291,123 +221,71 @@ class UtilsRuntime(Protocol):
         *rest: Tree[T],
         is_leaf: Callable[[object], bool] | None = None,
         path: str | None = None,
-    ) -> Tree[R]:
-        """Apply ``fn(path, leaf, *rest_leaves)`` to every leaf of the tree."""
-        ...
+    ) -> Tree[R]: ...
 
 
 class MlxRuntime(Protocol):
     """The part of ``mlx.core`` used by MedMLX code, so modules take an injected ``mx``."""
 
     @property
-    def __version__(self) -> str:
-        """Return the installed MLX version."""
-        ...
+    def __version__(self) -> str: ...
 
     @property
-    def __file__(self) -> str:
-        """Return the path of the MLX extension module."""
-        ...
+    def __file__(self) -> str: ...
 
     @property
-    def array(self) -> ArrayConstructor:
-        """Return the MLX array constructor, which also accepts NumPy arrays."""
-        ...
+    def array(self) -> ArrayConstructor: ...
 
     @property
-    def float32(self) -> Dtype:
-        """Return the single-precision floating dtype."""
-        ...
+    def float32(self) -> Dtype: ...
 
     @property
-    def float16(self) -> Dtype:
-        """Return the half-precision floating dtype."""
-        ...
+    def float16(self) -> Dtype: ...
 
     @property
-    def bfloat16(self) -> Dtype:
-        """Return the bfloat16 dtype."""
-        ...
+    def bfloat16(self) -> Dtype: ...
 
     @property
-    def complex64(self) -> Dtype:
-        """Return the 64-bit complex dtype."""
-        ...
+    def complex64(self) -> Dtype: ...
 
     @property
-    def int32(self) -> Dtype:
-        """Return the signed 32-bit integer dtype."""
-        ...
+    def int32(self) -> Dtype: ...
 
     @property
-    def int64(self) -> Dtype:
-        """Return the signed 64-bit integer dtype."""
-        ...
+    def int64(self) -> Dtype: ...
 
     @property
-    def uint16(self) -> Dtype:
-        """Return the unsigned 16-bit integer dtype."""
-        ...
+    def uint16(self) -> Dtype: ...
 
     @property
-    def uint32(self) -> Dtype:
-        """Return the unsigned 32-bit integer dtype."""
-        ...
+    def uint32(self) -> Dtype: ...
 
     @property
-    def bool_(self) -> Dtype:
-        """Return the boolean dtype."""
-        ...
+    def bool_(self) -> Dtype: ...
 
     @property
-    def gpu(self) -> DeviceType:
-        """Return the GPU device kind accepted by ``set_default_device``."""
-        ...
+    def gpu(self) -> DeviceType: ...
 
     @property
-    def fast(self) -> FastRuntime:
-        """Return the fused-operation namespace."""
-        ...
+    def fast(self) -> FastRuntime: ...
 
     @property
-    def metal(self) -> MetalRuntime:
-        """Return the Metal backend namespace."""
-        ...
+    def metal(self) -> MetalRuntime: ...
 
     @property
-    def random(self) -> RandomRuntime:
-        """Return the random-number namespace."""
-        ...
-
-    def eval(self, *args: ArrayTree) -> None:
-        """Evaluate the given arrays and their dependencies in place."""
-        ...
-
-    def async_eval(self, *args: ArrayTree) -> None:
-        """Schedule arrays without waiting for their Metal work to finish."""
-        ...
-
-    def synchronize(self, stream: StreamOrDevice = None) -> None:
-        """Wait for the work queued on a stream, or on the default stream."""
-        ...
-
-    def stream(self, s: Stream | ThreadLocalStream | Device | DeviceType) -> StreamContext:
-        """Return a context manager that runs operations on the given stream or device."""
-        ...
-
-    def new_thread_local_stream(self, device: Device | DeviceType) -> ThreadLocalStream:
-        """Create a stream that is unique to each thread on the given device."""
-        ...
-
+    def random(self) -> RandomRuntime: ...
+    def eval(self, *args: ArrayTree) -> None: ...
+    def async_eval(self, *args: ArrayTree) -> None: ...
+    def synchronize(self, stream: StreamOrDevice = None) -> None: ...
+    def stream(self, s: Stream | ThreadLocalStream | Device | DeviceType) -> StreamContext: ...
+    def new_thread_local_stream(self, device: Device | DeviceType) -> ThreadLocalStream: ...
     def compile[**P, R](
         self,
         fun: Callable[P, R],
         inputs: object | None = None,
         outputs: object | None = None,
         shapeless: bool = False,
-    ) -> Callable[P, R]:
-        """Compile a function, capturing the given state and shape options."""
-        ...
+    ) -> Callable[P, R]: ...
 
     @overload
     def load(
@@ -418,9 +296,7 @@ class MlxRuntime(Protocol):
         return_metadata: Literal[False] = False,
         *,
         stream: StreamOrDevice = None,
-    ) -> dict[str, array]:
-        """Load the arrays of a safetensors file."""
-        ...
+    ) -> dict[str, array]: ...
 
     @overload
     def load(
@@ -431,9 +307,7 @@ class MlxRuntime(Protocol):
         return_metadata: Literal[True],
         *,
         stream: StreamOrDevice = None,
-    ) -> tuple[dict[str, array], dict[str, str]]:
-        """Load the arrays and the string metadata of a safetensors file."""
-        ...
+    ) -> tuple[dict[str, array], dict[str, str]]: ...
 
     @overload
     def load(
@@ -444,131 +318,45 @@ class MlxRuntime(Protocol):
         return_metadata: bool = False,
         *,
         stream: StreamOrDevice = None,
-    ) -> array | dict[str, array] | tuple[dict[str, array], dict[str, str]]:
-        """Load an array, an archive of arrays, or arrays with metadata, by file format."""
-        ...
+    ) -> array | dict[str, array] | tuple[dict[str, array], dict[str, str]]: ...
 
     def save_safetensors(
         self,
         file: str | Path | BinaryIO,
         arrays: dict[str, array],
         metadata: dict[str, str] | None = None,
-    ) -> None:
-        """Write named arrays and optional string metadata to a safetensors file."""
-        ...
+    ) -> None: ...
 
-    def reset_peak_memory(self) -> None:
-        """Reset the backend's peak memory counter."""
-        ...
-
-    def get_peak_memory(self) -> int:
-        """Return the peak memory use recorded since the last reset, in bytes."""
-        ...
-
-    def get_active_memory(self) -> int:
-        """Return the memory held by live arrays, in bytes."""
-        ...
-
-    def get_cache_memory(self) -> int:
-        """Return the memory held by the allocator cache, in bytes."""
-        ...
-
-    def get_memory_limit(self) -> int:
-        """Return the allocator's memory limit, in bytes."""
-        ...
-
-    def set_memory_limit(self, limit: int) -> int:
-        """Set the allocator's memory limit in bytes and return the previous limit."""
-        ...
-
-    def set_cache_limit(self, limit: int) -> int:
-        """Set the allocator cache limit in bytes and return the previous limit."""
-        ...
-
-    def clear_cache(self) -> None:
-        """Release the allocator's cached buffers."""
-        ...
-
-    def device_info(self, d: Device | DeviceType | None = None) -> dict[str, str | int]:
-        """Return the properties of a device, or of the default device."""
-        ...
-
-    def default_device(self) -> Device:
-        """Return the device that new arrays are placed on."""
-        ...
-
-    def set_default_device(self, device: Device | DeviceType) -> None:
-        """Place new arrays on the given device."""
-        ...
-
+    def reset_peak_memory(self) -> None: ...
+    def get_peak_memory(self) -> int: ...
+    def get_active_memory(self) -> int: ...
+    def get_cache_memory(self) -> int: ...
+    def get_memory_limit(self) -> int: ...
+    def set_memory_limit(self, limit: int) -> int: ...
+    def set_cache_limit(self, limit: int) -> int: ...
+    def clear_cache(self) -> None: ...
+    def device_info(self, d: Device | DeviceType | None = None) -> dict[str, str | int]: ...
+    def default_device(self) -> Device: ...
+    def set_default_device(self, device: Device | DeviceType) -> None: ...
     def reshape(self, a: array, /, shape: Sequence[int], *, stream: StreamOrDevice = None) -> array:
-        """Return ``a`` with its elements reinterpreted in ``shape``."""
         ...
 
-    def abs(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise absolute value."""
-        ...
-
-    def cos(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise cosine."""
-        ...
-
-    def sin(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise sine."""
-        ...
-
-    def exp(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise exponential."""
-        ...
-
-    def expm1(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise ``exp(a) - 1``."""
-        ...
-
-    def log(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise natural logarithm."""
-        ...
-
-    def log1p(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise ``log(1 + a)``."""
-        ...
-
-    def erf(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise Gauss error function."""
-        ...
-
-    def reciprocal(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise reciprocal."""
-        ...
-
-    def rsqrt(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise reciprocal square root."""
-        ...
-
-    def sqrt(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise square root."""
-        ...
-
-    def square(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise square."""
-        ...
-
-    def sigmoid(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise logistic function."""
-        ...
-
-    def floor(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise greatest integer not above each value."""
-        ...
-
-    def ceil(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise least integer not below each value."""
-        ...
-
-    def isfinite(self, a: array, stream: StreamOrDevice = None) -> array:
-        """Return a boolean array marking elements that are neither infinite nor NaN."""
-        ...
-
+    def abs(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def cos(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def sin(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def exp(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def expm1(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def log(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def log1p(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def erf(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def reciprocal(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def rsqrt(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def sqrt(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def square(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def sigmoid(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def floor(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def ceil(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def isfinite(self, a: array, stream: StreamOrDevice = None) -> array: ...
     def softmax(
         self,
         a: array,
@@ -577,9 +365,7 @@ class MlxRuntime(Protocol):
         *,
         precise: bool = False,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Apply softmax along the given axes."""
-        ...
+    ) -> array: ...
 
     @overload
     def arange(
@@ -590,9 +376,7 @@ class MlxRuntime(Protocol):
         dtype: Dtype | None = None,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return evenly spaced values from ``start`` up to ``stop``."""
-        ...
+    ) -> array: ...
 
     @overload
     def arange(
@@ -602,9 +386,7 @@ class MlxRuntime(Protocol):
         dtype: Dtype | None = None,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return evenly spaced values from zero up to ``stop``."""
-        ...
+    ) -> array: ...
 
     def take(
         self,
@@ -614,9 +396,7 @@ class MlxRuntime(Protocol):
         axis: int | None = None,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Gather entries at ``indices`` along ``axis``, or from the flattened array."""
-        ...
+    ) -> array: ...
 
     def zeros(
         self,
@@ -624,9 +404,7 @@ class MlxRuntime(Protocol):
         dtype: Dtype | None = ...,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return a zero-filled array of the given shape and dtype."""
-        ...
+    ) -> array: ...
 
     def ones(
         self,
@@ -634,21 +412,15 @@ class MlxRuntime(Protocol):
         dtype: Dtype | None = ...,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return a one-filled array of the given shape and dtype."""
-        ...
+    ) -> array: ...
 
     def zeros_like(
         self, a: array, /, dtype: Dtype | None = None, *, stream: StreamOrDevice = None
-    ) -> array:
-        """Return a zero-filled array shaped like ``a``."""
-        ...
+    ) -> array: ...
 
     def ones_like(
         self, a: array, /, dtype: Dtype | None = None, *, stream: StreamOrDevice = None
-    ) -> array:
-        """Return a one-filled array shaped like ``a``."""
-        ...
+    ) -> array: ...
 
     def full(
         self,
@@ -657,9 +429,7 @@ class MlxRuntime(Protocol):
         dtype: Dtype | None = None,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return an array of the given shape filled with ``vals``."""
-        ...
+    ) -> array: ...
 
     def eye(
         self,
@@ -669,21 +439,15 @@ class MlxRuntime(Protocol):
         dtype: Dtype | None = ...,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return a matrix with ones on the ``k``-th diagonal and zeros elsewhere."""
-        ...
+    ) -> array: ...
 
     def minimum(
         self, a: ArrayOperand, b: ArrayOperand, /, *, stream: StreamOrDevice = None
-    ) -> array:
-        """Return the elementwise smaller of two operands."""
-        ...
+    ) -> array: ...
 
     def maximum(
         self, a: ArrayOperand, b: ArrayOperand, /, *, stream: StreamOrDevice = None
-    ) -> array:
-        """Return the elementwise larger of two operands."""
-        ...
+    ) -> array: ...
 
     def clip(
         self,
@@ -693,26 +457,16 @@ class MlxRuntime(Protocol):
         a_max: ArrayOperand | None,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Limit each element to ``[a_min, a_max]``, leaving an omitted bound open."""
-        ...
+    ) -> array: ...
 
     def bitwise_and(self, a: ArrayOperand, b: ArrayOperand, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise bitwise AND of two integer operands."""
         ...
 
     def left_shift(self, a: ArrayOperand, b: ArrayOperand, stream: StreamOrDevice = None) -> array:
-        """Shift each element of ``a`` left by the matching element of ``b``."""
         ...
 
-    def logical_or(self, a: array, b: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise logical OR of two arrays."""
-        ...
-
-    def logical_not(self, a: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Return the elementwise logical NOT of an array."""
-        ...
-
+    def logical_or(self, a: array, b: array, /, *, stream: StreamOrDevice = None) -> array: ...
+    def logical_not(self, a: array, /, *, stream: StreamOrDevice = None) -> array: ...
     def where(
         self,
         condition: ArrayOperand,
@@ -721,14 +475,9 @@ class MlxRuntime(Protocol):
         /,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Select ``x`` where ``condition`` is true and ``y`` elsewhere."""
-        ...
+    ) -> array: ...
 
-    def matmul(self, a: array, b: array, /, *, stream: StreamOrDevice = None) -> array:
-        """Multiply two arrays with matrix multiplication semantics."""
-        ...
-
+    def matmul(self, a: array, b: array, /, *, stream: StreamOrDevice = None) -> array: ...
     def addmm(
         self,
         c: array,
@@ -739,9 +488,7 @@ class MlxRuntime(Protocol):
         beta: float = 1.0,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return ``beta * c + alpha * (a @ b)``."""
-        ...
+    ) -> array: ...
 
     def all(
         self,
@@ -751,9 +498,7 @@ class MlxRuntime(Protocol):
         keepdims: bool = False,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return whether every element is true over the given axes."""
-        ...
+    ) -> array: ...
 
     def any(
         self,
@@ -763,9 +508,7 @@ class MlxRuntime(Protocol):
         keepdims: bool = False,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return whether any element is true over the given axes."""
-        ...
+    ) -> array: ...
 
     def sum(
         self,
@@ -775,9 +518,7 @@ class MlxRuntime(Protocol):
         keepdims: bool = False,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return the sum over the given axes."""
-        ...
+    ) -> array: ...
 
     def min(
         self,
@@ -787,9 +528,7 @@ class MlxRuntime(Protocol):
         keepdims: bool = False,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return the minimum over the given axes."""
-        ...
+    ) -> array: ...
 
     def max(
         self,
@@ -799,9 +538,7 @@ class MlxRuntime(Protocol):
         keepdims: bool = False,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return the maximum over the given axes."""
-        ...
+    ) -> array: ...
 
     def argmax(
         self,
@@ -811,9 +548,7 @@ class MlxRuntime(Protocol):
         keepdims: bool = False,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return the index of the largest value along ``axis``, or in the flattened array."""
-        ...
+    ) -> array: ...
 
     def argmin(
         self,
@@ -823,9 +558,7 @@ class MlxRuntime(Protocol):
         keepdims: bool = False,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return the index of the smallest value along ``axis``, or in the flattened array."""
-        ...
+    ) -> array: ...
 
     def mean(
         self,
@@ -835,9 +568,7 @@ class MlxRuntime(Protocol):
         keepdims: bool = False,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return the arithmetic mean over the given axes."""
-        ...
+    ) -> array: ...
 
     def var(
         self,
@@ -848,21 +579,15 @@ class MlxRuntime(Protocol):
         ddof: int = 0,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return the variance over the given axes with ``ddof`` correction."""
-        ...
+    ) -> array: ...
 
     def swapaxes(
         self, a: array, /, axis1: int, axis2: int, *, stream: StreamOrDevice = None
-    ) -> array:
-        """Return ``a`` with two axes exchanged."""
-        ...
+    ) -> array: ...
 
     def moveaxis(
         self, a: array, /, source: int, destination: int, *, stream: StreamOrDevice = None
-    ) -> array:
-        """Return ``a`` with one axis moved to a new position."""
-        ...
+    ) -> array: ...
 
     def transpose(
         self,
@@ -871,9 +596,7 @@ class MlxRuntime(Protocol):
         axes: Sequence[int] | None = None,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return ``a`` with its axes permuted, reversing them when ``axes`` is omitted."""
-        ...
+    ) -> array: ...
 
     def squeeze(
         self,
@@ -882,27 +605,19 @@ class MlxRuntime(Protocol):
         axis: int | Sequence[int] | None = None,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Remove axes of length one."""
-        ...
+    ) -> array: ...
 
     def expand_dims(
         self, a: array, /, axis: int | Sequence[int], *, stream: StreamOrDevice = None
-    ) -> array:
-        """Insert axes of length one at the given positions."""
-        ...
+    ) -> array: ...
 
     def broadcast_to(
         self, a: ArrayOperand, /, shape: Sequence[int], *, stream: StreamOrDevice = None
-    ) -> array:
-        """Broadcast ``a`` to ``shape``."""
-        ...
+    ) -> array: ...
 
     def tile(
         self, a: array, reps: int | Sequence[int], /, *, stream: StreamOrDevice = None
-    ) -> array:
-        """Repeat ``a`` as a block ``reps`` times along each axis."""
-        ...
+    ) -> array: ...
 
     def flip(
         self,
@@ -911,9 +626,7 @@ class MlxRuntime(Protocol):
         axis: int | Sequence[int] | None = None,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Reverse the elements along the given axes."""
-        ...
+    ) -> array: ...
 
     def roll(
         self,
@@ -923,27 +636,19 @@ class MlxRuntime(Protocol):
         /,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Shift elements circularly along the given axes."""
-        ...
+    ) -> array: ...
 
     def contiguous(
         self, a: array, /, allow_col_major: bool = False, *, stream: StreamOrDevice = None
-    ) -> array:
-        """Return an array with a row-contiguous memory layout."""
-        ...
+    ) -> array: ...
 
     def concatenate(
         self, arrays: Sequence[array], axis: int | None = 0, *, stream: StreamOrDevice = None
-    ) -> array:
-        """Join arrays along an existing axis."""
-        ...
+    ) -> array: ...
 
     def stack(
         self, arrays: Sequence[array], axis: int | None = 0, *, stream: StreamOrDevice = None
-    ) -> array:
-        """Join equally shaped arrays along a new axis."""
-        ...
+    ) -> array: ...
 
     def split(
         self,
@@ -953,9 +658,7 @@ class MlxRuntime(Protocol):
         axis: int = 0,
         *,
         stream: StreamOrDevice = None,
-    ) -> list[array]:
-        """Split ``a`` into equal sections or at the given indices along ``axis``."""
-        ...
+    ) -> list[array]: ...
 
     def meshgrid(
         self,
@@ -963,9 +666,7 @@ class MlxRuntime(Protocol):
         sparse: bool | None = False,
         indexing: str | None = "xy",
         stream: StreamOrDevice = None,
-    ) -> tuple[array, ...]:
-        """Return coordinate arrays from one-dimensional coordinate vectors."""
-        ...
+    ) -> tuple[array, ...]: ...
 
     def repeat(
         self,
@@ -974,9 +675,7 @@ class MlxRuntime(Protocol):
         axis: int | None = None,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Repeat each element ``repeats`` times along ``axis``, or in flattened order."""
-        ...
+    ) -> array: ...
 
     def slice_update(
         self,
@@ -986,9 +685,7 @@ class MlxRuntime(Protocol):
         axes: Sequence[int],
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Return ``a`` with a slice starting at ``start_indices`` replaced by ``update``."""
-        ...
+    ) -> array: ...
 
     def pad(
         self,
@@ -998,9 +695,7 @@ class MlxRuntime(Protocol):
         constant_values: ArrayOperand = 0,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Pad each axis to the requested widths using the given boundary rule."""
-        ...
+    ) -> array: ...
 
     def conv1d(
         self,
@@ -1013,9 +708,7 @@ class MlxRuntime(Protocol):
         groups: int = 1,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Convolve NLC input with an OLI filter, optionally in depthwise groups."""
-        ...
+    ) -> array: ...
 
     def conv2d(
         self,
@@ -1028,9 +721,7 @@ class MlxRuntime(Protocol):
         groups: int = 1,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Convolve NHWC input with an OHWI filter, optionally in depthwise groups."""
-        ...
+    ) -> array: ...
 
     def conv3d(
         self,
@@ -1043,9 +734,7 @@ class MlxRuntime(Protocol):
         groups: int = 1,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Convolve NDHWC input with an ODHWI filter, optionally in depthwise groups."""
-        ...
+    ) -> array: ...
 
     def conv_transpose2d(
         self,
@@ -1059,9 +748,7 @@ class MlxRuntime(Protocol):
         groups: int = 1,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Transpose-convolve NHWC input with an OHWI filter, growing each spatial axis."""
-        ...
+    ) -> array: ...
 
     def conv_transpose3d(
         self,
@@ -1075,6 +762,4 @@ class MlxRuntime(Protocol):
         groups: int = 1,
         *,
         stream: StreamOrDevice = None,
-    ) -> array:
-        """Transpose-convolve NDHWC input with an ODHWI filter, growing each spatial axis."""
-        ...
+    ) -> array: ...

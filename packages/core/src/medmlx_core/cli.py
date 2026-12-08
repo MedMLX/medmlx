@@ -270,8 +270,16 @@ def _annotation(parameter: inspect.Parameter, namespace: dict[str, object]) -> o
     return get_type_hints(holder, globalns=namespace)[parameter.name]
 
 
-def _members(annotation: object) -> tuple[list[object], bool]:
-    """Flatten aliases and unions; return the non-``None`` members and whether ``None`` was one."""
+def evaluate_annotation(callable_object: Callable[..., object], annotation: object) -> object:
+    """Resolve string annotation in ``callable_object``'s module globals when needed."""
+    if not isinstance(annotation, str):
+        return annotation
+    namespace = cast(dict[str, object], getattr(inspect.unwrap(callable_object), "__globals__", {}))
+    return eval(annotation, namespace)
+
+
+def annotation_members(annotation: object) -> tuple[list[object], bool]:
+    """Flatten aliases, ``NewType`` and unions into non-``None`` members and an optional flag."""
     found: list[object] = []
     optional = False
     pending = [annotation]
@@ -279,6 +287,8 @@ def _members(annotation: object) -> tuple[list[object], bool]:
         item = pending.pop(0)
         if isinstance(item, TypeAliasType):
             pending.insert(0, item.__value__)
+        elif (supertype := getattr(item, "__supertype__", None)) is not None:
+            pending.insert(0, supertype)
         elif item is NoneType or item is None:
             optional = True
         elif get_origin(item) in (Union, UnionType):
@@ -286,6 +296,11 @@ def _members(annotation: object) -> tuple[list[object], bool]:
         else:
             found.append(item)
     return found, optional
+
+
+def _members(annotation: object) -> tuple[list[object], bool]:
+    """Flatten aliases and unions; return the non-``None`` members and whether ``None`` was one."""
+    return annotation_members(annotation)
 
 
 def _text_like(annotation: object) -> bool:

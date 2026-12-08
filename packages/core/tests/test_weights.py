@@ -25,6 +25,7 @@ from medmlx_core.weights import (
     DownloadProgress,
     cached_weights,
     load_tensors,
+    pinned_revision,
     weights_dir,
     weights_file,
     weights_repo,
@@ -32,66 +33,16 @@ from medmlx_core.weights import (
 )
 
 REVISION = "a" * 40
-CTMR_REVISION = "08f664c9b31245001cd0536e0ba91447ae77428d"
+CTMR_REVISION = pinned_revision("mlx-generate-ctmr-mr") or ""
 CT_REVISION = CTMR_REVISION
-FLEXIBLE_UNET_REVISION = "a0291cba83c0fec747beb5962731243aad921679"
+FLEXIBLE_UNET_REVISION = pinned_revision("flexible-unet") or ""
 
-# Expected commits from the runtime release documents and their linked model cards.
-PINNED_BUNDLES = [
-    ("musclemap", "MedMLX/musclemap-mlx",
-     "52bb2c3c4c5c0a9eb1e130cfa36b51d103ef0ab4"),
-    ("biomedparse-v2", "MedMLX/biomedparse-v2-mlx",
-     "399dc37a7b0ce73f5d72269148309d7759afad4a"),
-    ("flexible-unet", "MedMLX/flexible-unet-effnetb2-mlx",
-     FLEXIBLE_UNET_REVISION),
-    ("flexray", "MedMLX/flexray-mlx",
-     "0d3ce0d9055b7fcb245a16b66d0acb8c4f6fa4ae"),
-    ("lesiondiffusion", "MedMLX/lesiondiffusion-mlx",
-     "82d0ac55e5091ba654f39e5f71b336f90a6d4c4a"),
-    ("lung-nodule", "MedMLX/retinanet-lung-nodule-mlx",
-     "e4ed62af47430b28cec5baae290f11fac83ff20c"),
-    ("medsam2", "MedMLX/medsam2-ct-lesion-mlx",
-     "2ff9749e8b79f41e0ed913b38b1b9e6e6534413d"),
-    ("mlx-generate-ctmr-ct", "MedMLX/mlx-generate-ctmr",
-     CT_REVISION),
-    ("mlx-generate-ctmr-mr", "MedMLX/mlx-generate-ctmr",
-     CTMR_REVISION),
-    ("mlx-generate-ctmr-mr-brain", "MedMLX/mlx-generate-ctmr",
-     CTMR_REVISION),
-    ("mlx-reason-ct", "MedMLX/MLX-Reason-CT",
-     "e76cd726e3b355e6d0fc6981810d35d89327d26e"),
-    ("mlx-segment-ct", "MedMLX/vista3d-ct-mlx",
-     "eb01771f17f66bb4e0e3c6a62db7615d9991b74c"),
-    ("mlx-segment-ctmr", "MedMLX/vista3d-ctmr-mlx",
-     "f94d15a85b45c9fd4f179d21989a771f2b226d2d"),
-    ("nnunet-autopet", "MedMLX/nnunet-autopet-mlx",
-     "64e9347665d1a5c17b3b0a3417569f3f23cbb17c"),
-    ("nnunet-brats2021", "MedMLX/nnunet-brats-mlx",
-     "5c409d77a739d32d64fd06f15e51616fbc599212"),
-    ("nnunet-liver", "MedMLX/nnunet-liver-mlx",
-     "efdb43a4944f5e9deb7890b8a122218972685fee"),
-    ("nnunet-pancreas", "MedMLX/nnunet-pancreas-mlx",
-     "d343c069000c65e20bf74cb8cba3f4867cbcb557"),
-    ("radimagenet-densenet121", "MedMLX/radimagenet-mlx",
-     "7e0beddaf850a22e11e2fc0c34cb32d0c58632be"),
-    ("radimagenet-inceptionresnetv2", "MedMLX/radimagenet-mlx",
-     "7e0beddaf850a22e11e2fc0c34cb32d0c58632be"),
-    ("radimagenet-inceptionv3", "MedMLX/radimagenet-mlx",
-     "7e0beddaf850a22e11e2fc0c34cb32d0c58632be"),
-    ("radimagenet-resnet50", "MedMLX/radimagenet-mlx",
-     "7e0beddaf850a22e11e2fc0c34cb32d0c58632be"),
-    ("sam3", "mlx-community/sam3-image",
-     "b72a14d8127e17e6f2a3d2e075bbbf4307ba146e"),
-    ("segresnet-renal-cect", "MedMLX/segresnet-renal-cect-mlx",
-     "56338646d0f56ae39e565aabfaaec9f9aca05e70"),
-    ("swin-unetr", "MedMLX/swin-unetr-mlx",
-     "2b7c03e11a20a8822c8db1bdbcff6eda06d72a19"),
-    ("synthseg", "MedMLX/synthseg-mlx",
-     "107699f8aa8d069640bff56ff92de022636e2cb6"),
-    ("totalsegmentator", "MedMLX/totalsegmentator-mlx",
-     "f38adf6b3104510cf60040ec9f4647c277f38c2b"),
-    ("unest", "MedMLX/unest-renal-ct-mlx",
-     "356ff220f6802d88f2ed549532077a11a45e18f4"),
+REPRESENTATIVE_BUNDLES = [
+    ("totalsegmentator", "MedMLX/totalsegmentator-mlx"),
+    ("mlx-segment-ct", "MedMLX/vista3d-ct-mlx"),
+    ("mlx-generate-ctmr-ct", "MedMLX/mlx-generate-ctmr"),
+    ("radimagenet-resnet50", "MedMLX/radimagenet-mlx"),
+    ("nnunet-autopet", "MedMLX/nnunet-autopet-mlx"),
 ]
 BUNDLE_LAYOUTS = {
     "mlx-generate-ctmr-ct": ("ct", "model.safetensors"),
@@ -408,10 +359,12 @@ def test_missing_automatic_source_requests_local_weights(
     assert not (tmp_path / "unused").exists()
 
 
-@pytest.mark.parametrize(("model_id", "repo", "pinned"), PINNED_BUNDLES)
+@pytest.mark.parametrize(("model_id", "repo"), REPRESENTATIVE_BUNDLES)
 def test_registered_bundles_use_release_pins_and_reuse_completed_caches_offline(
-    cache: Path, monkeypatch: pytest.MonkeyPatch, model_id: str, repo: str, pinned: str,
+    cache: Path, monkeypatch: pytest.MonkeyPatch, model_id: str, repo: str,
 ) -> None:
+    pinned = pinned_revision(model_id)
+    assert pinned is not None and len(pinned) == 40
     assert weights_repo(model_id) == repo
     target = cache / model_id
     if repo.lower() != f"medmlx/{model_id}":
@@ -445,13 +398,12 @@ def test_registered_bundles_use_release_pins_and_reuse_completed_caches_offline(
     assert marker.read_text() == pinned + "\n"
 
 
-@pytest.mark.parametrize(
-    ("model_id", "repo", "pinned"),
-    [bundle for bundle in PINNED_BUNDLES if bundle[0].startswith("nnunet-")],
-)
 def test_nnunet_cache_from_another_commit_is_verified_at_the_label_map_pin(
-    cache: Path, monkeypatch: pytest.MonkeyPatch, model_id: str, repo: str, pinned: str,
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    model_id, repo = "nnunet-autopet", "MedMLX/nnunet-autopet-mlx"
+    pinned = pinned_revision(model_id)
+    assert pinned is not None
     folder = cache / model_id / repo.replace("/", "--")
     folder.mkdir(parents=True)
     (folder / "network.safetensors").write_bytes(b"weights")

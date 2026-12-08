@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import struct
 from collections.abc import Sequence
-from itertools import count
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -13,9 +13,31 @@ if TYPE_CHECKING:
 
 import numpy as np
 
-from medmlx_core.typing import MlxRuntime
+from medmlx_core.typing import MetalKernel, MlxRuntime
 
-_KERNEL_NAMESPACES = count()
+
+@lru_cache(maxsize=4)
+def _precision_kernels(mx: MlxRuntime) -> dict[str, MetalKernel]:
+    kernels = {
+        name: mx.fast.metal_kernel(
+            name=f"medmlx_float32_packed_{name}",
+            input_names=inputs,
+            output_names=outputs,
+            source=source,
+            header="#include <metal_simdgroup_matrix>\n#pragma clang fp contract(off)\n",
+        )
+        for name, (inputs, outputs, source) in _SOURCES.items()
+    }
+    kernels["conv"] = mx.fast.metal_kernel(
+        name="medmlx_float32_packed_conv",
+        input_names=["X", "W", "BIAS"],
+        output_names=["Y"],
+        source=_CONV_SOURCE,
+        header="#include <metal_simdgroup_matrix>\n#pragma clang fp contract(off)\n",
+        # Safe math keeps bias + 0 from dropping to bias for a negative-zero bias.
+        compile_options={"math_mode": "safe"},
+    )
+    return kernels
 
 # Ordered FP32 convolution, derived from the Apache-2.0 register-blocked kernel in
 # MedMLX/nnunet-mlx (src/nnunet_mlx/kernels/metal_fused_ordered_conv.py, 816e8e2).
@@ -275,29 +297,11 @@ class Float32Operators:
         """
         self.mx = mx
         self.groups = groups
-        namespace = next(_KERNEL_NAMESPACES)
         # Preserve the configured epsilon while keeping all tensor math float32.
         high = struct.unpack("f", struct.pack("f", eps))[0]
         self.eps = mx.array([high, eps - high], dtype=mx.float32)
-        self.kernels = {
-            name: mx.fast.metal_kernel(
-                name=f"medmlx_float32_packed_{namespace}_{name}",
-                input_names=inputs,
-                output_names=outputs,
-                source=source,
-                header="#include <metal_simdgroup_matrix>\n#pragma clang fp contract(off)\n",
-            )
-            for name, (inputs, outputs, source) in _SOURCES.items()
-        }
-        self.kernels["conv"] = mx.fast.metal_kernel(
-            name=f"medmlx_float32_packed_{namespace}_conv",
-            input_names=["X", "W", "BIAS"],
-            output_names=["Y"],
-            source=_CONV_SOURCE,
-            header="#include <metal_simdgroup_matrix>\n#pragma clang fp contract(off)\n",
-            # Safe math keeps bias + 0 from dropping to bias for a negative-zero bias.
-            compile_options={"math_mode": "safe"},
-        )
+        self.kernels = _precision_kernels(mx)
+        self._zero_bias: dict[int, Array] = {}
 
     def _run(
         self, name: str, inputs: list[Array], shape: tuple[int, ...], *sizes: int
@@ -339,7 +343,9 @@ class Float32Operators:
         mx = self.mx
         pads = (padding,) * 3 if isinstance(padding, int) else padding
         steps = (stride,) * 3 if isinstance(stride, int) else stride
-        padded = mx.pad(values, [(0, 0), (0, 0), *((p, p) for p in pads)])
+        padded = values if pads == (0, 0, 0) else mx.pad(
+            values, [(0, 0), (0, 0), *((p, p) for p in pads)]
+        )
         kernel = tuple(int(n) for n in weight.shape[2:])
         spatial = tuple(
             (int(n) + 2 * p - k) // s + 1
@@ -347,7 +353,14 @@ class Float32Operators:
         )
         batch, channels = map(int, values.shape[:2])
         out_channels = int(weight.shape[0])
-        initial = mx.zeros((out_channels,), dtype=mx.float32) if bias is None else bias
+        if bias is None:
+            initial = self._zero_bias.get(out_channels)
+            if initial is None:
+                initial = mx.zeros((out_channels,), dtype=mx.float32)
+                self._zero_bias[out_channels] = initial
+        else:
+            initial = bias
+        transposed_weight = mx.transpose(weight, (1, 2, 3, 4, 0))
         positions = batch * math.prod(spatial)
         # 4x4 fragments per simdgroup fit in registers; small maps use 2x4 so
         # enough threadgroups stay resident. Tiling does not change arithmetic.
@@ -383,7 +396,7 @@ class Float32Operators:
             XP=int(padded.shape[4]),
         )
         return self.kernels["conv"](
-            inputs=[padded, mx.transpose(weight, (1, 2, 3, 4, 0)), initial],
+            inputs=[padded, transposed_weight, initial],
             template=list(constants.items()),
             grid=(
                 32 * simdgroups,
@@ -397,6 +410,8 @@ class Float32Operators:
 
     def _moments(self, values: Array) -> tuple[Array, Array]:
         groups = int(values.shape[0]) * self.groups
+        if groups < 1 or int(values.size) < 1:
+            raise ValueError("GroupNorm requires non-empty input and positive group count")
         size = int(values.size) // groups
         vectors = size // 4
         tiles = max(1, (vectors + 15) // 16)

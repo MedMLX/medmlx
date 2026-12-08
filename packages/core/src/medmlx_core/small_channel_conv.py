@@ -26,14 +26,19 @@ type ConvLayout = Literal["ncdhw", "ndhwc"]
 # each output channel in weight order with safe FP32 FMA (bit-identical to
 # mx.conv3d on MLX 0.32.5 when HAS_BIAS is false).
 _SOURCE_1CH = r"""
+    const uint UD = dims[0], UH = dims[1], UW = dims[2];
+    const uint UHW = dims[3], SPATIAL = dims[4];
+    const int D = int(UD), H = int(UH), W = int(UW);
     uint voxel = thread_position_in_grid.x;
-    if (voxel >= uint(values_shape[0]) * D * H * W) return;
+    if (voxel >= uint(values_shape[0]) * SPATIAL) return;
     uint oc_base = threadgroup_position_in_grid.y * OC_BLK;
     uint oc_end = min(oc_base + OC_BLK, uint(O));
-    int x = int(voxel % W);
-    int y = int((voxel / W) % H);
-    int z = int((voxel / (W * H)) % D);
-    uint plane = (voxel / (W * H * D)) * D;
+    uint s = voxel % SPATIAL;
+    uint b = voxel / SPATIAL;
+    int x = int(s % UW);
+    int y = int((s / UW) % UH);
+    int z = int(s / UHW);
+    uint plane = b * UD;
     float taps[27];
     for (int kd = 0; kd < 3; ++kd) {
         int d = z + kd - 1;
@@ -43,12 +48,10 @@ _SOURCE_1CH = r"""
                 int w = x + kw - 1;
                 bool inside = d >= 0 && d < D && h >= 0 && h < H && w >= 0 && w < W;
                 taps[(kd * 3 + kh) * 3 + kw] =
-                    inside ? values[((plane + uint(d)) * H + uint(h)) * W + uint(w)] : 0.0f;
+                    inside ? values[((plane + uint(d)) * UH + uint(h)) * UW + uint(w)] : 0.0f;
             }
         }
     }
-    uint b = voxel / (D * H * W);
-    uint s = voxel % (D * H * W);
     for (uint c = oc_base; c < oc_end; ++c) {
         float sum = 0.0f;
         for (int tap = 0; tap < 27; ++tap) {
@@ -57,7 +60,7 @@ _SOURCE_1CH = r"""
         if (HAS_BIAS) sum += bias[c];
         ulong out_idx = CHANNELS_LAST
             ? ulong(voxel) * O + c
-            : (ulong(b) * O + c) * (D * H * W) + s;
+            : (ulong(b) * O + c) * SPATIAL + s;
         result[out_idx] = sum;
     }
 """
@@ -65,18 +68,20 @@ _SOURCE_1CH = r"""
 # 2..4-channel kernel: tiled by OC_BLK (<= 16) outputs per y-grid slice so
 # each inner channel loops over 27 taps in registers without register spill.
 _SOURCE_MULTI = r"""
+    const uint UD = dims[0], UH = dims[1], UW = dims[2];
+    const uint UHW = dims[3], spatial = dims[4];
+    const int D = int(UD), H = int(UH), W = int(UW);
     uint voxel = thread_position_in_grid.x;
-    if (voxel >= uint(values_shape[0]) * D * H * W) return;
+    if (voxel >= uint(values_shape[0]) * spatial) return;
     uint oc_base = threadgroup_position_in_grid.y * OC_BLK;
     uint oc_count = min(uint(OC_BLK), uint(O) - oc_base);
-    int x = int(voxel % W);
-    int y = int((voxel / W) % H);
-    int z = int((voxel / (W * H)) % D);
-    uint b = voxel / (D * H * W);
-    uint s = voxel % (D * H * W);
+    uint s = voxel % spatial;
+    uint b = voxel / spatial;
+    int x = int(s % UW);
+    int y = int((s / UW) % UH);
+    int z = int(s / UHW);
     float acc[16];
     for (uint i = 0; i < oc_count; ++i) acc[i] = 0.0f;
-    uint spatial = D * H * W;
     for (uint ic = 0; ic < CIN; ++ic) {
         float taps[27];
         for (int kd = 0; kd < 3; ++kd) {
@@ -89,9 +94,10 @@ _SOURCE_MULTI = r"""
                     float val = 0.0f;
                     if (inside) {
                         ulong in_pos = CHANNELS_LAST
-                            ? (((ulong(b) * D + uint(d)) * H + uint(h)) * W + uint(w)) * CIN + ic
+                            ? (((ulong(b) * UD + uint(d)) * UH + uint(h)) * UW + uint(w))
+                              * CIN + ic
                             : ((ulong(b) * CIN + ic) * spatial
-                               + (uint(d) * H + uint(h)) * W + uint(w));
+                               + (uint(d) * UH + uint(h)) * UW + uint(w));
                         val = values[in_pos];
                     }
                     taps[(kd * 3 + kh) * 3 + kw] = val;
@@ -121,24 +127,35 @@ _SOURCE_MULTI = r"""
 """
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=4)
 def _kernels(mx: MlxRuntime) -> tuple[MetalKernel, MetalKernel]:
     return (
         mx.fast.metal_kernel(
             name="medmlx_small_channel_conv3d_1ch",
-            input_names=["values", "weights", "bias"],
+            input_names=["values", "weights", "bias", "dims"],
             output_names=["result"],
             source=_SOURCE_1CH,
             compile_options={"math_mode": "safe"},
         ),
         mx.fast.metal_kernel(
             name="medmlx_small_channel_conv3d_multi",
-            input_names=["values", "weights", "bias"],
+            input_names=["values", "weights", "bias", "dims"],
             output_names=["result"],
             source=_SOURCE_MULTI,
             compile_options={"math_mode": "safe"},
         ),
     )
+
+
+@lru_cache(maxsize=4)
+def _zero_bias(mx: MlxRuntime) -> Array:
+    return mx.zeros((1,), dtype=mx.float32)
+
+
+@lru_cache(maxsize=64)
+def _dims_array(mx: MlxRuntime, depth: int, height: int, width: int) -> Array:
+    hw = height * width
+    return mx.array([depth, height, width, hw, depth * hw], dtype=mx.uint32)
 
 
 def _triple(value: int | tuple[int, int, int]) -> tuple[int, int, int]:
@@ -217,22 +234,25 @@ def small_channel_conv3d(
             f"small_channel_conv3d requires 1..4 channels and {expected_w_tail} weight tail"
         )
     out_channels = int(weight.shape[0])
+    if min(batch, depth, height, width, out_channels) <= 0:
+        raise ValueError("small_channel_conv3d requires positive dimensions and out_channels")
+    voxels = batch * depth * height * width
+    if voxels * out_channels >= 2**32:
+        raise ValueError("small_channel_conv3d output exceeds uint32 kernel index range")
     if bias is not None and tuple(int(n) for n in bias.shape) != (out_channels,):
         raise ValueError(f"bias shape {tuple(bias.shape)} != ({out_channels},)")
 
-    voxels = batch * depth * height * width
     kernel_1ch, kernel_multi = _kernels(mx)
-    bias_arr = bias if bias is not None else mx.zeros((1,), dtype=mx.float32)
+    bias_arr = bias if bias is not None else _zero_bias(mx)
+
+    dims = _dims_array(mx, depth, height, width)
 
     if in_channels == 1:
         oc_blk = 16 if out_channels > 32 else out_channels
         y_blocks = -(-out_channels // oc_blk)
         return kernel_1ch(
-            inputs=[values, weight, bias_arr],
+            inputs=[values, weight, bias_arr, dims],
             template=[
-                ("D", depth),
-                ("H", height),
-                ("W", width),
                 ("O", out_channels),
                 ("OC_BLK", oc_blk),
                 ("HAS_BIAS", bias is not None),
@@ -247,11 +267,8 @@ def small_channel_conv3d(
     oc_blk = 16
     y_blocks = -(-out_channels // oc_blk)
     return kernel_multi(
-        inputs=[values, weight, bias_arr],
+        inputs=[values, weight, bias_arr, dims],
         template=[
-            ("D", depth),
-            ("H", height),
-            ("W", width),
             ("CIN", in_channels),
             ("O", out_channels),
             ("OC_BLK", oc_blk),

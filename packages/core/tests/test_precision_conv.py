@@ -71,3 +71,16 @@ def test_conv_matches_float64_reference(
         stride,
     )
     np.testing.assert_allclose(np.array(actual, dtype=np.float32), expected, rtol=1e-5, atol=1e-4)
+
+
+def test_conv_uses_updated_weights() -> None:
+    mx = cast(MlxRuntime, import_mlx())
+    values = mx.ones((1, 1, 2, 2, 2))
+    weight = mx.ones((1, 1, 1, 1, 1))
+    op = Float32Operators(mx, 1, 1e-5)
+    for scale in (1, 3):
+        weight[:] = scale
+        output = op.conv(values, weight, None, padding=0, stride=1)
+        np.testing.assert_array_equal(
+            np.asarray(output, dtype=np.float32), np.full(values.shape, scale)
+        )

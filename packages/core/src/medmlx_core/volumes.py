@@ -24,7 +24,8 @@ import zlib
 from collections import deque
 from collections.abc import Buffer
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from importlib import import_module
 from math import prod
 from pathlib import Path
@@ -114,43 +115,26 @@ class NiftiHeader(Protocol):
 
 class _Codec(Protocol):
     @property
-    def available(self) -> bool:
-        """Return whether the codec is available at runtime."""
-        ...
+    def available(self) -> bool: ...
 
 
 class _Imagecodecs(Protocol):
     GZIP: _Codec
     DeflateError: type[Exception]
 
-    def gzip_decode(self, data: bytes, /, *, out: bytearray) -> memoryview:
-        """Decode a single gzip member into ``out``."""
-        ...
+    def gzip_decode(self, data: bytes, /, *, out: bytearray) -> memoryview: ...
 
 
 class _ArrayProxy(Protocol):
-    def __array__(self, dtype: None = None, copy: None = None) -> HostArray:
-        """Decode the voxels with the header's slope and intercept applied."""
-        ...
+    def __array__(self, dtype: None = None, copy: None = None) -> HostArray: ...
 
 
 class _NiftiImageWriter(Protocol):
     @property
-    def dataobj(self) -> object:
-        """Return the image array or lazy data proxy."""
-        ...
-
-    def to_filename(self, filename: Path) -> None:
-        """Write the image to a filename using its format."""
-        ...
-
-    def to_stream(self, io_obj: io.IOBase) -> None:
-        """Serialize the complete single-file NIfTI to a stream."""
-        ...
-
-    def set_filename(self, filename: str) -> None:
-        """Record the file path on the image's file map."""
-        ...
+    def dataobj(self) -> object: ...
+    def to_filename(self, filename: Path) -> None: ...
+    def to_stream(self, io_obj: io.IOBase) -> None: ...
+    def set_filename(self, filename: str) -> None: ...
 
 
 @runtime_checkable
@@ -161,25 +145,11 @@ class _Image(Protocol):
 
     def __init__(
         self, dataobj: HostArray, affine: Float64Array, header: NiftiHeader | None = None
-    ) -> None:
-        """Wrap voxels and an affine, optionally with a header."""
-        ...
-
-    def to_filename(self, filename: Path) -> None:
-        """Write the image to a filename using its format."""
-        ...
-
-    def to_stream(self, io_obj: io.IOBase) -> None:
-        """Serialize the complete single-file NIfTI to a stream."""
-        ...
-
-    def set_filename(self, filename: str) -> None:
-        """Record the file path on the image's file map."""
-        ...
-
-    def from_bytes(self, bin_: bytearray) -> _Image:
-        """Construct an image of the same class from uncompressed NIfTI bytes."""
-        ...
+    ) -> None: ...
+    def to_filename(self, filename: Path) -> None: ...
+    def to_stream(self, io_obj: io.IOBase) -> None: ...
+    def set_filename(self, filename: str) -> None: ...
+    def from_bytes(self, bin_: bytearray) -> _Image: ...
 
 
 class _Nibabel(Protocol):
@@ -187,9 +157,7 @@ class _Nibabel(Protocol):
     Nifti2Image: type[_Image]
     Nifti2Header: type[NiftiHeader]
 
-    def load(self, filename: str) -> object:
-        """Load an image whose class follows the file contents."""
-        ...
+    def load(self, filename: str) -> object: ...
 
 
 @dataclass(frozen=True, eq=False)
@@ -225,28 +193,34 @@ class Volume[S: np.generic]:
 
 
 @overload
-def read_volume(path: PathLike, *, role: str = ...) -> Volume[np.float32]: ...
-@overload
 def read_volume(
-    path: PathLike, *, role: str = ..., dtype: type[np.float32]
+    path: PathLike, *, role: str = ..., allow_singleton_channel: bool = ...
 ) -> Volume[np.float32]: ...
 @overload
 def read_volume(
-    path: PathLike, *, role: str = ..., dtype: type[np.float64]
+    path: PathLike, *, role: str = ..., dtype: type[np.float32], allow_singleton_channel: bool = ...
+) -> Volume[np.float32]: ...
+@overload
+def read_volume(
+    path: PathLike, *, role: str = ..., dtype: type[np.float64], allow_singleton_channel: bool = ...
 ) -> Volume[np.float64]: ...
 @overload
-def read_volume(path: PathLike, *, role: str = ..., dtype: None) -> Volume[StoredScalar]: ...
+def read_volume(
+    path: PathLike, *, role: str = ..., dtype: None, allow_singleton_channel: bool = ...
+) -> Volume[StoredScalar]: ...
 def read_volume(
     path: PathLike,
     *,
     role: str = "image_path",
     dtype: type[np.float32] | type[np.float64] | None = np.float32,
+    allow_singleton_channel: bool = False,
 ) -> Volume[np.float32] | Volume[np.float64] | Volume[StoredScalar]:
     """Read a 3D NIfTI-1 or NIfTI-2 volume, admitting only valid model input.
 
     Args:
         path: The ``.nii`` or ``.nii.gz`` file.
         role: Names the input in every error message, for example ``"image_path"``.
+        allow_singleton_channel: Accept a fourth axis of length one and return its 3D volume.
         dtype: ``np.float32`` (default) or ``np.float64`` returns a writable,
             C-contiguous array of that type. ``None`` keeps the stored dtype (for
             label maps, or to avoid a float64 copy of integer data) and returns the
@@ -283,7 +257,8 @@ def read_volume(
         raise InvalidInputError(f"{role} must be a NIfTI-1 or NIfTI-2 file: {file}")
     header = image.header
     shape = header.get_data_shape()
-    if len(shape) != 3 or min(shape) < 1:
+    singleton_channel = allow_singleton_channel and len(shape) == 4 and shape[-1] == 1
+    if (len(shape) != 3 and not singleton_channel) or min(shape) < 1:
         raise InvalidInputError(f"{role} must be a nonempty 3D volume; got shape {shape}")
     if header.get_data_dtype().kind not in "iuf":
         raise InvalidInputError(f"{role} must contain real integer or floating-point voxels")
@@ -312,6 +287,8 @@ def read_volume(
         data = _read_nifti_data(file, image, (nib.Nifti1Image, nib.Nifti2Image), read_errors)
     except read_errors as error:
         raise InvalidInputError(f"{role} voxels cannot be read: {file}: {error}") from error
+    if singleton_channel:
+        data = data[..., 0]
     if data.dtype.kind == "f":
         low, high = float(data.min()), float(data.max())
         if not (np.isfinite(low) and np.isfinite(high)):
@@ -384,6 +361,59 @@ def _read_nifti_data(
                         if len(decoded) == payload_bytes:
                             return np.asanyarray(image.from_bytes(payload).dataobj)
     return np.asanyarray(image.dataobj)
+
+
+@overload
+def read_monai_volume(
+    path: PathLike, *, role: str = ..., allow_singleton_channel: bool = ...
+) -> Volume[np.float32]: ...
+@overload
+def read_monai_volume(
+    path: PathLike, *, role: str = ..., dtype: type[np.float32], allow_singleton_channel: bool = ...
+) -> Volume[np.float32]: ...
+@overload
+def read_monai_volume(
+    path: PathLike, *, role: str = ..., dtype: type[np.float64], allow_singleton_channel: bool = ...
+) -> Volume[np.float64]: ...
+@overload
+def read_monai_volume(
+    path: PathLike, *, role: str = ..., dtype: None, allow_singleton_channel: bool = ...
+) -> Volume[StoredScalar]: ...
+def read_monai_volume(
+    path: PathLike,
+    *,
+    role: str = "image_path",
+    dtype: type[np.float32] | type[np.float64] | None = np.float32,
+    allow_singleton_channel: bool = False,
+) -> Volume[np.float32] | Volume[np.float64] | Volume[StoredScalar]:
+    """Read a volume via ``read_volume`` and apply MONAI's ``correct_nifti_header``."""
+    from medmlx_core.transforms import correct_nifti_header
+
+    if dtype is None:
+        volume = read_volume(
+            path, role=role, dtype=None, allow_singleton_channel=allow_singleton_channel
+        )
+    elif dtype is np.float64:
+        volume = read_volume(
+            path, role=role, dtype=np.float64, allow_singleton_channel=allow_singleton_channel
+        )
+    else:
+        volume = read_volume(
+            path, role=role, dtype=np.float32, allow_singleton_channel=allow_singleton_channel
+        )
+    header_float = (
+        np.float64 if isinstance(volume.header, _nibabel().Nifti2Header) else np.float32
+    )
+    corrected_affine, _ = correct_nifti_header(
+        volume.affine,
+        volume.zooms,
+        volume.sform,
+        volume.sform_code,
+        volume.qform,
+        volume.qform_code,
+        header_float=header_float,
+    )
+    return replace(volume, affine=corrected_affine)
 
 
 def write_volume(
@@ -509,6 +539,12 @@ class _ParallelGzip(io.RawIOBase):
         self._stream.write(struct.pack("<II", self._checksum, self._size & 0xFFFFFFFF))
 
 
+@lru_cache(maxsize=1)
+def _deflate_pool(_pid: int) -> ThreadPoolExecutor:
+    """Reuse workers within a process. Forked children need their own threads."""
+    return ThreadPoolExecutor(max_workers=_DEFLATE_WORKERS)
+
+
 def save_nifti(image: _NiftiImageWriter, path: PathLike) -> None:
     """Write a NIfTI image, streaming array-backed ``.nii.gz`` files as one gzip member."""
     target = Path(path)
@@ -516,8 +552,8 @@ def save_nifti(image: _NiftiImageWriter, path: PathLike) -> None:
     if not target.name.lower().endswith(".nii.gz") or not isinstance(image.dataobj, np.ndarray):
         image.to_filename(target)
         return
-    with target.open("wb") as stream, ThreadPoolExecutor(max_workers=_DEFLATE_WORKERS) as pool:
-        compressor = _ParallelGzip(stream, pool)
+    with target.open("wb") as stream:
+        compressor = _ParallelGzip(stream, _deflate_pool(os.getpid()))
         image.to_stream(compressor)
         compressor.finish()
     image.set_filename(str(target))
@@ -545,6 +581,7 @@ __all__ = [
     "NiftiHeader",
     "StoredScalar",
     "Volume",
+    "read_monai_volume",
     "read_volume",
     "save_nifti",
     "write_like",

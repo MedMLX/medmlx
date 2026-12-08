@@ -33,7 +33,7 @@ import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from itertools import product
 from typing import Literal, cast
 
@@ -361,6 +361,8 @@ def spacing_grid(
     """
     affine_ = to_affine_nd(3, affine)
     target = np.array(tuple(pixdim), dtype=np.float64)[:3].copy()
+    if target.size == 0:
+        raise InvalidInputError("pixdim must contain at least one spacing value")
     if target.size < 3:
         target = np.append(target, [target[-1]] * (3 - target.size))
     current = affine_to_spacing(affine_, 3)
@@ -694,15 +696,25 @@ def _grid_sample(data: Float32Array, plan: ResamplePlan, mode: Mode, argmax: boo
         with np.errstate(invalid="ignore"):
             result[(slice(None), *block)] = sample(*block)
 
-    with ThreadPoolExecutor(max_workers=_THREADS) as pool:
-        blocks = [
-            pool.submit(fill, start, top)
-            for start in range(0, depth, planes)
-            for top in range(0, height, rows)
-        ]
-        for block in blocks:
-            block.result()
+    block_coords = [
+        (start, top)
+        for start in range(0, depth, planes)
+        for top in range(0, height, rows)
+    ]
+    if len(block_coords) == 1:
+        fill(*block_coords[0])
+        return result
+    pool = _thread_pool(os.getpid())
+    blocks = [pool.submit(fill, start, top) for start, top in block_coords]
+    for block in blocks:
+        block.result()
     return result
+
+
+@lru_cache(maxsize=1)
+def _thread_pool(_pid: int) -> ThreadPoolExecutor:
+    """Reuse workers within a process. Forked children need their own threads."""
+    return ThreadPoolExecutor(max_workers=_THREADS)
 
 
 def _sample_separable_bilinear(
@@ -1031,8 +1043,18 @@ def _fused_lanes(
         # An inexact sum is truncated toward zero, one unit less in magnitude when the
         # remainder has the other sign, then its last bit is set.
         bits = odd.view(np.int64)
-        np.subtract(bits, 1, out=bits, where=inexact & (np.signbit(remainder) != np.signbit(odd)))
-        np.bitwise_or(bits, 1, out=bits, where=inexact)
+        flip_zero = inexact & (odd == 0.0)
+        if flip_zero.any():
+            bits[flip_zero & (remainder < 0)] = np.int64(-9223372036854775807)
+            bits[flip_zero & (remainder > 0)] = np.int64(1)
+        nonzero_inexact = inexact & ~flip_zero
+        np.subtract(
+            bits,
+            1,
+            out=bits,
+            where=nonzero_inexact & (np.signbit(remainder) != np.signbit(odd)),
+        )
+        np.bitwise_or(bits, 1, out=bits, where=nonzero_inexact)
         total = added + odd
     # With a non-finite product ATen's sum is NaN or an infinity whatever the rounding,
     # and the plain sum gives it; the error terms above turn an infinity into NaN.

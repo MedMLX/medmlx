@@ -21,7 +21,7 @@ import shutil
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import combinations
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import mkdtemp, mkstemp
 from typing import cast
 
 from medmlx_core.errors import InvalidInputError
@@ -175,6 +175,29 @@ def publish(
                 shutil.rmtree(folder)
 
 
+def write_atomic(
+    path: PathLike,
+    write: Callable[[Path], object],
+    *,
+    prefix: str | None = None,
+    overwrite: bool = True,
+) -> None:
+    """Stage ``write`` in a sibling temporary file and publish it atomically."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = mkstemp(prefix=prefix or f".{target.name}.", dir=target.parent)
+    os.close(descriptor)
+    staged = Path(temporary_name)
+    try:
+        write(staged)
+        if overwrite:
+            os.replace(staged, target)
+        else:
+            os.link(staged, target)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def _path(name: str, value: object) -> Path:
     if not isinstance(value, str | os.PathLike):
         raise InvalidInputError(f"{name} must be a path")
@@ -191,4 +214,11 @@ def _same(first: Path, second: Path) -> bool:
     return first.exists() and second.exists() and first.samefile(second)
 
 
-__all__ = ["PathLike", "input_channels", "input_file", "output_targets", "publish"]
+__all__ = [
+    "PathLike",
+    "input_channels",
+    "input_file",
+    "output_targets",
+    "publish",
+    "write_atomic",
+]

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Callable
+from functools import lru_cache
+from types import ModuleType
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -25,6 +27,11 @@ from medmlx_core.layout import (
 )
 from medmlx_core.typing import HostArray, MlxRuntime
 from medmlx_core.upsample import deconv2x_ncdhw
+
+
+@lru_cache(maxsize=1)
+def _mlx_nn() -> ModuleType:
+    return importlib.import_module("mlx.nn")
 
 
 def as_fp32(array: Array | HostArray, mx: MlxRuntime) -> Array:
@@ -72,22 +79,20 @@ def group_norm_ncdhw(
     """
 
     require_ncdhw(array, name="group_norm input")
-    spatial = to_ndhwc(array, mx)
-    batch = int(spatial.shape[0])
-    channels = int(spatial.shape[-1])
+    batch = int(array.shape[0])
+    channels = int(array.shape[1])
+    if num_groups < 0:
+        raise ValueError(f"group_norm num_groups must be positive; got {num_groups}")
     if channels % num_groups != 0:
         raise ValueError(
             f"group_norm channels {channels} must be divisible by num_groups {num_groups}"
         )
-    group_size = channels // num_groups
-    grouped = mx.reshape(spatial, (batch, -1, num_groups, group_size))
-    grouped = mx.transpose(grouped, (0, 2, 1, 3))
-    grouped = mx.reshape(grouped, (batch, num_groups, -1))
+    grouped = mx.reshape(array, (batch, num_groups, -1))
     normalized = mx.fast.layer_norm(grouped, eps=eps, weight=None, bias=None)
-    restored = mx.reshape(normalized, (batch, num_groups, -1, group_size))
-    restored = mx.transpose(restored, (0, 2, 1, 3))
-    restored = mx.reshape(restored, spatial.shape)
-    return to_ncdhw(restored * weight + bias, mx)
+    restored = mx.reshape(normalized, array.shape)
+    return restored * mx.reshape(weight, (1, channels, 1, 1, 1)) + mx.reshape(
+        bias, (1, channels, 1, 1, 1)
+    )
 
 
 def conv3d_ncdhw(
@@ -241,6 +246,7 @@ def split_conv_transpose3d_ncdhw(
         num_splits=num_splits,
         dim_split=dim_split,
         name="split_conv_transpose3d",
+        transposed=True,
         mx=mx,
     )
 
@@ -254,6 +260,7 @@ def _split_convolution_ncdhw(
     dim_split: int,
     name: str,
     mx: MlxRuntime,
+    transposed: bool = False,
 ) -> Array:
     require_ncdhw(array, name=f"{name} input")
     if num_splits <= 1:
@@ -275,8 +282,29 @@ def _split_convolution_ncdhw(
     # multiple of the stride so chunk starts stay aligned with strided outputs.
     # This mirrors MaisiConvolution and does not adapt to other kernel sizes.
     overlap = 3
+    if stride < 1:
+        raise ValueError(f"{name} stride must be >= 1; got {stride}")
     if overlap % stride > 0:
         overlap = (overlap // stride + 1) * stride
+    if stride > 2:
+        # MAISI's size-ratio heuristic only models unit and double resolution.
+        # Align each forward chunk with the global stride grid; transposed
+        # convolution instead expands every input index to stride output indices.
+        chunks_out: list[Array] = []
+        for low in range(0, length, split_size):
+            high = low + split_size
+            start = max(0, low - overlap)
+            if not transposed:
+                start -= start % stride
+            chunk = _slice_axis(array, axis, start, min(length, high + overlap))
+            output = apply(chunk)
+            offset = start * stride if transposed else start // stride
+            left = (low * stride if transposed else low // stride) - offset
+            right = (high * stride if transposed else high // stride) - offset
+            if high == length:
+                right = int(output.shape[axis])
+            chunks_out.append(_slice_axis(output, axis, left, right))
+        return mx.concatenate(chunks_out, axis=axis)
     chunks: list[Array] = []
     for index in range(num_splits):
         start = 0 if index == 0 else index * split_size - overlap
@@ -322,7 +350,7 @@ def avg_pool3d_ncdhw(
 
     require_ncdhw(array, name="avg pool input")
     spatial = to_ndhwc(array, mx)
-    mlx_nn = importlib.import_module("mlx.nn")
+    mlx_nn = _mlx_nn()
 
     pool = cast(
         "Callable[[Array], Array]", mlx_nn.AvgPool3d(kernel_size=kernel_size, stride=stride)
@@ -354,7 +382,7 @@ def upsample_trilinear_ncdhw(array: Array, *, mx: MlxRuntime, scale: int = 2) ->
     """
 
     require_ncdhw(array, name="trilinear upsample input")
-    mlx_nn = importlib.import_module("mlx.nn")
+    mlx_nn = _mlx_nn()
 
     upsample = cast(
         "Callable[[Array], Array]",
