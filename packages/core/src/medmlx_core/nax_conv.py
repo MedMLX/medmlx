@@ -914,4 +914,7 @@ def nax_conv3d(
         part = convolve(start, depth, depth, part_residual)
         output = mx.slice_update(output, part, mx.array([start]), axes=(depth_axis,))
         mx.eval(output)
+        # ``mx.eval`` can return while the command buffer's completion handler still
+        # refers to ``output``; an update encoded in that window copies the whole array.
+        mx.synchronize()
     return output

@@ -223,6 +223,29 @@ stitching. This explicit mode lets the callback run a paired Metal network and
 export both words for host blending. The default callback still uses MLX arrays
 and FP16/FP32 inputs.
 
+## 3D convolution depth slabs
+
+`nax_conv3d` runs an input whose packed planes exceed 512 MiB in depth slabs and
+writes each slab into one output array. `mx.slice_update` reuses that array's
+buffer only while nothing else refers to it. `mx.eval` can return while the
+completion handler of the last command buffer still holds a reference, and an
+update encoded in that window copies the whole output. `nax_conv3d` calls
+`mx.synchronize` after each slab to close the window.
+
+On an M5 Max with MLX 0.32.5, a 32-channel FP16 convolution of a
+`(1, 32, 256, 512, 512)` volume runs in nine slabs and writes a 4.29 GB output.
+Its MLX peak above the input was 5.31 GB. With every CPU core busy, 6 of 130
+calls without the wait peaked between 9.43 and 10.09 GB; with the wait, none of
+130 did. A 32-channel FP32 convolution of a `(1, 192, 256, 256, 32)` volume
+(four slabs, 1.61 GB output) peaked at 4.78 GB instead of 2.66 GB in 1 of 230
+loaded calls without the wait and in none of 230 with it. On an idle machine
+the copy did not occur in 40 and 160 calls without the wait.
+
+Outputs are bit-identical. Eight alternating fresh-process pairs on the idle
+machine measured the FP16 call at 114.1 ms with the wait and 114.5 ms without
+it (paired ratio interval 0.97-1.04), and the FP32 call at 52.1 ms and 51.6 ms
+(0.96-1.05).
+
 ## Development
 
 Source lives in `packages/core` of the unified MedMLX repository. Static checks
