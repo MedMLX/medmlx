@@ -32,6 +32,7 @@ type FloatArray = NDArray[np.floating]
 
 __all__ = [
     "INVALID_LABEL",
+    "MlxSlabAccumulator",
     "compute_importance_map",
     "dense_patch_slices",
     "reduce_label_slab",

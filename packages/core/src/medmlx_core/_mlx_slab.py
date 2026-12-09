@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache
 from typing import Literal, cast
@@ -214,19 +214,26 @@ class MlxSlabAccumulator:
         c0_reshaped = mx.reshape(c0, (upper - lower, *([1] * (len(self.shape) - 1))))
         return mx.minimum(c0_reshaped * self._rest_counts, _FP32_COUNT_LIMIT).astype(mx.float32)
 
+    def _spans(self, start: int, stop: int) -> Iterator[tuple[slice, slice]]:
+        """Pair global depth intervals with contiguous physical spans in the ring."""
+        while start < stop:
+            offset = start % self.depth
+            end = min(stop, start + self.depth - offset)
+            yield slice(start, end), slice(offset, offset + end - start)
+            start = end
+
     def _drain(self, stop: int) -> None:
-        length = stop - self.start
-        if not length:
+        if stop == self.start:
             return
         lower = max(self.start, self.crop[0].start)
         upper = min(stop, self.crop[0].stop)
-        if lower < upper:
-            selected = (slice(lower - self.start, upper - self.start), *self.crop[1:])
+        for logical, physical in self._spans(lower, upper):
+            selected = (physical, *self.crop[1:])
             values = self.scores[(slice(None), *selected)] / self._count_slice(
-                lower, upper, selected
+                logical.start, logical.stop, selected
             )
             _eval(values)
-            first = lower - self.crop[0].start
+            first = logical.start - self.crop[0].start
             if self._copier is not None:
                 self.drain_copies()
                 self._pending_copy = self._copier.submit(
@@ -234,43 +241,33 @@ class MlxSlabAccumulator:
                 )
             else:
                 self._export_slab(self.image, first, values)
-        self.start = stop
-        if length >= self.depth:
-            # There is no overlap to shift. Another image can materialize fresh
-            # zeros on its first addition; finishing the last image needs none.
+        if stop - self.start >= self.depth:
             self.scores = mx.zeros(self.scores.shape, dtype=mx.float32)
             if self.counts is not None:
                 self.counts = mx.zeros(self.counts.shape, dtype=mx.float32)
-            return
-        # Shift after exporting finalized planes; releasing carried slices keeps
-        # only one overlap slab across the replacement.
-        carried_scores = self.scores[:, length:]
-        channels = int(self.scores.shape[0])
-        tail_shape = self.scores.shape[2:]
-        self.scores = mx.concatenate(
-            [carried_scores, mx.zeros((channels, length, *tail_shape), dtype=mx.float32)], axis=1
-        )
-        del carried_scores
-        if self.counts is not None:
-            carried_counts = self.counts[length:]
-            self.counts = mx.concatenate(
-                [carried_counts, mx.zeros((length, *self.counts.shape[1:]), dtype=mx.float32)],
-                axis=0,
-            )
-            del carried_counts
-            _async_eval(self.scores, self.counts)
         else:
-            _async_eval(self.scores)
+            # Carried planes stay in their original slots until finalized.
+            for _, physical in self._spans(self.start, stop):
+                self.scores[:, physical] = 0
+                if self.counts is not None:
+                    self.counts[physical] = 0
+        self.start = stop
 
     def _accumulate_window(self, image: int, window: Sequence[slice], weighted: mx.array) -> None:
         if image != self.image:
             self._drain(self.shape[0])
             self.image, self.start = image, 0
         self._drain(window[0].start)
-        selected = (slice(0, self.depth), *window[1:])
-        self.scores = cast(IndexedUpdates, self.scores.at)[(slice(None), *selected)].add(weighted)
-        if self.counts is not None:
-            self.counts = cast(IndexedUpdates, self.counts.at)[selected].add(self.importance)
+        for logical, physical in self._spans(self.start, window[0].stop):
+            tile = slice(logical.start - self.start, logical.stop - self.start)
+            selected = (physical, *window[1:])
+            self.scores = cast(IndexedUpdates, self.scores.at)[(slice(None), *selected)].add(
+                weighted[:, tile]
+            )
+            if self.counts is not None:
+                self.counts = cast(IndexedUpdates, self.counts.at)[selected].add(
+                    self.importance[tile]
+                )
 
     def add(self, image: int, window: Sequence[slice], weighted: mx.array) -> None:
         """Blend one weighted window synchronously; callers supply ordered patches."""

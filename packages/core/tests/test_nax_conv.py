@@ -18,6 +18,7 @@ from medmlx_core.nax_conv import (
     pack_upsample_weight,
     pack_weight,
 )
+from medmlx_core.nax_dual_conv import nax_dual_conv3d
 from medmlx_core.runtime import import_mlx
 
 if TYPE_CHECKING:
@@ -322,3 +323,33 @@ def test_nax_conv3d_batch_invariant_and_fp16_cache(layout: ConvLayout, dtype_nam
         np.testing.assert_allclose(y2, y4[:2], rtol=0, atol=tol)
         np.testing.assert_allclose(y1, y4[3:4], rtol=0, atol=tol)
         assert outputs[-1].shape[0] == 1
+
+
+@pytest.mark.parametrize("compute_fp16", [False, True])
+def test_dual_decoder_preserves_separate_convolution_rounding(compute_fp16: bool) -> None:
+    """Cover independent rounded contributions, borders, partial tiles and batch offsets."""
+    mx = cast("MlxRuntime", import_mlx())
+    if not nax_available(mx):
+        pytest.skip("M5 NAX required")
+    rng = np.random.default_rng(920)
+    dtype = mx.float16 if compute_fp16 else mx.float32
+    inputs = [mx.array(rng.standard_normal((2, 9, 7, 5, 32), dtype=np.float32)) for _ in range(2)]
+    filters = [
+        pack_weight(
+            mx.array(rng.standard_normal((64, 3, 3, 3, 32), dtype=np.float32)).astype(dtype),
+            mx, layout="ndhwc",
+        )
+        for _ in inputs
+    ]
+    zero = mx.zeros((64,), dtype=dtype)
+    expected = [
+        nax_conv3d(x.astype(dtype), w, zero, layout="ndhwc", mx=mx).astype(mx.float32)
+        for x, w in zip(inputs, filters, strict=True)
+    ]
+    actual = nax_dual_conv3d(
+        inputs[0], inputs[1], filters[0], filters[1], compute_fp16=compute_fp16, mx=mx,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(actual, dtype=np.float32),
+        np.asarray(expected[0] + expected[1], dtype=np.float32),
+    )
