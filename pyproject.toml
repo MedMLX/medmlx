@@ -25,6 +25,7 @@ medmlx = "medmlx.cli:main"
 
 [project.entry-points."medmlx.models"]
 medgemma = "medmlx.adapters.medvlm:MEDGEMMA"
+medgemma-2 = "medmlx.adapters.medgemma2:MODEL"
 reason-ct-tools = "medmlx.workflows.reason_ct:MODEL"
 
 [project.optional-dependencies]

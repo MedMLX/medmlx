@@ -102,16 +102,23 @@ def _mlx_imported(python: Path) -> bool:
 
 
 @pytest.fixture
-def isolated_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_site: Path) -> Path:
+def isolated_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_site: Path,
+    request: pytest.FixtureRequest,
+) -> Path:
     """Supply a real venv without medmlx and with a synthetic five-distribution runtime."""
     root = tmp_path / "foreign"
     venv.EnvBuilder(with_pip=False, symlinks=True).create(root)
     site = next(root.glob("lib/python*/site-packages"))
     shutil.copytree(Path(packaging.__file__).parent, site / "packaging",
                     ignore=shutil.ignore_patterns("__pycache__"))
-    _distribution(site, "med-vlm-mlx", "0.3.3", ["mlx<0.33,>=0.32.4", "transformers==5.19.0"])
-    _distribution(site, "mlx", "0.32.4", [])
-    _distribution(site, "transformers", "5.19.0", ["huggingface-hub>=1.31", "tokenizers>=0.23.1"])
+    gemma4 = getattr(request, "param", None) == "medgemma-2"
+    package, release = ("mlx-vlm", "0.8.4") if gemma4 else ("med-vlm-mlx", "0.3.3")
+    mlx, transformers = ("0.32.5", "5.27.0") if gemma4 else ("0.32.4", "5.19.0")
+    _distribution(site, package, release, ["mlx<0.33,>=0.32.4", f"transformers=={transformers}"])
+    _distribution(site, "mlx", mlx, [])
+    _distribution(site, "transformers", transformers,
+                  ["huggingface-hub>=1.31", "tokenizers>=0.23.1"])
     _distribution(site, "huggingface-hub", "1.33.0", [])
     _distribution(site, "tokenizers", "0.23.2", [])
     for name, files in {
@@ -128,7 +135,8 @@ def isolated_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_site:
     poison.mkdir()
     (poison / "__init__.py").write_text('raise AssertionError("host import leaked")\n')
     executable = root / "bin" / "python"
-    monkeypatch.setenv("MEDMLX_MEDVLM_PYTHON", str(executable))
+    override = "MEDMLX_MEDGEMMA2_PYTHON" if gemma4 else "MEDMLX_MEDVLM_PYTHON"
+    monkeypatch.setenv(override, str(executable))
     monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path / "assets"))
     return executable
 
@@ -178,6 +186,20 @@ def test_isolated_worker_uses_local_runtime_and_publishes_report(
     with pytest.raises(RuntimeError):
         _run(_arguments(inputs, output_dir=inputs["weights_path"]))
     assert not (Path(inputs["weights_path"]) / "report.json").exists()
+
+
+@pytest.mark.parametrize("isolated_python", ["medgemma-2"], indirect=True)
+def test_medgemma2_runs_with_the_gemma4_provider(isolated_python: Path, inputs: Inputs) -> None:
+    model = Path(inputs["weights_path"])
+    (model / "config.json").write_text('{"model_type": "gemma4"}')
+    (model / "preprocessor_config.json").rename(model / "processor_config.json")
+    with api.start_run("medgemma-2", _arguments(inputs)) as run:
+        assert run.wait().job["state"] == "completed"
+    report = json.loads((Path(inputs["output_dir"]) / "report.json").read_text())
+    assert report["python"] == str(isolated_python)
+    assert report["text"] == "gemma4:rendered:describe"
+    assert report["versions"]["mlx-vlm"] == "0.8.4"
+    assert report["model_id"] == "medgemma-2"
 
 
 def test_readiness_checks_existing_runtime_without_installing(

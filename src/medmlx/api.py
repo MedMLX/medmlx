@@ -64,6 +64,8 @@ def _canonical(name: str | None) -> str:
 
 def _runtime_package(spec: registry.ModelSpec) -> str:
     """Attribute models to their declaring distribution or the isolated MedVLM runtime."""
+    if spec.run.startswith("medmlx.adapters.medgemma2:"):
+        return "mlx-vlm"
     if spec.run.startswith("medmlx.adapters.medvlm:"):
         return "med-vlm-mlx"
     return _canonical(spec.package)

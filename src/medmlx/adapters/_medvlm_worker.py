@@ -15,7 +15,28 @@ import platform
 import sys
 from importlib.metadata import PackageNotFoundError, distribution, version
 from pathlib import Path
-from typing import Protocol, cast
+from typing import NamedTuple, Protocol, cast
+
+
+class Provider(NamedTuple):
+    package: str
+    version: str
+    architecture: str
+    python_override: str
+    dependency_pins: tuple[str, ...] = ()
+
+    @property
+    def requirements(self) -> tuple[str, ...]:
+        return (f"{self.package}=={self.version}", *self.dependency_pins)
+
+
+PROVIDERS = {
+    "medgemma": Provider("med-vlm-mlx", "0.3.3", "gemma3", "MEDMLX_MEDVLM_PYTHON"),
+    "medgemma-2": Provider(
+        "mlx-vlm", "0.8.4", "gemma4", "MEDMLX_MEDGEMMA2_PYTHON",
+        ("mlx==0.32.5", "transformers==5.27.0"),
+    ),
+}
 
 
 class Model(Protocol):
@@ -78,7 +99,7 @@ def _object(value: object) -> dict[str, object]:
     return cast(dict[str, object], value)
 
 
-def _runtime() -> dict[str, str]:
+def _runtime(provider: Provider) -> dict[str, str]:
     """Check the scoped provider version and its installed runtime dependency graph."""
     from packaging.requirements import Requirement
     from packaging.utils import canonicalize_name
@@ -87,15 +108,18 @@ def _runtime() -> dict[str, str]:
         raise RuntimeError("MedVLM requires macOS arm64")
     if sys.version_info[:2] != (3, 13):
         raise RuntimeError("The isolated bridge currently requires Python 3.13")
-    if version("med-vlm-mlx") != "0.3.3":
-        raise RuntimeError("This provisional bridge targets med-vlm-mlx==0.3.3")
+    for pin in provider.requirements:
+        requirement = Requirement(pin)
+        if not requirement.specifier.contains(version(requirement.name)):
+            raise RuntimeError(f"This bridge targets {pin}")
+    conflicting = "mlx-vlm" if provider.package == "med-vlm-mlx" else "med-vlm-mlx"
     try:
-        version("mlx-vlm")
+        version(conflicting)
     except PackageNotFoundError:
         pass
     else:
-        raise RuntimeError("Remove the conflicting mlx-vlm distribution from this environment")
-    pending = ["med-vlm-mlx"]
+        raise RuntimeError(f"Remove the conflicting {conflicting} distribution")
+    pending = [provider.package]
     found: dict[str, str] = {}
     while pending:
         name = canonicalize_name(pending.pop())
@@ -112,15 +136,12 @@ def _runtime() -> dict[str, str]:
                 raise RuntimeError(f"{name} requires {requirement}; installed {installed}")
             pending.append(requirement.name)
     return {name: found[name] for name in (
-        "med-vlm-mlx", "mlx", "transformers", "huggingface-hub", "tokenizers",
+        provider.package, "mlx", "transformers", "huggingface-hub", "tokenizers",
     )}
 
 
-def _local_assets(request: dict[str, object]) -> tuple[Path, Path, str, int]:
+def _local_assets(request: dict[str, object], model_id: str) -> tuple[Path, Path, str, int]:
     """Check paths and declared architecture without qualifying checkpoint tensors."""
-    model_id = request.get("model_id")
-    if model_id != "medgemma":
-        raise ValueError("model_id must be medgemma")
     model_value, image_value = request.get("model_dir"), request.get("image_path")
     if not isinstance(model_value, str) or not isinstance(image_value, str):
         raise ValueError("model_dir and image_path must be local paths")
@@ -131,14 +152,15 @@ def _local_assets(request: dict[str, object]) -> tuple[Path, Path, str, int]:
         ".png", ".jpg", ".jpeg",
     }:
         raise FileNotFoundError("image_path must be an existing local PNG or JPEG file")
-    for name in (
-        "config.json", "tokenizer.json", "tokenizer_config.json", "preprocessor_config.json",
-    ):
+    processor_file = (
+        "processor_config.json" if model_id == "medgemma-2" else "preprocessor_config.json"
+    )
+    for name in ("config.json", "tokenizer.json", "tokenizer_config.json", processor_file):
         path = model / name
         if not path.is_file() or path.stat().st_size == 0:
             raise FileNotFoundError(f"Local checkpoint requires {name}; downloads are disabled")
     config = _object(json.loads((model / "config.json").read_text()))
-    expected = "gemma3"
+    expected = PROVIDERS[model_id].architecture
     if config.get("model_type") != expected:
         raise ValueError(f"{model_id} requires model_type={expected}")
     weights = list(model.glob("*.safetensors"))
@@ -156,12 +178,10 @@ def _local_assets(request: dict[str, object]) -> tuple[Path, Path, str, int]:
             ):
                 raise ValueError("Checkpoint shard names must be local safetensors filenames")
             shards.add(shard)
-        # med-vlm-mlx loads the indexed shards that exist and, when none do, every
-        # *.safetensors file instead. Published 4-bit MedGemma folders ship a stale
-        # two-shard index beside one model.safetensors, which that loader accepts, so
-        # refuse only a partly present shard set, where a shard really is missing.
+        # Older Gemma 3 conversions ship one weights file beside a stale index.
+        # Gemma 4 conversions must supply all indexed shards.
         missing = sorted(shard for shard in shards if not (model / shard).is_file())
-        if missing and len(missing) < len(shards):
+        if missing and (model_id == "medgemma-2" or len(missing) < len(shards)):
             raise FileNotFoundError(f"Missing checkpoint shard: {missing[0]}")
     prompt = request.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16384:
@@ -215,14 +235,19 @@ def main() -> int:
         request = _object(json.loads(request_path.read_text()))
         if request.get("protocol") != 1:
             raise ValueError("Unsupported MedVLM bridge protocol")
+        model_id = request.get("model_id")
+        if not isinstance(model_id, str) or model_id not in PROVIDERS:
+            raise ValueError("Unknown MedGemma model ID")
         if request.get("action") == "probe":
             stage = "runtime"
-            result: dict[str, object] = {"versions": _runtime(), "python": sys.executable}
+            result: dict[str, object] = {
+                "versions": _runtime(PROVIDERS[model_id]), "python": sys.executable,
+            }
         elif request.get("action") == "run":
             stage = "assets"
-            assets = _local_assets(request)
+            assets = _local_assets(request, model_id)
             stage = "runtime"
-            versions = _runtime()
+            versions = _runtime(PROVIDERS[model_id])
             stage = "execution"
             result = _generate(assets, versions)
         else:

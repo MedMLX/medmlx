@@ -97,10 +97,11 @@ Model IDs are what `medmlx run` and `medmlx describe` take.
 | `mlx-generate-ctmr-ct`, `-mr`, `-mr-brain` | Synthetic CT and MRI | Label maps or anatomy | generate |
 | `lesiondiffusion` | Synthetic CT lesions | CT and organ mask | generate |
 | `fdg-pet-ct` | Synthetic FDG PET (weight-free) | CT and labels | generate |
+| `medgemma-2` | MedGemma 2 E4B and 26B-A4B image-to-text | 2D images | [bridge](docs/medvlm-bridge.md#medgemma-2) |
 | `medgemma` | Image-to-text through a separate environment | 2D images | [bridge](https://github.com/MedMLX/medmlx/blob/main/docs/medvlm-bridge.md) |
 
 Each model has its own repository in the [MedMLX organization](https://github.com/MedMLX).
-`medgemma` and `mrsegmentator` require local weights.
+`medgemma`, `medgemma-2` and `mrsegmentator` require local weights.
 
 ### Memory
 
