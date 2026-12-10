@@ -61,6 +61,7 @@ passed = export_and_check(
     out_dir / "totalsegmentator_3mm",
     source=BuildSource.capture(
         Path(__file__), folder / "fold_0/checkpoint_final.pth", origin=WEIGHTS_URL,
+        unverified_checkpoint=True,
         configuration={"plans": (folder / "plans.json").as_posix(),
                        "dataset": (folder / "dataset.json").as_posix()},
     ), tolerance=1e-2,

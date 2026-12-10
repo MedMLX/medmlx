@@ -2,7 +2,6 @@
 
 import os
 import sys
-import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -20,25 +19,19 @@ from medmlx_convert.boundary import (
 )
 from medmlx_convert.evidence import OutputComparison, Verdict, compare_output, write_evidence
 from medmlx_convert.provenance import BuildSource
+from medmlx_convert.radimagenet_weights import (
+    ARCHIVE_SHA256,
+    DRIVE_ID,
+    MEMBER,
+    MODEL_SHA256,
+    VerifiedWriter,
+    release_checkpoint,
+)
 
-CHECKPOINT = "RadImageNet-ResNet50_notop.h5"
-ARCHIVE_ID = "1UgYviv2K6QPM1SCexqqab5-yTgwoAFEc"
 
-
-def weights_path() -> Path:
-    """Return the cached RadImageNet checkpoint, downloading it if needed."""
-    folder = Path(torch.hub.get_dir()) / "radimagenet"
-    path = folder / "RadImageNet_models" / CHECKPOINT
-    if not path.is_file():
-        folder.mkdir(parents=True, exist_ok=True)
-        archive = folder / "models.zip"
-        if not archive.is_file():
-            function(library("gdown"), "download")(
-                id=ARCHIVE_ID, output=str(archive), use_cookies=False
-            )
-        with zipfile.ZipFile(archive) as zipped:
-            zipped.extract(f"RadImageNet_models/{CHECKPOINT}", folder)
-    return path
+def download_release(writer: VerifiedWriter) -> None:
+    """Stream the authors' public Google Drive release without account credentials."""
+    function(library("gdown"), "download")(id=DRIVE_ID, output=writer, use_cookies=False)
 
 
 class Features(Module):
@@ -60,10 +53,10 @@ out_dir = options.out
 os.environ["KERAS_BACKEND"] = "torch"
 os.environ["KERAS_TORCH_DEVICE"] = "cpu"
 keras = library("keras")
-weights = weights_path()
-encoder = as_module(
-    function(attribute(keras, "models"), "load_model")(weights, compile=False)
-)
+with release_checkpoint(Path(torch.hub.get_dir()) / "radimagenet", download_release) as weights:
+    encoder = as_module(
+        function(attribute(keras, "models"), "load_model")(weights, compile=False)
+    )
 model = Features(encoder)
 default_references = Path(__file__).resolve().parents[2] / "build" / "real-reference"
 fixture = Path(os.environ.get("MEDMLX_CONVERSION_REFERENCES", str(default_references))) / (
@@ -90,8 +83,9 @@ if any(result.verdict != Verdict.PASS for result in comparisons):
 passed = export_and_check(
     model, {"image": image}, names, out_dir / "radimagenet_resnet50", tolerance=1e-3,
     source=BuildSource.capture(
-        Path(__file__), weights, origin=f"https://drive.google.com/file/d/{ARCHIVE_ID}",
-        configuration={"tensorflow_reference": "radimagenet-tensorflow.npz"},
+        Path(__file__), MEMBER, origin=f"https://drive.google.com/file/d/{DRIVE_ID}",
+        configuration={"tensorflow_reference": "radimagenet-tensorflow.npz",
+                       "archive_sha256": ARCHIVE_SHA256, "checkpoint_sha256": MODEL_SHA256},
     ),
     profile=options.profile, source_device=options.source_device,
     coreml_profile=options.coreml_profile,

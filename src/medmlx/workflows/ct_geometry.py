@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import product
+from math import prod
 from pathlib import Path
 
 import nibabel as nib
@@ -19,9 +20,10 @@ from mlx_reason_ct.nifti import load_ct
 from nibabel.affines import apply_affine, voxel_sizes
 from nibabel.orientations import apply_orientation, io_orientation, ornt_transform
 from nibabel.processing import resample_from_to, resample_to_output
+from nibabel.spaces import vox2out_vox
 from numpy.typing import NDArray
 
-from medmlx.workflows.ct_contracts import Candidate, Detections, Measurement
+from medmlx.workflows.ct_contracts import RESOURCE_LIMITS, Candidate, Detections, Measurement
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,90 @@ def read_nifti(path: Path) -> nib.Nifti1Image:
     return image
 
 
+def _affine_mm(image: nib.Nifti1Image, assume_mm: bool) -> NDArray[np.float64]:
+    """Return header geometry in millimetres without decoding the voxel payload."""
+    assert image.affine is not None
+    units = image.header.get_xyzt_units()[0]
+    if units == "unknown":
+        if not assume_mm:
+            raise ValueError("CT spatial units are unknown; confirm mm with assume_mm=True")
+        scale = 1.0
+    else:
+        scales = {"meter": 1000.0, "mm": 1.0, "micron": 0.001}
+        try:
+            scale = scales[units]
+        except KeyError as error:
+            raise ValueError(f"Unsupported CT spatial units: {units}") from error
+    affine = np.asarray(image.affine, dtype=np.float64).copy()
+    affine[:3] *= scale
+    return affine
+
+
+def _physical_extent(shape: tuple[int, int, int], affine: NDArray[np.float64]) -> float:
+    corners = np.asarray(
+        list(product(*((0, size - 1) for size in shape))),
+        dtype=np.float64,
+    )
+    world = apply_affine(affine, corners)
+    return float(np.max(np.ptp(world, axis=0)))
+
+
+def _validate_source_header(
+    image: nib.Nifti1Image, *, assume_mm: bool,
+) -> tuple[tuple[int, int, int], NDArray[np.float64]]:
+    """Bound source geometry and its largest possible decoded representation."""
+    if len(image.shape) != 3:
+        raise ValueError("A chest CT must be a scalar 3D image")
+    shape = (int(image.shape[0]), int(image.shape[1]), int(image.shape[2]))
+    if any(size < 2 for size in shape):
+        raise ValueError("A chest CT must have at least two voxels on each spatial axis")
+    if any(size > RESOURCE_LIMITS.axis_voxels for size in shape):
+        raise ValueError("CT axis exceeds the workflow voxel limit")
+    voxels = prod(shape)
+    if voxels > RESOURCE_LIMITS.source_voxels:
+        raise ValueError("CT voxel count exceeds the workflow limit")
+    dtype = np.dtype(image.get_data_dtype())
+    if dtype.kind not in "iuf":
+        raise ValueError("A chest CT must use a real numeric voxel type")
+    decoded_bytes = voxels * max(dtype.itemsize, np.dtype(np.float32).itemsize)
+    if decoded_bytes > RESOURCE_LIMITS.decoded_bytes:
+        raise ValueError("CT decoded data exceeds the workflow byte limit")
+    affine = _affine_mm(image, assume_mm)
+    if not np.isfinite(affine).all() or np.linalg.det(affine[:3, :3]) == 0:
+        raise ValueError("CT spatial affine must be finite and invertible")
+    if _physical_extent(shape, affine) > RESOURCE_LIMITS.physical_extent_mm:
+        raise ValueError("CT physical extent exceeds the workflow millimetre limit")
+    return shape, affine
+
+
+def _validate_target_grid(canonical: nib.Nifti1Image, resampled: bool) -> tuple[int, int, int]:
+    """Calculate and bound the exact grid before SciPy allocates a resampled volume."""
+    assert canonical.affine is not None
+    if resampled:
+        target, _ = vox2out_vox(
+            (canonical.shape, canonical.affine),
+            voxel_sizes(canonical.affine),
+        )
+        shape = (int(target[0]), int(target[1]), int(target[2]))
+    else:
+        shape = (
+            int(canonical.shape[0]),
+            int(canonical.shape[1]),
+            int(canonical.shape[2]),
+        )
+    if any(size > RESOURCE_LIMITS.axis_voxels for size in shape):
+        raise ValueError("CT target grid axis exceeds the workflow voxel limit")
+    voxels = prod(shape)
+    if voxels > RESOURCE_LIMITS.target_grid_voxels:
+        raise ValueError("CT target grid voxel count exceeds the workflow limit")
+    if voxels * np.dtype(np.float32).itemsize > RESOURCE_LIMITS.target_grid_bytes:
+        raise ValueError("CT target grid exceeds the workflow byte limit")
+    source_voxels = prod(int(size) for size in canonical.shape)
+    if voxels > source_voxels * RESOURCE_LIMITS.resampling_amplification:
+        raise ValueError("CT target grid exceeds the resampling amplification limit")
+    return shape
+
+
 def prepare_scan(source: Path, output: Path, *, assume_mm: bool = False) -> Scan:
     """Validate HU CT geometry and save one orthogonal RAS/mm tool input.
 
@@ -52,24 +138,32 @@ def prepare_scan(source: Path, output: Path, *, assume_mm: bool = False) -> Scan
     Reason-CT loader enforces coded, consistent qform/sform, invertibility and
     finite scalar 3D voxels. HU calibration remains an input contract.
     """
+    if source.stat().st_size > RESOURCE_LIMITS.source_file_bytes:
+        raise ValueError("CT file size exceeds the workflow byte limit")
     original = read_nifti(source)
+    source_shape, header_affine_mm = _validate_source_header(original, assume_mm=assume_mm)
     units = original.header.get_xyzt_units()[0]
-    if units == "unknown" and not assume_mm:
-        raise ValueError("CT spatial units are unknown; confirm mm with assume_mm=True")
     values, affine = load_ct(source)
-    if any(size < 2 for size in values.shape):
-        raise ValueError("A chest CT must have at least two voxels on each spatial axis")
+    if tuple(values.shape) != source_shape or values.nbytes > RESOURCE_LIMITS.decoded_bytes:
+        raise ValueError("CT decoded data differs from its bounded header geometry")
+    if _physical_extent(source_shape, affine) > RESOURCE_LIMITS.physical_extent_mm:
+        raise ValueError("CT decoded physical extent exceeds the workflow millimetre limit")
+    if not np.allclose(affine, header_affine_mm, atol=1e-5, rtol=0):
+        raise ValueError("CT decoded affine differs from its bounded header geometry")
     original_mm = nib.Nifti1Image(values, affine)
     original_mm.header.set_xyzt_units("mm")
     canonical = nib.as_closest_canonical(original_mm)
     assert canonical.affine is not None
     diagonal = np.diag(np.diag(canonical.affine[:3, :3]))
     resampled = not np.allclose(canonical.affine[:3, :3], diagonal, atol=1e-6, rtol=0)
+    target_shape = _validate_target_grid(canonical, resampled)
     working = (
         resample_to_output(canonical, voxel_sizes(canonical.affine), order=1, cval=-1024)
         if resampled
         else canonical
     )
+    if tuple(working.shape) != target_shape:
+        raise ValueError("CT resampling produced an unexpected target grid")
     working.header.set_xyzt_units("mm")
     save_nifti(working, output)
     # Use the serialized transform for prompts, matching the models' own loader.
@@ -92,7 +186,11 @@ def ground_candidates(
     original detection row, independent of thresholding and score sorting.
     Padding expands the propagation interval only, by physical millimetres.
     """
-    document = Detections.model_validate_json(detections_path.read_text())
+    with detections_path.open("rb") as stream:
+        payload = stream.read(RESOURCE_LIMITS.detector_document_bytes + 1)
+    if len(payload) > RESOURCE_LIMITS.detector_document_bytes:
+        raise ValueError("Detector document exceeds the workflow byte limit")
+    document = Detections.model_validate_json(payload)
     if document.classes != {"0": "nodule"}:
         raise ValueError("Detector class 0 must mean nodule")
     assert scan.working.affine is not None
@@ -125,6 +223,8 @@ def ground_candidates(
         seed = int(np.rint((low[2] + high[2]) / 2))
         start = max(0, int(np.floor(low[2] - padding_mm / spacing[2])))
         end = min(int(upper[2]), int(np.ceil(high[2] + padding_mm / spacing[2])))
+        if end - start + 1 > RESOURCE_LIMITS.candidate_slices:
+            raise ValueError("Detector candidate exceeds the propagation slice limit")
         candidates.append(
             Candidate(
                 candidate_id=f"candidate-{index + 1:03d}",

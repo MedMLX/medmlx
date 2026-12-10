@@ -85,6 +85,18 @@ def write_nifti(
     path.write_bytes(bytes(header) + bytes(4) + data.tobytes(order="F"))
 
 
+def test_compressed_volume_respects_the_decoded_byte_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stored = np.arange(60, dtype=np.int16).reshape(3, 4, 5)
+    file = tmp_path / "ct.nii.gz"
+    write_nifti(file, stored)
+    file.write_bytes(gzip.compress(file.read_bytes()))
+    monkeypatch.setattr("medmlx_core.volumes._MAX_NIFTI_DECODED_BYTES", 100)
+    with pytest.raises(InvalidInputError, match="decoded volume"):
+        read_volume(file)
+
+
 def raw_geometry(path: Path) -> dict[str, tuple[float, ...]]:
     blob = path.read_bytes()
     return {

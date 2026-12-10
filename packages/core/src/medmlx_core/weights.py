@@ -9,14 +9,17 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from fnmatch import fnmatch
-from hashlib import file_digest, sha1, sha256
+from hashlib import sha1, sha256
 from importlib import import_module
 from pathlib import Path
-from shutil import copyfile
-from typing import TYPE_CHECKING, Protocol, TypedDict, cast
+from secrets import token_hex
+from shutil import copyfileobj
+from typing import TYPE_CHECKING, BinaryIO, Protocol, TypedDict, cast
 
 from httpx import HTTPError
 
@@ -31,6 +34,9 @@ if TYPE_CHECKING:
 _MODEL_ID = re.compile(r"[a-z0-9][a-z0-9._-]*\Z")
 _REVISION = re.compile(r"[0-9a-f]{40}\Z")
 _REVISION_FILE = ".medmlx-revision"
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY
+_READ_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+_STAGING_FLAGS = os.O_RDWR | os.O_CLOEXEC | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 
 
 class DownloadProgress(TypedDict):
@@ -208,10 +214,11 @@ def weights_dir(
     """Return a model folder, downloading it on first use and resuming partial work.
 
     Download the published repository or its model-specific subset as ordinary files
-    under ``~/.cache/medmlx/<model_id>`` (or ``MEDMLX_ASSET_CACHE``). Use
-    the registered model's pinned commit, or resolve ``main`` once for unlisted
-    model IDs, then atomically record it after downloading. Completed folders
-    need no network access.
+    under ``~/.cache/medmlx/<model_id>`` (or ``MEDMLX_ASSET_CACHE``). Managed
+    cache directories and files must be owned by the current user and protected
+    from group or other writes. Use the registered model's pinned commit, or
+    resolve ``main`` once for unlisted model IDs, then atomically record it after
+    downloading. Completed private folders need no network access.
     ``refresh=True`` downloads the selected revision again to repair damaged local
     files. Concurrent processes share a lock and the Hub's resumable downloads;
     interruption never marks a partial download done.
@@ -244,12 +251,21 @@ def weights_dir(
         ) from error
     notify: Callable[[str], None] = progress or (lambda _message: None)
     cache, target, folder = _locations(model_id, source)
+    cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not _cache_root_is_private(cache):
+        raise _unsafe_cache(cache)
     lock_dir = cache / ".locks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_dir.mkdir(exist_ok=True, mode=0o700)
+    if not _managed_tree_is_private(cache, lock_dir):
+        raise _unsafe_cache(cache)
     # Keep lock files: unlinking one can let concurrent processes lock different
     # inodes. A cancelled worker automatically releases its advisory lock.
     with (lock_dir / f"{model_id}.lock").open("a+b") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if (target.exists() or target.is_symlink()) and not _managed_tree_is_private(
+            cache, target,
+        ):
+            raise _unsafe_cache(cache)
         if not refresh and (cached := cached_weights(model_id)) is not None:
             notify(f"Using cached weights for {model_id}.")
             return cached
@@ -276,11 +292,17 @@ def weights_dir(
             if not refresh and (target.is_dir() or legacy.is_dir()):
                 notify(f"Checking cached files for {model_id}…")
                 info = hub.HfApi().model_info(repo, revision=revision, files_metadata=True)
-                reused = _reuse_verified_files(info, revision, patterns, target, legacy)
+                _ensure_managed_parent(cache, target, Path())
+                if not _managed_tree_is_private(cache, target):
+                    raise _unsafe_cache(cache)
+                reused = _reuse_verified_files(info, revision, patterns, cache, target, legacy)
             if reused:
                 notify(f"Using verified cached weights for {model_id}.")
             else:
                 notify(f"Downloading {repo}…")
+                _ensure_managed_parent(cache, target, Path())
+                if not _managed_tree_is_private(cache, target):
+                    raise _unsafe_cache(cache)
                 # Invalidate completion immediately before files can change. An
                 # interrupted refresh resumes on the next ordinary call.
                 (folder / _REVISION_FILE).unlink(missing_ok=True)
@@ -300,13 +322,18 @@ def weights_dir(
                     f"Missing {source.companion_subfolder}/{source.filename} "
                     "in the downloaded model bundle"
                 )
+        except AssetNotReadyError:
+            raise
         except (HTTPError, OSError) as error:
             raise AssetNotReadyError(
                 f"Could not download {repo}: {error}",
                 hint="Retry to resume the download, or pass your own weights_path folder.",
             ) from error
+        if not _managed_tree_is_private(cache, target):
+            raise _unsafe_cache(cache)
         # The marker contains one commit, not a model manifest. Write it only
-        # after downloading or verifying every selected file at that revision.
+        # after downloading or verifying every selected file at that revision
+        # inside a cache that lower-trust users cannot modify.
         write_atomic(
             folder / _REVISION_FILE,
             lambda staged: staged.write_text(revision + "\n", encoding="utf-8"),
@@ -331,7 +358,8 @@ def _allow_patterns(source: _HubSource) -> list[str] | None:
 
 
 def _reuse_verified_files(
-    info: _ModelInfo, revision: str, patterns: list[str] | None, target: Path, legacy: Path,
+    info: _ModelInfo, revision: str, patterns: list[str] | None,
+    cache: Path, target: Path, legacy: Path,
 ) -> bool:
     """Adopt hash-verified files and report whether the whole selection is present.
 
@@ -351,6 +379,7 @@ def _reuse_verified_files(
         relative = Path(entry.rfilename)
         if relative.is_absolute() or ".." in relative.parts:
             return False
+        _ensure_managed_parent(cache, target, relative.parent)
         destination = target / relative
         if _matches_hub_file(destination, entry):
             continue
@@ -358,36 +387,139 @@ def _reuse_verified_files(
         if legacy == target or not _matches_hub_file(source, entry):
             complete = False
             continue
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        copyfile(source, destination)
-        # The original may have changed between verification and copying.
+        if not _copy_verified_file(cache, target, relative, source, entry):
+            complete = False
+            continue
+        # Keep completion tied to the regular file that was actually published.
         if not _matches_hub_file(destination, entry):
             destination.unlink(missing_ok=True)
             complete = False
     return complete
 
 
-def _matches_hub_file(path: Path, entry: _RepoFile) -> bool:
-    """Stream LFS content through SHA-256, or small files through Git's blob hash."""
+def _copy_verified_file(
+    cache: Path, target: Path, relative: Path, source: Path, entry: _RepoFile,
+) -> bool:
+    """Copy one regular legacy file through a pinned cache directory and publish it."""
+    parent_descriptor = _open_managed_parent(cache, target, relative.parent)
+    temporary_name: str | None = None
+    staged_descriptor = -1
     try:
-        with path.open("rb") as stream:
-            size = os.fstat(stream.fileno()).st_size
-            if entry.size is not None and size != entry.size:
+        for _attempt in range(10):
+            candidate = f".{relative.name}.{token_hex(8)}"
+            try:
+                staged_descriptor = os.open(
+                    candidate, _STAGING_FLAGS, 0o600, dir_fd=parent_descriptor,
+                )
+            except FileExistsError:
+                continue
+            temporary_name = candidate
+            break
+        else:
+            raise FileExistsError(f"Could not create a staging file for {relative}")
+
+        assert temporary_name is not None
+        source_descriptor = os.open(source, _READ_FLAGS)
+        with (
+            os.fdopen(source_descriptor, "rb") as original,
+            os.fdopen(staged_descriptor, "w+b") as staged,
+        ):
+            staged_descriptor = -1
+            if not stat.S_ISREG(os.fstat(original.fileno()).st_mode):
                 return False
-            if entry.lfs is not None:
-                expected = entry.lfs.sha256
-                if re.fullmatch(r"[0-9a-f]{64}", expected) is None:
-                    return False
-                digest = sha256()
-            else:
-                expected = entry.blob_id
-                if expected is None or not _REVISION.fullmatch(expected):
-                    return False
-                digest = sha1(f"blob {size}\0".encode("ascii"))
-            return file_digest(stream, lambda: digest).hexdigest() == expected
+            copyfileobj(original, staged)
+            staged.flush()
+            staged.seek(0)
+            if not _matches_hub_stream(staged, entry):
+                return False
+        os.replace(
+            temporary_name, relative.name,
+            src_dir_fd=parent_descriptor, dst_dir_fd=parent_descriptor,
+        )
+        temporary_name = None
+        return True
+    finally:
+        if staged_descriptor >= 0:
+            os.close(staged_descriptor)
+        if temporary_name is not None:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary_name, dir_fd=parent_descriptor)
+        os.close(parent_descriptor)
+
+
+def _ensure_managed_parent(cache: Path, target: Path, relative_parent: Path) -> None:
+    """Create and validate a managed parent, then release its pinned descriptor."""
+    os.close(_open_managed_parent(cache, target, relative_parent))
+
+
+def _open_managed_parent(cache: Path, target: Path, relative_parent: Path) -> int:
+    """Open an owned, non-writable-by-others target parent without following links."""
+    directory = os.open(cache, _DIRECTORY_FLAGS | os.O_NOFOLLOW)
+    current = cache
+    try:
+        _require_private_directory(directory, current)
+        parts = (*target.relative_to(cache).parts, *relative_parent.parts)
+        for part in parts:
+            current /= part
+            with suppress(FileExistsError):
+                os.mkdir(part, mode=0o700, dir_fd=directory)
+            child = os.open(part, _DIRECTORY_FLAGS | os.O_NOFOLLOW, dir_fd=directory)
+            try:
+                _require_private_directory(child, current)
+            except BaseException:
+                os.close(child)
+                raise
+            os.close(directory)
+            directory = child
+        return directory
+    except BaseException:
+        os.close(directory)
+        raise
+
+
+def _require_private_directory(descriptor: int, path: Path) -> None:
+    """Reject managed cache directories another user could replace or rename."""
+    metadata = os.fstat(descriptor)
+    if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o022:
+        raise PermissionError(
+            f"Managed cache directory must be owned by the current user and not writable "
+            f"by other users: {path}"
+        )
+
+
+def _matches_hub_file(path: Path, entry: _RepoFile) -> bool:
+    """Match a regular no-follow file against its LFS or Git blob hash."""
+    try:
+        descriptor = os.open(path, _READ_FLAGS)
+        with os.fdopen(descriptor, "rb") as stream:
+            return _matches_hub_stream(stream, entry)
     except OSError:
         # Missing, unreadable or partial files belong on the normal download path.
         return False
+
+
+def _matches_hub_stream(stream: BinaryIO, entry: _RepoFile) -> bool:
+    """Match an opened regular file against its LFS or Git blob hash."""
+    metadata = os.fstat(stream.fileno())
+    if not stat.S_ISREG(metadata.st_mode):
+        return False
+    size = metadata.st_size
+    if entry.size is not None and size != entry.size:
+        return False
+    if entry.lfs is not None:
+        expected = entry.lfs.sha256
+        if re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+            return False
+        digest = sha256()
+    else:
+        expected = entry.blob_id
+        if expected is None or not _REVISION.fullmatch(expected):
+            return False
+        digest = sha1(f"blob {size}\0".encode("ascii"))
+    stream.seek(0)
+    while chunk := stream.read(1024 * 1024):
+        digest.update(chunk)
+    return digest.hexdigest() == expected
 
 
 def model_folder(model_id: str, weights_path: str | os.PathLike[str] | None) -> Path:
@@ -418,17 +550,18 @@ def model_folder(model_id: str, weights_path: str | os.PathLike[str] | None) -> 
 def cached_weights(model_id: str) -> Path | None:
     """Return a model's completed managed folder without downloading, or ``None``.
 
-    The folder must carry a recorded revision that matches any pinned revision,
-    with its companion files present: the same test ``weights_dir`` uses before
-    reusing a cache. This is a local read; it takes no lock, contacts no Hub,
-    creates no directories and writes no files. It does not inspect tensors.
-    Models without automatic weights return ``None``.
+    The folder must be in a current-user-owned managed tree that lower-trust
+    users cannot modify, carry a recorded revision that matches any pinned
+    revision, and have its companion files present: the same test ``weights_dir``
+    uses before reusing a cache. This is a local read; it takes no lock, contacts
+    no Hub, creates no directories and writes no files. It does not inspect
+    tensors. Models without automatic weights return ``None``.
     """
     source = _source(model_id)
     if source is None:
         return None
-    _cache, target, folder = _locations(model_id, source)
-    return folder if _complete(source, target, folder) else None
+    cache, target, folder = _locations(model_id, source)
+    return folder if _complete(source, cache, target, folder) else None
 
 
 def _locations(model_id: str, source: _HubSource) -> tuple[Path, Path, Path]:
@@ -442,18 +575,111 @@ def _locations(model_id: str, source: _HubSource) -> tuple[Path, Path, Path]:
     return cache, target, target / source.subfolder
 
 
-def _complete(source: _HubSource, target: Path, folder: Path) -> bool:
+def _unsafe_cache(cache: Path) -> AssetNotReadyError:
+    """Return the stable readiness error for a lower-trust managed cache."""
+    return AssetNotReadyError(
+        f"Managed weight cache is not private: {cache}",
+        reason="unsafe managed cache",
+        hint="Use a cache owned by the current user without group or other write access.",
+    )
+
+
+def _cache_root_is_private(cache: Path) -> bool:
+    """Whether the cache root and its ancestry exclude lower-trust writers."""
+    try:
+        uid = os.geteuid()
+        root = Path(os.path.abspath(cache))
+        parent = root.parent
+        resolved_parent = parent.resolve(strict=True)
+        return (
+            _protected_ancestors(parent, uid)
+            and _protected_ancestors(resolved_parent, uid)
+            and _owned_directory(root, uid)
+        )
+    except (AttributeError, OSError, RuntimeError):
+        return False
+
+
+def _protected_ancestors(path: Path, uid: int) -> bool:
+    """Whether trusted owners and sticky directories protect an ancestor chain."""
+    for directory in (path, *path.parents):
+        metadata = directory.lstat()
+        if stat.S_ISLNK(metadata.st_mode):
+            if metadata.st_uid not in (0, uid):
+                return False
+            continue
+        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid not in (0, uid):
+            return False
+        writable = metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        if writable and not metadata.st_mode & stat.S_ISVTX:
+            return False
+    return True
+
+
+def _owned_directory(path: Path, uid: int) -> bool:
+    """Whether a path is a current-user-owned directory without shared writes."""
+    metadata = path.lstat()
+    return (
+        stat.S_ISDIR(metadata.st_mode)
+        and metadata.st_uid == uid
+        and not metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    )
+
+
+def _managed_tree_is_private(cache: Path, tree: Path) -> bool:
+    """Whether a managed subtree has no lower-trust writer or redirectable entry."""
+    try:
+        uid = os.geteuid()
+        root = Path(os.path.abspath(cache))
+        managed = Path(os.path.abspath(tree))
+        relative = managed.relative_to(root)
+        if not _cache_root_is_private(root):
+            return False
+        parent = root
+        for part in relative.parts[:-1]:
+            parent /= part
+            if not _owned_directory(parent, uid):
+                return False
+        return _owned_tree(managed, uid, lock_folder=managed / ".cache/huggingface/download",
+                           directory=True)
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        return False
+
+
+def _owned_tree(path: Path, uid: int, *, lock_folder: Path, directory: bool = False) -> bool:
+    """Recursively reject foreign, writable, linked, or special managed entries."""
+    metadata = path.lstat()
+    if metadata.st_uid != uid:
+        return False
+    if metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        # Hub download locks carry no model data. Its filelock dependency creates
+        # them with group write permission even under a protected directory.
+        return (not directory and stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
+                and path.suffix == ".lock" and path.is_relative_to(lock_folder)
+                and not metadata.st_mode & stat.S_IWOTH)
+    if stat.S_ISREG(metadata.st_mode):
+        return not directory
+    if not stat.S_ISDIR(metadata.st_mode):
+        return False
+    return all(_owned_tree(child, uid, lock_folder=lock_folder) for child in path.iterdir())
+
+
+def _complete(source: _HubSource, cache: Path, target: Path, folder: Path) -> bool:
     """Whether a managed folder finished downloading the selected revision."""
+    if not _managed_tree_is_private(cache, target):
+        return False
     cached_revision = weights_revision(folder)
     primary_ready = not source.filename or (folder / source.filename).is_file()
     companion_ready = (
         not source.companion_subfolder
         or (target / source.companion_subfolder / source.filename).is_file()
     )
-    return (cached_revision is not None
-            and (source.revision is None or cached_revision == source.revision)
-            and primary_ready
-            and companion_ready)
+    return (
+        cached_revision is not None
+        and (source.revision is None or cached_revision == source.revision)
+        and primary_ready
+        and companion_ready
+    )
 
 
 def weights_revision(directory: str | Path) -> str | None:

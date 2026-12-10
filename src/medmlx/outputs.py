@@ -8,6 +8,10 @@ only when a helper is called.
 
 Nothing here interprets findings. Volumes are voxel counts times the affine's
 voxel volume, and previews are display renderings of one slice.
+
+Medical parsing admits at most 1 GiB of source and decoded data, 4096 DICOM
+files, 256 series, and 1 GiB converted outputs. Preview PNGs are capped at
+16 MiB. Inputs outside that supported envelope are rejected before full decode.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ import io
 import json
 import math
 import os
+import stat
 import textwrap
 from collections import Counter
 from collections.abc import Mapping
@@ -42,6 +47,18 @@ _MAX_LABELS = 512
 _SUMMARY_BLOCK_VOXELS = 262_144
 _PREVIEW_SIZE = 512
 _CT_WINDOW = (-160.0, 240.0)
+_MIB = 1024 * 1024
+# Admission policy for medical data parsed on behalf of API and MCP callers.
+_MAX_INPUT_BYTES = 1024 * _MIB
+_MAX_DECODED_BYTES = 1024 * _MIB
+MAX_OUTPUT_BYTES = 1024 * _MIB
+_MAX_SPATIAL_AXIS = 16_384
+_MAX_NIFTI_AXES = 7
+_MAX_DICOM_FILES = 4096
+_MAX_DICOM_SERIES = 256
+_MAX_LEGEND_CHARACTERS = 32_768
+_MAX_LEGEND_LINES = 512
+MAX_PREVIEW_BYTES = 16 * _MIB
 # Distinct, muted colors that read on a gray scan; label n uses entry n % len.
 _PALETTE = (
     (230, 97, 92), (93, 165, 218), (250, 164, 58), (96, 189, 104), (241, 124, 176),
@@ -72,6 +89,11 @@ def _nifti(path: Path) -> nibabel.Nifti1Image:
         raise ImportError(_MISSING.format(name="nibabel", extra="all")) from error
     if not path.is_file():
         raise FileNotFoundError(path)
+    size = path.stat().st_size
+    if size > _MAX_INPUT_BYTES:
+        raise ValueError(
+            f"{path} is {size} bytes; NIfTI inputs are limited to {_MAX_INPUT_BYTES} bytes"
+        )
     try:
         image = nib.load(path)
     except ImageFileError as error:
@@ -81,6 +103,27 @@ def _nifti(path: Path) -> nibabel.Nifti1Image:
         raise ValueError(f"{path} is not a NIfTI image")
     if len(image.shape) < 2:
         raise ValueError(f"Expected at least a 2D NIfTI volume; got {len(image.shape)}D")
+    if len(image.shape) > _MAX_NIFTI_AXES:
+        raise ValueError(
+            f"Expected at most {_MAX_NIFTI_AXES} NIfTI axes; got {len(image.shape)}"
+        )
+    spatial_shape = tuple(int(size) for size in image.shape[:3])
+    if len(image.shape) == 2:
+        spatial_shape += (1,)
+    if any(size < 0 or size > _MAX_SPATIAL_AXIS for size in spatial_shape):
+        raise ValueError(
+            f"NIfTI spatial axes are limited to {_MAX_SPATIAL_AXIS}; got {spatial_shape}"
+        )
+    voxels = math.prod(spatial_shape)
+    # Scaling an integer proxy may promote it to float64. This conservative
+    # estimate also covers orientation copies before a full array is requested.
+    itemsize = max(8, int(image.get_data_dtype().itemsize))
+    decoded_bytes = voxels * itemsize
+    if decoded_bytes > _MAX_DECODED_BYTES:
+        raise ValueError(
+            f"{path} would decode {voxels} voxels into at least {decoded_bytes} bytes; "
+            f"NIfTI decoded data is limited to {_MAX_DECODED_BYTES} bytes"
+        )
     zooms = image.header.get_zooms()[:3]
     if not all(math.isfinite(size) and size > 0 for size in zooms):
         raise ValueError(f"{path} has invalid spatial zooms {zooms}")
@@ -161,7 +204,7 @@ def summarize_output(
 
     Raises:
         FileNotFoundError: ``path`` does not exist.
-        ValueError: ``path`` is not a NIfTI image.
+        ValueError: ``path`` is not NIfTI or exceeds the medical-data policy.
         ImportError: nibabel is not installed.
     """
     import numpy as np
@@ -279,7 +322,7 @@ def preview_output(
 
     Raises:
         FileNotFoundError: A path does not exist.
-        ValueError: A file is not NIfTI, or the output and scan grids differ.
+        ValueError: A file is not NIfTI, exceeds policy, or the grids differ.
         ImportError: nibabel or Pillow is not installed.
     """
     png, _ = preview_with_summary(
@@ -343,11 +386,18 @@ def preview_with_summary(
     size = (max(1, round(width * scale)), max(1, round(height * scale)))
     sharp = label_plane is not None and image_path is None
     picture = picture.resize(size, Image.Resampling.NEAREST if sharp else Image.Resampling.BILINEAR)
+    legend_characters = sum(len(row["name"] or "") for row in summary["labels"])
+    if legend_characters > _MAX_LEGEND_CHARACTERS:
+        raise ValueError(
+            f"Preview legends are limited to {_MAX_LEGEND_CHARACTERS} characters"
+        )
     legend = [
         (row["value"], line)
         for row in summary["labels"] if row["name"] is not None
         for line in textwrap.wrap(f"{row['value']}: {row['name']}", width=60)
     ]
+    if len(legend) > _MAX_LEGEND_LINES:
+        raise ValueError(f"Preview legends are limited to {_MAX_LEGEND_LINES} wrapped lines")
     if legend:
         canvas = Image.new("RGB", (max(picture.width, 400), picture.height + 18 * len(legend) + 8))
         canvas.paste(picture, ((canvas.width - picture.width) // 2, 0))
@@ -362,7 +412,12 @@ def preview_with_summary(
     metadata.add_text("names_from", names_from or "null")
     buffer = io.BytesIO()
     picture.save(buffer, format="PNG", pnginfo=metadata)
-    return buffer.getvalue(), summary
+    png = buffer.getvalue()
+    if len(png) > MAX_PREVIEW_BYTES:
+        raise ValueError(
+            f"Preview is {len(png)} bytes; PNG output is limited to {MAX_PREVIEW_BYTES} bytes"
+        )
+    return png, summary
 
 
 def _series_reader() -> SimpleITK.ImageSeriesReader:
@@ -388,6 +443,90 @@ def _series_info(uid: str, files: tuple[str, ...]) -> DicomSeries:
             "description": tag("0008|103e"), "files": len(files)}
 
 
+def _admit_dicom_directory(folder: Path) -> None:
+    """Bound a nonrecursive DICOM scan before GDCM inspects directory entries."""
+    entries = 0
+    total_bytes = 0
+    with os.scandir(folder) as listing:
+        for entry in listing:
+            entries += 1
+            if entries > _MAX_DICOM_FILES:
+                raise ValueError(
+                    f"DICOM folders are limited to {_MAX_DICOM_FILES} directory entries"
+                )
+            if entry.is_dir(follow_symlinks=False):
+                continue
+            details = entry.stat(follow_symlinks=True)
+            if not stat.S_ISREG(details.st_mode):
+                raise ValueError(f"DICOM folder contains a non-regular file: {entry.path}")
+            total_bytes += details.st_size
+            if total_bytes > _MAX_INPUT_BYTES:
+                raise ValueError(
+                    f"DICOM folder inputs are limited to {_MAX_INPUT_BYTES} aggregate bytes"
+                )
+
+
+def _admit_dicom_files(files: tuple[str, ...]) -> None:
+    """Validate the bounded regular-file list returned by GDCM for one series."""
+    if not files:
+        raise ValueError("DICOM series contains no files")
+    if len(files) > _MAX_DICOM_FILES:
+        raise ValueError(f"DICOM series are limited to {_MAX_DICOM_FILES} files")
+    total_bytes = 0
+    for name in files:
+        details = Path(name).stat()
+        if not stat.S_ISREG(details.st_mode):
+            raise ValueError(f"DICOM series contains a non-regular file: {name}")
+        total_bytes += details.st_size
+        if total_bytes > _MAX_INPUT_BYTES:
+            raise ValueError(
+                f"DICOM series inputs are limited to {_MAX_INPUT_BYTES} aggregate bytes"
+            )
+
+
+def _dicom_integer(
+    reader: SimpleITK.ImageFileReader, key: str, label: str, *, default: int | None = None,
+) -> int:
+    """Read one positive integer needed to bound a DICOM file's decoded pixels."""
+    if not reader.HasMetaDataKey(key):
+        if default is not None:
+            return default
+        raise ValueError(f"DICOM image has no {label} ({key})")
+    try:
+        value = int(reader.GetMetaData(key).strip())
+    except ValueError as error:
+        raise ValueError(f"DICOM image has invalid {label} ({key})") from error
+    if value <= 0:
+        raise ValueError(f"DICOM image has invalid {label} ({key})")
+    return value
+
+
+def _admit_dicom_decode(files: tuple[str, ...]) -> None:
+    """Bound decoded DICOM pixels from headers before ImageSeriesReader.Execute()."""
+    import SimpleITK as sitk
+
+    reader = sitk.ImageFileReader()
+    decoded_bytes = 0
+    for name in files:
+        reader.SetFileName(name)
+        reader.ReadImageInformation()
+        rows = _dicom_integer(reader, "0028|0010", "rows")
+        columns = _dicom_integer(reader, "0028|0011", "columns")
+        frames = _dicom_integer(reader, "0028|0008", "number of frames", default=1)
+        samples = _dicom_integer(reader, "0028|0002", "samples per pixel", default=1)
+        bits = _dicom_integer(reader, "0028|0100", "bits allocated")
+        if rows > _MAX_SPATIAL_AXIS or columns > _MAX_SPATIAL_AXIS:
+            raise ValueError(
+                f"DICOM spatial axes are limited to {_MAX_SPATIAL_AXIS}; got {rows}x{columns}"
+            )
+        decoded_bytes += rows * columns * frames * samples * ((bits + 7) // 8)
+        if decoded_bytes > _MAX_DECODED_BYTES:
+            raise ValueError(
+                f"DICOM series would decode at least {decoded_bytes} bytes; decoded data is "
+                f"limited to {_MAX_DECODED_BYTES} bytes"
+            )
+
+
 def list_dicom_series(
     directory: str | Path, *, root: str | Path | None = None,
 ) -> list[DicomSeries]:
@@ -395,14 +534,23 @@ def list_dicom_series(
 
     Raises:
         NotADirectoryError: ``directory`` is not a folder.
+        ValueError: The folder exceeds the medical-data policy.
         ImportError: SimpleITK is not installed.
     """
     folder = _resolve(directory, root)
     if not folder.is_dir():
         raise NotADirectoryError(folder)
+    _admit_dicom_directory(folder)
     reader = _series_reader()
-    return [_series_info(uid, reader.GetGDCMSeriesFileNames(str(folder), uid))
-            for uid in sorted(reader.GetGDCMSeriesIDs(str(folder)))]
+    series = reader.GetGDCMSeriesIDs(str(folder))
+    if len(series) > _MAX_DICOM_SERIES:
+        raise ValueError(f"DICOM folders are limited to {_MAX_DICOM_SERIES} series")
+    result: list[DicomSeries] = []
+    for uid in sorted(series):
+        files = reader.GetGDCMSeriesFileNames(str(folder), uid)
+        _admit_dicom_files(files)
+        result.append(_series_info(uid, files))
+    return result
 
 
 def convert_dicom(
@@ -419,13 +567,14 @@ def convert_dicom(
         NotADirectoryError: ``directory`` is not a folder.
         ValueError: No series, several series without ``series_uid``, an unknown
             UID, a series that is not an image (such as SEG or RTSTRUCT), or a
-            non-NIfTI output name.
+            non-NIfTI output name, or medical data outside the supported policy.
         FileExistsError: ``output_path`` already exists.
         ImportError: SimpleITK is not installed.
     """
     folder = _resolve(directory, root)
     if not folder.is_dir():
         raise NotADirectoryError(folder)
+    _admit_dicom_directory(folder)
     target = _resolve(output_path, root)
     if not target.name.lower().endswith((".nii", ".nii.gz")):
         raise ValueError("output_path must end in .nii or .nii.gz")
@@ -433,6 +582,8 @@ def convert_dicom(
         raise FileExistsError(target)
     reader = _series_reader()
     series = reader.GetGDCMSeriesIDs(str(folder))
+    if len(series) > _MAX_DICOM_SERIES:
+        raise ValueError(f"DICOM folders are limited to {_MAX_DICOM_SERIES} series")
     if not series:
         raise ValueError(f"No DICOM series in {folder}")
     if series_uid is None:
@@ -445,17 +596,25 @@ def convert_dicom(
     import SimpleITK as sitk
 
     files = reader.GetGDCMSeriesFileNames(str(folder), series_uid)
+    _admit_dicom_files(files)
     info = _series_info(series_uid, files)
     modality = info["modality"]
     if modality in _NOT_IMAGES:
         raise ValueError(f"Series {series_uid} is a {modality} object, not an image; "
                          "choose an image series from list_dicom_series")
+    _admit_dicom_decode(files)
     reader.SetFileNames(files)
     image = reader.Execute()
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".medmlx-dicom-", dir=target.parent) as staging:
         temporary = Path(staging) / target.name
         sitk.WriteImage(image, str(temporary))
+        size = temporary.stat().st_size
+        if size > MAX_OUTPUT_BYTES:
+            raise ValueError(
+                f"Converted NIfTI is {size} bytes; outputs are limited to "
+                f"{MAX_OUTPUT_BYTES} bytes"
+            )
         os.link(temporary, target)
     return {
         "output_path": target.as_posix(), "series_uid": series_uid,

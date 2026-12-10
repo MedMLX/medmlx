@@ -26,6 +26,11 @@ def clear_cache() -> None:
     _CACHE.clear()
 
 
+def _probe_environment() -> dict[str, str]:
+    """Copy the parent environment without its ambient Python import path."""
+    return {name: value for name, value in os.environ.items() if name != "PYTHONPATH"}
+
+
 def runtime_info() -> RuntimePayload:
     """Return platform facts and what MLX reports, probed in a child process.
 
@@ -62,12 +67,13 @@ def runtime_info() -> RuntimePayload:
     }
     try:
         completed = subprocess.run(
-            [sys.executable, "-m", "medmlx.probe"],
+            [sys.executable, "-I", "-m", "medmlx.probe"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=_TIMEOUT_SECONDS,
             check=False,
+            env=_probe_environment(),
         )
     except subprocess.TimeoutExpired:
         payload["mlx"] = {"usable": False, "reason": f"probe timed out after {_TIMEOUT_SECONDS}s"}

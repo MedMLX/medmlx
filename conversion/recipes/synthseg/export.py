@@ -142,6 +142,7 @@ passed = export_and_check(
     source=BuildSource.capture(
         Path(__file__), weights,
         origin="BBillot/SynthSeg@2a2aa3bbfccb83f8253a51ca8b329b9938a2646d",
+        unverified_checkpoint=True,
         configuration={"graph": "tests/fixtures/synthseg-v1-graph.json",
                        "tensorflow_reference": "synthseg-v1-tensorflow.npz"},
     ),

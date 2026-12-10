@@ -2,9 +2,9 @@
 
 import sys
 import types
-import urllib.request
 from importlib import import_module
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 import yaml
@@ -20,28 +20,31 @@ from medmlx_convert.boundary import (
 from medmlx_convert.evidence import LabelMode, LabelRequirement
 from medmlx_convert.image_inputs import chest_tensor
 from medmlx_convert.provenance import BuildSource
+from medmlx_convert.sources import github_source
 
 REPO = "VictorButoi/flexray"
 REVISION = "6b63ddf09cfdff99aea494e3738cf243a4e22cdb"
 # The FleXray package's own uv config points torch at a CUDA index, so only the model source
 # is fetched, at the commit flexray-mlx pins.
+SOURCE_REPO = "VictorButoi/FleXray"
 SOURCE_REVISION = "bf6d01426fd3ae012aff9253ec9c9952c58bc960"
 SOURCE_FILES = ("models/unet.py", "models/nn/__init__.py", "models/nn/blocks.py")
 
 
-def fxr_unet() -> type[torch.nn.Module]:
+def keep_source(path: str) -> str | None:
+    """Map the required FleXray package files from the verified Git tree."""
+    prefix = "src/fxr/"
+    name = path.removeprefix(prefix)
+    return f"fxr/{name}" if path.startswith(prefix) and name in SOURCE_FILES else None
+
+
+def fxr_unet(workspace: Path) -> type[torch.nn.Module]:
     """Return the upstream FleXray ``UNet`` class from the pinned source revision.
 
-    The needed files are fetched into the torch hub cache and imported under stub
-    parent packages.
+    The needed files are fetched from a verified Git object and imported under
+    stub parent packages.
     """
-    root = Path(torch.hub.get_dir()) / "flexray" / SOURCE_REVISION / "fxr"
-    base = f"https://raw.githubusercontent.com/VictorButoi/FleXray/{SOURCE_REVISION}/src/fxr"
-    for name in SOURCE_FILES:
-        path = root / name
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            urllib.request.urlretrieve(f"{base}/{name}", path)
+    root = github_source(SOURCE_REPO, SOURCE_REVISION, keep_source, workspace) / "fxr"
     # Namespace parents skip fxr's training-only package imports.
     for package, directory in (("fxr", root), ("fxr.models", root / "models")):
         module = types.ModuleType(package)
@@ -57,7 +60,8 @@ snapshot = hf_snapshot(
 )
 # flexray-mlx runs one 256x256 radiograph after percentile min-max scaling to [0, 1].
 image = chest_tensor((256, 256), normalized=False, channels=1)
-model_class = fxr_unet()
+source_workspace = TemporaryDirectory()
+model_class = fxr_unet(Path(source_workspace.name))
 passed = True
 for member_name in ("flux000", "flux025", "flux0375", "flux050", "flux075"):
     member = snapshot / "members" / member_name

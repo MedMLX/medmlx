@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
 import threading
 import time
@@ -13,6 +12,7 @@ import pytest
 
 from medmlx import jobs as jobs_module
 from medmlx.jobs import Job, Jobs
+from medmlx.restricted import RestrictedRequest
 
 _RUNNER = """
 import time
@@ -33,10 +33,10 @@ def test_closed_session_rejects_new_workers(tmp_path: Path) -> None:
 
 
 def test_close_waits_for_starting_worker_and_stops_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, worker_site: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Pause registration after a real worker starts, then close the session."""
-    (tmp_path / "session_runner.py").write_text(_RUNNER, encoding="utf-8")
+    (worker_site / "session_runner.py").write_text(_RUNNER, encoding="utf-8")
     ready = tmp_path / "ready"
     registered, release, closing, closed = (threading.Event() for _ in range(4))
     observed: list[Job] = []
@@ -44,7 +44,8 @@ def test_close_waits_for_starting_worker_and_stops_it(
 
     def paused_job(*, job_id: str, model_id: str, control_dir: Path,
                    process: subprocess.Popen[bytes], started_at: str,
-                   version: str | None = None) -> Job:
+                   version: str | None = None,
+                   restricted_request: RestrictedRequest | None = None) -> Job:
         job = Job(job_id, model_id, control_dir, process, started_at, version=version)
         observed.append(job)
         deadline = time.monotonic() + 5
@@ -60,9 +61,6 @@ def test_close_waits_for_starting_worker_and_stops_it(
         jobs.close()
         closed.set()
 
-    source = Path(__file__).resolve().parents[1] / "src"
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(
-        (str(tmp_path), str(source), os.environ.get("PYTHONPATH", ""))))
     monkeypatch.setattr(jobs_module, "Job", paused_job)
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:

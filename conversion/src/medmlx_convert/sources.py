@@ -1,5 +1,9 @@
 """Pinned upstream source fetched from GitHub, for packages that aren't installable as-is."""
 
+import os
+import re
+import shutil
+import subprocess
 import tarfile
 import tempfile
 import urllib.request
@@ -9,51 +13,136 @@ from pathlib import Path
 
 import torch
 
+_FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
+_GITHUB_REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
-def checkpoint_archive(url: str, cache_key: str) -> Path:
-    """Download an archive once and stage only nnU-Net inference assets.
 
-    Keep the caller's release cache key stable so existing archives are reused.
+def checkpoint_archive(url: str, cache_key: str, workspace: Path, *, archive_bytes: int) -> Path:
+    """Stage only inference files in a new private directory for each conversion.
+
+    The published file size limits transfer and extraction. It cannot authenticate
+    checkpoint identity, which the conversion records as unverified.
     """
-    root = Path(torch.hub.get_dir()) / "nnunet-archives" / cache_key
-    marker = root / ".complete"
-    if marker.is_file():
-        return root
-    root.mkdir(parents=True, exist_ok=True)
-    archive = root.with_suffix(".zip")
+    cache = Path(torch.hub.get_dir()) / "nnunet-archives"
+    cache.mkdir(parents=True, exist_ok=True)
+    archive = cache / f"{cache_key}.zip"
     if not archive.is_file():
-        torch.hub.download_url_to_file(url, str(archive))
-    with zipfile.ZipFile(archive) as zipped:
-        for member in zipped.namelist():
-            if Path(member).name not in {"plans.json", "dataset.json", "checkpoint_final.pth"}:
-                continue
-            if Path(member).is_absolute() or ".." in Path(member).parts:
-                raise ValueError(f"Unsafe checkpoint archive path: {member}")
-            zipped.extract(member, root)
-    marker.touch()
+        with tempfile.TemporaryDirectory(dir=cache) as staging:
+            partial = Path(staging) / "download"
+            with urllib.request.urlopen(url, timeout=60) as response, partial.open("wb") as output:
+                remaining = archive_bytes
+                while chunk := response.read(min(remaining + 1, 1024 * 1024)):
+                    if len(chunk) > remaining:
+                        raise ValueError("Checkpoint archive exceeds the published size")
+                    output.write(chunk)
+                    remaining -= len(chunk)
+                if remaining:
+                    raise ValueError("Incomplete checkpoint archive")
+            os.replace(partial, archive)
+    root = workspace / "checkpoints"
+    root.mkdir(mode=0o700)
+    with archive.open("rb") as source:
+        if os.fstat(source.fileno()).st_size != archive_bytes:
+            raise ValueError("Checkpoint archive size differs from the release record")
+        with zipfile.ZipFile(source) as zipped:
+            remaining = 2 * archive_bytes
+            for member in zipped.infolist():
+                path = Path(member.filename)
+                if path.name not in {"plans.json", "dataset.json", "checkpoint_final.pth"}:
+                    continue
+                if path.is_absolute() or ".." in path.parts:
+                    raise ValueError(f"Unsafe checkpoint archive path: {path}")
+                if member.file_size > remaining:
+                    raise ValueError("Expanded checkpoint archive exceeds its byte budget")
+                remaining -= member.file_size
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zipped.open(member) as original, target.open("xb") as output:
+                    shutil.copyfileobj(original, output)
     return root
 
 
-def github_source(repo: str, commit: str, rename: Callable[[str], str | None]) -> Path:
-    """Extract files from ``repo`` at ``commit`` into the torch hub cache and return the root.
+def _verified_git_archive(repo: str, commit: str, archive: Path) -> None:
+    """Rebuild source from validated Git objects, including on offline cache hits."""
+    store = Path(torch.hub.get_dir()) / "git-packs" / repo
+    store.mkdir(parents=True, exist_ok=True)
+    pack = store / f"{commit}.pack"
+    with tempfile.TemporaryDirectory() as tmp:
+        git_dir = Path(tmp) / "objects.git"
+        environment = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        environment["GIT_NO_REPLACE_OBJECTS"] = "1"
+        subprocess.run(["git", "init", "--bare", "--quiet", str(git_dir)],
+                       env=environment, check=True)
+        git = ["git", "--no-replace-objects", "-C", str(git_dir)]
+        if pack.is_file():
+            with pack.open("rb") as source:
+                subprocess.run([*git, "index-pack", "--stdin"], stdin=source, check=True,
+                               stdout=subprocess.DEVNULL, env=environment)
+            (git_dir / "shallow").write_text(commit + "\n")
+        else:
+            subprocess.run([*git, "-c", "fetch.fsckObjects=true", "fetch", "--quiet",
+                            "--depth=1", "--no-tags", f"https://github.com/{repo}.git", commit],
+                           check=True, env=environment)
+        subprocess.run([*git, "fsck", "--strict", "--no-dangling", commit],
+                       check=True, env=environment)
+        subprocess.run([*git, "archive", "--format=tar", f"--output={archive}", commit],
+                       check=True, env=environment)
+        if not pack.exists():
+            with tempfile.TemporaryDirectory(dir=store) as staging:
+                temporary_pack = Path(staging) / "objects.pack"
+                with temporary_pack.open("wb") as output:
+                    subprocess.run([*git, "pack-objects", "--stdout", "--revs"],
+                                   input=commit + "\n", stdout=output, text=True,
+                                   check=True, env=environment)
+                os.replace(temporary_pack, pack)
 
-    ``rename`` maps each archive path (without the top directory) to its path under the root,
-    or None to skip it, so prebuilt binaries and unrelated files are never extracted.
-    """
-    root = Path(torch.hub.get_dir()) / "github" / repo.replace("/", "__") / commit
-    marker = root / ".complete"
-    if not marker.exists():
-        url = f"https://codeload.github.com/{repo}/tar.gz/{commit}"
-        with tempfile.TemporaryDirectory() as tmp:
-            archive = Path(tmp) / "source.tar.gz"
-            urllib.request.urlretrieve(url, archive)
-            with tarfile.open(archive) as tar:
-                members: list[tarfile.TarInfo] = []
-                for member in tar.getmembers():
-                    target = rename(member.name.split("/", 1)[-1])
-                    if member.isfile() and target is not None:
-                        member.name = target
-                        members.append(member)
-                tar.extractall(root, members=members, filter="data")
-        marker.touch()
+
+def _extract_source(
+    archive: Path, root: Path, rename: Callable[[str], str | None],
+) -> None:
+    """Extract the selected regular files without trusting archive paths or links."""
+    selected: set[str] = set()
+    with tarfile.open(archive) as tar:
+        for member in tar:
+            if not member.isfile():
+                continue
+            target = rename(member.name)
+            if target is None:
+                continue
+            relative = Path(target)
+            normalized = relative.as_posix()
+            if (
+                not relative.parts
+                or relative.is_absolute()
+                or ".." in relative.parts
+            ):
+                raise ValueError(f"Unsafe source archive target: {target}")
+            if normalized in selected:
+                raise ValueError(f"Duplicate source archive target: {target}")
+            source = tar.extractfile(member)
+            if source is None:
+                raise ValueError(f"Source archive member cannot be read: {member.name}")
+            destination = root / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with source, destination.open("wb") as output:
+                shutil.copyfileobj(source, output)
+            selected.add(normalized)
+    if not selected:
+        raise ValueError("Pinned source selection did not contain any regular files")
+
+
+def github_source(
+    repo: str, commit: str, rename: Callable[[str], str | None], workspace: Path,
+) -> Path:
+    """Materialize selected files from a pinned Git tree in the caller's private workspace."""
+    if not _GITHUB_REPOSITORY.fullmatch(repo) or any(p in {".", ".."} for p in repo.split("/")):
+        raise ValueError(f"Invalid GitHub repository: {repo}")
+    if not _FULL_COMMIT.fullmatch(commit):
+        raise ValueError(f"GitHub source requires a full lowercase commit ID: {commit}")
+    root = workspace / "source"
+    root.mkdir(mode=0o700)
+    archive = workspace / "git-source.tar"
+    _verified_git_archive(repo, commit, archive)
+    _extract_source(archive, root, rename)
+    archive.unlink()
     return root

@@ -12,7 +12,9 @@ import ast
 import itertools
 import json
 import os
+import re
 import subprocess
+import tempfile
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from importlib import import_module
@@ -20,7 +22,6 @@ from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Protocol, cast
-from urllib.request import urlopen
 
 import nibabel as nib
 import numpy as np
@@ -28,6 +29,8 @@ import numpy.typing as npt
 
 VXM_REVISION = "75ac2a2cd7298af3b3d563a3f0cfa000e410d099"
 NEURITE_REVISION = "7547006a24b69446004a6de4e821e81a96fb56cf"
+_FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
+_GITHUB_REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
 class Keras(Protocol):
@@ -55,14 +58,56 @@ class OracleTensor(Protocol):
         ...
 
 
+def _git(repo: Path, *args: str) -> str:
+    """Run Git against ``repo`` and return stdout."""
+    return subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+        text=True,
+    ).stdout
+
+
+def _verify_revision(repo: Path, revision: str, reference: str) -> None:
+    """Require ``reference`` to resolve to the declared full commit and validate its objects."""
+    resolved = _git(repo, "rev-parse", "--verify", f"{reference}^{{commit}}").strip()
+    if resolved != revision:
+        raise ValueError(f"Git returned {resolved!r} for pinned commit {revision}")
+    _git(repo, "fsck", "--strict", "--no-dangling", revision)
+
+
 def _source(repo: Path | None, upstream: str, revision: str, path: str) -> str:
-    """Read a pinned Git object locally or fetch that exact official source file."""
-    if repo is None:
-        url = f"https://raw.githubusercontent.com/{upstream}/{revision}/{path}"
-        with urlopen(url, timeout=30) as response:
-            return response.read().decode("utf-8")
-    return subprocess.run(["git", "-C", str(repo), "show", f"{revision}:{path}"],
-                          check=True, capture_output=True, text=True).stdout
+    """Read source only from a Git object matching the declared full commit."""
+    if _FULL_COMMIT.fullmatch(revision) is None:
+        raise ValueError(f"Source requires a full lowercase commit ID: {revision}")
+    if repo is not None:
+        _verify_revision(repo, revision, revision)
+        return _git(repo, "show", f"{revision}:{path}")
+    if _GITHUB_REPOSITORY.fullmatch(upstream) is None or any(
+        part in {".", ".."} for part in upstream.split("/")
+    ):
+        raise ValueError(f"Invalid GitHub repository: {upstream}")
+    with tempfile.TemporaryDirectory() as tmp:
+        git_dir = Path(tmp) / "source.git"
+        subprocess.run(
+            ["git", "init", "--bare", str(git_dir)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [
+                "git", "-c", "fetch.fsckObjects=true", "-c", "protocol.file.allow=never",
+                "-C", str(git_dir), "fetch", "--depth=1", "--no-tags",
+                f"https://github.com/{upstream}.git", revision,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        _verify_revision(git_dir, revision, "FETCH_HEAD")
+        return _git(git_dir, "show", f"{revision}:{path}")
 
 
 def _functions(source: str, names: set[str], namespace: dict[str, object]) -> None:

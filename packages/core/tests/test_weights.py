@@ -541,6 +541,23 @@ def test_refresh_repairs_cache_and_failed_refresh_is_resumed(
     assert calls == [False, True, True, False]
 
 
+def test_offline_cache_requires_protected_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    hub(monkeypatch, files("model.safetensors"))
+    folder = weights_dir("test-model")
+    lock = folder / ".cache/huggingface/download/model.safetensors.lock"
+    lock.parent.mkdir(parents=True)
+    lock.touch(mode=0o600)
+    lock.chmod(0o664)
+    assert cached_weights("test-model") == folder
+    weights = folder / "model.safetensors"
+    weights.chmod(0o666)
+    assert cached_weights("test-model") is None
+    with pytest.raises(AssetNotReadyError):
+        weights_dir("test-model")
+    weights.chmod(0o600)
+    assert cached_weights("test-model") == folder
+
+
 def test_cached_weights_never_downloads_locks_or_creates_cache(
     cache: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

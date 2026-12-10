@@ -109,11 +109,6 @@ def run(*, supervisor_script, supervisor_pid, zombie_pid):
 """
 
 
-def _install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, source: str) -> None:
-    (tmp_path / f"{name}.py").write_text(source)
-    monkeypatch.setenv("PYTHONPATH", f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
-
-
 def _wait(condition: Callable[[], bool]) -> bool:
     deadline = time.monotonic() + 5
     while not condition() and time.monotonic() < deadline:
@@ -138,11 +133,35 @@ def _kill(path: Path) -> None:
             os.kill(int(path.read_text()), signal.SIGKILL)
 
 
+def test_restricted_request_pins_its_input_and_output_directory(tmp_path: Path) -> None:
+    source = tmp_path / "scan.txt"
+    source.write_text("first")
+    destination = tmp_path / "reports"
+    destination.mkdir()
+    jobs = Jobs(tmp_path, restrict_paths=True)
+    try:
+        with jobs.restricted_request(
+            {"input_path": "scan.txt", "output_path": "reports/summary.txt"}
+        ) as request:
+            source.write_text("second")
+            destination.rename(tmp_path / "original-reports")
+            destination.mkdir()
+            input_path = request.arguments["input_path"]
+            output_path = request.arguments["output_path"]
+            assert isinstance(input_path, str) and isinstance(output_path, str)
+            Path(output_path).write_text(Path(input_path).read_text())
+            request.publish()
+        assert (tmp_path / "original-reports/summary.txt").read_text() == "first"
+        assert list(destination.iterdir()) == []
+    finally:
+        jobs.close()
+
+
 def test_worker_receives_runtime_configuration_without_unrelated_secrets(
-    model_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    model_site: Path, tmp_path: Path, worker_site: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     set_mlx(model_site, BROKEN_MLX)
-    _install(tmp_path, monkeypatch, "environment_runner", _ENVIRONMENT_RUNNER)
+    (worker_site / "environment_runner.py").write_text(_ENVIRONMENT_RUNNER)
     monkeypatch.setenv("MEDMLX_TEST_SETTING", "enabled")
     monkeypatch.setenv("OPENAI_API_KEY", "must-not-reach-worker")
     jobs = Jobs(tmp_path)
@@ -161,9 +180,9 @@ def test_worker_receives_runtime_configuration_without_unrelated_secrets(
 
 
 def test_invalid_outputs_are_reported_without_changing_a_successful_result(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, worker_site: Path,
 ) -> None:
-    _install(tmp_path, monkeypatch, "outputs_runner", '''
+    (worker_site / "outputs_runner.py").write_text('''
 def run():
     return {"outputs": [{"path": "mask.nii.gz"}], "details": {"voxels": 42}}
 ''')
@@ -187,10 +206,10 @@ def run():
 )
 @pytest.mark.parametrize("cohort", [False, True])
 def test_worker_exit_or_session_close_stops_children(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, close_session: bool,
+    tmp_path: Path, worker_site: Path, outcome: str, close_session: bool,
     cohort: bool,
 ) -> None:
-    _install(tmp_path, monkeypatch, "child_runner", _RUNNER)
+    (worker_site / "child_runner.py").write_text(_RUNNER)
     pid_path = tmp_path / "child.pid"
     jobs = Jobs(tmp_path)
     try:
@@ -216,9 +235,9 @@ def test_worker_exit_or_session_close_stops_children(
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin zombie-only group semantics")
 def test_zombie_only_group_finalizes_without_polling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, worker_site: Path,
 ) -> None:
-    _install(tmp_path, monkeypatch, "zombie_runner", _ZOMBIE_RUNNER)
+    (worker_site / "zombie_runner.py").write_text(_ZOMBIE_RUNNER)
     supervisor_script = tmp_path / "zombie_supervisor.py"
     supervisor_script.write_text(_ZOMBIE_SUPERVISOR)
     supervisor_pid, zombie_pid = tmp_path / "supervisor.pid", tmp_path / "zombie.pid"
@@ -242,9 +261,9 @@ def test_zombie_only_group_finalizes_without_polling(
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin group inspection")
 def test_group_signal_denial_for_a_live_group_remains_visible(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, worker_site: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _install(tmp_path, monkeypatch, "child_runner", _RUNNER)
+    (worker_site / "child_runner.py").write_text(_RUNNER)
     pid_path = tmp_path / "child.pid"
     jobs = Jobs(tmp_path)
 
@@ -263,3 +282,22 @@ def test_group_signal_denial_for_a_live_group_remains_visible(
     finally:
         jobs.close()
         _kill(pid_path)
+
+
+def test_restricted_directory_publishes_only_changed_files(tmp_path: Path) -> None:
+    target = tmp_path / "results"
+    target.mkdir()
+    notes = target / "notes.txt"
+    notes.write_text("original")
+    jobs = Jobs(tmp_path, restrict_paths=True)
+    try:
+        with jobs.restricted_request({"output_dir": "results"}) as request:
+            stage = request.arguments["output_dir"]
+            assert isinstance(stage, str)
+            (Path(stage) / "summary.txt").write_text("result")
+            notes.write_text("updated elsewhere")
+            request.publish()
+        assert notes.read_text() == "updated elsewhere"
+        assert (target / "summary.txt").read_text() == "result"
+    finally:
+        jobs.close()

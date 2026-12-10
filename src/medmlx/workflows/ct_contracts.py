@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
@@ -11,6 +12,28 @@ class Contract(BaseModel):
     """Reject coercion, nonfinite numbers and undeclared model-generated arguments."""
 
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
+@dataclass(frozen=True)
+class ResourceLimits:
+    """Fixed workflow ceilings that providers and model responses cannot raise."""
+
+    source_file_bytes: int = 2 * 1024**3
+    source_voxels: int = 256 * 1024**2
+    decoded_bytes: int = 1024**3
+    axis_voxels: int = 2048
+    physical_extent_mm: float = 2000.0
+    target_grid_voxels: int = 256 * 1024**2
+    target_grid_bytes: int = 1024**3
+    resampling_amplification: float = 4.0
+    detector_document_bytes: int = 1024**2
+    detector_rows: int = 1000
+    candidate_slices: int = 256
+    review_slices: int = 512
+    review_html_bytes: int = 64 * 1024**2
+
+
+RESOURCE_LIMITS = ResourceLimits()
 
 
 class Detect(Contract):
@@ -70,7 +93,7 @@ class Detections(Contract):
     box_mode: Literal["cccwhd"]
     classes: dict[str, str]
     source_output: str
-    detections: list[Detection]
+    detections: Annotated[list[Detection], Field(max_length=RESOURCE_LIMITS.detector_rows)]
 
 
 class Candidate(Contract):

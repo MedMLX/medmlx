@@ -8,6 +8,7 @@ import io
 import json
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -15,14 +16,26 @@ from nibabel.affines import voxel_sizes
 from numpy.typing import NDArray
 from PIL import Image, ImageDraw
 
-from medmlx.workflows.ct_contracts import Candidate, Measurement
+from medmlx.workflows.ct_contracts import RESOURCE_LIMITS, Candidate, Measurement
 from medmlx.workflows.ct_geometry import Scan, display_plane, read_nifti
 
 
-def _png(image: Image.Image) -> str:
+@dataclass
+class _ReviewBudget:
+    encoded_bytes: int = 0
+
+    def admit(self, encoded: str) -> str:
+        self.encoded_bytes += len(encoded)
+        if self.encoded_bytes > RESOURCE_LIMITS.review_html_bytes:
+            raise ValueError("Review frames exceed the workflow HTML byte limit")
+        return encoded
+
+
+def _png(image: Image.Image, budget: _ReviewBudget) -> str:
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
-    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    encoded = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    return budget.admit(encoded)
 
 
 def _frame(
@@ -32,6 +45,7 @@ def _frame(
     index: int,
     spacing: NDArray[np.float64],
     window: tuple[float, float],
+    budget: _ReviewBudget,
     box_xyxy: list[float] | None = None,
 ) -> list[str]:
     """Render identical CT/mask transforms and preserve physical pixel aspect."""
@@ -62,7 +76,7 @@ def _frame(
         ]
         for image in (original, combined):
             ImageDraw.Draw(image).rectangle(rectangle, outline=(255, 209, 93), width=2)
-    return [_png(original), _png(combined)]
+    return [_png(original, budget), _png(combined, budget)]
 
 
 def _ct_slabs(
@@ -104,9 +118,24 @@ def write_review(
     margin = np.ceil(30 / spacing).astype(int)
     by_id = {c.candidate_id: c for c in candidates}
     selected = [by_id[m.candidate_id] for m in measurements]
+    review_slices = 0
+    for candidate in selected:
+        start, end = candidate.slice_range
+        slices = end - start + 1
+        if (
+            start < 0
+            or end >= scan.working.shape[2]
+            or slices < 1
+            or slices > RESOURCE_LIMITS.candidate_slices
+        ):
+            raise ValueError("Candidate has an invalid review slice range")
+        review_slices += slices
+    if review_slices > RESOURCE_LIMITS.review_slices:
+        raise ValueError("Candidate reviews exceed the aggregate slice limit")
     slabs = _ct_slabs(scan, selected, int(margin[2]))
     cards: list[str] = []
     frames: dict[str, list[list[str]]] = {}
+    budget = _ReviewBudget()
     for measurement, candidate, (first, ct) in zip(measurements, selected, slabs, strict=True):
         identifier = candidate.candidate_id
         image = read_nifti(output / identifier / "medsam2/mask.nii.gz")
@@ -119,12 +148,15 @@ def write_review(
         crop, labels = ct[region], mask[region]
         centre = np.rint(np.argwhere(labels != 0).mean(axis=0)).astype(int)
         overview = [
-            _frame(ct, mask, 2, z - first, spacing, window, candidate.box_xyxy)
+            _frame(ct, mask, 2, z - first, spacing, window, budget, candidate.box_xyxy)
             for z in range(start, end + 1)
         ]
-        axial = [_frame(crop, labels, 2, z - first, spacing, window) for z in range(start, end + 1)]
-        coronal = _frame(crop, labels, 1, int(centre[1]), spacing, window)
-        sagittal = _frame(crop, labels, 0, int(centre[0]), spacing, window)
+        axial = [
+            _frame(crop, labels, 2, z - first, spacing, window, budget)
+            for z in range(start, end + 1)
+        ]
+        coronal = _frame(crop, labels, 1, int(centre[1]), spacing, window, budget)
+        sagittal = _frame(crop, labels, 0, int(centre[0]), spacing, window, budget)
         frames[identifier] = axial
         frames[identifier + "-overview"] = overview
         frames[identifier + "-coronal"] = [coronal]
@@ -190,6 +222,9 @@ def write_review(
     }
     # Substitute once so text containing template marker names stays literal.
     page = re.sub("|".join(substitutions), lambda match: substitutions[match.group()], template)
+    encoded_page = page.encode("utf-8")
+    if len(encoded_page) > RESOURCE_LIMITS.review_html_bytes:
+        raise ValueError("Review HTML exceeds the workflow byte limit")
     target = output / "review.html"
-    target.write_text(page, encoding="utf-8")
+    target.write_bytes(encoded_page)
     return target

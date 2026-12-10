@@ -48,7 +48,10 @@ def labelled_site(model_site: Path) -> Path:
     return model_site
 
 
-def test_outputs_report_named_volumes_and_a_preview(labelled_site: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("restricted", [False, True])
+def test_outputs_report_named_volumes_and_a_preview(
+    labelled_site: Path, tmp_path: Path, restricted: bool,
+) -> None:
     mask = np.zeros((20, 20, 10), dtype=np.uint8)
     mask[2:6, 2:6, 4] = 1  # 16 voxels of 2 x 2 x 5 mm = 0.32 mL
     mask[10:12, 10:12, 4:6] = 2
@@ -80,7 +83,7 @@ def test_outputs_report_named_volumes_and_a_preview(labelled_site: Path, tmp_pat
             assert json.loads(picture.info["labels"]) == summary["labels"]
 
     async def run() -> None:
-        async with Client(build_server(tmp_path)) as client:
+        async with Client(build_server(tmp_path, restrict_paths=restricted)) as client:
             await body(client)
 
     anyio.run(run)
@@ -385,6 +388,23 @@ def test_dicom_series_converts_to_nifti_once(tmp_path: Path, dicom_folder: Path)
     assert converted["shape"] == [5, 4, 3] and converted["spacing_mm"] == [0.5, 0.5, 2.0]
     with pytest.raises(FileExistsError):
         medmlx.convert_dicom(dicom_folder, tmp_path / "ct.nii.gz")
+
+
+def test_restricted_dicom_conversion(tmp_path: Path, dicom_folder: Path) -> None:
+    """Both MCP operations consume the same bounded series and publish the native grid."""
+    async def run() -> None:
+        async with Client(build_server(tmp_path, restrict_paths=True)) as client:
+            listing = await client.call_tool("list_dicom_series", {"directory": dicom_folder.name})
+            assert not listing.is_error, listing.content
+            result = await client.call_tool("convert_dicom", {
+                "directory": dicom_folder.name, "output_path": "converted.nii.gz",
+            })
+            assert not result.is_error, result.content
+    anyio.run(run)
+    image = nib.load(tmp_path / "converted.nii.gz")
+    assert isinstance(image, nib.Nifti1Image)
+    assert image.shape == (5, 4, 3)
+    assert image.header.get_zooms() == (0.5, 0.5, 2.0)
 
 
 @pytest.mark.parametrize("problem", ["writer-failure", "concurrent-output"])

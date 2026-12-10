@@ -8,7 +8,8 @@ import signal
 import subprocess
 import sys
 import threading
-from contextlib import suppress
+from collections.abc import Generator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +21,7 @@ from medmlx_core.outputs import validate_outputs
 
 from medmlx import memory
 from medmlx.payloads import JobPayload, JobState, JsonValue, WorkerResponse
+from medmlx.restricted import RestrictedRequest, RestrictedRoot
 
 _TERMINATE_GRACE_SECONDS = 5.0
 _LOG_TAIL_BYTES = 4000
@@ -49,7 +51,6 @@ _WORKER_ENVIRONMENT_NAMES = frozenset({
     "PYTHONHASHSEED",
     "PYTHONIOENCODING",
     "PYTHONNOUSERSITE",
-    "PYTHONPATH",
     "PYTHONPYCACHEPREFIX",
     "PYTHONUTF8",
     "PYTHONWARNINGS",
@@ -117,6 +118,7 @@ class Job:
     cancel_requested: bool = False
     version: str | None = None
     outputs_error: str | None = None
+    restricted_request: RestrictedRequest | None = field(default=None, repr=False, compare=False)
     watcher_done: threading.Event = field(default_factory=threading.Event, init=False,
                                           repr=False, compare=False)
 
@@ -164,22 +166,47 @@ class Job:
 class Jobs:
     """Start, observe, and stop worker processes for one action or server session.
 
-    Each run executes in ``python -m medmlx.worker`` with the server root
-    as its working directory. Model execution has separate process state;
-    relative paths resolve against the root. At most one worker runs at a time
-    so concurrent model loads cannot exhaust Apple unified memory. Jobs belong
-    to this session; ``close`` cancels active workers and removes their control
-    files.
+    Each run executes in ``python -m medmlx.worker``. Ordinary sessions use the
+    server root as the working directory. Restricted sessions use a private
+    mirror populated through pinned root descriptors. At most one worker runs
+    at a time so concurrent model loads cannot exhaust Apple unified memory.
+    Jobs belong to this session; ``close`` cancels active workers and removes
+    their control files.
     """
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, restrict_paths: bool = False) -> None:
         """Create an empty session rooted at the server directory."""
 
         self.root = root
         self._control = TemporaryDirectory(prefix="medmlx-")
+        self._restricted = RestrictedRoot(root) if restrict_paths else None
+        self._staging_slot = threading.Lock()
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
         self._closed = False
+
+    @contextmanager
+    def restricted_request(
+        self, arguments: dict[str, JsonValue], *, stage_outputs: bool = True,
+    ) -> Generator[RestrictedRequest]:
+        """Stage one synchronous operation when this is a restricted MCP session."""
+        if self._restricted is None:
+            raise RuntimeError("This job session does not restrict paths")
+        workspace = Path(self._control.name) / f"request-{uuid4().hex}"
+        if not self._staging_slot.acquire(blocking=False):
+            raise RuntimeError("A restricted medical output request is already running")
+        try:
+            request = self._restricted.prepare(
+                arguments, workspace, stage_outputs=stage_outputs,
+                max_bytes=2 * 1024**3, max_entries=4098,
+                flat_inputs=stage_outputs and "input_dir" in arguments,
+            )
+            try:
+                yield request
+            finally:
+                request.close()
+        finally:
+            self._staging_slot.release()
 
     def start(
         self, model_id: str, run: str, arguments: dict[str, JsonValue], *,
@@ -234,29 +261,43 @@ class Jobs:
 
         control_dir = Path(self._control.name) / job_id
         control_dir.mkdir()
+        restricted_request: RestrictedRequest | None = None
+        launch_arguments = arguments
+        cwd = self.root
+        if self._restricted is not None:
+            restricted_request = self._restricted.prepare(arguments, control_dir / "paths")
+            launch_arguments = restricted_request.arguments
+            cwd = restricted_request.workspace_root
         request_path = control_dir / "request.json"
-        request_path.write_text(
-            json.dumps({"run": run, "arguments": arguments}, allow_nan=False), encoding="utf-8"
-        )
-        with (control_dir / "worker.log").open("wb") as log:
-            # The worker must never touch the server's stdio: it carries the MCP wire.
-            process = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "medmlx.worker",
-                    str(request_path),
-                    str(control_dir / "response.json"),
-                ],
-                cwd=self.root,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                # A native crash in MLX or a model then leaves a traceback in worker.log.
-                env=_worker_environment(control_dir=control_dir, cwd=self.root),
-                start_new_session=os.name != "nt",
-                pass_fds=() if lock is None else (lock,),
+        try:
+            request_path.write_text(
+                json.dumps({"run": run, "arguments": launch_arguments}, allow_nan=False),
+                encoding="utf-8",
             )
+            with (control_dir / "worker.log").open("wb") as log:
+                # The worker must never touch the server's stdio: it carries the MCP wire.
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-m",
+                        "medmlx.worker",
+                        str(request_path),
+                        str(control_dir / "response.json"),
+                    ],
+                    cwd=cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    # A native crash in MLX or a model then leaves a traceback in worker.log.
+                    env=_worker_environment(control_dir=control_dir, cwd=cwd),
+                    start_new_session=os.name != "nt",
+                    pass_fds=() if lock is None else (lock,),
+                )
+        except BaseException:
+            if restricted_request is not None:
+                restricted_request.close()
+            raise
         job = Job(
             job_id=job_id,
             model_id=model_id,
@@ -264,6 +305,7 @@ class Jobs:
             process=process,
             started_at=_now(),
             version=version,
+            restricted_request=restricted_request,
         )
         self._jobs[job_id] = job
         threading.Thread(target=self._wait, args=(job,), daemon=True).start()
@@ -325,6 +367,8 @@ class Jobs:
             self._closed = True
         for job in self.all():
             self.cancel(job.job_id)
+        if self._restricted is not None:
+            self._restricted.close()
         self._control.cleanup()
 
     def _finalize(self, job: Job, code: int) -> None:
@@ -352,17 +396,35 @@ class Jobs:
                 job.state = "cancelled"
             elif code == 0 and job.response is not None and job.response.get("ok"):
                 result = job.response.get("result")
-                if isinstance(result, dict):
+                publication_error: OSError | None = None
+                if job.restricted_request is not None:
+                    try:
+                        job.restricted_request.publish()
+                        job.response["result"] = job.restricted_request.restore_result(result)
+                        result = job.response["result"]
+                    except OSError as error:
+                        publication_error = error
+                if publication_error is not None:
+                    job.response = {
+                        "ok": False,
+                        "error": {
+                            "type": type(publication_error).__name__,
+                            "message": str(publication_error) or type(publication_error).__name__,
+                        },
+                    }
+                    job.state = "failed"
+                elif isinstance(result, dict):
                     try:
                         validate_outputs(result)
                     except ValueError as error:
                         job.outputs_error = str(error)
-                measured = job.response.get("measured_peak_memory_gb")
-                if measured is not None:
-                    # An unwritable measurement cache must not strand a successful job.
-                    with suppress(OSError):
-                        memory.record_peak(job.model_id, job.version, measured)
-                job.state = "completed"
+                if publication_error is None:
+                    measured = job.response.get("measured_peak_memory_gb")
+                    if measured is not None:
+                        # An unwritable measurement cache must not strand a successful job.
+                        with suppress(OSError):
+                            memory.record_peak(job.model_id, job.version, measured)
+                    job.state = "completed"
             else:
                 job.state = "failed"
                 if job.response is None:
@@ -373,6 +435,8 @@ class Jobs:
                             "message": f"Worker exited with code {code} before reporting",
                         },
                     }
+            if job.restricted_request is not None:
+                job.restricted_request.close()
 
 
 def _stop(process: subprocess.Popen[bytes], *, kill: bool) -> None:

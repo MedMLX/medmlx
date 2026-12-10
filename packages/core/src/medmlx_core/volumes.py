@@ -17,6 +17,7 @@ needs.
 
 from __future__ import annotations
 
+import gzip
 import io
 import os
 import struct
@@ -49,8 +50,13 @@ _DEFLATE_CHUNK = 1 << 20
 _DEFLATE_WINDOW = 1 << 15
 _DEFLATE_WORKERS = min(8, os.cpu_count() or 1)
 _MIN_FAST_GZIP_BYTES = 4 << 20
-_MAX_FAST_GZIP_BYTES = 256 << 20
-_MAX_FAST_PAYLOAD_BYTES = 512 << 20
+# Admission bounds include a 512 x 512 x 1024 float32 clinical volume.
+_MAX_NIFTI_AXIS = 32767
+_MAX_NIFTI_VOXELS = 256 << 20
+_MAX_NIFTI_COMPRESSED_BYTES = 1024 << 20
+_MAX_NIFTI_DECODED_BYTES = 1024 << 20
+_MAX_NIFTI_COMPRESSION_RATIO = 2048
+
 
 @runtime_checkable
 class NiftiHeader(Protocol):
@@ -160,6 +166,12 @@ class _Nibabel(Protocol):
     def load(self, filename: str) -> object: ...
 
 
+@dataclass(frozen=True)
+class _NiftiReadSize:
+    compressed_bytes: int | None
+    payload_bytes: int
+
+
 @dataclass(frozen=True, eq=False)
 class Volume[S: np.generic]:
     """A 3D NIfTI volume with the geometry its header carries.
@@ -236,11 +248,12 @@ def read_volume(
         MissingDependencyError: nibabel is not installed.
         InvalidInputError: The file is missing or unreadable, is not NIfTI-1 or
             NIfTI-2, is not a nonempty 3D volume of real integer or floating-point
-            voxels, contains NaN or infinity, has voxels outside the float32 range
-            when ``dtype`` is ``np.float32``, has a spatial unit other than
-            unspecified, meter, millimeter or micron, has an affine that is not
-            finite with last row ``0 0 0 1`` and an invertible 3x3 block, or has
-            zooms that are not finite and positive. Every message starts with
+            voxels, exceeds the axis, voxel, decoded-byte, compressed-byte or
+            compression-ratio limit, contains NaN or infinity, has voxels outside
+            the float32 range when ``dtype`` is ``np.float32``, has a spatial unit
+            other than unspecified, meter, millimeter or micron, has an affine that
+            is not finite with last row ``0 0 0 1`` and an invertible 3x3 block, or
+            has zooms that are not finite and positive. Every message starts with
             ``role``.
     """
     nib = _nibabel()
@@ -250,6 +263,27 @@ def read_volume(
     read_errors = (OSError, EOFError, OverflowError, ValueError, zlib.error, ImageFileError)
     file = input_file(role, path)
     try:
+        compressed_bytes = _compressed_nifti_bytes(role, file)
+    except OSError as error:
+        raise InvalidInputError(f"{role} is not a readable NIfTI file: {file}: {error}") from error
+    try:
+        # NiBabel reads variable-length extensions while loading the header.
+        # Check the fixed header before allowing it to read the extension region.
+        with gzip.open(file, "rb") if compressed_bytes is not None else file.open("rb") as stream:
+            fixed = stream.read(540)
+        for endian in ("<", ">"):
+            if len(fixed) < 348:
+                break
+            size = struct.unpack_from(endian + "i", fixed)[0]
+            if size == 348:
+                offset = struct.unpack_from(endian + "f", fixed, 108)[0]
+            elif size == 540 and len(fixed) == 540:
+                offset = struct.unpack_from(endian + "q", fixed, 168)[0]
+            else:
+                continue
+            if not 0 <= offset <= 16 * 1024**2:
+                raise ValueError("NIfTI extension region exceeds the header limit")
+            break
         image = nib.load(file.as_posix())
     except (*read_errors, HeaderDataError) as error:
         raise InvalidInputError(f"{role} is not a readable NIfTI file: {file}: {error}") from error
@@ -260,8 +294,12 @@ def read_volume(
     singleton_channel = allow_singleton_channel and len(shape) == 4 and shape[-1] == 1
     if (len(shape) != 3 and not singleton_channel) or min(shape) < 1:
         raise InvalidInputError(f"{role} must be a nonempty 3D volume; got shape {shape}")
-    if header.get_data_dtype().kind not in "iuf":
+    stored_dtype = header.get_data_dtype()
+    if stored_dtype.kind not in "iuf":
         raise InvalidInputError(f"{role} must contain real integer or floating-point voxels")
+    read_size = _validate_nifti_size(
+        role, image, shape, stored_dtype, dtype, compressed_bytes
+    )
     unit_code = int(header["xyzt_units"]) & 0x07
     if unit_code not in _UNIT_TO_MM:
         raise InvalidInputError(
@@ -284,7 +322,9 @@ def read_volume(
         raise InvalidInputError(f"{role} voxel sizes must be finite and positive")
 
     try:
-        data = _read_nifti_data(file, image, (nib.Nifti1Image, nib.Nifti2Image), read_errors)
+        data = _read_nifti_data(
+            file, image, (nib.Nifti1Image, nib.Nifti2Image), read_errors, read_size
+        )
     except read_errors as error:
         raise InvalidInputError(f"{role} voxels cannot be read: {file}: {error}") from error
     if singleton_channel:
@@ -327,39 +367,102 @@ def read_volume(
     )
 
 
+def _compressed_nifti_bytes(role: str, file: Path) -> int | None:
+    """Admit only the documented containers and reject oversized gzip before parsing."""
+    name = file.name.lower()
+    if name.endswith(".nii"):
+        return None
+    if not name.endswith(".nii.gz"):
+        raise InvalidInputError(f"{role} must use a .nii or .nii.gz file: {file}")
+    compressed_bytes = file.stat().st_size
+    if compressed_bytes > _MAX_NIFTI_COMPRESSED_BYTES:
+        raise InvalidInputError(
+            f"{role} compressed size is {compressed_bytes} bytes; "
+            f"limit is {_MAX_NIFTI_COMPRESSED_BYTES} bytes"
+        )
+    return compressed_bytes
+
+
+def _validate_nifti_size(
+    role: str,
+    image: _Image,
+    shape: tuple[int, ...],
+    stored_dtype: np.dtype[np.generic],
+    dtype: type[np.float32] | type[np.float64] | None,
+    compressed_bytes: int | None,
+) -> _NiftiReadSize:
+    """Bound header-declared parser work before materializing the voxel proxy."""
+    spatial_shape = shape[:3]
+    if max(spatial_shape) > _MAX_NIFTI_AXIS:
+        raise InvalidInputError(
+            f"{role} axis length exceeds {_MAX_NIFTI_AXIS}; got shape {shape}"
+        )
+    voxel_count = prod(spatial_shape)
+    if voxel_count > _MAX_NIFTI_VOXELS:
+        raise InvalidInputError(
+            f"{role} has {voxel_count} voxels; limit is {_MAX_NIFTI_VOXELS}"
+        )
+
+    stored_bytes = voxel_count * stored_dtype.itemsize
+    result_itemsize = stored_dtype.itemsize if dtype is None else np.dtype(dtype).itemsize
+    # Nibabel can promote a scaled integer proxy to float64 before the requested cast.
+    proxy = image.dataobj
+    scaled = getattr(proxy, "slope", 1.0) != 1.0 or getattr(proxy, "inter", 0.0) != 0.0
+    peak_itemsize = max(stored_dtype.itemsize, result_itemsize, 8 if scaled else 0)
+    materialized_bytes = voxel_count * peak_itemsize
+    if materialized_bytes > _MAX_NIFTI_DECODED_BYTES:
+        raise InvalidInputError(
+            f"{role} decoded volume requires {materialized_bytes} bytes; "
+            f"limit is {_MAX_NIFTI_DECODED_BYTES} bytes"
+        )
+    if compressed_bytes is None:
+        return _NiftiReadSize(compressed_bytes=None, payload_bytes=stored_bytes)
+
+    offset = getattr(image.dataobj, "offset", None)
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise InvalidInputError(f"{role} has an invalid NIfTI voxel offset")
+    payload_bytes = offset + stored_bytes
+    if payload_bytes > _MAX_NIFTI_DECODED_BYTES:
+        raise InvalidInputError(
+            f"{role} decoded NIfTI payload requires {payload_bytes} bytes; "
+            f"limit is {_MAX_NIFTI_DECODED_BYTES} bytes"
+        )
+    if payload_bytes > compressed_bytes * _MAX_NIFTI_COMPRESSION_RATIO:
+        raise InvalidInputError(
+            f"{role} NIfTI compression ratio exceeds {_MAX_NIFTI_COMPRESSION_RATIO}:1"
+        )
+    return _NiftiReadSize(compressed_bytes=compressed_bytes, payload_bytes=payload_bytes)
+
+
 def _read_nifti_data(
     file: Path,
     image: _Image,
     nifti_classes: tuple[type[_Image], ...],
     read_errors: tuple[type[Exception], ...],
+    read_size: _NiftiReadSize,
 ) -> HostArray:
     """Decode single-member ``.nii.gz`` payloads with optional imagecodecs when faster."""
-    if file.name.lower().endswith(".nii.gz") and type(image) in nifti_classes:
-        compressed_bytes = file.stat().st_size
-        offset = getattr(image.dataobj, "offset", None)
-        if (
-            isinstance(offset, int)
-            and not isinstance(offset, bool)
-            and _MIN_FAST_GZIP_BYTES <= compressed_bytes <= _MAX_FAST_GZIP_BYTES
-        ):
-            shape = image.header.get_data_shape()
-            payload_bytes = offset + prod(shape) * image.header.get_data_dtype().itemsize
-            if 0 < payload_bytes <= _MAX_FAST_PAYLOAD_BYTES:
-                try:
-                    codecs = cast(_Imagecodecs, import_module("imagecodecs"))
-                except ImportError:
-                    codecs = None
-                if codecs is not None and codecs.GZIP.available:
-                    try:
-                        with file.open("rb") as stream:
-                            compressed = stream.read(compressed_bytes)
-                        payload = bytearray(payload_bytes)
-                        decoded = codecs.gzip_decode(compressed, out=payload)
-                    except (*read_errors, codecs.DeflateError):
-                        pass
-                    else:
-                        if len(decoded) == payload_bytes:
-                            return np.asanyarray(image.from_bytes(payload).dataobj)
+    compressed_bytes = read_size.compressed_bytes
+    if (
+        compressed_bytes is not None
+        and compressed_bytes >= _MIN_FAST_GZIP_BYTES
+        and type(image) in nifti_classes
+    ):
+        try:
+            codecs = cast(_Imagecodecs, import_module("imagecodecs"))
+        except ImportError:
+            codecs = None
+        if codecs is not None and codecs.GZIP.available:
+            try:
+                with file.open("rb") as stream:
+                    compressed = stream.read(compressed_bytes)
+                payload = bytearray(read_size.payload_bytes)
+                decoded = codecs.gzip_decode(compressed, out=payload)
+            except (*read_errors, codecs.DeflateError):
+                pass
+            else:
+                if len(decoded) == read_size.payload_bytes:
+                    return np.asanyarray(image.from_bytes(payload).dataobj)
     return np.asanyarray(image.dataobj)
 
 

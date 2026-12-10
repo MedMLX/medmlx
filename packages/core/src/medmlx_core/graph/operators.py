@@ -7,6 +7,7 @@ from Torch, so whole-network differential checks remain mandatory.
 
 from __future__ import annotations
 
+import math
 from importlib import import_module
 from typing import cast
 
@@ -104,22 +105,51 @@ def _pool(p: Parameters) -> mx.array:
     return _first(tensor(invoke(pool, "__call__", _last(array(p, "input")))))
 
 
-def _bilinear(p: Parameters) -> mx.array:
+def _bilinear(p: Parameters, max_tensor_bytes: int) -> mx.array:
     x = array(p, "input")
+    if x.ndim != 4 or any(size < 1 for size in x.shape[2:]):
+        raise ValueError("Pilot bilinear requires a nonempty NCHW tensor")
+    dtype = str(x.dtype).removeprefix("mlx.core.")
+    item_size = {"float32": 4, "int32": 4, "bool": 1}.get(dtype)
+    if item_size is None:
+        raise ValueError(f"Pilot bilinear does not support {dtype}")
+    max_elements = max_tensor_bytes // item_size
+    max_dimension = min(max_elements, 1 << 53)
+    spatial = tuple(x.shape[2:])
     scales = p["scale_factors"]
     if scales is None:
         sizes = ints(p["output_size"])
-        factors = tuple(size / old for size, old in zip(sizes, x.shape[2:], strict=True))
+        if (len(sizes) != 2
+                or any(size < old or size % old for size, old in zip(sizes, spatial, strict=True))):
+            raise ValueError("Pilot bilinear requires two positive integral upsampling factors")
+        if any(size > max_dimension for size in sizes):
+            raise ValueError(f"Bilinear output exceeds max_tensor_bytes={max_tensor_bytes}")
+        factors = tuple(size // old for size, old in zip(sizes, spatial, strict=True))
     else:
-        factors = cast(tuple[float, ...], scales)
-    if any(factor != int(factor) or factor < 1 for factor in factors):
-        raise ValueError("Pilot bilinear requires positive integral upsampling factors")
-    up = invoke(import_module("mlx.nn"), "Upsample", scale_factor=factors, mode="linear",
+        if (not isinstance(scales, tuple) or len(scales) != 2
+                or any(type(factor) not in (int, float) for factor in scales)):
+            raise ValueError("Pilot bilinear requires two positive integral upsampling factors")
+        raw_factors = cast(tuple[int | float, ...], scales)
+        if any((type(factor) is float and not math.isfinite(factor)) or factor < 1
+               for factor in raw_factors):
+            raise ValueError("Pilot bilinear requires two positive integral upsampling factors")
+        if any(factor > max_dimension for factor in raw_factors):
+            raise ValueError(f"Bilinear output exceeds max_tensor_bytes={max_tensor_bytes}")
+        if any(factor != int(factor) for factor in raw_factors):
+            raise ValueError("Pilot bilinear requires two positive integral upsampling factors")
+        factors = tuple(int(factor) for factor in raw_factors)
+        sizes = tuple(old * factor for old, factor in zip(spatial, factors, strict=True))
+    output_shape = (*x.shape[:2], *sizes)
+    if (any(size > max_elements for size in output_shape)
+            or math.prod(output_shape) > max_elements):
+        raise ValueError(f"Bilinear output exceeds max_tensor_bytes={max_tensor_bytes}")
+    up = invoke(import_module("mlx.nn"), "Upsample",
+                scale_factor=tuple(float(factor) for factor in factors), mode="linear",
                 align_corners=cast(bool, p["align_corners"]))
     return _first(tensor(invoke(up, "__call__", _last(x))))
 
 
-def execute(op: Op, p: Parameters) -> Result:
+def execute(op: Op, p: Parameters, *, max_tensor_bytes: int) -> Result:
     """Execute one typed operation or raise for a variant outside the pilot contract."""
     if op in (Op.CONV2, Op.CONV3, Op.DECONV2, Op.DECONV3):
         return _conv(op, p)
@@ -132,7 +162,7 @@ def execute(op: Op, p: Parameters) -> Result:
     if op == Op.AVG_POOL2:
         return _pool(p)
     if op == Op.BILINEAR:
-        return _bilinear(p)
+        return _bilinear(p, max_tensor_bytes)
     return _elementary(op, p)
 
 

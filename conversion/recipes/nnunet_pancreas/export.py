@@ -7,6 +7,7 @@ without editing checkpoint metadata or accepting any other trainer identity.
 
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from medmlx_convert import recipe_args
@@ -24,10 +25,12 @@ def inference_trainer(name: str) -> type:
 
 options = recipe_args("nnunet_pancreas")
 out_dir = options.out
+workspace = TemporaryDirectory()
 URL = 'https://zenodo.org/api/records/17212158/files/PancCTMultiTalentV2.zip/content'
 root = checkpoint_archive(
     URL,
     "cf44c737ae2f988dcd504df9af02e26ba147c3e1b351c1c5cf56a4a34fcfa529",
+    Path(workspace.name), archive_bytes=1_531_776_021,
 )
 with patch(
     "nnunetv2.inference.predict_from_raw_data.recursive_find_trainer_class_by_name",

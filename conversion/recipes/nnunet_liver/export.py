@@ -27,6 +27,7 @@ passed = export_and_check(
     network.model, {"image": image}, ["logits"], out_dir / "nnunet_liver",
     source=BuildSource.capture(
         Path(__file__), folder / "fold_0/checkpoint_final.pth", origin=RECORD,
+        unverified_checkpoint=True,
         configuration={"plans": (folder / "plans.json").as_posix(),
                        "dataset": (folder / "dataset.json").as_posix()},
     ), tolerance=1e-2,

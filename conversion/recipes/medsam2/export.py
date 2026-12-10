@@ -8,6 +8,7 @@ import math
 import sys
 from importlib import import_module
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import MethodType
 
 import torch
@@ -358,7 +359,8 @@ def pad(t: torch.Tensor, slots: int) -> torch.Tensor:
 
 options = recipe_args("medsam2")
 out_dir = options.out
-source_root = github_source(SOURCE_REPO, SOURCE_REVISION, keep_source)
+source_workspace = TemporaryDirectory()
+source_root = github_source(SOURCE_REPO, SOURCE_REVISION, keep_source, Path(source_workspace.name))
 sys.path.insert(0, str(source_root))
 build = function(import_module("sam2.build_sam"), "build_sam2_video_predictor_npz")
 rope_class = module_class(import_module("sam2.modeling.sam.transformer"), "RoPEAttention")

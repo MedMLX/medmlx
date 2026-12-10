@@ -52,9 +52,11 @@ def _fake_errors(errors: list[DiscoveryError]) -> list[DiscoveryError]:
             if item["entry_point"].split(" = ")[1].startswith(_FAKE_ENTRY_POINTS)]
 
 
-def _with_client(root: Path, body: Callable[[Client], Awaitable[None]]) -> None:
+def _with_client(
+    root: Path, body: Callable[[Client], Awaitable[None]], *, restricted: bool = False,
+) -> None:
     async def run() -> None:
-        async with Client(build_server(root)) as client:
+        async with Client(build_server(root, restrict_paths=restricted)) as client:
             await body(client)
 
     anyio.run(run)
@@ -109,8 +111,9 @@ def test_stdio_server_discovers_models_and_reports_the_runtime(
     anyio.run(run)
 
 
+@pytest.mark.parametrize("restricted", [False, True])
 def test_run_model_executes_in_the_root_and_returns_the_result(
-    model_site: Path, tmp_path: Path,
+    model_site: Path, tmp_path: Path, restricted: bool,
 ) -> None:
     (tmp_path / "values.json").write_text("[0.2, 0.7, 0.9]")
 
@@ -120,7 +123,7 @@ def test_run_model_executes_in_the_root_and_returns_the_result(
         assert job["state"] == "completed", job["log_tail"]
         assert job.get("result") == {"output_path": "mask.json", "foreground": 2}
 
-    _with_client(tmp_path, body)
+    _with_client(tmp_path, body, restricted=restricted)
     assert json.loads((tmp_path / "mask.json").read_text()) == [False, True, True]
 
 
@@ -279,8 +282,9 @@ def test_readiness_and_description_come_from_the_package(
     _with_client(tmp_path, body)
 
 
+@pytest.mark.parametrize("restricted", [False, True])
 def test_check_run_checks_supplied_paths_without_running(
-    model_site: Path, tmp_path: Path,
+    model_site: Path, tmp_path: Path, restricted: bool,
 ) -> None:
     (tmp_path / "image.json").write_text("[0.2, 0.8]")
     module = model_site / "fakemlx" / "__init__.py"
@@ -303,7 +307,7 @@ def test_check_run_checks_supplied_paths_without_running(
         assert not (tmp_path / "mask.json").exists()
         assert await _jobs(client) == []
 
-    _with_client(tmp_path, body)
+    _with_client(tmp_path, body, restricted=restricted)
 
 
 @pytest.mark.parametrize("source", [BROKEN_MLX, NO_METAL_MLX], ids=["broken-mlx", "no-metal"])

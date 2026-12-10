@@ -33,6 +33,23 @@ def _graph(channels: int) -> Graph:
                  (Ref("sum"),), Producer("independent-test", "1"))
 
 
+@pytest.mark.parametrize("use_scale", [False, True])
+def test_bilinear_obeys_the_session_byte_limit(use_scale: bool) -> None:
+    """The same 4 x 4 output can be admitted or rejected without large allocations."""
+    call = Call("up", Op.BILINEAR, (
+        Argument("input", Ref("x")), Argument("align_corners", False),
+        Argument("scale_factors", (2.0, 2.0) if use_scale else None),
+        Argument("output_size", None if use_scale else (4, 4)),
+    ))
+    graph = Graph((Tensor("x", "image", Role.INPUT, (1, 1, 2, 2), DType.FLOAT32),),
+                  (call,), (Ref("up"),), Producer("independent-test", "1"))
+    image = mx.ones((1, 1, 2, 2))
+    with pytest.raises(ValueError, match="max_tensor_bytes"):
+        Session(graph, {}, max_tensor_bytes=63)(image)
+    output, = Session(graph, {}, max_tensor_bytes=64)(image)
+    np.testing.assert_array_equal(np.asarray(output, dtype=np.float32), np.ones((1, 1, 4, 4)))
+
+
 def test_graph_roundtrip_rejects_source_operations() -> None:
     graph = _graph(3)
     assert loads(dumps(graph)) == graph

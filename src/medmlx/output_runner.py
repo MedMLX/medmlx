@@ -1,0 +1,236 @@
+"""Supervise bounded medical parsing outside the long-lived MCP process."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Mapping
+from contextlib import suppress
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Never, cast
+
+import psutil
+
+from medmlx import outputs
+from medmlx.payloads import ConvertedSeries, DicomSeries, JsonValue, OutputNamesFrom, OutputSummary
+
+_PROTOCOL = 1
+_TIMEOUT_SECONDS = 120
+_LOG_TAIL_BYTES = 4000
+_MAX_RESPONSE_BYTES = 24 * 1024 * 1024
+_PARSER_SLOT = threading.Lock()
+
+
+def _resolve(path: str | Path, root: str | Path | None) -> Path:
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute() and root is not None:
+        candidate = Path(root).expanduser() / candidate
+    return candidate.resolve()
+
+
+def _stop(process: subprocess.Popen[bytes]) -> None:
+    """Kill the parser process group without ever signalling the MCP server."""
+    with suppress(ProcessLookupError):
+        if os.name != "nt":
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+
+
+def _tail(path: Path) -> str:
+    with path.open("rb") as stream:
+        stream.seek(max(0, stream.seek(0, os.SEEK_END) - _LOG_TAIL_BYTES))
+        return stream.read().decode("utf-8", errors="replace").strip()
+
+
+def _object(value: object, label: str) -> dict[str, object]:
+    if not isinstance(value, dict) or not all(
+        isinstance(key, str) for key in cast(dict[object, object], value)
+    ):
+        raise RuntimeError(f"Malformed medical output {label}")
+    return cast(dict[str, object], value)
+
+
+def _raise_error(value: object) -> Never:
+    error = _object(value, "worker error")
+    name, message = error.get("type"), error.get("message")
+    if not isinstance(name, str) or not isinstance(message, str):
+        raise RuntimeError("Malformed medical output worker error")
+    exceptions: dict[str, type[Exception]] = {
+        "FileExistsError": FileExistsError,
+        "FileNotFoundError": FileNotFoundError,
+        "ImportError": ImportError,
+        "NotADirectoryError": NotADirectoryError,
+        "OSError": OSError,
+        "RuntimeError": RuntimeError,
+        "ValueError": ValueError,
+    }
+    raise exceptions.get(name, RuntimeError)(message)
+
+
+def _invoke(request: dict[str, JsonValue]) -> object:
+    """Run one parser request with wall-clock supervision and a bounded response."""
+    if not _PARSER_SLOT.acquire(blocking=False):
+        raise RuntimeError("A medical output request is already running")
+    try:
+        return _invoke_one(request)
+    finally:
+        _PARSER_SLOT.release()
+
+
+def _invoke_one(request: dict[str, JsonValue]) -> object:
+    """Launch the worker after the process-wide parser slot has been admitted."""
+    with TemporaryDirectory(prefix=".medmlx-output-") as directory:
+        control = Path(directory)
+        request_path = control / "request.json"
+        response_path = control / "response.json"
+        log_path = control / "worker.log"
+        request_path.write_text(json.dumps(request, allow_nan=False), encoding="utf-8")
+        with log_path.open("wb") as log, subprocess.Popen(
+            [sys.executable, "-I", "-B", "-m", "medmlx._output_worker",
+             str(request_path), str(response_path)],
+            cwd=control, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=os.name != "nt",
+        ) as process:
+            try:
+                # Darwin cannot enforce a portable virtual-address limit. Observe
+                # resident bytes while the parser is alive, including native allocations.
+                monitor = psutil.Process(process.pid)
+                deadline = time.monotonic() + _TIMEOUT_SECONDS
+                while process.poll() is None:
+                    with suppress(psutil.NoSuchProcess):
+                        if monitor.memory_info().rss > 3 * 1024**3:
+                            raise RuntimeError("Medical output worker exceeded its memory limit")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(process.args, _TIMEOUT_SECONDS)
+                    with suppress(subprocess.TimeoutExpired):
+                        process.wait(timeout=min(remaining, 0.1))
+                code = process.returncode
+            except subprocess.TimeoutExpired as error:
+                _stop(process)
+                process.wait()
+                raise RuntimeError(
+                    f"Medical output processing exceeded {_TIMEOUT_SECONDS} seconds"
+                ) from error
+            except BaseException:
+                _stop(process)
+                process.wait()
+                raise
+        # A parser library must not leave a descendant behind after its leader exits.
+        _stop(process)
+        if not response_path.is_file():
+            raise RuntimeError(
+                f"Medical output worker exited with code {code} without a response: "
+                f"{_tail(log_path)}"
+            )
+        response_size = response_path.stat().st_size
+        if response_size > _MAX_RESPONSE_BYTES:
+            raise RuntimeError(
+                f"Medical output response is {response_size} bytes; limit is {_MAX_RESPONSE_BYTES}"
+            )
+        try:
+            packet = _object(json.loads(response_path.read_text(encoding="utf-8")), "response")
+        except (OSError, ValueError) as error:
+            raise RuntimeError("Malformed medical output worker response") from error
+        if packet.get("protocol") != _PROTOCOL or type(packet.get("ok")) is not bool:
+            raise RuntimeError("Malformed medical output worker response")
+        if packet["ok"] is not True:
+            _raise_error(packet.get("error"))
+        if code != 0:
+            raise RuntimeError(f"Medical output worker exited with code {code}")
+        return packet.get("result")
+
+
+def _labels(labels: Mapping[int, str] | None) -> JsonValue:
+    if labels is None:
+        return None
+    return [[value, name] for value, name in labels.items()]
+
+
+def summarize_output(
+    path: str | Path, *, labels: Mapping[int, str] | None, names_from: OutputNamesFrom,
+    root: str | Path | None,
+) -> OutputSummary:
+    """Summarize one admitted NIfTI in the supervised parser process."""
+    result = _invoke({
+        "action": "summarize", "path": str(path), "labels": _labels(labels),
+        "names_from": names_from, "root": None if root is None else str(root),
+    })
+    return cast(OutputSummary, _object(result, "summary"))
+
+
+def preview_with_summary(
+    path: str | Path, *, image_path: str | Path | None, labels: Mapping[int, str] | None,
+    names_from: OutputNamesFrom, root: str | Path | None,
+) -> tuple[bytes, OutputSummary]:
+    """Render one admitted NIfTI preview in the supervised parser process."""
+    result = _object(_invoke({
+        "action": "preview", "path": str(path),
+        "image_path": None if image_path is None else str(image_path),
+        "labels": _labels(labels), "names_from": names_from,
+        "root": None if root is None else str(root),
+    }), "preview")
+    encoded = result.get("png")
+    if not isinstance(encoded, str):
+        raise RuntimeError("Malformed medical output preview")
+    try:
+        png = base64.b64decode(encoded, validate=True)
+    except binascii.Error as error:
+        raise RuntimeError("Malformed medical output preview") from error
+    if len(png) > outputs.MAX_PREVIEW_BYTES:
+        raise RuntimeError("Medical output worker returned an oversized preview")
+    return png, cast(OutputSummary, _object(result.get("summary"), "preview summary"))
+
+
+def list_dicom_series(
+    directory: str | Path, *, root: str | Path | None = None,
+) -> list[DicomSeries]:
+    """List bounded DICOM metadata in the supervised parser process."""
+    result = _object(_invoke({
+        "action": "list_dicom", "directory": str(directory),
+        "root": None if root is None else str(root),
+    }), "DICOM listing")
+    series = result.get("series")
+    if not isinstance(series, list):
+        raise RuntimeError("Malformed medical output DICOM listing")
+    return cast(list[DicomSeries], series)
+
+
+def convert_dicom(
+    directory: str | Path, output_path: str | Path, *, series_uid: str | None,
+    root: str | Path | None = None,
+) -> ConvertedSeries:
+    """Convert bounded DICOM data in a supervised staging directory, then publish once."""
+    folder = _resolve(directory, root)
+    if not folder.is_dir():
+        raise NotADirectoryError(folder)
+    target = _resolve(output_path, root)
+    if not target.name.lower().endswith((".nii", ".nii.gz")):
+        raise ValueError("output_path must end in .nii or .nii.gz")
+    if target.exists():
+        raise FileExistsError(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".medmlx-dicom-worker-", dir=target.parent) as directory_name:
+        directory_path = Path(directory_name)
+        staged = directory_path / target.name
+        result = _object(_invoke({
+            "action": "convert_dicom", "directory": str(folder), "output_path": str(staged),
+            "series_uid": series_uid, "root": None,
+        }), "DICOM conversion")
+        if not staged.is_file():
+            raise RuntimeError("Medical output worker did not create the converted NIfTI")
+        size = staged.stat().st_size
+        if size > outputs.MAX_OUTPUT_BYTES:
+            raise RuntimeError("Medical output worker returned an oversized NIfTI")
+        os.link(staged, target)
+    result["output_path"] = target.as_posix()
+    return cast(ConvertedSeries, result)

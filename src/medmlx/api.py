@@ -22,7 +22,7 @@ from medmlx_core.outputs import Artifact, validate_outputs
 from medmlx_core.weights import cached_weights, weights_repo
 from packaging.utils import canonicalize_name
 
-from medmlx import catalog, families, memory, outputs, registry
+from medmlx import catalog, families, memory, output_runner, outputs, registry
 from medmlx.jobs import Jobs
 from medmlx.payloads import (
     CheckpointListPayload,
@@ -45,6 +45,7 @@ from medmlx.payloads import (
     WorkerError,
 )
 from medmlx.probe import runtime_info
+from medmlx.restricted import is_path_key
 from medmlx.setup import DownloadProgress as DownloadProgress
 from medmlx.setup import list_setup_plans as list_setup_plans
 from medmlx.setup import setup_all as setup_all
@@ -361,6 +362,7 @@ def _job_names(
 
 def summarize_job_output(
     jobs: Jobs, path: str | Path, *, job_id: str | None, model_id: str | None,
+    _read_path: str | Path | None = None,
 ) -> OutputSummary:
     """Summarize an output for the MCP server, naming labels from a session job.
 
@@ -374,17 +376,27 @@ def summarize_job_output(
         ImportError: nibabel is not installed.
     """
     names, source = _job_names(jobs, path, job_id=job_id, model_id=model_id)
-    return _named_summary(path, names, source, jobs.root)
+    return output_runner.summarize_output(
+        path if _read_path is None else _read_path,
+        labels=names,
+        names_from=source,
+        root=jobs.root if _read_path is None else None,
+    )
 
 
 def preview_job_output_with_summary(
     jobs: Jobs, path: str | Path, *, job_id: str | None, model_id: str | None,
-    image_path: str | Path | None,
+    image_path: str | Path | None, _read_path: str | Path | None = None,
+    _read_image_path: str | Path | None = None,
 ) -> tuple[bytes, OutputSummary]:
     """Render the job preview and its structured report from the same volume and label map."""
     names, source = _job_names(jobs, path, job_id=job_id, model_id=model_id)
-    return outputs.preview_with_summary(
-        path, image_path=image_path, labels=names, names_from=source, root=jobs.root,
+    return output_runner.preview_with_summary(
+        path if _read_path is None else _read_path,
+        image_path=image_path if _read_path is None else _read_image_path,
+        labels=names,
+        names_from=source,
+        root=jobs.root if _read_path is None else None,
     )
 
 
@@ -736,10 +748,6 @@ def _path_values(value: object) -> list[object]:
     return [value]
 
 
-_PATH_KEY_SUFFIXES = ("_path", "_paths", "_dir", "_dirs", "_file", "_files")
-_PATH_KEYS = frozenset({"mask", "checkpoint"})
-
-
 def _iter_nested_paths(value: object) -> list[str]:
     """Collect non-empty string path candidates recursively through mappings and sequences."""
     found: list[str] = []
@@ -760,8 +768,7 @@ def _collect_outside(value: object, root: Path, outside: list[str], *, check_all
     if isinstance(value, Mapping):
         for key, item in cast(Mapping[object, object], value).items():
             key_str = str(key)
-            is_path_key = key_str.endswith(_PATH_KEY_SUFFIXES) or key_str in _PATH_KEYS
-            if check_all or is_path_key:
+            if check_all or is_path_key(key_str):
                 for text in _iter_nested_paths(item):
                     candidate = Path(text).expanduser()
                     resolved = (

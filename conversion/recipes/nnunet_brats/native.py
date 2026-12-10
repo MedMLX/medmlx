@@ -33,6 +33,7 @@ def main() -> None:
     report = convert_and_check(network.model, (image,), options.out,
                                source=BuildSource.capture(
                                    Path(__file__), checkpoint, origin=RELEASE,
+                                   unverified_checkpoint=True,
                                    configuration={"plans": (folder / "plans.json").as_posix(),
                                                   "dataset": (folder / "dataset.json").as_posix(),
                                                   "fold": "0"},

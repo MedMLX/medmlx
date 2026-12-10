@@ -6,7 +6,7 @@ import json
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, cast
 
 import anyio
 from anyio import to_thread
@@ -16,7 +16,7 @@ from mcp.server.mcpserver.utilities.types import Image
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field
 
-from medmlx import __version__, api, outputs
+from medmlx import __version__, api, output_runner
 from medmlx.jobs import Jobs
 from medmlx.payloads import (
     CheckpointListPayload,
@@ -68,7 +68,10 @@ Paths: relative paths resolve against {root}. {paths}
 Error messages carry a code, such as invalid_arguments, and a next step.
 """
 _PATHS_OPEN = "This root is not a filesystem sandbox."
-_PATHS_RESTRICTED = "Path arguments outside this root are rejected."
+_PATHS_RESTRICTED = (
+    "Path arguments outside this root are rejected; inputs are privately staged and "
+    "outputs publish through pinned in-root parents."
+)
 
 # Each error code's suggested next step for the client.
 _HINTS = {
@@ -76,6 +79,7 @@ _HINTS = {
     "unknown_job": "Call list_jobs for this session's jobs.",
     "invalid_arguments": "Call describe_model for the runner's parameter names.",
     "manual_setup": "Pass a local weights_path folder; describe_model lists the assets.",
+    "output_busy": "Wait for the active medical output request to finish, then retry.",
     "busy": "Wait for the running model to finish (memory_status shows it), or cancel it.",
     "metal_unavailable": "Use an Apple Silicon Mac with MLX installed and Metal available.",
     "missing_dependency": "Install the model's family, for example medmlx[all,mcp].",
@@ -121,6 +125,8 @@ def _tool_errors(
             code = invalid
         elif isinstance(error, OSError):
             code = "filesystem_error"
+        elif "medical output request is already running" in message:
+            code = "output_busy"
         elif "already has an active" in message or "already running on this Mac" in message:
             code = "busy"
         elif "MLX is not usable" in message:
@@ -149,7 +155,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
     @asynccontextmanager
     async def lifespan(_server: MCPServer[Jobs]) -> AsyncGenerator[Jobs]:
         """Own one job supervisor per server session; on exit, cancel its running workers."""
-        jobs = Jobs(root)
+        jobs = Jobs(root, restrict_paths=restrict_paths)
         try:
             yield jobs
         finally:
@@ -191,7 +197,9 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         with _tool_errors():
             return api.model_readiness(model_ids)
 
-    def check_run(model_id: str, arguments: dict[str, JsonValue]) -> RunCheck:
+    def check_run(
+        ctx: Context[Jobs, object], model_id: str, arguments: dict[str, JsonValue],
+    ) -> RunCheck:
         """Check one run's arguments, input and weight paths and NIfTI headers; no inference.
 
         run_ready true means every local check passed, null that something could
@@ -200,7 +208,15 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         """
         check_paths(arguments)
         with _tool_errors():
-            return api.check_run_arguments(model_id, arguments, root=root)
+            if not restrict_paths:
+                return api.check_run_arguments(model_id, arguments, root=root)
+            with _jobs(ctx).restricted_request(arguments, stage_outputs=False) as request:
+                checked = api.check_run_arguments(
+                    model_id, request.arguments, root=request.workspace_root,
+                )
+                return cast(
+                    RunCheck, request.restore_canonical(cast(JsonValue, checked)),
+                )
 
     def runtime_info() -> RuntimeToolPayload:
         """Report the platform, package versions, and MLX Metal availability and device."""
@@ -245,6 +261,14 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
             with _tool_errors(missing="unknown_job"):
                 jobs.get(job_id)
         with _tool_errors():
+            if restrict_paths:
+                with jobs.restricted_request({"input_path": path}) as request:
+                    read_path = cast(str, request.arguments["input_path"])
+                    summary = api.summarize_job_output(
+                        jobs, path, job_id=job_id, model_id=model_id, _read_path=read_path,
+                    )
+                    summary["path"] = cast(str, request.canonical_arguments["input_path"])
+                    return summary
             return api.summarize_job_output(jobs, path, job_id=job_id, model_id=model_id)
 
     def preview_output(
@@ -264,25 +288,51 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
             with _tool_errors(missing="unknown_job"):
                 jobs.get(job_id)
         with _tool_errors():
-            png, summary = api.preview_job_output_with_summary(
-                jobs, path, job_id=job_id, model_id=model_id, image_path=image_path,
-            )
+            if restrict_paths:
+                with jobs.restricted_request(
+                    {"input_path": path, "image_path": image_path},
+                ) as request:
+                    png, summary = api.preview_job_output_with_summary(
+                        jobs,
+                        path,
+                        job_id=job_id,
+                        model_id=model_id,
+                        image_path=image_path,
+                        _read_path=cast(str, request.arguments["input_path"]),
+                        _read_image_path=cast(str | None, request.arguments["image_path"]),
+                    )
+                    summary["path"] = cast(str, request.canonical_arguments["input_path"])
+            else:
+                png, summary = api.preview_job_output_with_summary(
+                    jobs, path, job_id=job_id, model_id=model_id, image_path=image_path,
+                )
         return CallToolResult(
             content=[Image(data=png, format="png").to_image_content(),
                      TextContent(type="text", text=json.dumps(summary))],
             structured_content=summary,
         )
 
-    async def list_dicom_series(directory: str) -> dict[str, list[DicomSeries]]:
+    async def list_dicom_series(
+        ctx: Context[Jobs, object], directory: str,
+    ) -> dict[str, list[DicomSeries]]:
         """List the DICOM series in a folder with their modality and description."""
         check_paths({"input_dir": directory})
         with _tool_errors():
-            series = await to_thread.run_sync(
-                lambda: outputs.list_dicom_series(directory, root=root))
+            if restrict_paths:
+                with _jobs(ctx).restricted_request({"input_dir": directory}) as request:
+                    staged = cast(str, request.arguments["input_dir"])
+                    series = await to_thread.run_sync(
+                        lambda: output_runner.list_dicom_series(staged),
+                    )
+            else:
+                series = await to_thread.run_sync(
+                    lambda: output_runner.list_dicom_series(directory, root=root),
+                )
         return {"series": series}
 
     async def convert_dicom(
-        directory: str, output_path: str, series_uid: str | None = None,
+        ctx: Context[Jobs, object], directory: str, output_path: str,
+        series_uid: str | None = None,
     ) -> ConvertedSeries:
         """Write one DICOM series as NIfTI (.nii.gz) for model input; never replaces a file.
 
@@ -290,7 +340,21 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         """
         check_paths({"input_dir": directory, "output_path": output_path})
         with _tool_errors():
-            return await to_thread.run_sync(lambda: outputs.convert_dicom(
+            if restrict_paths:
+                with _jobs(ctx).restricted_request(
+                    {"input_dir": directory, "output_path": output_path},
+                ) as request:
+                    converted = await to_thread.run_sync(lambda: output_runner.convert_dicom(
+                        cast(str, request.arguments["input_dir"]),
+                        cast(str, request.arguments["output_path"]),
+                        series_uid=series_uid,
+                    ))
+                    request.publish()
+                    converted["output_path"] = cast(
+                        str, request.canonical_arguments["output_path"],
+                    )
+                    return converted
+            return await to_thread.run_sync(lambda: output_runner.convert_dicom(
                 directory, output_path, series_uid=series_uid, root=root))
 
     async def get_job(

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import importlib
-import os
+import subprocess
 import sys
+import sysconfig
 from collections.abc import Iterator
 from importlib.metadata import distribution
 from pathlib import Path
@@ -152,11 +153,27 @@ def peak_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def model_site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+def worker_site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Give isolated workers installed test providers without modifying the real environment."""
+    environment = tmp_path / "worker-env"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(environment)], check=True)
+    python = environment / "bin" / "python"
+    site = Path(subprocess.check_output(
+        [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        text=True,
+    ).strip())
+    dependencies = sysconfig.get_path("purelib")
+    (site / "dependencies.pth").write_text(f"import site; site.addsitedir({dependencies!r})\n")
+    monkeypatch.setattr(sys, "executable", str(python))
+    return site
+
+
+@pytest.fixture
+def model_site(worker_site: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """Install ``fakemlx``, fake families, and a usable fake MLX for this process and workers."""
 
     medmlx_entries = distribution("medmlx").read_text("entry_points.txt") or ""
-    site = tmp_path / "site"
+    site = worker_site
     (site / "fakemlx").mkdir(parents=True)
     (site / "fakemlx" / "__init__.py").write_text(_MODULE)
     add_distribution(site, "fakemlx", _ENTRY_POINTS)
@@ -167,8 +184,6 @@ def model_site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path
     set_mlx(site, USABLE_MLX)
     monkeypatch.setattr(sys, "path", [str(site), *sys.path])
     importlib.invalidate_caches()
-    existing = os.environ.get("PYTHONPATH")
-    monkeypatch.setenv("PYTHONPATH", str(site) if not existing else f"{site}{os.pathsep}{existing}")
     # Each test writes its own copy of the fake package; never reuse another test's import.
     sys.modules.pop("fakemlx", None)
     # Discovery imports real model packages in-process, and some import mlx.core

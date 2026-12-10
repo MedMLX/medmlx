@@ -121,7 +121,8 @@ def export_nnunet_folds(
         passed &= export_and_check(
             network.model, {"image": image}, ["logits"], out_dir / f"{name}_fold_{fold}",
             tolerance=1e-2, coreai_swaps=COREAI_3D, coreml_swaps=COREML_3D,
-            source=BuildSource.capture(recipe, checkpoint, origin=release, configuration={
+            source=BuildSource.capture(recipe, checkpoint, origin=release,
+                                       unverified_checkpoint=True, configuration={
                 "plans": (folder / "plans.json").as_posix(),
                 "dataset": (folder / "dataset.json").as_posix(),
                 "fold": str(fold),
