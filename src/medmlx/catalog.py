@@ -62,4 +62,13 @@ CHECKPOINTS = (
         "co-registered image_paths as ct and pet. The model selects bs80 plans; "
         "no checkpoint qualification is implied.",
     ),
+    Checkpoint(
+        "siam-v4-hf", "SIAM v4 head tissue cascade and sub-regions", "siam-v4",
+        "https://huggingface.co/RomainValabregue/siam-model-v04",
+        "Dataset782_Ano4DS_vAllen_nolesP2", ("Head MRI or CT",), "named_adapter",
+        "Omit weights_path to download only the checkpoints required for the selected "
+        "resolution, folds, and regions at pinned revision e8f482db; medmlx setup siam-v4 "
+        "pre-downloads the 1 mm and 0.5 mm tissue models. Verify upstream weight terms "
+        "before redistribution.",
+    ),
 )

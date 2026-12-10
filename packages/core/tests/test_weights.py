@@ -340,6 +340,44 @@ def test_ct_download_includes_separate_mask_bundle_for_offline_setup(
     assert (ct.parent / "mask" / "model.safetensors").is_file()
 
 
+def test_siam_v4_selective_allow_patterns_and_offline_reuse(
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pinned = pinned_revision("siam-v4")
+    assert pinned == "e8f482dbae230d2b7276cfd1f9ec5942cb6ab781"
+    assert weights_repo("siam-v4") == "RomainValabregue/siam-model-v04"
+    tissue = (
+        "Dataset782_Ano4DS_vAllen_nolesP2/"
+        "nnUNetTrainerNoDA__nnUNetResEncUNetLPlans__3d_lowres/fold_0/checkpoint_final.safetensors"
+    )
+    region = (
+        "regions/Dataset7824_reg_GM_allen_P4/"
+        "nnUNetTrainerNoDA__nnUNetResEncUNetLPlans__3d_fullres/fold_0/checkpoint_final.safetensors"
+    )
+    calls: list[bool] = []
+    hub(
+        monkeypatch,
+        files("config.json", tissue, region, calls=calls, expected_revision=pinned),
+        "RomainValabregue/siam-model-v04",
+        revision=pinned,
+    )
+    folder = weights_dir("siam-v4")
+    assert folder == cache / "siam-v4" / "RomainValabregue--siam-model-v04"
+    assert (folder / "config.json").is_file()
+    assert (folder / tissue).is_file()
+    assert not (folder / region).exists()
+    assert weights_revision(folder) == pinned
+    assert calls == [False]
+
+    def unexpected(*_args: object, **_kwargs: object) -> str:
+        pytest.fail("A completed selective cache must stay usable offline")
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", unexpected)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", unexpected)
+    assert cached_weights("siam-v4") == folder
+    assert weights_dir("siam-v4") == folder
+
+
 def test_missing_selected_variant_is_not_marked_complete(
     cache: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

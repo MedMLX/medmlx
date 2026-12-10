@@ -80,6 +80,7 @@ Model IDs are what `medmlx run` and `medmlx describe` take.
 | `nnunet-liver`, `nnunet-pancreas`, `nnunet-autopet`, `nnunet-brats2021` | Organ and tumor segmentation (nnU-Net v2) | CT, PET/CT, brain MRI | segment |
 | `mrsegmentator` | Multi-organ MRI segmentation | MRI | segment |
 | `siam` | Whole-head segmentation from any MRI contrast or CT | Head MRI, CT | segment |
+| `siam-v4` | Whole-head tissue cascade (1 mm → 0.5 mm) and sub-region parcellation (SIAM v0.4) | Head MRI, CT | segment |
 | `synthseg` | Brain segmentation and parcellation | Brain MRI, CT | segment |
 | `medsam2` | Box-, point- or mask-prompted masks with propagation | NIfTI slices or volumes, frames | segment |
 | `sam3` | Text-, box- or point-prompted image segmentation | 2D images, video frames | segment |
@@ -114,6 +115,7 @@ either way, so a Mac with too little memory may swap or fail. Declared peaks:
 | :--- | ---: |
 | `siam` | 16.0 GB |
 | `nnunet-pancreas` | 14.5 GB |
+| `siam-v4` | 13.6 GB |
 | `mlx-reason-ct` | 12.5 GB |
 | `synthseg` | 11.6 GB |
 | `mlx-generate-ctmr-ct` | 11.1 GB |

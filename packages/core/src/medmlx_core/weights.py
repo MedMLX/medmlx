@@ -89,6 +89,7 @@ class _HubSource:
     filename: str = ""
     revision: str | None = None
     companion_subfolder: str = ""
+    allow_patterns: tuple[str, ...] = ()
 
 
 _SOURCES = {
@@ -167,6 +168,11 @@ _SOURCES = {
     ),
     "segresnet-renal-cect": _HubSource(
         "MedMLX/segresnet-renal-cect-mlx", revision="56338646d0f56ae39e565aabfaaec9f9aca05e70"
+    ),
+    "siam-v4": _HubSource(
+        "RomainValabregue/siam-model-v04",
+        revision="e8f482dbae230d2b7276cfd1f9ec5942cb6ab781",
+        allow_patterns=("Dataset782_Ano4DS_vAllen_nolesP2/**",),
     ),
     "swin-unetr": _HubSource(
         "MedMLX/swin-unetr-mlx", revision="2b7c03e11a20a8822c8db1bdbcff6eda06d72a19"
@@ -345,6 +351,9 @@ def weights_dir(
 
 def _allow_patterns(source: _HubSource) -> list[str] | None:
     """Use the same repository subset for verification and downloading."""
+    if source.allow_patterns:
+        return [*source.allow_patterns, "config.json", "README.md", "LICENSE*", "NOTICE",
+                "SOURCE_LICENSE", "UPSTREAM_NOTICES.md", ".gitattributes"]
     if not source.subfolder and not source.filename:
         return None
     selected = f"{source.subfolder}/**" if source.subfolder else source.filename
