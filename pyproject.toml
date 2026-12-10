@@ -42,7 +42,7 @@ reason-tools = [
   "pillow>=13,<14",
 ]
 segment = [
-  "musclemap-mlx>=0.3.0,<0.4",
+  "musclemap-mlx>=0.4.0,<0.5",
   "sam3-mlx[video]>=0.4.1,<0.5",
   "biomedparse-mlx>=0.3.0,<0.4",
   "flexible-unet-mlx>=0.4.0,<0.5",
@@ -69,7 +69,7 @@ vision = [
   "lung-nodule-mlx>=0.3.1,<0.4",
 ]
 all = [
-  "musclemap-mlx>=0.3.0,<0.4",
+  "musclemap-mlx>=0.4.0,<0.5",
   "SimpleITK>=2.5,<3",
   "pydantic>=2.14,<3",
   "numpy>=2.3,<3",

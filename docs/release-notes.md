@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Updates the segmentation extras to MuscleMap 0.4.
+
+### Highlights
+- **MuscleMap runs about eight times faster.** The `segment` and `all` extras now install [`musclemap-mlx` 0.4](https://github.com/MedMLX/musclemap-mlx/releases/tag/v0.4.0). A 512×512×99 abdominal CT takes 10 s instead of 80 s on an M5 Max.
+
+### Upgrade notes
+- **`musclemap` now defaults to float16 inference.** Its masks differ from the upstream reference in under 0.1% of labeled voxels on the two example scans, and peak MLX memory on the abdominal CT rises from 0.6 to 2.2 GB. Pass `precision=source-fp32` for the float32 masks.
+
 ## 0.13.0
 
 Updates segmentation extras with native MLX nnU-Net training, adds training entry points to model discovery, and updates the job preview API.
