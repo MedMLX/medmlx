@@ -21,15 +21,16 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from medmlx_core.typing import MetalKernel, MlxRuntime
 
 if TYPE_CHECKING:
-    from mlx.core import array
+    from mlx.core import Dtype, array
 
 _CHUNK = 16384
 _THREADS = 256
+_ACTIVATIONS: dict[str, int] = {"none": 0, "silu": 1, "relu": 2, "leaky_relu": 3}
 
 
 _PARTIAL = r"""
@@ -95,8 +96,16 @@ if (vector * 4 >= SPATIAL) return;
 const ulong index = ulong(bc) * SPATIAL + vector * 4;
 const float scale = affine[bc * 2], offset = affine[bc * 2 + 1];
 float4 y = float4(*reinterpret_cast<const device vec<T, 4>*>(x + index)) * scale + offset;
-if (SILU) y = y / (1.0f + metal::precise::exp(-y));
-*reinterpret_cast<device vec<T, 4>*>(out + index) = vec<T, 4>(y);
+if (ADD_RESIDUAL) y = y + float4(*reinterpret_cast<const device vec<RT, 4>*>(res + index));
+if (ACT == 1) {
+  y = y / (1.0f + metal::precise::exp(-y));
+} else if (ACT == 2) {
+  for (short k = 0; k < 4; ++k) y[k] = metal::isnan(y[k]) ? y[k] : metal::max(y[k], 0.0f);
+} else if (ACT == 3) {
+  const float s = slope[0];
+  for (short k = 0; k < 4; ++k) y[k] = y[k] >= 0.0f ? y[k] : y[k] * s;
+}
+*reinterpret_cast<device vec<OT, 4>*>(out + index) = vec<OT, 4>(y);
 """
 
 
@@ -117,7 +126,7 @@ def _kernels(mx: MlxRuntime) -> tuple[MetalKernel, MetalKernel, MetalKernel]:
         ),
         mx.fast.metal_kernel(
             name="medmlx_group_norm_apply",
-            input_names=["x", "affine", "dims"],
+            input_names=["x", "affine", "res", "slope", "dims"],
             output_names=["out"],
             source=_APPLY,
         ),
@@ -127,6 +136,11 @@ def _kernels(mx: MlxRuntime) -> tuple[MetalKernel, MetalKernel, MetalKernel]:
 @lru_cache(maxsize=16)
 def _epsilon(eps: float, mx: MlxRuntime) -> array:
     return mx.array([eps], dtype=mx.float32)
+
+
+@lru_cache(maxsize=4)
+def _zero_scalar(mx: MlxRuntime) -> array:
+    return mx.zeros((1,), dtype=mx.float32)
 
 
 def native_group_norm_eligible(x: array, groups: int) -> bool:
@@ -193,10 +207,20 @@ def group_norm_affine(
 
 
 def native_group_norm(
-    x: array, weight: array, bias: array, *, groups: int, eps: float, silu: bool,
+    x: array,
+    weight: array,
+    bias: array,
+    *,
+    groups: int,
+    eps: float,
+    silu: bool = False,
     mx: MlxRuntime,
+    activation: Literal["none", "silu", "relu", "leaky_relu"] | None = None,
+    leaky_slope: float = 0.01,
+    residual: array | None = None,
+    output_dtype: Dtype | None = None,
 ) -> array:
-    """Group-normalize NCDHW ``x`` with per-channel affine, then optionally SiLU.
+    """Group-normalize NCDHW ``x`` with per-channel affine and optional residual/activation.
 
     Args:
         x: ``(B, C, D, H, W)`` float16 or float32 input satisfying
@@ -205,22 +229,55 @@ def native_group_norm(
         bias: Per-channel shift ``(C,)``.
         groups: Number of groups dividing ``C``.
         eps: Variance epsilon.
-        silu: Apply SiLU to the FP32 normalized value before rounding.
+        silu: Legacy flag equivalent to ``activation="silu"``.
         mx: The imported ``mlx.core`` module.
+        activation: Optional epilogue activation (``"none"``, ``"silu"``, ``"relu"``,
+            or ``"leaky_relu"``); defaults to ``"silu"`` when ``silu=True``.
+        leaky_slope: Slope when ``activation="leaky_relu"``.
+        residual: Optional same-shape float16/float32 tensor added in FP32 after affine.
+        output_dtype: Optional output dtype (``mx.float16`` or ``mx.float32``);
+            defaults to ``x.dtype``.
 
     Returns:
-        Contiguous array with ``x``'s shape and dtype.
+        Contiguous array with ``x``'s shape and ``output_dtype`` (or ``x.dtype``).
     """
+    if activation is not None and silu:
+        raise ValueError("Specify either silu=True or activation, not both")
+    act_name = "silu" if silu else ("none" if activation is None else activation)
+    if act_name not in _ACTIVATIONS:
+        raise ValueError(f"Unsupported activation {act_name!r}")
+    out_dtype = x.dtype if output_dtype is None else output_dtype
+    if str(out_dtype) not in ("mlx.core.float16", "mlx.core.float32"):
+        raise ValueError(
+            f"native_group_norm requires float16/float32 output_dtype; got {out_dtype}"
+        )
+    if residual is not None:
+        if tuple(residual.shape) != tuple(x.shape):
+            raise ValueError(f"residual shape {tuple(residual.shape)} != x {tuple(x.shape)}")
+        if str(residual.dtype) not in ("mlx.core.float16", "mlx.core.float32"):
+            raise ValueError(f"residual must be float16 or float32; got {residual.dtype}")
     # Every kernel reads x; one shared contiguous copy avoids three.
     x = mx.contiguous(x)
     affine = group_norm_affine(x, weight, bias, groups=groups, eps=eps, mx=mx)
+    res_in = mx.contiguous(residual) if residual is not None else affine
+    slope_arr = (
+        mx.array([leaky_slope], dtype=mx.float32)
+        if act_name == "leaky_relu"
+        else _zero_scalar(mx)
+    )
     spatial = math.prod(int(size) for size in x.shape[2:])
     apply_dims = mx.array([spatial], dtype=mx.uint32)
     return _kernels(mx)[2](
-        inputs=[x, affine, apply_dims],
-        template=[("T", x.dtype), ("SILU", silu)],
+        inputs=[x, affine, res_in, slope_arr, apply_dims],
+        template=[
+            ("T", x.dtype),
+            ("RT", res_in.dtype),
+            ("OT", out_dtype),
+            ("ADD_RESIDUAL", residual is not None),
+            ("ACT", _ACTIVATIONS[act_name]),
+        ],
         grid=(spatial // 4, int(x.shape[0]) * int(x.shape[1]), 1),
         threadgroup=(_THREADS, 1, 1),
         output_shapes=[tuple(x.shape)],
-        output_dtypes=[x.dtype],
+        output_dtypes=[out_dtype],
     )[0]

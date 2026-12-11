@@ -1,14 +1,15 @@
 # medmlx-core release notes
 
-## 0.3.6 (local candidate)
+## 0.3.6
 
-LesionDiffusion and the CT/MR generator can check whether a 3D convolution fits in one slab before compiling a model block. Their model-specific NAX settings also apply to flash attention.
+Adds shared Metal 3D normalization and dual-input convolution kernels, cuts memory on large 3D convolutions, and speeds up sliding-window stitching.
 
-- Runtime readiness accepts supported local and post-release MLX builds, including `0.32.5+metal` and `0.32.5.post1`.
-- Install `medmlx-core[postprocess]` to use SciPy for largest-component filtering. The filter now handles nonstandard in-memory boolean representations.
-- `nax_dual_conv3d` sums two 3×3×3 convolutions of same-shaped FP32 inputs in one kernel on M5 Macs, so a U-Net decoder can convolve an upsampled tensor and its skip without building the concatenated input.
-- Sliding-window inference on Metal took 14.0 ms per warm call instead of 15.0 ms on an M5 Max, for a CT crop with a 16-channel test predictor. `MlxSlabAccumulator` is now exported from `medmlx_core.sliding_window` for runtimes that stitch their own window predictions.
-- Large 3D convolutions on M5 Macs no longer hold a second copy of their output when the CPU is busy. On a loaded M5 Max, 6 of 130 convolutions of a 256×512×512 FP16 volume had peaked near 10 GB instead of 5.3 GB. [Measurements](https://github.com/MedMLX/medmlx/blob/core-v0.3.6/packages/core/docs/technical.md#3d-convolution-depth-slabs)
+### Highlights
+
+- **Shared Metal 3D normalization and fused convolutions.** Adds native NDHWC instance and group normalization kernels (`instance_norm_affine_ndhwc`, `dual_instance_norm_add_act_ndhwc`, `group_norm_affine_ndhwc`), adds fused activation and residual options to `native_group_norm`, and adds `nax_dual_conv3d` to sum two 3×3×3 convolutions in one M5 kernel without concatenating inputs.
+- **Lower peak memory on large 3D convolutions.** Depth-slabbed 3D convolutions wait for the GPU between slabs so large volumes no longer hold a second output copy when the CPU is busy (on a loaded M5 Max, 6 of 130 convolutions on a 256×512×512 FP16 volume previously peaked near 10 GB instead of 5.3 GB; [measurements](https://github.com/MedMLX/medmlx/blob/core-v0.3.6/packages/core/docs/technical.md#3d-convolution-depth-slabs)). Full-precision 3D convolutions also check borders inline instead of allocating a padded input copy.
+- **Faster sliding-window accumulation and Metal streaming.** Sliding-window inference accumulates slabs in a ring buffer (`14.0 ms` vs `15.0 ms` per warm call on an M5 Max 16-channel CT crop), exports `MlxSlabAccumulator` from `medmlx_core.sliding_window`, and accepts an `mlx_sink` callback to reduce output slabs directly on Metal.
+- **Slab eligibility and runtime compatibility.** Exposes convolution slab eligibility checks before block compilation, applies model-specific NAX settings to flash attention, accepts local and post-release MLX builds (`0.32.5+metal`, `0.32.5.post1`), and adds the `medmlx-core[postprocess]` extra with support for nonstandard boolean arrays in largest-component filtering.
 
 ## 0.3.5
 

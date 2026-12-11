@@ -1,0 +1,106 @@
+"""Parity tests for native_group_norm activations, residual epilogue, and error guards."""
+
+from __future__ import annotations
+
+from typing import Literal, cast
+
+import mlx.core as mx
+import numpy as np
+import pytest
+from numpy.typing import NDArray
+
+from medmlx_core.group_norm import native_group_norm
+from medmlx_core.typing import ArrayEvaluator, MlxRuntime
+
+_MX = cast(MlxRuntime, mx)
+_eval = cast(ArrayEvaluator, vars(mx)["eval"])
+
+
+def _ref_group_norm(
+    x: NDArray[np.floating],
+    weight: NDArray[np.float32],
+    bias: NDArray[np.float32],
+    *,
+    groups: int,
+    eps: float = 1e-5,
+) -> NDArray[np.float64]:
+    b, c, d, h, w = x.shape
+    x64 = x.astype(np.float64).reshape(b, groups, c // groups, d, h, w)
+    mean = x64.mean(axis=(2, 3, 4, 5), keepdims=True)
+    var = x64.var(axis=(2, 3, 4, 5), keepdims=True)
+    normed = ((x64 - mean) / np.sqrt(var + eps)).reshape(b, c, d, h, w)
+    return normed * weight.astype(np.float64)[None, :, None, None, None] + bias.astype(np.float64)[
+        None, :, None, None, None
+    ]
+
+
+@pytest.mark.parametrize("activation", ["none", "silu", "relu", "leaky_relu"])
+@pytest.mark.parametrize("with_residual", [False, True])
+@pytest.mark.parametrize("in_dtype", [mx.float32, mx.float16])
+@pytest.mark.parametrize("out_dtype", [mx.float32, mx.float16])
+def test_native_group_norm_epilogue_matches_reference(
+    activation: Literal["none", "silu", "relu", "leaky_relu"],
+    with_residual: bool,
+    in_dtype: mx.Dtype,
+    out_dtype: mx.Dtype,
+) -> None:
+    rng = np.random.default_rng(123 + len(activation) + int(with_residual))
+    shape = (2, 16, 4, 8, 8)
+    x_np = rng.normal(0.5, 1.4, size=shape).astype(
+        np.float16 if in_dtype == mx.float16 else np.float32
+    )
+    w_np = rng.normal(1.0, 0.3, size=(16,)).astype(np.float32)
+    b_np = rng.normal(0.0, 0.3, size=(16,)).astype(np.float32)
+    res_np = (
+        rng.normal(-0.3, 0.8, size=shape).astype(
+            np.float16 if in_dtype == mx.float16 else np.float32
+        )
+        if with_residual
+        else None
+    )
+
+    out = native_group_norm(
+        mx.array(x_np),
+        mx.array(w_np),
+        mx.array(b_np),
+        groups=8,
+        eps=1e-5,
+        mx=_MX,
+        activation=activation,
+        leaky_slope=0.02,
+        residual=None if res_np is None else mx.array(res_np),
+        output_dtype=out_dtype,
+    )
+    _eval(out)
+    assert out.dtype == out_dtype
+
+    expected = _ref_group_norm(x_np, w_np, b_np, groups=8, eps=1e-5)
+    if res_np is not None:
+        expected = expected + res_np.astype(np.float64)
+    if activation == "silu":
+        expected = expected / (1.0 + np.exp(-expected))
+    elif activation == "relu":
+        expected = np.maximum(expected, 0.0)
+    elif activation == "leaky_relu":
+        expected = np.where(expected >= 0.0, expected, expected * 0.02)
+    expected_f32 = expected.astype(np.float32)
+
+    atol = 3e-3 if (in_dtype == mx.float16 or out_dtype == mx.float16) else 1e-5
+    rtol = 3e-3 if (in_dtype == mx.float16 or out_dtype == mx.float16) else 1e-5
+    np.testing.assert_allclose(
+        np.asarray(out.astype(mx.float32), dtype=np.float32), expected_f32, rtol=rtol, atol=atol
+    )
+
+
+def test_native_group_norm_validation_errors() -> None:
+    x = mx.ones((1, 8, 2, 2, 2), dtype=mx.float32)
+    w = mx.ones((8,), dtype=mx.float32)
+    b = mx.zeros((8,), dtype=mx.float32)
+    with pytest.raises(ValueError, match="either silu=True or activation"):
+        native_group_norm(x, w, b, groups=4, eps=1e-5, silu=True, mx=_MX, activation="relu")
+    with pytest.raises(ValueError, match="residual shape"):
+        native_group_norm(
+            x, w, b, groups=4, eps=1e-5, mx=_MX, residual=mx.ones((1, 8, 2, 2, 4), dtype=mx.float32)
+        )
+    with pytest.raises(ValueError, match="float16/float32 output_dtype"):
+        native_group_norm(x, w, b, groups=4, eps=1e-5, mx=_MX, output_dtype=mx.int32)

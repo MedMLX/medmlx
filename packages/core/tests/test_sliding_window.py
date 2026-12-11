@@ -30,6 +30,7 @@ monai_inference = cast(
 )
 from medmlx_core.sliding_window import (  # noqa: E402
     INVALID_LABEL,
+    MlxSlabAccumulator,
     compute_importance_map,
     dense_patch_slices,
     reduce_label_slab,
@@ -538,3 +539,40 @@ def test_reduce_label_slab_matches_numpy_ties_thresholds_and_invalid_guards(
     assert flagged[0, 0, 1] == INVALID_LABEL
     assert flagged[1, 1, 0] == INVALID_LABEL
     assert flagged[0, 0, 0] == expected[0, 0, 0]
+
+
+def test_mlx_slab_accumulator_mlx_sink_streams_without_host_float_copy() -> None:
+    shape = (4, 3, 2)
+    roi = (2, 2, 2)
+    crop = (slice(0, 4), slice(0, 3), slice(0, 2))
+    importance = mx.ones(roi, dtype=mx.float32)
+    seen_argmax: list[tuple[int, int, np.ndarray]] = []
+
+    def mlx_sink(image: int, first: int, slab: mx.array) -> None:
+        reduced = mx.argmax(slab, axis=0)
+        eval_arrays(reduced)
+        seen_argmax.append((image, first, np.asarray(reduced, dtype=np.int32)))
+
+    acc = MlxSlabAccumulator(shape, roi, crop, 3, importance, None, mlx_sink=mlx_sink)
+    patch0 = np.zeros((3, 2, 2, 2), dtype=np.float32)
+    patch0[1] = 2.0
+    patch1 = np.zeros((3, 2, 2, 2), dtype=np.float32)
+    patch1[2] = 4.0
+    acc.add(0, (slice(0, 2), slice(0, 2), slice(0, 2)), mx.array(patch0))
+    acc.add(0, (slice(0, 2), slice(1, 3), slice(0, 2)), mx.array(patch0))
+    acc.add(0, (slice(1, 3), slice(0, 2), slice(0, 2)), mx.array(patch1))
+    acc.add(0, (slice(1, 3), slice(1, 3), slice(0, 2)), mx.array(patch1))
+    acc.add(0, (slice(2, 4), slice(0, 2), slice(0, 2)), mx.array(patch0))
+    acc.add(0, (slice(2, 4), slice(1, 3), slice(0, 2)), mx.array(patch0))
+    acc.finish()
+
+    out = np.empty(shape, dtype=np.int32)
+    for _img, first, vals in seen_argmax:
+        out[first : first + vals.shape[0]] = vals
+    assert np.all(out[0] == 1)
+    assert np.all(out[1] == 2)
+    assert np.all(out[2] == 2)
+    assert np.all(out[3] == 1)
+
+    with pytest.raises(ValueError, match="exactly one"):
+        MlxSlabAccumulator(shape, roi, crop, 3, importance, None, mlx_sink=None)

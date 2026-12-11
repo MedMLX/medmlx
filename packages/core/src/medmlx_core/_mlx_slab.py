@@ -158,14 +158,18 @@ class MlxSlabAccumulator:
         crop: Sequence[slice],
         channels: int,
         importance: mx.array,
-        sink: SlabSink,
+        sink: SlabSink | None = None,
         *,
+        mlx_sink: Callable[[int, int, mx.array], None] | None = None,
         unit_axes: tuple[tuple[slice, ...], ...] | None = None,
         copier: ThreadPoolExecutor | None = None,
     ) -> None:
+        if (sink is None) == (mlx_sink is None):
+            raise ValueError("MlxSlabAccumulator requires exactly one of sink or mlx_sink")
         self.shape, self.crop = tuple(image_shape), tuple(crop)
         self.depth = roi[0]
         self.importance, self.sink = importance, sink
+        self._mlx_sink = mlx_sink
         self._copier = copier
         self._pending_copy: Future[None] | None = None
         self.scores = mx.zeros((channels, self.depth, *self.shape[1:]), dtype=mx.float32)
@@ -195,6 +199,7 @@ class MlxSlabAccumulator:
         self.start = 0
 
     def _export_slab(self, image: int, first: int, values: mx.array) -> None:
+        assert self.sink is not None
         self.sink(image, first, cast(FloatArray, np.asarray(values)))
 
     def drain_copies(self) -> None:
@@ -232,8 +237,11 @@ class MlxSlabAccumulator:
             values = self.scores[(slice(None), *selected)] / self._count_slice(
                 logical.start, logical.stop, selected
             )
-            _eval(values)
             first = logical.start - self.crop[0].start
+            if self._mlx_sink is not None:
+                self._mlx_sink(self.image, first, values)
+                continue
+            _eval(values)
             if self._copier is not None:
                 self.drain_copies()
                 self._pending_copy = self._copier.submit(

@@ -65,15 +65,25 @@ uint row0 = threadgroup_position_in_grid.y * (WM * TM * 8) + sg * (TM * 8);
 uint col0 = threadgroup_position_in_grid.z * (TN * 8);
 uint rowbase[TM];
 bool rowok[TM];
+int3 origins[TM];
+bool interior[TM];
 #pragma unroll
 for (int i = 0; i < TM; ++i) {
     uint row = row0 + i * 8 + fm;
     rowok[i] = row < ROWS;
     // Tail rows read a valid position; rows never mix in an MMA and are not stored.
     row = rowok[i] ? row : 0;
-    uint x = row % S, y = (row / S) % H, z = (row / (S * H)) % D;
+    uint ox = row % S, oy = (row / S) % H, oz = (row / (S * H)) % D;
     uint b = row / SPATIAL;
-    rowbase[i] = ((b * CI * DP + z * SZ) * HP + y * SY) * XP + x * SX;
+    int x = int(ox * SX) - PW;
+    int y = int(oy * SY) - PH;
+    int z = int(oz * SZ) - PD;
+    rowbase[i] = ((b * CI * DP + uint(z)) * HP + uint(y)) * XP + uint(x);
+    if constexpr (VIRTUAL_PADDING) {
+        origins[i] = int3(x, y, z);
+        interior[i] = x >= 0 && y >= 0 && z >= 0
+            && x + KX <= XP && y + KY <= HP && z + KZ <= DP;
+    }
 }
 float2 acc[TM][TN];
 #pragma unroll
@@ -88,6 +98,19 @@ for (int j = 0; j < TN; ++j) {
 auto offset_of = [](int k) -> uint {
     uint ch = uint(k) / KT, tap = uint(k) % KT;
     return ch * CS + (tap / (KY * KX)) * (HP * XP) + ((tap / KX) % KY) * XP + tap % KX;
+};
+auto sample = [&](int row, uint offset, uint tap) -> float {
+    if constexpr (VIRTUAL_PADDING) {
+        if (!interior[row]) {
+            int3 texel = origins[row] + int3(
+                int(tap % KX), int((tap / KX) % KY), int(tap / (KY * KX))
+            );
+            if (uint(texel.x) >= uint(XP)
+                || uint(texel.y) >= uint(HP)
+                || uint(texel.z) >= uint(DP)) return 0.0f;
+        }
+    }
+    return X[rowbase[row] + offset];
 };
 // Each lane advances its two reduction offsets by 8 through per-tap tables:
 // moving from tap t to tap (t + 8) % KT adds the spatial delta plus channel wraps.
@@ -109,13 +132,14 @@ for (int chunk = 0; chunk < CHUNKS; ++chunk) {
     float2 a[TM], w[TN];
     if (chunk < FULL_CHUNKS) {
         uint o0 = offset0, o1 = offset1;
+        uint t0 = tap0, t1 = tap1;
         offset0 += delta_table[tap0];
         offset1 += delta_table[tap1];
         tap0 = next_table[tap0];
         tap1 = next_table[tap1];
         #pragma unroll
         for (int i = 0; i < TM; ++i)
-            a[i] = float2(X[rowbase[i] + o0], X[rowbase[i] + o1]);
+            a[i] = float2(sample(i, o0, t0), sample(i, o1, t1));
         #pragma unroll
         for (int j = 0; j < TN; ++j) {
             uint oc = col0 + j * 8 + fn;
@@ -127,10 +151,11 @@ for (int chunk = 0; chunk < CHUNKS; ++chunk) {
         // K tail: both operands are exact zeros past K, as in the staged kernel.
         int ka = k0 + fn, kb = ka + 1, kw = k0 + fm;
         uint o0 = offset_of(min(ka, K - 1)), o1 = offset_of(min(kb, K - 1));
+        uint t0 = uint(min(ka, K - 1)) % KT, t1 = uint(min(kb, K - 1)) % KT;
         #pragma unroll
         for (int i = 0; i < TM; ++i)
-            a[i] = float2(ka < K ? X[rowbase[i] + o0] : 0.0f,
-                          kb < K ? X[rowbase[i] + o1] : 0.0f);
+            a[i] = float2(ka < K ? sample(i, o0, t0) : 0.0f,
+                          kb < K ? sample(i, o1, t1) : 0.0f);
         #pragma unroll
         for (int j = 0; j < TN; ++j) {
             uint oc = col0 + j * 8 + fn;
@@ -341,15 +366,17 @@ class Float32Operators:
             supported.
         """
         mx = self.mx
-        pads = (padding,) * 3 if isinstance(padding, int) else padding
-        steps = (stride,) * 3 if isinstance(stride, int) else stride
-        padded = values if pads == (0, 0, 0) else mx.pad(
-            values, [(0, 0), (0, 0), *((p, p) for p in pads)]
-        )
+        pads = (int(padding),) * 3 if isinstance(padding, int) else tuple(int(p) for p in padding)
+        steps = (int(stride),) * 3 if isinstance(stride, int) else tuple(int(s) for s in stride)
+        if len(pads) != 3 or any(p < 0 for p in pads):
+            raise ValueError(f"padding must be non-negative 3-axis ints; got {padding!r}")
+        if len(steps) != 3 or any(s <= 0 for s in steps):
+            raise ValueError(f"stride must be positive 3-axis ints; got {stride!r}")
         kernel = tuple(int(n) for n in weight.shape[2:])
+        in_spatial = tuple(int(n) for n in values.shape[2:])
         spatial = tuple(
-            (int(n) + 2 * p - k) // s + 1
-            for n, p, k, s in zip(values.shape[2:], pads, kernel, steps, strict=True)
+            (n + 2 * p - k) // s + 1
+            for n, p, k, s in zip(in_spatial, pads, kernel, steps, strict=True)
         )
         batch, channels = map(int, values.shape[:2])
         out_channels = int(weight.shape[0])
@@ -391,12 +418,16 @@ class Float32Operators:
             SZ=steps[0],
             SY=steps[1],
             SX=steps[2],
-            DP=int(padded.shape[2]),
-            HP=int(padded.shape[3]),
-            XP=int(padded.shape[4]),
+            VIRTUAL_PADDING=any(p > 0 for p in pads),
+            PD=pads[0],
+            PH=pads[1],
+            PW=pads[2],
+            DP=in_spatial[0],
+            HP=in_spatial[1],
+            XP=in_spatial[2],
         )
         return self.kernels["conv"](
-            inputs=[padded, transposed_weight, initial],
+            inputs=[values, transposed_weight, initial],
             template=list(constants.items()),
             grid=(
                 32 * simdgroups,
