@@ -38,6 +38,11 @@ print(output.shape)  # (1, 1, 32, 32, 32)
 
 Arrays use batch, channel, depth, height and width axes. Replace the predictor with your model.
 
+For 3D float32 models that select classes on the input grid, `sliding_window_labels`
+blends overlapping scores on Metal and returns only the uint16 class indices.
+It uses the first channel in a tie. Use `sliding_window_inference` when probabilities
+or scores need resampling, thresholding or ensembling before class selection.
+
 Run a converted graph:
 
 ```python

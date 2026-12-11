@@ -12,6 +12,7 @@ from hypothesis import strategies as st
 from numpy.typing import DTypeLike
 from real_images import real_image
 
+from medmlx_core import sliding_window_labels
 from medmlx_core.sliding_window import FloatArray
 from medmlx_core.typing import ArrayEvaluator, IndexedUpdates
 from medmlx_core.volume_workspace import VolumeWorkspace
@@ -231,6 +232,12 @@ def test_padding_modes_match_monai(
     actual = sliding_window_inference(inputs / 64, roi, 1, mlx_predict,
                                       padding_mode=mode, cval=cval)
     assert_parity(actual, expected.numpy(), exact=True)
+    resident = mx.swapaxes(mx.array(inputs.swapaxes(2, 3)), 2, 3) / 64
+    device_result = sliding_window_inference(
+        resident, roi, 1, mlx_predict, accumulation="mlx", padding_mode=mode, cval=cval,
+        preserve_window_strides=True,
+    )
+    assert_parity(device_result, expected.numpy(), exact=True)
 
 
 @pytest.mark.parametrize(
@@ -396,6 +403,37 @@ def test_recorded_monai_scores_coordinates_and_labels(
     # Background thresholds and external class-id remaps belong to model packages.
     labels = np.argmax(actual, axis=1)[:, None].astype(np.uint8)
     np.testing.assert_array_equal(labels, reference["labels"])
+    reduced = sliding_window_labels(
+        inputs, roi, 1, lambda patch: predict(patch, []), mode=mode, padding_mode="replicate",
+    )
+    assert reduced.dtype == np.uint16
+    np.testing.assert_array_equal(reduced[:, None], reference["labels"])
+
+
+@pytest.mark.parametrize("mode", ["constant", "gaussian"])
+def test_label_slabs_preserve_ties_across_images_and_ring_wraps(mode: Mode) -> None:
+    inputs = mx.swapaxes(mx.array(real_image((2, 1, 13, 3, 8))), 3, 4)
+    roi = (5, 6, 6)
+
+    def predict(patch: mx.array) -> mx.array:
+        scores = mlx_predict(patch)
+        return mx.concatenate([scores, scores], axis=1)
+
+    logits = sliding_window_inference(
+        inputs, roi, 5, predict, mode=mode, overlap=0.5, accumulation="mlx",
+    )
+    labels = sliding_window_labels(inputs, roi, 5, predict, mode=mode, overlap=0.5)
+    np.testing.assert_array_equal(labels, np.argmax(logits, axis=1))
+
+
+def test_label_inference_rejects_nonfinite_values_even_outside_the_crop() -> None:
+    inputs = real_image((1, 1, 3, 4, 4))
+
+    def invalid_padding(patch: mx.array) -> mx.array:
+        return cast(IndexedUpdates, patch.at)[:, :, :1].add(float("nan"))
+
+    with pytest.raises(ValueError, match="non-finite"):
+        sliding_window_labels(inputs, 6, 1, invalid_padding)
 
 
 @pytest.mark.parametrize("sw_device", [None, "gpu", mx.Device(mx.gpu)])

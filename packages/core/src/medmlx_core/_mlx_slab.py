@@ -148,7 +148,8 @@ class MlxSlabAccumulator:
     supplied, separable coverage counts are computed analytically per drained slab
     without storing or shifting a full-depth count slab on Metal. When ``copier``
     is supplied, evaluated slabs are copied into ``sink`` on the single worker
-    thread while Metal advances to later windows.
+    thread while Metal advances to later windows. With ``label_ids``, the
+    ``mlx_sink`` receives reduced uint16 label planes from a 3D score grid.
     """
 
     def __init__(
@@ -161,15 +162,22 @@ class MlxSlabAccumulator:
         sink: SlabSink | None = None,
         *,
         mlx_sink: Callable[[int, int, mx.array], None] | None = None,
+        label_ids: mx.array | None = None,
         unit_axes: tuple[tuple[slice, ...], ...] | None = None,
         copier: ThreadPoolExecutor | None = None,
     ) -> None:
         if (sink is None) == (mlx_sink is None):
             raise ValueError("MlxSlabAccumulator requires exactly one of sink or mlx_sink")
+        if label_ids is not None and (
+            mlx_sink is None or len(image_shape) != 3
+            or label_ids.shape != (channels,) or label_ids.dtype != mx.uint16
+        ):
+            raise ValueError("3D labels require an mlx_sink and one uint16 ID per channel")
         self.shape, self.crop = tuple(image_shape), tuple(crop)
         self.depth = roi[0]
         self.importance, self.sink = importance, sink
         self._mlx_sink = mlx_sink
+        self._label_ids = label_ids
         self._copier = copier
         self._pending_copy: Future[None] | None = None
         self.scores = mx.zeros((channels, self.depth, *self.shape[1:]), dtype=mx.float32)
@@ -234,9 +242,13 @@ class MlxSlabAccumulator:
         upper = min(stop, self.crop[0].stop)
         for logical, physical in self._spans(lower, upper):
             selected = (physical, *self.crop[1:])
-            values = self.scores[(slice(None), *selected)] / self._count_slice(
-                logical.start, logical.stop, selected
+            scores = self.scores[(slice(None), *selected)]
+            counts = self._count_slice(logical.start, logical.stop, selected)
+            values = (
+                scores / counts if self._label_ids is None
+                else reduce_label_slab(scores, counts, self._label_ids, channel_axis=0)
             )
+            del scores, counts
             first = logical.start - self.crop[0].start
             if self._mlx_sink is not None:
                 self._mlx_sink(self.image, first, values)

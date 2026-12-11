@@ -8,6 +8,7 @@ if TYPE_CHECKING:
         compute_importance_map,
         dense_patch_slices,
         sliding_window_inference,
+        sliding_window_labels,
     )
 
 from medmlx_core.checkpoints import (
@@ -110,6 +111,7 @@ __all__ = [
     "require_tf32",
     "silu",
     "sliding_window_inference",
+    "sliding_window_labels",
     "split_conv3d_ncdhw",
     "split_conv_transpose3d_ncdhw",
     "tensor_mapping_from_payload",
@@ -129,6 +131,7 @@ _LAZY = {
     "compute_importance_map": "medmlx_core.sliding_window",
     "dense_patch_slices": "medmlx_core.sliding_window",
     "sliding_window_inference": "medmlx_core.sliding_window",
+    "sliding_window_labels": "medmlx_core.sliding_window",
 }
 
 

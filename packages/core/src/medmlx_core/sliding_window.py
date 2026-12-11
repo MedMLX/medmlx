@@ -17,7 +17,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from itertools import islice, product
 from math import prod
-from typing import Literal, cast, overload
+from typing import Literal, NamedTuple, cast, overload
 
 import mlx.core as mx
 import numpy as np
@@ -37,6 +37,7 @@ __all__ = [
     "dense_patch_slices",
     "reduce_label_slab",
     "sliding_window_inference",
+    "sliding_window_labels",
 ]
 
 
@@ -236,8 +237,8 @@ def _slab_sink(output: FloatArray) -> SlabSink:
 
 
 def _pad_input(
-    inputs: FloatArray, roi_size: Sequence[int], padding_mode: str, cval: float
-) -> tuple[FloatArray, tuple[slice, ...]]:
+    inputs: FloatArray | mx.array, roi_size: Sequence[int], padding_mode: str, cval: float
+) -> tuple[FloatArray | mx.array, tuple[slice, ...]]:
     padding = [(0, 0), (0, 0)]
     crop: list[slice] = []
     for size, roi in zip(inputs.shape[2:], roi_size, strict=True):
@@ -262,6 +263,14 @@ def _pad_input(
             raise ValueError("Reflect padding must be smaller than the input dimension")
         if padding_mode == "circular" and max(before, after) > size:
             raise ValueError("Circular padding cannot wrap more than once")
+    if isinstance(inputs, mx.array):
+        # Only circular padding needs NumPy's wrap mode.
+        if padding_mode != "circular":
+            mode = modes[padding_mode]
+            assert mode != "wrap"
+            padded = mx.pad(inputs, padding, mode=mode, constant_values=cval, stream=mx.gpu)
+            return padded, tuple(crop)
+        inputs = np.asarray(inputs, dtype=np.float32)
     if padding_mode == "constant":
         padded = np.pad(inputs, padding, mode="constant", constant_values=cval)
     else:
@@ -273,6 +282,42 @@ def _positive_batch_size(value: object) -> int:
     if not isinstance(value, int) or value < 1:
         raise ValueError("sw_batch_size must be a positive integer")
     return value
+
+
+class _WindowGrid(NamedTuple):
+    padded: FloatArray | mx.array
+    crop: tuple[slice, ...]
+    roi: tuple[int, ...]
+    axes: tuple[tuple[slice, ...], ...]
+    batches: Iterator[list[list[slice]]]
+    single_view: bool
+
+
+def _window_grid(
+    source: FloatArray | mx.array, roi_size: Sequence[int | None] | int,
+    sw_batch_size: int, overlap: Sequence[float] | float, padding_mode: str,
+    cval: float, preserve_window_strides: bool,
+) -> _WindowGrid:
+    """Plan one pass through the padded image in MONAI window order."""
+    spatial = source.shape[2:]
+    sw_batch_size = _positive_batch_size(sw_batch_size)
+    roi = tuple(
+        int(value) if value is not None and value > 0 else size
+        for value, size in zip(_tuple_rep(roi_size, len(spatial)), spatial, strict=True)
+    )
+    amounts = _tuple_rep(overlap, len(spatial))
+    if any(not 0 <= amount < 1 for amount in amounts):
+        raise ValueError(f"overlap must be >= 0 and < 1, got {amounts}")
+    single_view = preserve_window_strides and sw_batch_size == 1
+    padded, crop = _pad_input(source, roi, padding_mode, cval)
+    if single_view and padded is not source and isinstance(padded, np.ndarray):
+        # Torch padding is contiguous even when the original input is not.
+        padded = np.ascontiguousarray(padded)
+    image_size = padded.shape[2:]
+    intervals = _get_scan_interval(image_size, roi, len(spatial), amounts)
+    axes = _patch_axes(image_size, roi, intervals, slice)
+    batches = _window_batches(axes, source.shape[0], sw_batch_size)
+    return _WindowGrid(padded, crop, roi, axes, batches, single_view)
 
 
 def sliding_window_inference(
@@ -362,7 +407,8 @@ def sliding_window_inference(
             non-unit weighting) and an ROI-depth FP32 score slab on Metal,
             exporting completed slabs into host or workspace output. Requires
             FP32 inputs and predictions and ``predictor_input='mlx'``. The
-            default NumPy route retains float64 host blending support.
+            default NumPy route retains float64 host blending support. MLX
+            inputs stay on device except when circular padding is required.
         check_finite: When ``True``, check on-device (or on host for NumPy
             predictors) that all predictor outputs are finite and raise
             ``ValueError`` if any non-finite value occurs.
@@ -395,9 +441,11 @@ def sliding_window_inference(
         raise ValueError("sw_device must be None, 'gpu', or an MLX GPU device")
     if isinstance(sw_device, str):
         sw_device = mx.gpu
-    raw_host: HostArray = np.asarray(inputs)
-    spatial = raw_host.shape[2:]
-    if not 1 <= len(spatial) <= 3 or any(size < 1 for size in raw_host.shape):
+    source: mx.array | HostArray = (
+        inputs if accumulation == "mlx" and isinstance(inputs, mx.array) else np.asarray(inputs)
+    )
+    spatial = source.shape[2:]
+    if not 1 <= len(spatial) <= 3 or any(size < 1 for size in source.shape):
         raise ValueError("inputs must be a nonempty (N, C, *spatial) 1D/2D/3D array")
     if predictor_input not in {"mlx", "numpy"}:
         raise ValueError("predictor_input must be 'mlx' or 'numpy'")
@@ -405,47 +453,35 @@ def sliding_window_inference(
         raise ValueError("overlap_prediction requires an MLX predictor")
     if accumulation not in {"numpy", "mlx"}:
         raise ValueError("accumulation must be 'numpy' or 'mlx'")
-    if accumulation == "mlx" and (
-        predictor_input != "mlx" or raw_host.dtype != np.float32
-    ):
+    fp32 = mx.float32 if isinstance(source, mx.array) else np.float32
+    if accumulation == "mlx" and (predictor_input != "mlx" or source.dtype != fp32):
         raise ValueError("MLX accumulation requires FP32 MLX prediction")
+    input_dtype = np.dtype(np.float32) if isinstance(source, mx.array) else source.dtype
     allowed_dtypes = (np.dtype(np.float16), np.dtype(np.float32))
     if predictor_input == "numpy":
         allowed_dtypes = (*allowed_dtypes, np.dtype(np.float64))
-    if raw_host.dtype not in allowed_dtypes:
+    if input_dtype not in allowed_dtypes:
         raise TypeError(
             "inputs must have float16 or float32 dtype; NumPy predictors also admit float64"
         )
-    host = cast(FloatArray, raw_host)
-    sw_batch_size = _positive_batch_size(sw_batch_size)
-    roi = tuple(
-        int(value) if value is not None and value > 0 else size
-        for value, size in zip(_tuple_rep(roi_size, len(spatial)), spatial, strict=True)
+    dtype = cast(np.dtype[np.floating], input_dtype)
+    runtime = cast(MlxRuntime, import_mlx())
+    grid = _window_grid(
+        cast(FloatArray | mx.array, source), roi_size, sw_batch_size, overlap,
+        padding_mode, cval, preserve_window_strides,
     )
-    amounts = _tuple_rep(overlap, len(spatial))
-    if any(not 0 <= amount < 1 for amount in amounts):
-        raise ValueError(f"overlap must be >= 0 and < 1, got {amounts}")
-    single_view = preserve_window_strides and sw_batch_size == 1
-    padded, crop = _pad_input(host, roi, padding_mode, cval)
-    if single_view and padded is not host:
-        # Torch padding is contiguous even when the original input is not.
-        padded = np.ascontiguousarray(padded)
+    padded, crop, roi, axes, batches, single_view = grid
     image_size = padded.shape[2:]
-    intervals = _get_scan_interval(image_size, roi, len(spatial), amounts)
-    axes = _patch_axes(image_size, roi, intervals, slice)
-    batches = _window_batches(axes, host.shape[0], sw_batch_size)
     unit_weights = roi_weight_map is None and mode == "constant"
     if unit_weights:
-        importance = np.broadcast_to(np.ones((), dtype=host.dtype), roi)
+        importance = np.broadcast_to(np.ones((), dtype=dtype), roi)
     elif roi_weight_map is None:
-        importance = compute_importance_map(roi, mode, sigma_scale, host.dtype)
+        importance = compute_importance_map(roi, mode, sigma_scale, dtype)
     else:
-        importance = np.asarray(roi_weight_map, dtype=host.dtype)
+        importance = np.asarray(roi_weight_map, dtype=dtype)
     if importance.shape not in (roi, (1, 1, *roi)):
         raise ValueError("roi_weight_map must have shape roi_size or (1, 1, *roi_size)")
     importance = importance.reshape(1, 1, *roi)
-    # Admit Metal explicitly before invoking the predictor.
-    runtime = cast(MlxRuntime, import_mlx())
     make_array = runtime.array
 
     def call_predictor(batch: mx.array | HostArray, coordinates: list[list[slice]]) -> object:
@@ -454,11 +490,26 @@ def sliding_window_inference(
         return predictor(batch, *args, **kwargs)
 
     if accumulation == "mlx":
+        def scores_output(
+            channels: int, weights: mx.array, copier: ThreadPoolExecutor | None,
+        ) -> tuple[FloatArray, MlxSlabAccumulator]:
+            shape = (source.shape[0], channels, *spatial)
+            scores: FloatArray = (
+                np.empty(shape, dtype=np.float32) if workspace is None
+                else workspace.empty(shape, np.float32)
+            )
+            return scores, MlxSlabAccumulator(
+                image_size, roi, crop, channels, weights, _slab_sink(scores),
+                unit_axes=axes if unit_weights else None, copier=copier,
+            )
+
         with mx.stream(sw_device if sw_device is not None else mx.default_device()):
             return _mlx_sliding_window(
-                padded, crop, roi, axes, batches, None if unit_weights else importance,
-                call_predictor, single_view, workspace, overlap_prediction, check_finite,
+                grid, None if unit_weights else importance, call_predictor, scores_output,
+                overlap_prediction, check_finite,
             )
+    assert isinstance(padded, np.ndarray)
+    host = cast(FloatArray, source)
     # The windows cover the padded image. Equal total volumes imply that
     # every voxel receives exactly one contribution.
     unit_tiles = unit_weights and prod(map(len, axes)) * prod(roi) == prod(image_size)
@@ -656,38 +707,102 @@ def sliding_window_inference(
     return output if write_once else output[(slice(None), slice(None), *crop)]
 
 
-def _mlx_sliding_window(
-    padded: FloatArray,
-    crop: tuple[slice, ...],
-    roi: tuple[int, ...],
-    axes: tuple[tuple[slice, ...], ...],
-    batches: Iterator[list[list[slice]]],
+def sliding_window_labels(
+    inputs: HostArray | mx.array,
+    roi_size: Sequence[int | None] | int,
+    sw_batch_size: int,
+    predictor: Callable[[mx.array], mx.array],
+    *,
+    overlap: Sequence[float] | float = 0.25,
+    mode: str = "constant",
+    sigma_scale: Sequence[float] | float = 0.125,
+    padding_mode: str = "constant",
+    cval: float = 0.0,
+    preserve_window_strides: bool = False,
+) -> NDArray[np.uint16]:
+    """Return class indices on the input grid, reducing completed FP32 slabs on Metal.
+
+    The predictor accepts float32 ``(N, C, D, H, W)`` patches and returns same-grid
+    float32 logits with one channel per class. Window placement and weighting
+    follow :func:`sliding_window_inference` with MLX accumulation. Each voxel
+    takes the first channel attaining the maximum normalized score. Only the
+    uint16 ``(N, D, H, W)`` labels cross to host memory.
+
+    Use the score API for models requiring probability resampling, thresholding
+    or ensembling before class selection.
+
+    Raises:
+        ValueError: Invalid volume or windows, more than 65,535 classes,
+            nonfinite predictions or invalid normalized scores.
+        TypeError: The predictor did not return an MLX float32 array.
+    """
+    if inputs.ndim != 5 or any(size < 1 for size in inputs.shape):
+        raise ValueError("label inference requires nonempty (N, C, D, H, W) inputs")
+    if inputs.dtype != (mx.float32 if isinstance(inputs, mx.array) else np.float32):
+        raise ValueError("label inference requires float32 inputs")
+    import_mlx()
+    grid = _window_grid(
+        cast(FloatArray | mx.array, inputs), roi_size, sw_batch_size, overlap,
+        padding_mode, cval, preserve_window_strides,
+    )
+    importance = None if mode == "constant" else compute_importance_map(
+        grid.roi, mode, sigma_scale, np.float32,
+    ).reshape(1, 1, *grid.roi)
+
+    def labels_output(
+        channels: int, weights: mx.array, _copier: ThreadPoolExecutor | None,
+    ) -> tuple[NDArray[np.uint16], MlxSlabAccumulator]:
+        if channels > INVALID_LABEL:
+            raise ValueError("label inference supports at most 65535 classes")
+        labels = np.empty((inputs.shape[0], *inputs.shape[2:]), dtype=np.uint16)
+
+        def store(image: int, first: int, slab: mx.array) -> None:
+            values = np.asarray(slab, dtype=np.uint16)
+            if np.any(values == INVALID_LABEL):
+                raise ValueError("invalid count or non-finite score during label reduction")
+            labels[image, first : first + values.shape[0]] = values
+
+        return labels, MlxSlabAccumulator(
+            grid.padded.shape[2:], grid.roi, grid.crop, channels, weights,
+            mlx_sink=store, label_ids=mx.arange(channels, dtype=mx.uint16),
+            unit_axes=grid.axes if importance is None else None,
+        )
+
+    with mx.stream(mx.gpu):
+        return _mlx_sliding_window(
+            grid, importance, lambda batch, _: predictor(batch), labels_output,
+            overlap_prediction=False, check_finite=True,
+        )
+
+
+def _mlx_sliding_window[T](
+    grid: _WindowGrid,
     importance: HostArray | None,
     predict: Callable[[mx.array, list[list[slice]]], object],
-    single_view: bool,
-    workspace: VolumeWorkspace | None,
+    allocate: Callable[[int, mx.array, ThreadPoolExecutor | None], tuple[T, MlxSlabAccumulator]],
     overlap_prediction: bool,
     check_finite: bool,
-) -> FloatArray:
+) -> T:
     """Use device patches and ordered FP32 slabs after shared argument validation."""
+    padded, roi = grid.padded, grid.roi
     make_array = cast(ArrayFactory, mx.array)
-    device_input = make_array(padded)
+    device_input = padded if isinstance(padded, mx.array) else make_array(padded)
     # Reuse the standard NumPy importance map to preserve Gaussian exp rounding.
     weights = (
         mx.array(1, dtype=mx.float32) if importance is None else make_array(importance[0, 0])
     )
     runtime = cast(MlxRuntime, mx)
-    output: FloatArray | None = None
+    output: T | None = None
     accumulator: MlxSlabAccumulator | None = None
     all_finite: mx.array | None = None
     pending: tuple[list[list[slice]], mx.array, mx.array | None] | None = None
-    spatial = tuple(section.stop - section.start for section in crop)
+    channels = 0
     pool_ctx = ThreadPoolExecutor(max_workers=1) if overlap_prediction else nullcontext(None)
     with pool_ctx as copier:
         try:
-            for coordinates in batches:
+            for coordinates in grid.batches:
                 patches = [device_input[tuple(coord)] for coord in coordinates]
-                batch = patches[0] if single_view else mx.concatenate(patches, axis=0)
+                batch = patches[0] if grid.single_view else mx.concatenate(patches, axis=0)
                 prediction = predict(batch, coordinates)
                 if not isinstance(prediction, mx.array):
                     raise TypeError("predictor must return one MLX array")
@@ -702,24 +817,10 @@ def _mlx_sliding_window(
                     raise ValueError(
                         "predictor output must match the window batch and ROI spatial shape"
                     )
-                if output is None:
-                    shape = (padded.shape[0], prediction.shape[1], *spatial)
-                    output = (
-                        np.empty(shape, dtype=np.float32)
-                        if workspace is None
-                        else workspace.empty(shape, np.float32)
-                    )
-                    accumulator = MlxSlabAccumulator(
-                        padded.shape[2:],
-                        roi,
-                        crop,
-                        prediction.shape[1],
-                        weights,
-                        _slab_sink(output),
-                        unit_axes=axes if importance is None else None,
-                        copier=copier,
-                    )
-                elif prediction.shape[1] != output.shape[1]:
+                if accumulator is None:
+                    channels = prediction.shape[1]
+                    output, accumulator = allocate(channels, weights, copier)
+                elif prediction.shape[1] != channels:
                     raise ValueError("predictor output channels must stay constant across windows")
                 batch_finite: mx.array | None = None
                 if check_finite:
