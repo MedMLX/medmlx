@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.13.1
+
+The `segment` and `all` extras now install [MuscleMap 0.4.0](https://github.com/MedMLX/musclemap-mlx/releases/tag/v0.4.0). Its faster float16 default uses more memory and can change masks slightly. Pass `precision=source-fp32` for the previous precision.
+
 ## 0.13.0
 
 ### New

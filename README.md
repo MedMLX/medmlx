@@ -128,13 +128,14 @@ either way, so a Mac with too little memory may swap or fail. Declared peaks:
 | `segresnet-renal-cect` | 4.1 GB |
 | `biomedparse-v2` | 3.9 GB |
 | `fdg-pet-ct` | 2.8 GB |
+| `musclemap` | 2.4 GB |
 | `medsam2` | 1.3 GB |
 | `flexray` | 1.2 GB |
 | `radimagenet-inceptionresnetv2` | 0.5 GB |
 | `flexible-unet` | 0.3 GB |
 | `mlxradiomics`, `radimagenet-densenet121`, `radimagenet-inceptionv3`, `radimagenet-resnet50` | 0.2 GB |
 
-Models without a declared peak (`medgemma`, `mrsegmentator`, `musclemap`, `reason-ct-tools`) record their measured peak after each run, and `medmlx describe` reports it.
+Models without a declared peak (`medgemma`, `mrsegmentator`, `reason-ct-tools`) record their measured peak after each run, and `medmlx describe` reports it.
 <!-- memory-table:end -->
 
 `medgemma` runs in its own interpreter, outside this check. Describing a chest
