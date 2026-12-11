@@ -2,20 +2,11 @@
 
 # MedMLX
 
-One Python API, command line and MCP server for native medical imaging on Apple Silicon.
-Run TotalSegmentator, nnU-Net, MedSAM2, SynthSeg and more through their independent MLX runtimes.
+Run medical imaging models on Apple Silicon with one Python API, command line or MCP server.
 
-[![PyPI](https://img.shields.io/pypi/v/medmlx)](https://pypi.org/project/medmlx/)
-[![Python](https://img.shields.io/badge/python-3.13-blue)](https://pypi.org/project/medmlx/)
-[![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/medmlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/medmlx/blob/main/LICENSE)
-[![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX)
-[![MCP](https://img.shields.io/badge/MCP-server-A51C30)](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md)
+[Explore models](https://medmlx.org/models/) · [Setup guide](https://medmlx.org/get-started/) · [MCP guide](https://medmlx.org/mcp/) · [Website](https://medmlx.org/) · [Paper](https://www.medrxiv.org/content/10.64898/2026.10.28.26366762v1)
 
-[Models](#models) · [Setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/setup.md) · [MCP guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) · [Website](https://medmlx.org) · [Paper](https://www.medrxiv.org/content/10.64898/2026.10.28.26366762v1)
-
-<img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/gallery.jpg" alt="Outputs across CT, PET/CT, radiographs, endoscopy and MRI" width="100%">
+<a href="https://medmlx.org/models/siam/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/siam.png" width="25%" alt="SIAM"></a><a href="https://medmlx.org/models/totalsegmentator-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/totalsegmentator-mlx.png" width="25%" alt="TotalSegmentator"></a><a href="https://medmlx.org/models/mlxradiomics/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/mlxradiomics.png" width="25%" alt="Radiomics"></a><a href="https://medmlx.org/models/synthseg-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/synthseg-mlx.png" width="25%" alt="SynthSeg"></a>
 
 **Apple Silicon · Metal · Python 3.13** · [uv](https://docs.astral.sh/uv/)
 
@@ -69,6 +60,10 @@ medmlx run mlx-segment-ct image_path=ct.nii.gz output_dir=segment-ct
   [automatic weights and readiness](https://github.com/MedMLX/medmlx/blob/main/docs/setup.md).
 
 ## Models
+
+<img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/gallery.jpg" alt="Outputs across CT, PET/CT, radiographs, endoscopy and MRI" width="100%">
+
+[Image credits](https://medmlx.org/assets/hero/credits.html)
 
 Model IDs are what `medmlx run` and `medmlx describe` take.
 
