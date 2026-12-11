@@ -108,7 +108,31 @@ def raw_datatype(path: Path) -> int:
     return int(struct.unpack_from("<h", path.read_bytes(), 70)[0])
 
 
-def test_read_applies_scaling_and_reports_the_header_geometry(tmp_path: Path) -> None:
+@pytest.mark.parametrize("damage", ["truncated", "checksum"])
+@pytest.mark.parametrize("members", ["single", "split", "after_voxels"])
+def test_read_rejects_damaged_gzip_after_the_last_voxel(
+    tmp_path: Path, damage: str, members: str,
+) -> None:
+    source = tmp_path / "source.nii"
+    write_nifti(source, np.arange(32 * 64 * 8, dtype=np.int16).reshape(32, 64, 8))
+    raw = source.read_bytes()
+    midpoint = {"single": 0, "split": len(raw) // 2, "after_voxels": len(raw)}[members]
+    prefix = gzip.compress(raw[:midpoint]) if midpoint else b""
+    member = bytearray(gzip.compress(raw[midpoint:]))
+    if damage == "truncated":
+        del member[-1]
+    else:
+        member[-8] ^= 1
+    path = tmp_path / "damaged.nii.gz"
+    path.write_bytes(prefix + member)
+    with pytest.raises(InvalidInputError):
+        read_volume(path)
+
+
+@pytest.mark.parametrize("singleton_gzip", [False, True])
+def test_read_applies_scaling_and_reports_the_header_geometry(
+    tmp_path: Path, singleton_gzip: bool,
+) -> None:
     stored = np.arange(60, dtype=np.int16).reshape(3, 4, 5)
     file = tmp_path / "ct.nii"
     write_nifti(
@@ -118,9 +142,13 @@ def test_read_applies_scaling_and_reports_the_header_geometry(tmp_path: Path) ->
         srow=(2.0, 0.0, 0.0, 10.0, 0.0, 3.0, 0.0, 20.0, 0.0, 0.0, 4.0, 30.0),
         slope=2.0,
         intercept=-10.0,
+        dim=(*stored.shape, 1) if singleton_gzip else stored.shape,
     )
-
-    volume = read_volume(file)
+    if singleton_gzip:
+        compressed = tmp_path / "ct.nii.gz"
+        compressed.write_bytes(gzip.compress(file.read_bytes()))
+        file = compressed
+    volume = read_volume(file, allow_singleton_channel=singleton_gzip)
 
     assert volume.data.dtype == np.float32
     assert volume.data.flags.c_contiguous
@@ -133,6 +161,9 @@ def test_read_applies_scaling_and_reports_the_header_geometry(tmp_path: Path) ->
     assert (volume.sform_code, volume.qform_code) == (1, 0)
     np.testing.assert_allclose(volume.sform, volume.affine)
     assert volume.path == file
+    native = read_volume(file, dtype=None, allow_singleton_channel=singleton_gzip)
+    assert native.data.dtype == np.float64
+    np.testing.assert_array_equal(native.data, stored.astype(np.float64) * 2.0 - 10.0)
 
 
 @pytest.mark.parametrize(("unit", "millimeters"), [(0, 1.0), (2, 1.0), (1, 1000.0), (3, 0.001)])
@@ -389,8 +420,6 @@ def test_write_volume_and_write_like_produce_single_gzip_member(tmp_path: Path) 
 
 
 def test_read_volume_handles_large_single_and_multimember_nii_gz(tmp_path: Path) -> None:
-    # >4 MiB compressed single-member volume (triggers fast imagecodecs decode when present)
-    # and a concatenated multi-member .nii.gz stream (must fall back safely without truncation).
     rng = np.random.default_rng(0)
     data = rng.integers(-1024, 3072, size=(256, 256, 48), dtype=np.int16)
     affine = np.diag([0.8, 0.8, 1.5, 1.0])
@@ -401,7 +430,7 @@ def test_read_volume_handles_large_single_and_multimember_nii_gz(tmp_path: Path)
     assert loaded.data.flags.c_contiguous and loaded.data.flags.writeable
     np.testing.assert_array_equal(loaded.data, data.astype(np.float32))
 
-    # Multi-member gzip stream matching >4 MiB total compressed bytes.
+    # The member boundary splits a plane. Both containers must yield the same voxels.
     raw = gzip.decompress(single.read_bytes())
     mid = len(raw) // 2
     multi = tmp_path / "multi.nii.gz"
