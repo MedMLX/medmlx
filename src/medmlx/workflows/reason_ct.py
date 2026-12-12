@@ -108,12 +108,16 @@ def run(
             Omit to use the ``lung-nodule`` automatic download.
         medsam_weights_path: MedSAM2 model folder.
             Omit to use the ``medsam2`` automatic download.
-        score_threshold: Candidate score cutoff, not a calibrated probability.
-        max_candidates: Highest-scoring candidates offered to Reason-CT.
-        max_segments: Maximum number of distinct candidates the model may segment.
-        padding_mm: Extend the detector box's z interval for bidirectional tracking.
+        prompt: Task for Reason-CT, from 1 to 8192 characters.
+        score_threshold: Minimum detector score from 0 to 1. Scores are uncalibrated.
+        max_candidates: Number of top-scoring candidates to offer, from 1 to 20.
+        max_segments: Limit on distinct candidates to segment, from 1 to 20.
+        max_steps: Maximum number of model decisions, from 3 to 32. Invalid
+            requests also consume a step.
+        max_new_tokens: Token limit per model response, from 64 to 8192.
+        padding_mm: Extend the detector box's z interval by 0 to 30 mm for tracking.
         hu_window: Explicit lower/upper HU bounds shared by MedSAM2 and the viewer.
-        assume_mm: Explicitly interpret unknown NIfTI spatial units as millimetres.
+        assume_mm: Explicitly interpret unknown NIfTI spatial units as millimeters.
 
     Returns:
         Output paths for ``review.html``, ``report.txt`` and ``run.json``. The run
