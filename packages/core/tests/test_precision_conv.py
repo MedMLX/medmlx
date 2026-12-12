@@ -73,6 +73,25 @@ def test_conv_matches_float64_reference(
     np.testing.assert_allclose(np.array(actual, dtype=np.float32), expected, rtol=1e-5, atol=1e-4)
 
 
+@pytest.mark.parametrize("kernel", [(3, 3, 3), (2, 4, 4), (3, 3, 4)])
+def test_virtual_padding_matches_explicit_zeros(kernel: tuple[int, int, int]) -> None:
+    """Cover the highest mask bit, larger footprints and wholly padded positions."""
+    mx = cast(MlxRuntime, import_mlx())
+    ops = Float32Operators(mx, 1, 1e-5)
+    rng = np.random.default_rng(517)
+    values = rng.standard_normal((2, 5, 3, 5, 8), dtype=np.float32)
+    weight = mx.array(rng.standard_normal((7, 5, *kernel), dtype=np.float32))
+    bias = mx.array(rng.standard_normal(7, dtype=np.float32))
+    pads = (3, 1, 4)
+    steps = (1, 2, 3)
+    padded = np.pad(values, [(0, 0), (0, 0), *((p, p) for p in pads)])
+    actual = ops.conv(mx.array(values), weight, bias, padding=pads, stride=steps)
+    expected = ops.conv(mx.array(padded), weight, bias, padding=0, stride=steps)
+    np.testing.assert_array_equal(
+        np.asarray(actual).view(np.uint32), np.asarray(expected).view(np.uint32)
+    )
+
+
 def test_conv_uses_updated_weights() -> None:
     mx = cast(MlxRuntime, import_mlx())
     values = mx.ones((1, 1, 2, 2, 2))

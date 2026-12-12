@@ -67,6 +67,7 @@ uint rowbase[TM];
 bool rowok[TM];
 int3 origins[TM];
 bool interior[TM];
+uint valid_taps[TM];
 #pragma unroll
 for (int i = 0; i < TM; ++i) {
     uint row = row0 + i * 8 + fm;
@@ -79,7 +80,18 @@ for (int i = 0; i < TM; ++i) {
     int y = int(oy * SY) - PH;
     int z = int(oz * SZ) - PD;
     rowbase[i] = ((b * CI * DP + uint(z)) * HP + uint(y)) * XP + uint(x);
-    if constexpr (VIRTUAL_PADDING) {
+    // Reuse the footprint of this output voxel across every input channel.
+    // A bit per tap covers the common 3x3x3 case in one register.
+    if constexpr (VIRTUAL_PADDING && KT <= 32) {
+        uint mask = 0;
+        #pragma unroll
+        for (uint t = 0; t < KT; ++t) {
+            int3 texel = int3(x, y, z) + int3(t % KX, (t / KX) % KY, t / (KX * KY));
+            if (uint(texel.x) < uint(XP) && uint(texel.y) < uint(HP) && uint(texel.z) < uint(DP))
+                mask |= 1u << t;
+        }
+        valid_taps[i] = mask;
+    } else if constexpr (VIRTUAL_PADDING) {
         origins[i] = int3(x, y, z);
         interior[i] = x >= 0 && y >= 0 && z >= 0
             && x + KX <= XP && y + KY <= HP && z + KZ <= DP;
@@ -100,7 +112,9 @@ auto offset_of = [](int k) -> uint {
     return ch * CS + (tap / (KY * KX)) * (HP * XP) + ((tap / KX) % KY) * XP + tap % KX;
 };
 auto sample = [&](int row, uint offset, uint tap) -> float {
-    if constexpr (VIRTUAL_PADDING) {
+    if constexpr (VIRTUAL_PADDING && KT <= 32) {
+        if (!(valid_taps[row] & (1u << tap))) return 0.0f;
+    } else if constexpr (VIRTUAL_PADDING) {
         if (!interior[row]) {
             int3 texel = origins[row] + int3(
                 int(tap % KX), int((tap / KX) % KY), int(tap / (KY * KX))
@@ -180,16 +194,28 @@ for (int chunk = 0; chunk < CHUNKS; ++chunk) {
         }
     }
 }
-// NCDHW output: channel planes of SPATIAL positions per batch item.
+// A decoder projection packs its eight D/H/W phases before channels.
+// Address each lane value independently: odd channel counts can split a pair
+// across two voxels. The depth index includes the batch offset.
+auto address = [](uint row, uint oc) -> ulong {
+    if constexpr (INTERLEAVE) {
+        constexpr uint C = CO / 8;
+        uint phase = oc / C;
+        ulong z = (row / (S * H)) * 2 + (phase >> 2);
+        uint y = (row / S % H) * 2 + ((phase >> 1) & 1);
+        uint x = (row % S) * 2 + (phase & 1);
+        return ((z * (2 * H) + y) * (2 * S) + x) * C + oc % C;
+    }
+    return (ulong(row / SPATIAL) * CO + oc) * SPATIAL + row % SPATIAL;
+};
 #pragma unroll
 for (int i = 0; i < TM; ++i) {
     uint row = row0 + i * 8 + fm;
-    uint offset = (row / SPATIAL) * CO * SPATIAL + row % SPATIAL;
     #pragma unroll
     for (int j = 0; j < TN; ++j) {
         uint oc = col0 + j * 8 + fn;
-        if (rowok[i] && (FULL_OUTPUT || oc < CO)) Y[offset + oc * SPATIAL] = acc[i][j].x;
-        if (rowok[i] && (FULL_OUTPUT || oc + 1 < CO)) Y[offset + (oc + 1) * SPATIAL] = acc[i][j].y;
+        if (rowok[i] && (FULL_OUTPUT || oc < CO)) Y[address(row, oc)] = acc[i][j].x;
+        if (rowok[i] && (FULL_OUTPUT || oc + 1 < CO)) Y[address(row, oc + 1)] = acc[i][j].y;
     }
 }
 """
@@ -351,6 +377,7 @@ class Float32Operators:
         *,
         padding: int | Sequence[int],
         stride: int | Sequence[int],
+        interleave_2x: bool = False,
     ) -> Array:
         """Convolve NCDHW ``values`` with a Torch ``[O, I, KD, KH, KW]`` weight.
 
@@ -360,10 +387,11 @@ class Float32Operators:
             bias: Optional float32 ``(O,)`` bias; None starts the sum from zero.
             padding: Zero padding, one int or a ``(D, H, W)`` sequence.
             stride: Stride, one int or a ``(D, H, W)`` sequence.
+            interleave_2x: Write eight phase groups directly to the doubled NDHWC grid.
 
         Returns:
-            Float32 ``(N, O, D', H', W')`` array. Dilation and grouping are not
-            supported.
+            Float32 ``(N, O, D', H', W')`` or, with interleaving,
+            ``(N, 2D', 2H', 2W', O/8)``. Dilation and grouping are unsupported.
         """
         mx = self.mx
         pads = (int(padding),) * 3 if isinstance(padding, int) else tuple(int(p) for p in padding)
@@ -402,6 +430,7 @@ class Float32Operators:
         simdgroups = 4 if positions > 512 else 2
         block_rows, block_columns = simdgroups * row_fragments * 8, column_fragments * 8
         constants = dict(
+            INTERLEAVE=interleave_2x,
             FULL_OUTPUT=out_channels % block_columns == 0,
             TM=row_fragments,
             TN=column_fragments,
@@ -426,6 +455,12 @@ class Float32Operators:
             HP=in_spatial[1],
             XP=in_spatial[2],
         )
+        if interleave_2x:
+            if out_channels % 8:
+                raise ValueError("2x interleaving requires eight equal phase groups")
+            shape = (batch, *(size * 2 for size in spatial), out_channels // 8)
+        else:
+            shape = (batch, out_channels, *spatial)
         return self.kernels["conv"](
             inputs=[values, transposed_weight, initial],
             template=list(constants.items()),
@@ -435,7 +470,7 @@ class Float32Operators:
                 (out_channels + block_columns - 1) // block_columns,
             ),
             threadgroup=(32 * simdgroups, 1, 1),
-            output_shapes=[(batch, out_channels, *spatial)],
+            output_shapes=[shape],
             output_dtypes=[mx.float32],
         )[0]
 
