@@ -13,7 +13,7 @@ from typing import NoReturn, cast
 from medmlx_core.files import write_atomic
 
 from medmlx import api, outputs
-from medmlx.payloads import JsonValue
+from medmlx.payloads import MAX_COHORT_BATCH_SIZE, JsonValue
 
 
 def _reject_constant(value: str) -> NoReturn:
@@ -160,6 +160,14 @@ def _parser() -> argparse.ArgumentParser:
     cohort.add_argument(
         "--preparation", type=Path, help="Optional JSON object of load_model arguments.",
     )
+    cohort.add_argument("--batch-size", type=int, default=MAX_COHORT_BATCH_SIZE,
+                        help="Cases per model load, from 1 to %(default)s (default %(default)s).")
+    cohort.add_argument("--checkpoint-dir", help="Save a record after each case under this path.")
+    cohort.add_argument("--resume", action="store_true", help="Run unfinished cases.")
+    cohort.add_argument("--retry-failed", action="store_true",
+                        help="Resume and retry saved failures once.")
+    cohort.add_argument("--csv", help="Write one row per case to this CSV file.")
+    cohort.add_argument("--progress", action="store_true", help="Stream JSON progress on stderr.")
     cohort.add_argument(
         "--root", type=Path, default=Path.cwd(),
         help="Resolve relative paths against this directory (default: current directory).",
@@ -359,7 +367,12 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
             cases = read_cases(options.cases)
             with api.start_cohort(
                 options.model_id, preparation=preparation, cases=cases, root=options.root,
+                batch_size=options.batch_size, checkpoint_dir=options.checkpoint_dir,
+                resume=options.resume, retry_failed=options.retry_failed, csv_path=options.csv,
             ) as model_run:
+                if options.progress:
+                    for event in model_run.progress():
+                        print(json.dumps(event), file=sys.stderr, flush=True)
                 completed = model_run.wait()
                 return completed.job, int(any(not case.ok for case in completed.cases))
         case "summarize":

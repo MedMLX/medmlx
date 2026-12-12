@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Literal, NotRequired, TypedDict
 
+MAX_COHORT_BATCH_SIZE = 256
+
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 type JobState = Literal["running", "completed", "failed", "cancelled"]
 type OutputNamesFrom = Literal["outputs", "declaration"] | None
@@ -63,6 +65,23 @@ class WorkerResponse(TypedDict):
     stage_seconds: NotRequired[dict[str, float]]
 
 
+class CohortProgress(TypedDict):
+    """Counts include saved outcomes. An initial update has no case index or outcome."""
+
+    index: int | None
+    ok: bool | None
+    total: int
+    completed: int
+    succeeded: int
+    failed: int
+    skipped: int
+    percent: float
+    batch: int
+    batches: int
+    elapsed_seconds: float
+    eta_seconds: float | None
+
+
 class JobPayload(TypedDict):
     """A job as returned to clients; times are UTC ISO 8601 strings."""
 
@@ -74,6 +93,7 @@ class JobPayload(TypedDict):
     finished_at: str | None
     exit_code: int | None
     log_tail: str
+    progress: NotRequired[CohortProgress]
     result: NotRequired[JsonValue]
     error: NotRequired[WorkerError | None]
     measured_peak_memory_gb: NotRequired[float]

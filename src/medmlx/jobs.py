@@ -118,6 +118,7 @@ class Job:
     cancel_requested: bool = False
     version: str | None = None
     outputs_error: str | None = None
+    is_cohort: bool = False
     restricted_request: RestrictedRequest | None = field(default=None, repr=False, compare=False)
     watcher_done: threading.Event = field(default_factory=threading.Event, init=False,
                                           repr=False, compare=False)
@@ -149,6 +150,11 @@ class Job:
             "exit_code": self.exit_code if state != "running" else None,
             "log_tail": _tail(self.control_dir / "worker.log"),
         }
+        # Cohort events are bounded numeric records. Ignore an incomplete last write.
+        if self.is_cohort:
+            events = _tail(self.control_dir / "cohort.jsonl").split("\n")
+            if len(events) > 1:
+                payload["progress"] = json.loads(events[-2])
         if state != "running" and self.response is not None:
             if self.response.get("ok"):
                 payload["result"] = self.response.get("result")
@@ -267,10 +273,15 @@ class Jobs:
         restricted_request: RestrictedRequest | None = None
         launch_arguments = arguments
         cwd = self.root
+        is_cohort = run == "medmlx.cohort:run"
         if self._restricted is not None:
-            restricted_request = self._restricted.prepare(arguments, control_dir / "paths")
+            restricted_request = self._restricted.prepare(
+                arguments, control_dir.resolve() / "paths",
+            )
             launch_arguments = restricted_request.arguments
             cwd = restricted_request.workspace_root
+            if is_cohort:
+                launch_arguments = {**launch_arguments, "restricted": True}
         request_path = control_dir / "request.json"
         try:
             request_path.write_text(
@@ -308,6 +319,7 @@ class Jobs:
             process=process,
             started_at=_now(),
             version=version,
+            is_cohort=is_cohort,
             restricted_request=restricted_request,
         )
         self._jobs[job_id] = job
@@ -395,6 +407,16 @@ class Jobs:
                     job.response = cast(WorkerResponse, loaded)
             job.exit_code = code
             job.finished_at = _now()
+            if job.is_cohort and job.restricted_request is not None and (
+                job.cancel_requested or code != 0 or not (job.response and job.response.get("ok"))
+            ):
+                try:
+                    job.restricted_request.publish_completed(job.control_dir / "cohort.jsonl")
+                except (OSError, ValueError) as error:
+                    job.response = {
+                        "ok": False,
+                        "error": {"type": type(error).__name__, "message": str(error)},
+                    }
             if job.cancel_requested:
                 job.state = "cancelled"
             elif code == 0 and job.response is not None and job.response.get("ok"):

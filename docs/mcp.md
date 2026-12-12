@@ -290,7 +290,7 @@ A failed job's `error` has the exception's `type` and `message`. It adds
 | `check_run` | `model_id`, `arguments` | Check one run's argument binding, input and weight paths, weights and NIfTI headers without running it. |
 | `setup_model` | `model_id` | Download a model's pinned weights as a job; the result gives the `weights_path` folder. |
 | `run_model` | `model_id`, `arguments` | Start a supervised worker and return its job record. |
-| `run_cohort` | `model_id`, `cases`, optional `preparation` | Load a cohort-capable model once, run 1..256 cases in order, and return its job record. |
+| `run_cohort` | `model_id`, `cases`, optional `preparation`, `batch_size`, `checkpoint_dir`, `resume`, `retry_failed`, `csv_path` | Run ordered batches of 1 to 256 cases per model load and return the job record. |
 | `get_job` | `job_id`, optional `wait_seconds` | Get a job's state, log tail, and eventual result or error. |
 | `list_jobs` | None | List jobs in the current server session. |
 | `cancel_job` | `job_id` | Stop a running job and its child processes. |
@@ -304,6 +304,21 @@ If models are missing, check the installed family and `discovery_errors`. If a
 run is blocked, inspect `runtime_info`, the `check_run` reason and setup hint, and
 the job's error and log tail. `list_checkpoints` is a source catalog, not a list
 of installed or validated model weights.
+
+## Cohort jobs
+
+Pass the full case list to `run_cohort`. Each case can include a unique string
+`case_id`. Use separate output paths for each case. The default batch size is 256.
+Poll `get_job` for `progress`, which reports counts, percent, batch number and
+`eta_seconds`. The estimate starts after the first new case finishes.
+
+Set `checkpoint_dir` to save outcomes and `csv_path` for a final table of
+successes, failures and model results. After an interruption, send the same
+request with `resume` set to `true`. To include failed cases, fix their
+inputs in place and set `retry_failed` to `true`. Check `result.failed` even
+when the job completed. With `--restrict-root`, the server copies saved cases
+back to the root when it finalizes the job, including after cancellation or
+a worker crash.
 
 ## Files and permissions
 

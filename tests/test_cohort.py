@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -10,7 +11,7 @@ from time import monotonic, sleep
 import pytest
 
 import medmlx
-from medmlx import memory
+from medmlx import cli, memory
 from medmlx.payloads import JsonValue
 
 _PROVIDER = '''
@@ -42,6 +43,16 @@ class Prepared:
         time.sleep(seconds)
         if Path(image_path).resolve() == Path(output_path).resolve():
             raise ValueError("Input/output alias")
+        if output_path.endswith(".study"):
+            folder = Path(output_path).resolve()
+            folder.mkdir(exist_ok=True)
+            outputs = {"mask": str(folder / "mask.json"), "aux": str(folder / "aux.json")}
+            result = run(image_path, outputs["mask"], level=self.level + self.weights)
+            Path(outputs["aux"]).write_text("[]")
+            return {"outputs": outputs, "details": {
+                "metrics": {"count": result["foreground"], "labels": [0, 1]},
+                "description": "scan, axial",
+            }}
         return run(image_path, output_path, level=self.level + self.weights)
 
     def close(self):
@@ -130,14 +141,20 @@ def test_cohort_admission_is_held_until_cancel_and_new_weights_are_prepared(
     assert json.loads((tmp_path / "changed.json").read_text()) == [False, False, False]
 
 
-def test_cohort_rejects_unbounded_and_case_configuration_before_output(
+def test_cohort_rejects_invalid_batches_and_case_configuration_before_output(
     model_site: Path, tmp_path: Path,
 ) -> None:
     """Cases cannot override preparation and malformed batches leave no partial output."""
     _provider(model_site)
-    with pytest.raises(ValueError):
-        empty: dict[str, JsonValue] = {}
-        medmlx.start_cohort("threshold", preparation={}, cases=[empty] * 257, root=tmp_path)
+    for size in (0, 257):
+        with pytest.raises(ValueError, match="batch_size"):
+            medmlx.start_cohort("threshold", cases=[{}], batch_size=size, root=tmp_path)
+    with pytest.raises(ValueError, match="at least one"):
+        medmlx.start_cohort("threshold", cases=[], root=tmp_path)
+    with pytest.raises(ValueError, match="checkpoint_dir"):
+        medmlx.start_cohort("threshold", cases=[{}], resume=True, root=tmp_path)
+    with pytest.raises(ValueError, match="unique"):
+        medmlx.start_cohort("threshold", cases=[{"case_id": "A"}] * 2, root=tmp_path)
     weights = tmp_path / "weights.json"
     weights.write_text("0")
     closed = tmp_path / "closed"
@@ -146,8 +163,9 @@ def test_cohort_rejects_unbounded_and_case_configuration_before_output(
             "close_path": str(closed), "weights_path": str(weights),
         }, cases=[{"image_path": "unused", "output_path": "partial.json"},
                   {"image_path": "unused", "output_path": "other.json", "level": 1}],
-            root=tmp_path).wait(timeout=10)
+            batch_size=1, checkpoint_dir="state", root=tmp_path).wait(timeout=10)
     assert not (tmp_path / "partial.json").exists()
+    assert not (tmp_path / "state").exists()
     assert closed.exists()
     assert memory.active_runs() == []
 
@@ -211,3 +229,205 @@ def test_session_cancellation_interrupts_a_submission(model_site: Path, tmp_path
         assert error.value.state == "cancelled"
     assert memory.active_runs() == []
     assert not (tmp_path / "unused").exists()
+
+
+@pytest.fixture
+def prepared(model_site: Path, tmp_path: Path) -> dict[str, JsonValue]:
+    _provider(model_site)
+    (tmp_path / "weights.json").write_text("0")
+    (tmp_path / "in.json").write_text("[0.1,0.9]")
+    return {"weights_path": "weights.json", "close_path": "closed"}
+
+
+def test_cohort_automatic_batches_keep_global_order(
+    prepared: dict[str, JsonValue], tmp_path: Path,
+) -> None:
+    cases: list[dict[str, JsonValue]] = [
+        {"image_path": "in.json", "output_path": f"out{i}.json"} for i in range(257)
+    ]
+    with medmlx.start_cohort("threshold", cases=cases, preparation=prepared, root=tmp_path) as run:
+        events = list(run.progress())
+        result = run.wait(timeout=10)
+    assert [case.index for case in result.cases] == list(range(257))
+    assert all(case.ok for case in result.cases)
+    assert events[0]["completed"] == 0
+    assert events[256]["batch"] == 1
+    assert events[257]["batch"] == events[257]["batches"] == 2
+    assert events[257]["percent"] == 100 and events[257]["eta_seconds"] == 0
+    assert result.job.get("progress") == events[-1]
+
+
+def test_interrupted_cohort_continues_after_last_saved_case(
+    prepared: dict[str, JsonValue], tmp_path: Path,
+) -> None:
+    cases: list[dict[str, JsonValue]] = [
+        {"case_id": "A", "image_path": "in.json", "output_path": "a.json"},
+        {"case_id": "B", "image_path": "in.json", "output_path": "b.json", "seconds": 0.8},
+    ]
+    with medmlx.start_cohort(
+        "threshold", root=tmp_path, preparation=prepared, cases=cases, checkpoint_dir="records",
+    ) as run:
+        events = run.progress()
+        assert next(events)["total"] == 2
+        assert next(events)["completed"] == 1
+        status = run.status()
+        assert "progress" in status and status["progress"]["eta_seconds"] is not None
+        del events
+        assert run.cancel()["state"] == "cancelled"
+    first = tmp_path / "a.json"
+    stamp = first.stat().st_mtime_ns
+    assert not (tmp_path / "b.json").exists()
+    result = medmlx.start_cohort(
+        "threshold", root=tmp_path, preparation=prepared, cases=cases, checkpoint_dir="records",
+        resume=True, batch_size=1,
+    ).wait(timeout=10)
+    assert [case.case_id for case in result.cases] == ["A", "B"]
+    assert "progress" in result.job and result.job["progress"]["skipped"] == 1
+    assert first.stat().st_mtime_ns == stamp
+    assert json.loads((tmp_path / "b.json").read_text()) == [False, True]
+
+
+def test_cli_cohort_retry_keeps_success_and_replaces_summary(
+    prepared: dict[str, JsonValue], tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    prep, cases = tmp_path / "prep.json", tmp_path / "cases.json"
+    prep.write_text(json.dumps(prepared))
+    cases.write_text(json.dumps([
+        {"case_id": "A,1", "image_path": "in.json", "output_path": "a.json"},
+        {"case_id": "=1+2", "image_path": "missing.json", "output_path": "b.json"},
+    ]))
+    command = [
+        "cohort", "threshold", "--cases", str(cases), "--root", str(tmp_path),
+        "--preparation", str(prep), "--checkpoint-dir", "records", "--batch-size", "1",
+        "--progress", "--csv", "results.csv",
+    ]
+    assert cli.main(command) == 1
+    out, err = capsys.readouterr()
+    assert json.loads(out)["result"]["failed"] == 1
+    assert [json.loads(line)["completed"] for line in err.splitlines()] == [0, 1, 2]
+    table = tmp_path / "results.csv"
+    before = list(csv.DictReader(table.read_text().splitlines()))
+    assert [row["case_id"] for row in before] == ["A,1", "'=1+2"]
+    assert before[0]["result.foreground"] == "1"
+    assert before[1]["error.type"] == "FileNotFoundError"
+    assert before[1]["status"] == "failed"
+    (tmp_path / "missing.json").write_text("[0.9,0.7]")
+    stamp = (tmp_path / "a.json").stat().st_mtime_ns
+    assert cli.main([*command, "--resume"]) == 1
+    assert json.loads(capsys.readouterr().out)["progress"]["skipped"] == 2
+    assert cli.main([*command, "--retry-failed"]) == 0
+    job = json.loads(capsys.readouterr().out)
+    assert job["progress"]["skipped"] == 1
+    assert job["result"]["succeeded"] == 2
+    assert (tmp_path / "a.json").stat().st_mtime_ns == stamp
+    after = list(csv.DictReader(table.read_text().splitlines()))
+    assert after[0] == before[0]
+    assert after[1]["result.foreground"] == "2"
+    assert after[1]["attempts"] == "2"
+    assert after[1]["seconds"] and after[1]["error.type"] == ""
+    table.write_text("user edits")
+    assert cli.main([*command, "--resume"]) == 1
+    assert "CSV already exists" in capsys.readouterr().err
+    assert table.read_text() == "user edits"
+
+
+def test_resume_checks_configuration_and_file_changes(
+    prepared: dict[str, JsonValue], tmp_path: Path,
+) -> None:
+    case: dict[str, JsonValue] = {"image_path": "in.json", "output_path": "out.json"}
+
+    def run(resume: bool) -> medmlx.RunResult:
+        return medmlx.start_cohort(
+            "threshold", root=tmp_path, cases=[case], preparation=prepared,
+            checkpoint_dir="saved", resume=resume,
+        ).wait(timeout=10)
+
+    assert run(False).cases[0].ok
+    with pytest.raises(medmlx.ModelRunError, match="empty checkpoint"):
+        run(False)
+    output = tmp_path / "out.json"
+    output.unlink()
+    job = run(True).job
+    assert "progress" in job and job["progress"]["skipped"] == 0
+    assert json.loads((tmp_path / "saved" / "case-000000.json").read_text())["attempts"] == 2
+    assert json.loads(output.read_text()) == [False, True]
+    output.write_text("changed")
+    with pytest.raises(medmlx.ModelRunError, match="Outputs changed"):
+        run(True)
+    (tmp_path / "in.json").write_text("[0.2,0.7]")
+    with pytest.raises(medmlx.ModelRunError, match="Inputs changed"):
+        run(True)
+    case["output_path"] = "other.json"
+    with pytest.raises(medmlx.ModelRunError, match="mismatch in cases"):
+        run(True)
+    case["output_path"] = "out.json"
+    (tmp_path / "weights.json").write_text("1")
+    with pytest.raises(medmlx.ModelRunError, match="mismatch in weights"):
+        run(True)
+    assert output.read_text() == "changed"
+
+
+def test_csv_preserves_nested_measurements_and_checks_all_output_roles(
+    prepared: dict[str, JsonValue], tmp_path: Path,
+) -> None:
+    def run(*, resume: bool = False) -> medmlx.RunResult:
+        return medmlx.start_cohort(
+            "threshold", root=tmp_path, preparation=prepared,
+            cases=[{"image_path": "in.json", "output_path": "ct.study"}],
+            checkpoint_dir="state", csv_path="table.csv", resume=resume,
+        ).wait(timeout=10)
+
+    original = run()
+    table = tmp_path / "table.csv"
+    first = table.read_bytes()
+    with table.open(newline="") as stream:
+        row, = csv.DictReader(stream)
+    assert row["case_id"] == "0"
+    assert row["details.metrics.count"] == "1"
+    assert row["details.description"] == "scan, axial"
+    assert json.loads(row["details.metrics.labels"]) == [0, 1]
+    assert row["outputs.mask"] == original.cases[0].outputs["mask"]
+    assert run(resume=True).cases == original.cases
+    assert first == table.read_bytes()
+    Path(row["outputs.aux"]).unlink()
+    Path(row["outputs.mask"]).write_text("edited")
+    with pytest.raises(medmlx.ModelRunError, match="Outputs changed"):
+        run(resume=True)
+    assert Path(row["outputs.mask"]).read_text() == "edited"
+    assert first == table.read_bytes()
+
+
+def test_checkpoint_refuses_output_collisions_and_corrupt_receipts(
+    prepared: dict[str, JsonValue], tmp_path: Path,
+) -> None:
+    case: dict[str, JsonValue] = {"image_path": "in.json", "output_path": "ct.json"}
+    with pytest.raises(medmlx.ModelRunError, match="Repeated cohort output"):
+        medmlx.start_cohort(
+            "threshold", root=tmp_path, cases=[case, case], preparation=prepared,
+            checkpoint_dir="state",
+        ).wait(timeout=10)
+    with pytest.raises(medmlx.ModelRunError, match="separate from cohort inputs"):
+        medmlx.start_cohort(
+            "threshold", root=tmp_path, preparation=prepared, checkpoint_dir="state",
+            cases=[case, {"image_path": "ct.json", "output_path": "out.json"}],
+        ).wait(timeout=10)
+    with pytest.raises(medmlx.ModelRunError, match="overlap"):
+        medmlx.start_cohort(
+            "threshold", root=tmp_path, preparation=prepared,
+            cases=[{"image_path": "in.json", "output_path": "state/output.json"}],
+            checkpoint_dir="state",
+        ).wait(timeout=10)
+    assert not (tmp_path / "ct.json").exists()
+    assert not (tmp_path / "state").exists()
+    medmlx.start_cohort(
+        "threshold", root=tmp_path, cases=[case], preparation=prepared, checkpoint_dir="state",
+    ).wait(timeout=10)
+    receipt = tmp_path / "state" / "case-000000.json"
+    record = json.loads(receipt.read_text())
+    record["entry"]["index"] = 99
+    receipt.write_text(json.dumps(record))
+    with pytest.raises(medmlx.ModelRunError, match="Invalid cohort record"):
+        medmlx.start_cohort(
+            "threshold", root=tmp_path, cases=[case], preparation=prepared,
+            checkpoint_dir="state", resume=True,
+        ).wait(timeout=10)

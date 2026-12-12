@@ -186,8 +186,10 @@ with load_model() as model:
 
 Arguments that change the loaded weights or compiled graph belong to `load_model`;
 per-case arguments belong to the method. Declare it as `cohort` so
-`medmlx.start_cohort` reuses one loaded model for a list of cases. The one-shot
-`run` releases its memory before returning; don't keep hidden global caches.
+`medmlx.start_cohort` reuses one loaded model per batch of up to 256 cases.
+The worker reserves `case_id` for tracking and removes it before calling the
+provider. The one-shot `run` releases its memory before returning. Avoid hidden
+global caches.
 
 ### Platform
 

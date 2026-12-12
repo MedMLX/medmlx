@@ -1,0 +1,291 @@
+"""Durable case records and the cohort table. Only the worker writes these files."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import uuid4
+
+from medmlx_core.files import write_atomic
+from medmlx_core.outputs import validate_outputs
+from medmlx_core.weights import pinned_revision
+
+from medmlx.payloads import JsonValue
+from medmlx.restricted import path_arguments
+
+type Row = dict[str, JsonValue]
+
+
+def _json(value: object) -> str:
+    return json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":"))
+
+
+def _argument_key(arguments: object) -> str:
+    """Identify an exact argument set without storing prompts or patient paths."""
+    return hashlib.sha256(_json(arguments).encode()).hexdigest()
+
+
+def _file_state(path: Path) -> list[JsonValue]:
+    info = path.stat()
+    return [info.st_size, info.st_mtime_ns]
+
+
+def _state(path: Path) -> JsonValue:
+    """Record file metadata without rereading volumes or model weights on resume."""
+    if path.is_file():
+        return _file_state(path)
+    if path.is_dir():
+        return {
+            str(child.relative_to(path)): _file_state(child)
+            for child in path.rglob("*") if child.is_file()
+        }
+    return None
+
+
+def input_state(case: Row) -> list[JsonValue]:
+    """Check declared inputs in stable key order, including nested image channels."""
+    normalized: Row = json.loads(_json(case))
+    return [_state(path) for path in path_arguments(normalized, outputs=False)]
+
+
+def _outputs(case: Row, entry: Row) -> list[JsonValue]:
+    """Only inspect this case's requested destinations, even on replay."""
+    result = entry["result"]
+    if not isinstance(result, dict) or entry.get("outputs_error"):
+        raise ValueError(str(entry.get("outputs_error") or "Invalid cohort result"))
+    paths, _ = validate_outputs(result)
+    targets = path_arguments(case, outputs=True)
+    # Receipt JSON uses sorted keys, while a provider can return roles in any order.
+    files = [Path(paths[role]).expanduser().resolve() for role in sorted(paths)] or targets
+    states: list[JsonValue] = []
+    for path in files:
+        if not any(path.is_relative_to(target) for target in targets):
+            raise ValueError(f"Case {entry['index']} reported an unrequested output: {path}")
+        states.append(_state(path))
+    return states
+
+
+def _read(path: Path) -> Row:
+    value: JsonValue = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected a cohort record in {path}")
+    return value
+
+
+def _save(path: Path, value: Row, *, replace: bool = True) -> None:
+    write_atomic(path, lambda tmp: tmp.write_text(_json(value), encoding="utf-8"),
+                 overwrite=replace)
+
+
+@dataclass
+class Record:
+    """A case's last outcome, including cumulative attempts and elapsed inference time."""
+
+    entry: Row
+    attempts: int
+    seconds: float
+    missing_output: bool = False
+
+
+class Checkpoints:
+    """One immutable run identity and an atomic receipt for each completed case."""
+
+    def __init__(
+        self, directory: Path, *, model: str, version: str | None, prepare: str, operation: str,
+        preparation: Row, cases: list[Row], ids: list[str], resume: bool,
+    ) -> None:
+        self.directory = directory
+        weights = {key: value for key, value in preparation.items() if key.endswith("weights_path")}
+        self.identity: Row = {
+            "format": 1, "model": model, "version": version, "prepare": prepare,
+            "operation": operation, "revision": pinned_revision(model),
+            "preparation": _argument_key(preparation), "weights": input_state(weights),
+            "cases": _argument_key([ids, cases]),
+        }
+        manifest = directory / "manifest.json"
+        if resume:
+            if not manifest.is_file() or manifest.is_symlink():
+                raise ValueError(f"No cohort manifest in {directory}")
+            saved = _read(manifest)
+            for key, value in self.identity.items():
+                if key not in saved or saved[key] != value:
+                    raise ValueError(f"Cohort checkpoint mismatch in {key}: {directory}")
+            run_id = saved.get("run_id")
+            if not isinstance(run_id, str) or not run_id:
+                raise ValueError(f"Invalid cohort manifest in {directory}")
+            self.run_id = run_id
+        else:
+            if directory.exists() and any(directory.iterdir()):
+                raise ValueError("Use an empty checkpoint directory or resume the saved cohort")
+            self.run_id = uuid4().hex
+
+    def initialize(self) -> None:
+        """Claim a new directory only after the loader and every case have bound."""
+        _save(self.directory / "manifest.json", {**self.identity, "run_id": self.run_id},
+              replace=False)
+
+    def _path(self, index: int) -> Path:
+        return self.directory / f"case-{index:06d}.json"
+
+    def load(self, index: int, case: Row) -> Record | None:
+        path = self._path(index)
+        if path.is_symlink():
+            raise ValueError(f"Invalid cohort record: {path}")
+        if not path.exists():
+            return None
+        data = _read(path)
+        entry = data.get("entry")
+        attempts, seconds = data.get("attempts"), data.get("seconds")
+        if (
+            data.get("run_id") != self.run_id
+            or not isinstance(entry, dict) or entry.get("index") != index
+            or not isinstance(entry.get("ok"), bool) or type(attempts) is not int or attempts < 1
+            or not isinstance(seconds, float) or seconds < 0
+            or not isinstance(entry.get("result" if entry["ok"] else "error"), dict)
+            or "inputs" not in data or "outputs" not in data
+        ):
+            raise ValueError(f"Invalid cohort record: {path}")
+        record = Record(entry, attempts, seconds)
+        if entry["ok"]:
+            if input_state(case) != data["inputs"]:
+                raise ValueError(f"Inputs changed for completed case {index}. Use a new cohort.")
+            saved = data["outputs"]
+            current = _outputs(case, entry)
+            if not isinstance(saved, list) or len(saved) != len(current):
+                raise ValueError(f"Invalid cohort record: {path}")
+            # A missing file must not hide edits to another role of the same case.
+            for before, now in zip(saved, current, strict=True):
+                if now is None:
+                    record.missing_output = True
+                elif before != now:
+                    raise ValueError(f"Outputs changed for completed case {index}. Check files.")
+        return record
+
+    def save(self, index: int, case: Row, inputs: list[JsonValue], record: Record) -> None:
+        entry = record.entry
+        outputs = None
+        if entry["ok"]:
+            try:
+                outputs = _outputs(case, entry)
+                if None in outputs:
+                    raise ValueError("Cohort output is missing")
+            except (ValueError, OSError) as error:
+                entry = record.entry = {
+                    "index": index, "ok": False,
+                    "error": {"type": "InvalidOutput", "message": str(error)},
+                }
+        data: Row = {
+            "run_id": self.run_id, "entry": entry,
+            "attempts": record.attempts, "seconds": record.seconds,
+            "inputs": inputs, "outputs": outputs,
+        }
+        _save(self._path(index), data)
+
+
+def validate_destinations(
+    cases: list[Row], preparation: Row, directory: Path | None, table: Path | None,
+) -> None:
+    """Keep journals and reports separate from source data and case destinations."""
+    if directory is None and table is None:
+        return
+    protected = {p.resolve() for p in (directory, table) if p is not None}
+    if table is not None:
+        if table.suffix.lower() != ".csv":
+            raise ValueError("csv_path must end in .csv")
+        if directory is not None and (
+            directory.resolve().is_relative_to(table.resolve())
+            or table.resolve().is_relative_to(directory.resolve())
+        ):
+            raise ValueError("CSV and checkpoint destinations overlap")
+    sources: set[Path] = set()
+    outputs: set[Path] = set()
+    for arguments in [preparation, *cases]:
+        for output in (False, True):
+            for path in path_arguments(arguments, outputs=output):
+                if any(path.is_relative_to(p) or p.is_relative_to(path) for p in protected):
+                    raise ValueError(f"Cohort files overlap a provider path: {path}")
+                if directory is None:
+                    continue
+                if output:
+                    if path in outputs:
+                        raise ValueError(f"Repeated cohort output: {path}")
+                    outputs.add(path)
+                else:
+                    sources.add(path)
+    if any(parent in outputs for path in outputs for parent in path.parents):
+        raise ValueError("Checkpointed cases must have separate output destinations")
+    if (outputs & sources or any(parent in sources for path in outputs for parent in path.parents)
+            or any(parent in outputs for path in sources for parent in path.parents)):
+        raise ValueError("Checkpointed outputs must be separate from cohort inputs")
+
+
+def _cell(value: JsonValue) -> str:
+    if isinstance(value, str):
+        # Spreadsheet readers can execute untrusted case labels and error messages.
+        return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value
+    return "" if value is None else _json(value)
+
+
+def _fields(row: dict[str, str], prefix: str, value: JsonValue) -> None:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            name = key.replace("~", "~0").replace(".", "~1")
+            _fields(row, f"{prefix}.{name}", child)
+    else:
+        row[prefix] = _cell(value)
+
+
+def check_table(path: Path, directory: Path | None, resume: bool) -> bool:
+    """Replace only an unchanged CSV written by this checkpointed cohort."""
+    if path.is_symlink():
+        raise ValueError(f"CSV destination must not be a symlink: {path}")
+    if not path.exists():
+        return False
+    if resume and directory is not None:
+        receipt = directory / "table.json"
+        if (receipt.is_file() and not receipt.is_symlink()
+                and _read(receipt) == {"file": str(path), "state": _file_state(path)}):
+            return True
+    raise FileExistsError(f"CSV already exists: {path}")
+
+
+def export_csv(
+    path: Path, model: str, ids: list[str], records: list[Record], *,
+    directory: Path | None, replace: bool,
+) -> None:
+    """Export one row per case, keeping structured arrays together in JSON cells."""
+    columns = ["case_id", "index", "model", "status", "attempts", "seconds",
+               "error.type", "error.message"]
+    rows: list[dict[str, str]] = []
+    for case_id, record in zip(ids, records, strict=True):
+        entry = record.entry
+        row = {"case_id": _cell(case_id), "index": str(entry["index"]), "model": _cell(model),
+               "status": "succeeded" if entry["ok"] else "failed",
+               "attempts": str(record.attempts), "seconds": str(record.seconds)}
+        for key in ("error", "stage_seconds", "outputs_error"):
+            if key in entry:
+                _fields(row, key, entry[key])
+        result = entry.get("result")
+        if isinstance(result, dict):
+            for key, value in result.items():
+                if key in ("outputs", "details"):
+                    _fields(row, key, value)
+                elif key != "artifacts":
+                    _fields(row, f"result.{key}", value)
+        rows.append(row)
+    columns.extend(sorted({key for row in rows for key in row} - set(columns)))
+
+    def write(tmp: Path) -> None:
+        with tmp.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(rows)
+
+    if replace:
+        check_table(path, directory, True)
+    write_atomic(path, write, overwrite=replace)
+    if directory is not None:
+        _save(directory / "table.json", {"file": str(path), "state": _file_state(path)})

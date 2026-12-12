@@ -242,24 +242,58 @@ with medmlx.open_session("flexible-unet") as model:
         print(case.outputs if case.ok else case.error)
 ```
 
-A cohort accepts up to 256 cases up front and calls the same provider loader.
+## Run a cohort
+
+Submit the full list of cases to a model with a cohort loader. MedMLX processes
+them in order and loads the model once per batch of up to 256 cases. Set
+`batch_size` to use smaller batches. A failed case leaves the rest of the run
+intact.
 
 ```python
+import medmlx
+
 with medmlx.start_cohort(
     "nnunet-liver",
-    preparation={"weights_path": "liver-model"},
     cases=[
-        {"image_path": "ct-a.nii.gz", "output_dir": "out-a"},
-        {"image_path": "ct-b.nii.gz", "output_dir": "out-b"},
+        {"case_id": "CT-A", "image_path": "ct-a.nii.gz", "output_dir": "out-a"},
+        {"case_id": "CT-B", "image_path": "ct-b.nii.gz", "output_dir": "out-b"},
     ],
+    checkpoint_dir="study-state",
+    csv_path="study.csv",
 ) as cohort:
+    for event in cohort.progress():
+        print(event["percent"], event["failed"], event["eta_seconds"])
     for case in cohort.wait().cases:
-        print(case.index, case.outputs if case.ok else case.error)
+        print(case.case_id, case.outputs if case.ok else case.error)
 ```
 
-Cases run in order and report individual results or errors. Weights and model
-configuration stay fixed until the cohort closes automatically after its final
-case. Leaving the context early cancels the worker and its child processes.
+For the CLI, save the array above as `cases.json`. Progress goes to standard
+error as JSON lines. Standard output holds the final JSON result. The command
+exits with code 1 if any case failed.
+
+```sh
+medmlx cohort nnunet-liver --cases cases.json --checkpoint-dir study-state --csv study.csv --progress
+```
+
+Checkpoints and CSV export are optional. Use a separate output location for
+each case and an empty checkpoint directory for a new study. MedMLX saves each
+outcome as it finishes. Exiting the Python context early cancels the worker.
+
+- After an interruption, repeat the command with `--resume` (`resume=True`).
+  MedMLX runs unfinished cases and retains recorded failures.
+- To retry failures, correct their inputs in place and use `--retry-failed`
+  (`retry_failed=True`). This also runs any unfinished cases.
+- Keep the same case list, order and model settings. Resume checks file sizes
+  and modification times for explicit weights and completed cases' inputs and
+  outputs. Missing outputs put the case back in the queue. Detected changes
+  stop the run for review.
+
+The CSV has one row per case in input order. It includes the unique string
+`case_id` (or the zero-based index), status, attempt count, cumulative case
+time in seconds, errors, output paths and measurements the model reports.
+Nested results become columns such as `details.volume_ml`. Lists stay in JSON
+cells. A resumed run can update its own unchanged CSV. Choose another filename
+to keep an edited copy.
 
 ## More
 

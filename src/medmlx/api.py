@@ -29,7 +29,9 @@ from packaging.utils import canonicalize_name
 from medmlx import catalog, families, memory, output_runner, outputs, registry
 from medmlx.jobs import Jobs
 from medmlx.payloads import (
+    MAX_COHORT_BATCH_SIZE,
     CheckpointListPayload,
+    CohortProgress,
     ImageCheck,
     JobPayload,
     JsonValue,
@@ -955,6 +957,7 @@ class CaseResult:
     result: JsonValue
     root: Path
     stage_seconds: dict[str, float] = field(default_factory=dict[str, float])
+    case_id: str | None = None
 
     def summarize(self, role: str, *, frame: int = 0) -> OutputSummary:
         """Summarize this case's output ``role``; see ``RunResult.summarize``."""
@@ -991,6 +994,7 @@ class CaseResult:
         return cls(
             index, entry["ok"] is True, paths, artifacts, details, error, outputs_error, result,
             root, cast(dict[str, float], entry.get("stage_seconds", {})),
+            cast(str | None, entry.get("case_id")),
         )
 
 
@@ -1138,21 +1142,11 @@ class ModelRun:
         """Release the session, cancelling an unfinished worker."""
         self.close()
 
-
-class TrainingRun(ModelRun):
-    """A trainer running in an isolated worker with cooperative checkpointing."""
-
-    def request_stop(self) -> None:
-        """Let the trainer finish at its next safe stopping point."""
-        job = self._jobs.get(self.job_id)
-        if job.state == "running":
-            (job.control_dir / "stop").touch()
-
-    def progress(self) -> Iterator[dict[str, JsonValue]]:
+    def _events(self, filename: str) -> Iterator[dict[str, JsonValue]]:
         """Yield provider events from the beginning until the worker exits."""
         job = self._jobs.get(self.job_id)
-        # Opening in append mode also creates the stream if the trainer is still loading.
-        with (job.control_dir / "progress.jsonl").open("a+b") as stream:
+        # Opening in append mode also creates the stream if the worker is still loading.
+        with (job.control_dir / filename).open("a+b") as stream:
             stream.seek(0)
             while True:
                 finished = self._jobs.get(self.job_id).state != "running"
@@ -1165,6 +1159,28 @@ class TrainingRun(ModelRun):
                 else:
                     stream.seek(position)
                     self._jobs.get(self.job_id, wait_seconds=0.05)
+
+
+class CohortRun(ModelRun):
+    """A supervised cohort with per-case progress and a final ordered result."""
+
+    def progress(self) -> Iterator[CohortProgress]:
+        """Yield initial counts and an update after each newly processed case."""
+        return cast(Iterator[CohortProgress], self._events("cohort.jsonl"))
+
+
+class TrainingRun(ModelRun):
+    """A trainer running in an isolated worker with cooperative checkpointing."""
+
+    def request_stop(self) -> None:
+        """Let the trainer finish at its next safe stopping point."""
+        job = self._jobs.get(self.job_id)
+        if job.state == "running":
+            (job.control_dir / "stop").touch()
+
+    def progress(self) -> Iterator[dict[str, JsonValue]]:
+        """Yield provider events from the beginning until the worker exits."""
+        return self._events("progress.jsonl")
 
 
 def start_training(
@@ -1236,21 +1252,49 @@ def start_cohort_job(
     model_id: str,
     preparation: Mapping[str, JsonValue],
     cases: Sequence[Mapping[str, JsonValue]],
+    *,
+    batch_size: int = MAX_COHORT_BATCH_SIZE,
+    checkpoint_dir: str | Path | None = None,
+    resume: bool = False,
+    retry_failed: bool = False,
+    csv_path: str | Path | None = None,
 ) -> JobPayload:
     """Bind cohort preparation and check Metal before starting one cohort worker.
 
     Raises:
         LookupError: ``model_id`` is not a discovered model.
-        ValueError: ``cases`` is out of bounds, the model has no cohort loader, or
+        ValueError: The cases or batch options are invalid, the model has no cohort loader, or
             ``preparation`` does not match the loader's signature.
         RuntimeError: MLX Metal is not usable on this host.
     """
-    from medmlx.cohort import MAX_CASES
-
-    if not 1 <= len(cases) <= MAX_CASES:
-        raise ValueError(f"A cohort requires 1..{MAX_CASES} cases")
+    if not cases:
+        raise ValueError("A cohort requires at least one case")
+    if type(batch_size) is not int or not 1 <= batch_size <= MAX_COHORT_BATCH_SIZE:
+        raise ValueError(f"batch_size must be an integer between 1 and {MAX_COHORT_BATCH_SIZE}")
+    if type(resume) is not bool or type(retry_failed) is not bool:
+        raise ValueError("resume and retry_failed must be booleans")
+    if (resume or retry_failed) and checkpoint_dir is None:
+        raise ValueError("Supply checkpoint_dir to resume or retry a cohort")
+    for path in (checkpoint_dir, csv_path):
+        if path is not None and not str(path).strip():
+            raise ValueError("Cohort file paths must not be empty")
+    ids: set[str] = set()
+    for index, case in enumerate(cases):
+        case_id = case.get("case_id", str(index))
+        if not isinstance(case_id, str) or not case_id.strip() or case_id in ids:
+            raise ValueError(f"Expected a unique nonempty string case_id at index {index}")
+        ids.add(case_id)
     spec, arguments = _prepared_arguments(model_id, preparation)
     arguments["cases"] = [dict(case) for case in cases]
+    arguments["model_id"] = spec.id
+    arguments["version"] = spec.version
+    arguments["batch_size"] = batch_size
+    arguments["resume"] = resume or retry_failed
+    arguments["retry_failed"] = retry_failed
+    if checkpoint_dir is not None:
+        arguments["output_checkpoint_dir"] = str(checkpoint_dir)
+    if csv_path is not None:
+        arguments["output_csv_path"] = str(csv_path)
     job = jobs.start(
         model_id, "medmlx.cohort:run", arguments,
         peak_memory_gb=spec.peak_memory_gb, version=spec.version,
@@ -1377,14 +1421,26 @@ def start_cohort(
     *,
     preparation: Mapping[str, JsonValue] | None = None,
     cases: Sequence[Mapping[str, JsonValue]],
+    batch_size: int = MAX_COHORT_BATCH_SIZE,
+    checkpoint_dir: str | Path | None = None,
+    resume: bool = False,
+    retry_failed: bool = False,
+    csv_path: str | Path | None = None,
     root: str | Path | None = None,
-) -> ModelRun:
-    """Start a finite cohort with one prepared model in one supervised worker.
+) -> CohortRun:
+    """Run ordered batches in a single supervised worker.
 
     The provider must declare its ``load_model`` as ``cohort``; the loaded model
     runs each case with its ``run(**case)`` method, then
     ``close()``. ``preparation`` fixes weights and model configuration;
-    ``cases`` contains 1..256 case argument objects, processed in input order.
+    each batch loads the model once and processes up to ``batch_size`` cases
+    (1 to 256). A unique string ``case_id`` in a case labels its result and CSV
+    row and is excluded from the provider arguments.
+
+    Set ``checkpoint_dir`` to persist each outcome. With the same cases and
+    preparation, ``resume=True`` runs unfinished cases and ``retry_failed=True``
+    also retries saved failures. ``csv_path`` selects a consolidated CSV.
+    Iterate ``progress()`` for counts, percent and estimated seconds remaining.
     ``wait()`` returns a ``RunResult`` whose ``cases`` are ``CaseResult`` entries
     in input order, each with ``ok``, its ``outputs`` and ``artifacts`` or its
     ``error``; ordinary case failures do not stop later cases.
@@ -1396,11 +1452,15 @@ def start_cohort(
     directory = _root_directory(root)
     jobs = Jobs(directory)
     try:
-        submitted = start_cohort_job(jobs, model_id, preparation or {}, cases)
+        submitted = start_cohort_job(
+            jobs, model_id, preparation or {}, cases, batch_size=batch_size,
+            checkpoint_dir=checkpoint_dir, resume=resume, retry_failed=retry_failed,
+            csv_path=csv_path,
+        )
     except BaseException:
         jobs.close()
         raise
-    return ModelRun(jobs, submitted["job_id"])
+    return CohortRun(jobs, submitted["job_id"])
 
 
 def run(model_id: str, /, *, root: str | Path | None = None, **arguments: JsonValue) -> RunResult:

@@ -4,6 +4,7 @@ from importlib.metadata import version
 
 from medmlx.api import (
     CaseResult,
+    CohortRun,
     DownloadProgress,
     ModelRun,
     ModelRunError,
@@ -36,6 +37,7 @@ from medmlx.probe import runtime_info
 __version__ = version("medmlx")
 __all__ = [
     "CaseResult",
+    "CohortRun",
     "DownloadProgress",
     "ModelRun",
     "ModelRunError",

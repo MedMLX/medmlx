@@ -139,6 +139,9 @@ def test_run_cohort_tool_executes_multiple_cases_and_enforces_root(
         + "    def __init__(self, level=0.5):\n"
         + "        self.level = level\n"
         + "    def run(self, *, image_path, output_path):\n"
+        + "        if Path(image_path).read_text() == 'crash':\n"
+        + "            Path(output_path).write_text('partial')\n"
+        + "            os._exit(3)\n"
         + "        return run(image_path, output_path, level=self.level)\n"
         + "    def close(self):\n"
         + "        pass\n"
@@ -173,7 +176,46 @@ def test_run_cohort_tool_executes_multiple_cases_and_enforces_root(
                 {"index": 1, "ok": True, "result": {"output_path": "out_b.json", "foreground": 2}},
             ]
         }
+        arguments: dict[str, object] = {
+            "model_id": "threshold", "batch_size": 1,
+            "checkpoint_dir": "checkpoints", "csv_path": "study.csv",
+            "cases": [
+                {"case_id": "CT1", "image_path": "a.json", "output_path": "saved_a.json"},
+                {"case_id": "CT2", "image_path": "b.json", "output_path": "saved_b.json"},
+            ],
+        }
+
+        async def cohort(**options: object) -> JobPayload:
+            started = await _call(client, "run_cohort", {**arguments, **options}, JobPayload)
+            return await _call(
+                client, "get_job", {"job_id": started["job_id"], "wait_seconds": 60}, JobPayload,
+            )
+
         if restricted:
+            (tmp_path / "b.json").write_text("crash")
+            failed = await cohort()
+            assert failed["state"] == "failed" and failed["exit_code"] == 3, failed
+            assert "progress" in failed and failed["progress"]["completed"] == 1
+            assert (tmp_path / "saved_a.json").is_file()
+            assert (tmp_path / "checkpoints" / "case-000000.json").is_file()
+            assert not (tmp_path / "saved_b.json").exists()
+            assert not (tmp_path / "study.csv").exists()
+            (tmp_path / "b.json").write_text("[0.9, 0.9]")
+
+        completed = await cohort(resume=restricted)
+        assert completed["state"] == "completed", completed
+        assert "progress" in completed and completed["progress"]["skipped"] == int(restricted)
+        assert json.loads((tmp_path / "saved_b.json").read_text()) == [True, True]
+        table = (tmp_path / "study.csv").read_text()
+        assert "CT1" in table and "saved_a.json" in table and "/paths/root/" not in table
+        again = await cohort(resume=True)
+        assert again["state"] == "completed", again
+        assert "progress" in again and again["progress"]["skipped"] == 2
+        assert (tmp_path / "study.csv").read_text() == table
+        if restricted:
+            for key, value in (("checkpoint_dir", "../outside"), ("csv_path", "../table.csv")):
+                rejected = await client.call_tool("run_cohort", {**arguments, key: value})
+                assert rejected.is_error
             blocked = await client.call_tool(
                 "run_cohort",
                 {

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from itertools import batched
 from multiprocessing.connection import Connection
+from pathlib import Path
 from time import perf_counter
 from typing import cast
 
@@ -14,45 +17,147 @@ from medmlx_core.outputs import validate_outputs
 from medmlx_core.timing import collect_stages, measure_stage
 
 from medmlx._json import require_string_keys
-from medmlx.payloads import JsonValue
+from medmlx.cohort_files import (
+    Checkpoints,
+    Record,
+    Row,
+    check_table,
+    export_csv,
+    input_state,
+    validate_destinations,
+)
+from medmlx.payloads import MAX_COHORT_BATCH_SIZE, CohortProgress, JsonValue
 from medmlx.registry import resolve
+from medmlx.restricted import relative_values
 from medmlx.worker import worker_error
 
-MAX_CASES = 256
+
+def _destination(text: str | None, restricted: bool) -> Path | None:
+    if text is None:
+        return None
+    path = Path(text)
+    # Never persist the private, job-specific MCP mirror in a receipt or report.
+    return path.relative_to(Path.cwd()) if restricted else path.expanduser()
+
+
+def _attempt(
+    index: int, call: Callable[..., object], case: Row, previous: Record | None,
+    store: Checkpoints | None, *, portable: bool,
+) -> Record:
+    """Include failed and missing-output attempts in this case's cumulative time."""
+    inputs: list[JsonValue] = []
+    elapsed = 0.0
+    try:
+        if store is not None:
+            inputs = input_state(case)
+    except OSError as error:
+        entry: Row = {"index": index, "ok": False, "error": cast(JsonValue, worker_error(error))}
+    else:
+        before = perf_counter()
+        entry = _run_case(index, call, case)
+        elapsed = perf_counter() - before
+    if portable:
+        entry = relative_values(entry)
+    record = Record(entry, 1 + (previous.attempts if previous else 0),
+                    elapsed + (previous.seconds if previous else 0))
+    if store is not None:
+        store.save(index, case, inputs, record)
+    return record
 
 
 def run(
-    *, prepare: str, operation: str, preparation: dict[str, JsonValue],
-    cases: list[dict[str, JsonValue]],
-) -> dict[str, JsonValue]:
-    """Prepare once, run up to 256 cases in order, and close before returning.
+    *, prepare: str, operation: str, preparation: Row, cases: list[Row],
+    model_id: str = "", version: str | None = None, batch_size: int = MAX_COHORT_BATCH_SIZE,
+    output_checkpoint_dir: str | None = None, output_csv_path: str | None = None,
+    resume: bool = False, retry_failed: bool = False, restricted: bool = False,
+) -> Row:
+    """Run bounded batches with one admission claim and globally ordered case results."""
+    if not cases or not 1 <= batch_size <= MAX_COHORT_BATCH_SIZE:
+        raise ValueError(f"Supply cases and a batch size between 1 and {MAX_COHORT_BATCH_SIZE}")
+    directory = _destination(output_checkpoint_dir, restricted)
+    table = _destination(output_csv_path, restricted)
+    ids = [str(case.get("case_id", i)) for i, case in enumerate(cases)]
+    inputs = [{k: v for k, v in case.items() if k != "case_id"} for case in cases]
+    validate_destinations(inputs, preparation, directory, table)
+    replace = check_table(table, directory, resume) if table else False
+    store = None
+    if directory is not None:
+        store = Checkpoints(
+            directory, model=model_id, version=version, prepare=prepare, operation=operation,
+            preparation=relative_values(preparation) if restricted else preparation,
+            cases=[relative_values(case) for case in inputs] if restricted else inputs,
+            ids=ids, resume=resume,
+        )
+    records = [
+        store.load(i, case) if store is not None and resume else None
+        for i, case in enumerate(inputs)
+    ]
+    pending = [
+        i for i, record in enumerate(records)
+        if record is None or record.missing_output or (retry_failed and not record.entry["ok"])
+    ]
+    total = len(cases)
+    skipped = total - len(pending)
+    succeeded = sum(
+        1 for record in records if record and not record.missing_output and record.entry["ok"]
+    )
+    failed = skipped - succeeded
+    batches = (len(pending) + batch_size - 1) // batch_size
+    control = Path(os.environ["MEDMLX_WORKER_CONTROL_DIR"])
+    started = perf_counter()
+    with (control / "cohort.jsonl").open("w", encoding="utf-8") as stream:
+        def report(batch: int, index: int | None, ok: bool | None) -> None:
+            completed = succeeded + failed
+            elapsed = perf_counter() - started
+            processed = completed - skipped
+            eta = (total - completed) * elapsed / processed if processed else None
+            event: CohortProgress = {
+                "index": index, "ok": ok, "total": total, "completed": completed,
+                "succeeded": succeeded, "failed": failed, "skipped": skipped,
+                "percent": 100 * completed / total, "batch": batch, "batches": batches,
+                "elapsed_seconds": elapsed, "eta_seconds": 0.0 if completed == total else eta,
+            }
+            stream.write(json.dumps(event, allow_nan=False) + "\n")
+            stream.flush()
 
-    ``prepare`` names the package's ``load_model``; the model it returns runs
-    each case with its ``operation`` method (``run(**case)``) and is
-    released with ``close()``.
-    Preparation fixes the model's weights/configuration for this cohort. All
-    cases are queued before launch, so no idle worker waits for more work.
-    Ordinary case failures are reported individually; a worker crash or
-    cancellation terminates the cohort through the supervisor's process group.
-    Only finite JSON results survive a case; providers must release their
-    per-case tensors before returning and release model state in ``close``.
-    """
-    if not 1 <= len(cases) <= MAX_CASES:
-        raise ValueError(f"A cohort requires 1..{MAX_CASES} cases")
-    with _prepared(prepare, operation, preparation) as call:
-        # Reject configuration arguments or a malformed case before any case
-        # publishes output. Value/geometry validation still belongs to the provider.
-        signature = inspect.signature(call)
-        for case in cases:
-            signature.bind(**case)
-        results: list[JsonValue] = []
-        failed = 0
-        for index, case in enumerate(cases):
-            item = _run_case(index, call, case)
-            results.append(item)
-            if item["ok"] is False:
-                failed += 1
-        return {"cases": results, "succeeded": len(results) - failed, "failed": failed}
+        report(0, None, None)
+        for batch, indices in enumerate(batched(pending, batch_size, strict=False), 1):
+            with _prepared(prepare, operation, preparation) as call:
+                if batch == 1:
+                    # A malformed later batch must not leave partial provider outputs.
+                    signature = inspect.signature(call)
+                    for case in inputs:
+                        signature.bind(**case)
+                    if store is not None and not resume:
+                        store.initialize()
+                for i in indices:
+                    record = _attempt(
+                        i, call, inputs[i], records[i], store,
+                        portable=restricted and (store is not None or table is not None),
+                    )
+                    records[i] = record
+                    if record.entry["ok"]:
+                        succeeded += 1
+                    else:
+                        failed += 1
+                    report(batch, i, record.entry["ok"] is True)
+            # Drop the bound method before the next load, even if close() kept weights.
+            del call
+
+    completed_records = [record for record in records if record is not None]
+    for i, record in enumerate(completed_records):
+        if "case_id" in cases[i]:
+            record.entry["case_id"] = ids[i]
+    result: Row = {
+        "succeeded": succeeded, "failed": failed,
+        "cases": [record.entry for record in completed_records],
+    }
+    if table is not None:
+        export_csv(table, model_id, ids, completed_records, directory=directory, replace=replace)
+        result["csv_path"] = str(table)
+    if directory is not None:
+        result["checkpoint_dir"] = str(directory)
+    return result
 
 
 @contextmanager

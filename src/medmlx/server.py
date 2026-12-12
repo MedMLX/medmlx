@@ -19,6 +19,7 @@ from pydantic import Field
 from medmlx import __version__, api, output_runner
 from medmlx.jobs import Jobs
 from medmlx.payloads import (
+    MAX_COHORT_BATCH_SIZE,
     CheckpointListPayload,
     ConvertedSeries,
     DicomSeries,
@@ -46,7 +47,7 @@ Workflow: list_models -> describe_model (parameters, example_arguments, labels a
 the provider's instructions) -> convert_dicom when the input is a DICOM folder
 (list_dicom_series first if it holds several series) -> setup_model when weights
 are not cached -> check_run with the intended arguments -> run_model (or run_cohort
-for multiple cases with one loaded model) -> get_job
+for batches of cases) -> get_job
 until the state is terminal -> summarize_output and preview_output on the outputs.
 summarize_output reports label volumes in mL. Pass job_id for this run's label names,
 or model_id for declared names. preview_output returns a PNG and the same summary.
@@ -237,12 +238,27 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         model_id: str,
         cases: list[dict[str, JsonValue]],
         preparation: dict[str, JsonValue] | None = None,
+        batch_size: int = MAX_COHORT_BATCH_SIZE,
+        checkpoint_dir: str | None = None,
+        resume: bool = False,
+        retry_failed: bool = False,
+        csv_path: str | None = None,
     ) -> JobPayload:
-        """Load a cohort-capable model once, run 1..256 cases in order, and return its job."""
+        """Run ordered batches of up to 256 cases per load. Poll get_job for progress.
+
+        Supply checkpoint_dir to save each outcome. Resume runs unfinished cases.
+        retry_failed also retries saved errors. csv_path exports one row per case.
+        Cases can include a unique string case_id.
+        """
         prep = preparation or {}
-        check_paths({"preparation": prep, "cases": cast(list[JsonValue], cases)})
+        check_paths({"preparation": prep, "cases": cast(list[JsonValue], cases),
+                     "checkpoint_dir": checkpoint_dir, "csv_path": csv_path})
         with _tool_errors():
-            return api.start_cohort_job(_jobs(ctx), model_id, prep, cases)
+            return api.start_cohort_job(
+                _jobs(ctx), model_id, prep, cases, batch_size=batch_size,
+                checkpoint_dir=checkpoint_dir, resume=resume, retry_failed=retry_failed,
+                csv_path=csv_path,
+            )
 
     def setup_model(ctx: Context[Jobs, object], model_id: str) -> JobPayload:
         """Download a model's pinned weights as a job and return it; poll get_job.
