@@ -2,24 +2,17 @@
 
 # MedMLX
 
-One Python API, command line and MCP server for native medical imaging on Apple Silicon.
-Run TotalSegmentator, nnU-Net, MedSAM2, SynthSeg and more through their independent MLX runtimes.
+Run medical imaging models on Apple Silicon with one Python API, command line or MCP server.
 
-[![PyPI](https://img.shields.io/pypi/v/medmlx)](https://pypi.org/project/medmlx/)
-[![Python](https://img.shields.io/badge/python-3.13-blue)](https://pypi.org/project/medmlx/)
-[![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/medmlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/medmlx/blob/main/LICENSE)
-[![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX)
-[![MCP](https://img.shields.io/badge/MCP-server-A51C30)](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md)
+<a href="https://medmlx.org/models/siam/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/siam.png" width="25%" alt="SIAM"></a><a href="https://medmlx.org/models/totalsegmentator-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/totalsegmentator-mlx.png" width="25%" alt="TotalSegmentator"></a><a href="https://medmlx.org/models/mlxradiomics/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/mlxradiomics.png" width="25%" alt="Radiomics"></a><a href="https://medmlx.org/models/synthseg-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/synthseg-mlx.png" width="25%" alt="SynthSeg"></a>
 
-[Models](#models) · [Setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/setup.md) · [MCP guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) · [Website](https://medmlx.org) · [Paper](https://www.medrxiv.org/content/10.64898/2026.10.28.26366762v1)
-
-<img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/gallery.jpg" alt="Outputs across CT, PET/CT, radiographs, endoscopy and MRI" width="100%">
+[Browse models](https://medmlx.org/models/) · [Get started](https://medmlx.org/get-started/) · [MCP guide](https://medmlx.org/mcp/) · [Paper](https://www.medrxiv.org/content/10.64898/2026.10.28.26366762v1)
 
 **Apple Silicon · Metal · Python 3.13** · [uv](https://docs.astral.sh/uv/)
 
 </div>
+
+<!-- mcp-name: org.medmlx/medmlx -->
 
 ## Install
 
@@ -33,20 +26,23 @@ terms. For a smaller install, replace `all` with one group:
 
 | Extra | Installs |
 | :--- | :--- |
-| `all` | Every model runtime, with Reason-CT tools |
+| `all` | All bundled runtimes (`segment`, `generate`, `vision`, `dicom` and `reason-tools`) |
 | `segment` | Segmentation runtimes, including SAM 3 video |
 | `generate` | Reason-CT, NV-Generate, LesionDiffusion and FDG PET synthesis |
 | `vision` | Lung nodule detection, RadImageNet features and radiomics |
+| `dicom` | SimpleITK and pydicom for DICOM series discovery and NIfTI conversion |
 | `mcp` | The MCP server |
+
+`medmlx[all]` does not include `med-vlm-mlx` (`medgemma` and `medgemma-2`). Install `med-vlm-mlx` separately with `medmlx[mcp]` and local weights; see the [MedGemma guide](https://github.com/MedMLX/medmlx/blob/main/docs/medvlm-bridge.md).
 
 ## Quickstart
 
-`medmlx models` lists the installed models. To segment a CT scan, put it in a
-working folder and run from there:
+`medmlx models` lists the installed models. To segment a sample abdominal CT,
+download it to a working folder and run from there:
 
 ```sh
 mkdir -p ~/medmlx-work && cd ~/medmlx-work
-cp /path/to/ct.nii.gz .
+curl -L -o ct.nii.gz https://raw.githubusercontent.com/wasserth/TotalSegmentator/d89e47f73d24f5fba732a715aeb6fdc0ae34526b/tests/reference_files/example_ct_sm.nii.gz
 ```
 
 Then show the model's arguments, check that it can run, and run it:
@@ -61,14 +57,57 @@ medmlx run mlx-segment-ct image_path=ct.nii.gz output_dir=segment-ct
   declared types; give lists and other JSON values as `KEY:=JSON`, for example
   `points:='[[120, 140, 60]]'`. `--arguments FILE` reads them from a JSON file.
 - Relative paths resolve against the current folder, or against `--root`.
-- `check` checks Metal, the arguments and the input paths without downloading anything.
+- `check` verifies Metal, arguments and input paths. A known blocker returns exit code 1.
 - The first run downloads the `MedMLX/vista3d-ct-mlx` weights; later runs reuse the
   cache.
 - The mask is written to `segment-ct/mask.nii.gz`.
-- `medmlx setup --all --progress` downloads every model's weights for offline use. See
+- `medmlx setup --all --progress` pre-downloads automatic weights for installed models.
+  Weight-free models (`fdg-pet-ct`, `mlxradiomics`) need no downloads; models with manual
+  weights (`mrsegmentator`, `medgemma`, `medgemma-2`) are reported as unsupported and take
+  a local `weights_path`. See
   [automatic weights and readiness](https://github.com/MedMLX/medmlx/blob/main/docs/setup.md).
 
+To segment a structure and extract its radiomics features in one run:
+
+```sh
+medmlx run segment-radiomics image_path=ct.nii.gz structure=liver output_dir=liver-radiomics
+```
+
+The new output directory contains the source-grid mask, a feature CSV and a JSON report.
+For several structures, pass a list. Each CSV row contains the case ID, structure name,
+mask label and features. The case ID defaults to the input filename stem.
+
+```sh
+medmlx run segment-radiomics image_path=ct.nii.gz 'structure:=["liver","spleen"]' case_id=case01 output_dir=organ-radiomics
+```
+
+Use `params_path=settings.yaml` to select features and extraction settings.
+
+### Train nnU-Net
+
+`medmlx train nnunet --arguments train.json` streams progress to stderr. For example,
+a dataset with cases named `case0` through `case3` can use this training file.
+
+```json
+{
+  "dataset_dir": "dataset", "model_dir": "model", "work_dir": "training",
+  "device": "mlx", "configuration": "2d", "epochs": 10,
+  "split": {
+    "mode": "explicit", "training_case_ids": ["case0", "case1", "case2"],
+    "validation_case_ids": ["case3"]
+  }
+}
+```
+
+Press Ctrl-C once to request a stop. The command waits for the trainer and reports
+the saved epochs. Run `medmlx train nnunet --arguments train.json --resume` with
+the same working directory and settings to continue from the saved checkpoint.
+
 ## Models
+
+<img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/gallery.jpg" alt="Outputs across CT, simulated FDG PET, radiographs, endoscopy and MRI" width="100%">
+
+[Image credits](https://medmlx.org/assets/hero/credits.html)
 
 Model IDs are what `medmlx run` and `medmlx describe` take.
 
@@ -92,14 +131,15 @@ Model IDs are what `medmlx run` and `medmlx describe` take.
 | `flexible-unet` | Surgical tools | Endoscopy frames | segment |
 | `lung-nodule` | Lung nodule detection | Chest CT | vision |
 | `radimagenet-*` | Radiology image features | 2D images | vision |
+| `segment-radiomics` | Extract radiomics for one or more segmented organs | CT | segment, vision |
 | `mlxradiomics` | Radiomics features and voxel maps | Image and label mask | vision |
 | `mlx-reason-ct` | CT reports and question answering | CT | generate |
 | `reason-ct-tools` | Reason-CT with nodule detection and MedSAM2 masks | Chest CT | reason-tools |
 | `mlx-generate-ctmr-ct`, `-mr`, `-mr-brain` | Synthetic CT and MRI | Label maps or anatomy | generate |
 | `lesiondiffusion` | Synthetic CT lesions | CT and organ mask | generate |
 | `fdg-pet-ct` | Synthetic FDG PET (weight-free) | CT and labels | generate |
-| `medgemma-2` | MedGemma 2 E4B and 26B-A4B image-to-text | 2D images | [bridge](docs/medvlm-bridge.md#medgemma-2) |
-| `medgemma` | Image-to-text through a separate environment | 2D images | [bridge](https://github.com/MedMLX/medmlx/blob/main/docs/medvlm-bridge.md) |
+| `medgemma-2` | MedGemma 2 E4B and 26B-A4B image-to-text | 2D images | [med-vlm-mlx](https://github.com/MedMLX/medmlx/blob/main/docs/medvlm-bridge.md#medgemma-2) |
+| `medgemma` | MedGemma 1 and 1.5 image-to-text | 2D images | [med-vlm-mlx](https://github.com/MedMLX/medmlx/blob/main/docs/medvlm-bridge.md) |
 
 Each model has its own repository in the [MedMLX organization](https://github.com/MedMLX).
 `medgemma`, `medgemma-2` and `mrsegmentator` require local weights.
@@ -117,10 +157,9 @@ either way, so a Mac with too little memory may swap or fail. Declared peaks:
 | `nnunet-pancreas` | 14.5 GB |
 | `siam-v4` | 13.6 GB |
 | `mlx-reason-ct` | 12.5 GB |
-| `synthseg` | 11.6 GB |
-| `mlx-generate-ctmr-ct` | 11.1 GB |
+| `mlx-generate-ctmr-ct`, `synthseg` | 11.6 GB |
 | `mlx-segment-ctmr` | 11.0 GB |
-| `mlx-generate-ctmr-mr`, `mlx-generate-ctmr-mr-brain` | 10.2 GB |
+| `mlx-generate-ctmr-mr`, `mlx-generate-ctmr-mr-brain` | 8.7 GB |
 | `nnunet-brats2021`, `swin-unetr` | 7.5 GB |
 | `unest` | 7.3 GB |
 | `lung-nodule`, `mlx-segment-ct` | 6.0 GB |
@@ -132,22 +171,24 @@ either way, so a Mac with too little memory may swap or fail. Declared peaks:
 | `segresnet-renal-cect` | 4.1 GB |
 | `biomedparse-v2` | 3.9 GB |
 | `fdg-pet-ct` | 2.8 GB |
+| `musclemap` | 2.4 GB |
 | `medsam2` | 1.3 GB |
 | `flexray` | 1.2 GB |
 | `radimagenet-inceptionresnetv2` | 0.5 GB |
 | `flexible-unet` | 0.3 GB |
 | `mlxradiomics`, `radimagenet-densenet121`, `radimagenet-inceptionv3`, `radimagenet-resnet50` | 0.2 GB |
 
-Models without a declared peak (`medgemma`, `mrsegmentator`, `reason-ct-tools`) record their measured peak after each run, and `medmlx describe` reports it.
+Models without a declared peak (`mrsegmentator`, `nnunet`, `reason-ct-tools`, `segment-radiomics`) record their measured peak after each run, and `medmlx describe` reports it.
 <!-- memory-table:end -->
 
-`medgemma` runs in its own interpreter, outside this check. Describing a chest
-radiograph peaks at 4.4 GB with MedGemma 1.5 4B and 17.9 GB with MedGemma 27B.
+Installing `med-vlm-mlx>=0.5.0` registers `medgemma` (4.5 GB declared peak for MedGemma 1.5 4B; 18.0 GB for 27B) and `medgemma-2` (6.6 GB declared peak for E4B; 16.9 GB for 26B-A4B) through MedMLX's native model registry.
 
 ## MCP
 
 `medmlx serve --root /path/to/work` runs a stdio MCP server that lets an
-assistant list models, check inputs and run jobs in that folder. For Claude Code:
+assistant list models, check inputs and run jobs. `--root` sets the working
+directory for relative paths and is not a filesystem boundary; add
+`--restrict-root` to reject path arguments outside that folder. For Claude Code:
 
 ```sh
 mkdir -p ~/medmlx-work
@@ -189,8 +230,19 @@ result.summarize("mask")  # each label's name, voxel count and volume in mL
 
 `result.job` holds the full job record, including `log_tail`.
 
-For a model whose package exports `load_model`, queue up to 256 cases with one
-loaded model:
+For cases that arrive individually, open a session and submit each case to the
+same worker. The loader runs once and the worker releases its weights on exit.
+
+```python
+import medmlx
+
+with medmlx.open_session("flexible-unet") as model:
+    for frame, destination in incoming_frames:
+        case = model.submit(image_path=frame, output_dir=destination)
+        print(case.outputs if case.ok else case.error)
+```
+
+A cohort accepts up to 256 cases up front and calls the same provider loader.
 
 ```python
 with medmlx.start_cohort(
@@ -213,8 +265,8 @@ case. Leaving the context early cancels the worker and its child processes.
 
 - [Reason-CT with nodule tools](https://github.com/MedMLX/medmlx/blob/main/docs/reason-ct-tools.md):
   detect and segment nodules, then browse masks and measurements in a local CT viewer.
-- [MedGemma bridge](https://github.com/MedMLX/medmlx/blob/main/docs/medvlm-bridge.md):
-  run MedGemma in a managed environment with local weights.
+- [MedGemma (`med-vlm-mlx`)](https://github.com/MedMLX/medmlx/blob/main/docs/medvlm-bridge.md):
+  install `med-vlm-mlx` alongside MedMLX to run MedGemma 1, 1.5, and 2 natively with local weights.
 - Development: [declaring models](https://github.com/MedMLX/medmlx/blob/main/docs/declaring-models.md),
   [checkpoint conversion](https://github.com/MedMLX/medmlx/blob/main/conversion/README.md)
   and the [shared core runtime](https://github.com/MedMLX/medmlx/blob/main/packages/core/docs/technical.md).
@@ -238,3 +290,4 @@ Sandoval J, Sandoval A Jr, Saleem A. MedMLX: On-Device Medical Imaging AI for Ap
 
 [Apache-2.0](https://github.com/MedMLX/medmlx/blob/main/LICENSE). See [third-party notices](https://github.com/MedMLX/medmlx/blob/main/THIRD_PARTY_NOTICES.md).
 Runtimes and model weights retain their own terms.
+MedMLX is research software and is not a medical device; model outputs require human review.

@@ -27,6 +27,10 @@ MODEL: ModelDeclaration = {
     "readiness": "medmlx.workflows.reason_ct:readiness",
     "weights_from": WEIGHTS,
     "summary": "Reason-CT calls nodule detection and MedSAM2; source-grid masks and review HTML.",
+    "example_arguments": {
+        "image_path": "chest_ct.nii.gz",
+        "output_dir": "reason-ct-tools",
+    },
 }
 
 

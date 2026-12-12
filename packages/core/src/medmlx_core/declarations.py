@@ -6,6 +6,14 @@ from collections.abc import Mapping
 from typing import NotRequired, TypedDict
 
 
+class EstimateImage(TypedDict):
+    """Header-only input supplied to a provider's MLX allocation estimator."""
+
+    parameter: str
+    shape: list[int]
+    spacing_mm: list[float] | None
+
+
 class ModelDeclaration(TypedDict):
     """One model declaration, with exactly the fields MedMLX discovery accepts.
 
@@ -27,12 +35,15 @@ class ModelDeclaration(TypedDict):
     summary: NotRequired[str | None]
     cohort: NotRequired[str | None]
     train: NotRequired[str | None]
+    # Pure keyword validator on bound runner arguments, including defaults.
+    validate_arguments: NotRequired[str | None]
     requires_weights: NotRequired[bool]
     setup_supported: NotRequired[bool]
     labels: NotRequired[Mapping[int, str] | Mapping[str, str] | None]
     example_arguments: NotRequired[Mapping[str, object] | None]
     peak_memory_gb: NotRequired[float | None]
+    estimate_peak_bytes: NotRequired[str | None]
     weights_from: NotRequired[Mapping[str, str] | None]
 
 
-__all__ = ["ModelDeclaration"]
+__all__ = ["EstimateImage", "ModelDeclaration"]

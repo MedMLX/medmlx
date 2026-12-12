@@ -15,6 +15,7 @@ from medmlx_core.errors import (
     ModelExecutionError,
 )
 from medmlx_core.files import write_atomic
+from medmlx_core.timing import collect_stages
 
 from medmlx._json import require_string_keys
 from medmlx._worker_memory import WorkerMemory
@@ -75,7 +76,8 @@ def main(argv: list[str] | None = None) -> int:
     measurements.start()
     try:
         try:
-            result = resolve(request["run"])(**request["arguments"])
+            with collect_stages() as stages:
+                result = resolve(request["run"])(**request["arguments"])
             if not isinstance(result, dict):
                 raise TypeError("Model run must return a JSON object")
             require_string_keys(cast(dict[object, object], result))
@@ -83,6 +85,8 @@ def main(argv: list[str] | None = None) -> int:
             # The sampler belongs to the worker even when the runner fails.
             metrics = measurements.finish()
         response: dict[str, object] = {"ok": True, "result": result}
+        if stages:
+            response["stage_seconds"] = stages
         response["memory_metrics"] = metrics
         peak = metrics.get("mlx_peak_bytes")
         if peak is not None:

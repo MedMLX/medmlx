@@ -154,6 +154,8 @@ class Job:
                 payload["result"] = self.response.get("result")
                 if "measured_peak_memory_gb" in self.response:
                     payload["measured_peak_memory_gb"] = self.response["measured_peak_memory_gb"]
+                if "stage_seconds" in self.response:
+                    payload["stage_seconds"] = self.response["stage_seconds"]
                 if "memory_metrics" in self.response:
                     payload["memory_metrics"] = self.response["memory_metrics"]
                 if self.outputs_error is not None:
@@ -211,7 +213,7 @@ class Jobs:
     def start(
         self, model_id: str, run: str, arguments: dict[str, JsonValue], *,
         holds_memory: bool = True, peak_memory_gb: float | None = None,
-        version: str | None = None,
+        version: str | None = None, channel_fd: int | None = None,
     ) -> Job:
         """Start a worker for one run call and return without waiting.
 
@@ -237,25 +239,26 @@ class Jobs:
                     f"MedMLX already has an active model run ({active.job_id}); "
                     "wait for it to finish or cancel it before starting another."
                 )
-            return self._start(model_id, run, arguments, holds_memory, peak_memory_gb, version)
+            return self._start(model_id, run, arguments, holds_memory, peak_memory_gb,
+                               version, channel_fd)
 
     def _start(
         self, model_id: str, run: str, arguments: dict[str, JsonValue], holds_memory: bool,
-        peak_memory_gb: float | None, version: str | None,
+        peak_memory_gb: float | None, version: str | None, channel_fd: int | None,
     ) -> Job:
         """Launch and register a worker while the session lock is held."""
 
         job_id = uuid4().hex[:12]
         if not holds_memory:
-            return self._launch(job_id, model_id, run, arguments, None, None)
+            return self._launch(job_id, model_id, run, arguments, None, None, channel_fd)
         with memory.admit(job_id, model_id, peak_memory_gb, version=version) as lock:
-            job = self._launch(job_id, model_id, run, arguments, lock, version)
+            job = self._launch(job_id, model_id, run, arguments, lock, version, channel_fd)
         memory.record_pid(job_id, job.process.pid)
         return job
 
     def _launch(
         self, job_id: str, model_id: str, run: str, arguments: dict[str, JsonValue],
-        lock: int | None, version: str | None,
+        lock: int | None, version: str | None, channel_fd: int | None,
     ) -> Job:
         """Start the worker; it inherits ``lock`` so the run's memory claim ends with it."""
 
@@ -292,7 +295,7 @@ class Jobs:
                     # A native crash in MLX or a model then leaves a traceback in worker.log.
                     env=_worker_environment(control_dir=control_dir, cwd=cwd),
                     start_new_session=os.name != "nt",
-                    pass_fds=() if lock is None else (lock,),
+                    pass_fds=tuple(fd for fd in (lock, channel_fd) if fd is not None),
                 )
         except BaseException:
             if restricted_request is not None:
@@ -349,13 +352,13 @@ class Jobs:
             if job.state != "running":
                 return job
             job.cancel_requested = True
-            _stop(job.process, kill=False)
+            stop_worker_group(job.process, kill=False)
         try:
             code = job.process.wait(timeout=_TERMINATE_GRACE_SECONDS)
         except subprocess.TimeoutExpired:
             with self._lock:
                 if job.state == "running":
-                    _stop(job.process, kill=True)
+                    stop_worker_group(job.process, kill=True)
             code = job.process.wait()
         self._finalize(job, code)
         return job
@@ -378,7 +381,7 @@ class Jobs:
             # The leader can exit while its descendants still own resources or
             # output files. No subprocess may outlive this session's job, even
             # when it ignored SIGTERM or the worker crashed before reporting.
-            _stop(job.process, kill=True)
+            stop_worker_group(job.process, kill=True)
             memory.release(job.job_id)
             response_path = job.control_dir / "response.json"
             if response_path.is_file():
@@ -439,7 +442,7 @@ class Jobs:
                 job.restricted_request.close()
 
 
-def _stop(process: subprocess.Popen[bytes], *, kill: bool) -> None:
+def stop_worker_group(process: subprocess.Popen[bytes], *, kill: bool) -> None:
     """Signal the worker's process group so subprocesses it started stop with it."""
 
     try:

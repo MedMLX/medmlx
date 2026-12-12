@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "medmlx"
-version = "0.13.0"
+version = "0.13.1"
 description = "MedMLX Python API, CLI, and MCP for independent medical imaging runtimes"
 readme = "README.md"
 classifiers = ["Operating System :: MacOS :: MacOS X"]
@@ -12,11 +12,11 @@ requires-python = ">=3.13,<3.14"
 license = "Apache-2.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Joseph Sandoval" }, { name = "Alfredo Sandoval Jr." }]
-dependencies = ["medmlx-core>=0.3.5,<0.4", "packaging>=24", "psutil>=7,<8", "uv>=0.8,<1"]
+dependencies = ["medmlx-core>=0.3.7,<0.4", "packaging>=24", "psutil>=7,<8"]
 
 [project.urls]
 Homepage = "https://medmlx.org"
-Documentation = "https://github.com/MedMLX/medmlx/blob/v0.13.0/README.md"
+Documentation = "https://github.com/MedMLX/medmlx/blob/v0.13.1/README.md"
 Repository = "https://github.com/MedMLX/medmlx"
 Issues = "https://github.com/MedMLX/medmlx/issues"
 
@@ -24,9 +24,8 @@ Issues = "https://github.com/MedMLX/medmlx/issues"
 medmlx = "medmlx.cli:main"
 
 [project.entry-points."medmlx.models"]
-medgemma = "medmlx.adapters.medvlm:MEDGEMMA"
-medgemma-2 = "medmlx.adapters.medgemma2:MODEL"
 reason-ct-tools = "medmlx.workflows.reason_ct:MODEL"
+segment-radiomics = "medmlx.workflows.segment_radiomics:MODEL"
 
 [project.optional-dependencies]
 # Kept as an empty compatibility extra; automatic downloads are included by default.
@@ -71,6 +70,7 @@ vision = [
 all = [
   "musclemap-mlx>=0.4.0,<0.5",
   "SimpleITK>=2.5,<3",
+  "pydicom>=3.0.2,<4",
   "pydantic>=2.14,<3",
   "numpy>=2.3,<3",
   "scipy>=1.18,<2",
@@ -101,6 +101,7 @@ mcp = [
 ]
 dicom = [
   "SimpleITK>=2.5,<3",
+  "pydicom>=3.0.2,<4",
 ]
 
 [dependency-groups]

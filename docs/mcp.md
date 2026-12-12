@@ -36,8 +36,8 @@ Runners with automatic assets download their configured Hub files when
 `weights_path` is omitted. Optionally run `medmlx setup --all` before working
 offline, or pass your own local folder as `weights_path`. The setup command
 reports models and workflows that need manual assets. Readiness never downloads
-weights. MedGemma requires local weights and uses a
-[managed separate-environment bridge](medvlm-bridge.md).
+weights. MedGemma requires local weights and registers natively when
+[`med-vlm-mlx`](medvlm-bridge.md) is installed.
 
 Choose a working directory for inputs and results. The examples below create
 `~/medmlx-work`; replace it with your own folder. `--root` sets the workers'
@@ -195,15 +195,17 @@ contains the provider's output paths and details when the run succeeds.
 DICOM is converted before a run: `list_dicom_series` shows the series in a
 folder, and `convert_dicom` writes one image series as NIfTI with its geometry and
 rescaled values (Hounsfield units for CT). Non-image objects such as SEG, RTSTRUCT
-and SR are refused. DICOM conversion needs SimpleITK, installed with `medmlx[all]`
+and SR are refused. Each slice in a stack needs a patient position within 0.001 mm of its output grid point.
+DICOM conversion uses SimpleITK and pydicom, installed with `medmlx[all]`
 or `medmlx[dicom]`.
 
-After a run, `summarize_output` reads a NIfTI output. It reports each mask label's
-voxel count and volume in mL from the header's voxel size. Pass `job_id` to name
-labels from that job's matching `outputs` entry. Paths are compared after resolving
-them against the server root. If no entry supplies labels, `model_id` supplies the
-model's declared names. Without either source, names stay `null`. `names_from`
-reports `"outputs"`, `"declaration"` or `null`.
+For multiframe NIfTIs, `frame` selects the zero-based frame to measure or preview.
+The summary includes the full canonical shape and the selected frame.
+After a run, `summarize_output` reports intensity ranges for NIfTI images, voxel
+counts and volumes in mL for NIfTI masks, and pixel counts for PNG masks. Pass
+`job_id` to use the matching artifact's type and label names. Paths resolve
+against the server root. For a file with no matching artifact, `model_id` supplies
+the model's declared names. `names_from` records `"outputs"`, `"declaration"` or `null`.
 
 `preview_output` accepts the same `job_id` and `model_id`. It returns a PNG and
 the same structured summary, including `labels` and `names_from`. Named labels
@@ -214,7 +216,7 @@ appear in a legend. The PNG also stores `labels` as JSON and `names_from` as tex
 
 Previews show the slice with the most labeled voxels in radiological orientation
 (patient right on the image left). Pass `image_path` to overlay the mask on its
-scan. Neither tool interprets findings.
+scan. PNG masks retain source pixel orientation and accept a same-size PNG or JPEG background.
 
 ## Memory
 
@@ -288,14 +290,15 @@ A failed job's `error` has the exception's `type` and `message`. It adds
 | `check_run` | `model_id`, `arguments` | Check one run's argument binding, input and weight paths, weights and NIfTI headers without running it. |
 | `setup_model` | `model_id` | Download a model's pinned weights as a job; the result gives the `weights_path` folder. |
 | `run_model` | `model_id`, `arguments` | Start a supervised worker and return its job record. |
+| `run_cohort` | `model_id`, `cases`, optional `preparation` | Load a cohort-capable model once, run 1..256 cases in order, and return its job record. |
 | `get_job` | `job_id`, optional `wait_seconds` | Get a job's state, log tail, and eventual result or error. |
 | `list_jobs` | None | List jobs in the current server session. |
 | `cancel_job` | `job_id` | Stop a running job and its child processes. |
 | `memory_status` | None | Report total and available memory and every MedMLX model run holding memory on this Mac, including the declared, measured and effective peaks used at admission. |
 | `list_dicom_series` | `directory` | List a folder's DICOM series with modality, description and file count. |
 | `convert_dicom` | `directory`, `output_path`, optional `series_uid` | Write one DICOM image series as NIfTI for model input; never replaces a file. |
-| `summarize_output` | `path`, optional `job_id`, `model_id` | Report geometry, label counts and volumes. Names come from matching run outputs, then the explicit model declaration. Report `names_from`. |
-| `preview_output` | `path`, optional `image_path`, `job_id`, `model_id` | Return a PNG with a label legend and the same structured summary as `summarize_output`. |
+| `summarize_output` | `path`, optional `job_id`, `model_id`, `frame` | Report NIfTI geometry, intensities or label volumes, or PNG mask pixel counts. Names come from matching run outputs, then the explicit model declaration. Report `names_from`. |
+| `preview_output` | `path`, optional `image_path`, `job_id`, `model_id`, `frame` | Return a PNG with a label legend and the same structured summary as `summarize_output`. |
 
 If models are missing, check the installed family and `discovery_errors`. If a
 run is blocked, inspect `runtime_info`, the `check_run` reason and setup hint, and

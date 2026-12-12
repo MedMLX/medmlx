@@ -222,6 +222,12 @@ class ReadinessMemory:
         self._runs = active_runs()
         self._peaks = _read_peaks(_peaks_path())
 
+    def apply_estimate(self, row: MemoryCheck, peak_bytes: int) -> None:
+        """Compare predicted MLX allocations with this request's original memory snapshot."""
+        row["effective_peak_memory_gb"] = peak_bytes / _GB
+        row["peak_memory_source"] = "input_estimate"
+        row["fits"] = None if self._available is None else peak_bytes <= self._available
+
     def check(self, model_id: str, version: str | None, declared: float | None) -> MemoryCheck:
         """Compare one model with the same available bytes shown in its report."""
         peak = _peak_info(self._peaks, model_id, version, declared)

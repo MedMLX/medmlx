@@ -4,6 +4,7 @@ coded errors, an optional root restriction, and background runs from Python."""
 from __future__ import annotations
 
 import gzip
+import json
 import struct
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -14,6 +15,7 @@ import pytest
 from mcp import Client
 
 import medmlx
+from medmlx import cli
 from medmlx.payloads import JobPayload, JsonValue, RunCheck
 from medmlx.server import build_server
 from tests.conftest import add_distribution
@@ -22,7 +24,8 @@ from tests.conftest import add_distribution
 # whose weights can only be supplied by hand.
 _AGENT_MODELS = '''
 SHAPE = {"id": "shape", "label": "Shape", "task": "workflow", "run": "fakemlx:shape",
-         "requires_weights": False}
+         "requires_weights": False, "validate_arguments": "fakemlx:validate_shape",
+         "estimate_peak_bytes": "fakemlx:estimate_shape"}
 WEIGHTED = {"id": "weighted", "label": "Weighted", "task": "workflow", "run": "fakemlx:weighted"}
 MANUAL = {"id": "manual", "label": "Manual", "task": "workflow", "run": "fakemlx:weighted",
           "setup_supported": False}
@@ -30,7 +33,18 @@ PAIRED = {"id": "paired", "label": "Paired", "task": "workflow", "run": "fakemlx
           "weights_from": {"first_weights_path": "weighted", "second_weights_path": "other"}}
 
 
-def shape(image_path: str) -> dict[str, object]:
+def estimate_shape(*, arguments, images, device):
+    if images and images[0]["spacing_mm"] is not None:
+        return int(images[0]["shape"][0] * images[0]["spacing_mm"][2] * 1e9)
+    return None
+
+
+def validate_shape(image_path):
+    if image_path is None:
+        raise ValueError("shape requires an image")
+
+
+def shape(image_path: str | None = None) -> dict[str, object]:
     return {"image_path": image_path}
 
 
@@ -150,6 +164,41 @@ def test_run_check_is_true_only_when_every_check_passes(agent_site: Path, tmp_pa
     folders = {"first_weights_path": "weights", "second_weights_path": "weights"}
     both_given = _row("paired", {"image_path": str(ct), **folders}, tmp_path)
     assert (both_given["run_ready"], both_given["weights"]["source"]) == (True, "argument")
+
+
+@pytest.mark.parametrize(("version", "order"), [(1, "<"), (2, ">")])
+def test_header_estimate_controls_memory_fit(
+    agent_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: int, order: str,
+) -> None:
+    """Read spacing in microns in both header formats before comparing against available RAM."""
+    from medmlx import memory
+
+    path = write_nifti(tmp_path / "scan.nii", (3, 4, 5), version=version, order=order)
+    header = bytearray(path.read_bytes())
+    if version == 1:
+        struct.pack_into(f"{order}3f", header, 80, 1000, 1000, 2000)
+        header[123] = 3
+    else:
+        struct.pack_into(f"{order}3d", header, 112, 1000, 1000, 2000)
+        struct.pack_into(f"{order}i", header, 500, 3)
+    path.write_bytes(header)
+    monkeypatch.setattr(memory, "available_bytes", lambda: 5_000_000_000)
+    checked = medmlx.check_run("shape", image_path=path.name, root=tmp_path)
+    assert checked["run_ready"] is True
+    assert checked["image_checks"][0].get("spacing_mm") == [1.0, 1.0, 2.0]
+    peak = checked["memory"]
+    assert (peak["peak_memory_source"], peak["effective_peak_memory_gb"], peak["fits"]) == (
+        "input_estimate", 6.0, False,
+    )
+
+
+def test_check_cli_rejects_provider_argument_error(
+    agent_site: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(["check", "shape", "--root", str(tmp_path)]) == 1
+    check = json.loads(capsys.readouterr().out)
+    assert (check["run_ready"], check["arguments_valid"]) == (False, False)
+    assert "shape requires an image" in check["reason"]
 
 
 def test_setup_model_downloads_as_a_job_and_rejects_manual_assets(

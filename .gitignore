@@ -4,6 +4,7 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+/results/
 .pytest_cache/
 .ruff_cache/
 .hypothesis/
@@ -26,3 +27,4 @@ data/
 *.nii.gz
 *.dcm
 .DS_Store
+.gitnexus/

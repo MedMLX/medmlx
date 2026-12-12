@@ -187,7 +187,7 @@ _SOURCES = {
         "MedMLX/unest-renal-ct-mlx", revision="356ff220f6802d88f2ed549532077a11a45e18f4"
     ),
 }
-_NO_AUTOMATIC_WEIGHTS = frozenset({"medgemma", "mrsegmentator"})
+_NO_AUTOMATIC_WEIGHTS = frozenset({"medgemma", "medgemma-2", "mrsegmentator"})
 
 
 def _source(model_id: str) -> _HubSource | None:

@@ -428,6 +428,19 @@ def test_nax_single_slab_and_flash_disable_env(monkeypatch: pytest.MonkeyPatch) 
     assert not flash_attention.flash_eligible(q, k, 1, _MX, disable_env="TEST_DISABLE_FLASH_NAX")
 
 
+def test_binary_mask_slices_bound_foreground_in_array_axis_order() -> None:
+    mask = np.zeros((7, 12, 15), dtype=np.bool_)
+    mask[1, 2, 3] = mask[5, 8, 9] = True
+    for view in (
+        mask, np.asfortranarray(mask), mask.transpose(2, 0, 1)[13::-2],
+        np.broadcast_to(mask[1:2], mask.shape),
+    ):
+        occupied = np.nonzero(view)
+        expected = tuple(slice(int(axis.min()), int(axis.max()) + 1) for axis in occupied)
+        assert postprocess.binary_mask_slices(view) == expected
+    assert postprocess.binary_mask_slices(mask[:0]) is None
+
+
 def test_keep_largest_component_handles_zero_dim_and_noncanonical_bool_bytes() -> None:
     noncanonical = np.array([2, 1], dtype=np.uint8).view(np.bool_)
     np.testing.assert_array_equal(

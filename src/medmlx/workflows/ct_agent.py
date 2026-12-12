@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Protocol, cast
 
 import numpy as np
+from medmlx_core.outputs import artifact
 
 from medmlx import registry
 from medmlx.payloads import JsonValue
@@ -418,6 +419,11 @@ def execute(
                         "review": str(viewer),
                         "report": str(report_path),
                         "run": str(journal),
+                    },
+                    "artifacts": {
+                        "review": artifact(kind="preview", coordinate_space="not_applicable"),
+                        "report": artifact(kind="report", coordinate_space="not_applicable"),
+                        "run": artifact(kind="report", coordinate_space="not_applicable"),
                     },
                     "details": record,
                 }

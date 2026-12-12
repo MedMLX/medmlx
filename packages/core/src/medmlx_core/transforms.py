@@ -53,6 +53,7 @@ from medmlx_core.geometry import (
     torch_mm,
     zoom_affine,
 )
+from medmlx_core.postprocess import binary_mask_slices
 
 type Float32Array = npt.NDArray[np.float32]
 type Float64Array = npt.NDArray[np.float64]
@@ -1106,6 +1107,21 @@ def foreground_box(
     margins = (margin,) * 3 if isinstance(margin, int) else tuple(margin)
     if len(margins) != 3 or any(value < 0 for value in margins):
         raise InvalidInputError(f"Foreground margin must be three nonnegative values: {margin}")
+    if data.shape[0] == 1 and data.dtype == np.bool_:
+        box = binary_mask_slices(cast(BoolArray, data[0]))
+    else:
+        box = _positive_foreground_slices(data)
+    if box is None:
+        return (0, 0, 0), (0, 0, 0)
+    start = [max(s.start - m, 0) for s, m in zip(box, margins, strict=True)]
+    end = [min(s.stop + m, n) for s, m, n in zip(box, margins, data.shape[1:], strict=True)]
+    return (start[0], start[1], start[2]), (end[0], end[1], end[2])
+
+
+def _positive_foreground_slices(
+    data: npt.NDArray[np.number] | BoolArray,
+) -> tuple[slice, ...] | None:
+    """Bound the union of positive channels without materializing a volume-sized mask."""
     depth, height, width = data.shape[1:]
     # Only the three axis projections are needed. Limit the working mask to
     # about one MiB, or one plane if a plane is larger.
@@ -1122,15 +1138,13 @@ def foreground_box(
         planes[slab] = occupied_rows.any(axis=1)
         rows |= occupied_rows.any(axis=0)
         columns |= mask.any(axis=(0, 1))
-    start: list[int] = []
-    end: list[int] = []
-    for axis, profile in enumerate((planes, rows, columns)):
+    box: list[slice] = []
+    for profile in (planes, rows, columns):
         hits = np.flatnonzero(profile)
         if hits.size == 0:
-            return (0, 0, 0), (0, 0, 0)
-        start.append(max(int(hits[0]) - margins[axis], 0))
-        end.append(min(int(hits[-1]) + margins[axis] + 1, profile.size))
-    return (start[0], start[1], start[2]), (end[0], end[1], end[2])
+            return None
+        box.append(slice(int(hits[0]), int(hits[-1]) + 1))
+    return tuple(box)
 
 
 def channel_argmax(data: npt.NDArray[np.generic]) -> Float32Array:

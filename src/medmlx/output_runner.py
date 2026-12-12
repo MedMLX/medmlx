@@ -158,25 +158,28 @@ def _labels(labels: Mapping[int, str] | None) -> JsonValue:
 
 def summarize_output(
     path: str | Path, *, labels: Mapping[int, str] | None, names_from: OutputNamesFrom,
-    root: str | Path | None,
+    root: str | Path | None, artifact_kind: str | None = None, frame: int = 0,
 ) -> OutputSummary:
-    """Summarize one admitted NIfTI in the supervised parser process."""
+    """Summarize a NIfTI volume or PNG mask in the supervised parser process."""
     result = _invoke({
         "action": "summarize", "path": str(path), "labels": _labels(labels),
-        "names_from": names_from, "root": None if root is None else str(root),
+        "names_from": names_from, "artifact_kind": artifact_kind, "frame": frame,
+        "root": None if root is None else str(root),
     })
     return cast(OutputSummary, _object(result, "summary"))
 
 
 def preview_with_summary(
     path: str | Path, *, image_path: str | Path | None, labels: Mapping[int, str] | None,
-    names_from: OutputNamesFrom, root: str | Path | None,
+    names_from: OutputNamesFrom, root: str | Path | None, artifact_kind: str | None = None,
+    frame: int = 0,
 ) -> tuple[bytes, OutputSummary]:
-    """Render one admitted NIfTI preview in the supervised parser process."""
+    """Render a NIfTI or pixel-mask preview in the supervised parser process."""
     result = _object(_invoke({
         "action": "preview", "path": str(path),
         "image_path": None if image_path is None else str(image_path),
-        "labels": _labels(labels), "names_from": names_from,
+        "labels": _labels(labels), "names_from": names_from, "artifact_kind": artifact_kind,
+        "frame": frame,
         "root": None if root is None else str(root),
     }), "preview")
     encoded = result.get("png")

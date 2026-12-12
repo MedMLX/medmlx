@@ -585,13 +585,12 @@ wheels = [
 
 [[package]]
 name = "medmlx"
-version = "0.13.0"
+version = "0.13.1"
 source = { editable = "." }
 dependencies = [
     { name = "medmlx-core" },
     { name = "packaging" },
     { name = "psutil" },
-    { name = "uv" },
 ]
 
 [package.optional-dependencies]
@@ -613,6 +612,7 @@ all = [
     { name = "numpy" },
     { name = "pillow" },
     { name = "pydantic" },
+    { name = "pydicom" },
     { name = "radimagenet-mlx" },
     { name = "sam3-mlx", extra = ["video"] },
     { name = "scipy" },
@@ -624,6 +624,7 @@ all = [
     { name = "unest-mlx" },
 ]
 dicom = [
+    { name = "pydicom" },
     { name = "simpleitk" },
 ]
 generate = [
@@ -721,6 +722,8 @@ requires-dist = [
     { name = "psutil", specifier = ">=7,<8" },
     { name = "pydantic", marker = "extra == 'all'", specifier = ">=2.14,<3" },
     { name = "pydantic", marker = "extra == 'reason-tools'", specifier = ">=2.14,<3" },
+    { name = "pydicom", marker = "extra == 'all'", specifier = ">=3.0.2,<4" },
+    { name = "pydicom", marker = "extra == 'dicom'", specifier = ">=3.0.2,<4" },
     { name = "radimagenet-mlx", marker = "extra == 'all'", specifier = ">=0.4.1,<0.5" },
     { name = "radimagenet-mlx", marker = "extra == 'vision'", specifier = ">=0.4.1,<0.5" },
     { name = "sam3-mlx", extras = ["video"], marker = "extra == 'all'", specifier = ">=0.4.1,<0.5" },
@@ -739,7 +742,6 @@ requires-dist = [
     { name = "totalsegmentator-mlx", marker = "extra == 'segment'", specifier = ">=0.4.2,<0.5" },
     { name = "unest-mlx", marker = "extra == 'all'", specifier = ">=0.4.0,<0.5" },
     { name = "unest-mlx", marker = "extra == 'segment'", specifier = ">=0.4.0,<0.5" },
-    { name = "uv", specifier = ">=0.8,<1" },
 ]
 provides-extras = ["setup", "reason-tools", "segment", "generate", "vision", "all", "mcp", "dicom"]
 
@@ -755,7 +757,7 @@ dev = [
 
 [[package]]
 name = "medmlx-core"
-version = "0.3.6"
+version = "0.3.7"
 source = { editable = "packages/core" }
 dependencies = [
     { name = "httpx" },
@@ -1632,15 +1634,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/16/37/1e66cfffd47b9c51b9fb38b4f9beb754a16e6edc8009336f189e38bf59f1/unest_mlx-0.4.1.tar.gz", hash = "sha256:5eb18135a9c35d30096fbd32c35512363c4485841a3b9772b738b13d13e69444", size = 27687, upload-time = "2026-11-27T01:31:33.613Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/8d/04/bb4a249c50f190e53a926cfeb8582214913d73fd8f099e9464d3997e2ebc/unest_mlx-0.4.1-py3-none-any.whl", hash = "sha256:efe1efaa04d0ef911eedb8ad3aa2b122bd0db8a8bbd4d996bae1f46e0119adec", size = 35406, upload-time = "2026-11-27T01:31:32.869Z" },
-]
-
-[[package]]
-name = "uv"
-version = "0.13.6"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/08/d5/88d43310d425f6e3a43997ad771658ded3237d0ed78c16a89b2353eddf56/uv-0.13.6.tar.gz", hash = "sha256:d762215478854f6cf20c3faed8f1eb30c8101d568e7bc32a3abafc063929d5c5", size = 7545242, upload-time = "2026-10-27T00:45:57.605Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/f4/14/77230cc4f6a73a31578cb8070a5f67f58a76946ead643ae8a4155620d6da/uv-0.13.6-py3-none-macosx_11_0_arm64.whl", hash = "sha256:51361029b7cf91185d0092c4b356d110b4ad629e9cb11593f1e006ac72a72ca9", size = 14344205, upload-time = "2026-10-27T00:45:09.125Z" },
 ]
 
 [[package]]

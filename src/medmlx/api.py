@@ -9,15 +9,19 @@ from __future__ import annotations
 import builtins
 import gzip
 import inspect
+import json
 import math
 import struct
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from multiprocessing.connection import Connection, Pipe
 from pathlib import Path
+from threading import Lock
 from types import TracebackType
 from typing import Literal, Self, cast, get_args, get_origin
 
 from medmlx_core.cli import annotation_members, evaluate_annotation
+from medmlx_core.declarations import EstimateImage
 from medmlx_core.outputs import Artifact, validate_outputs
 from medmlx_core.weights import cached_weights, weights_repo
 from packaging.utils import canonicalize_name
@@ -64,11 +68,7 @@ def _canonical(name: str | None) -> str:
 
 
 def _runtime_package(spec: registry.ModelSpec) -> str:
-    """Attribute models to their declaring distribution or the isolated MedVLM runtime."""
-    if spec.run.startswith("medmlx.adapters.medgemma2:"):
-        return "mlx-vlm"
-    if spec.run.startswith("medmlx.adapters.medvlm:"):
-        return "med-vlm-mlx"
+    """Attribute models to their declaring distribution."""
     return _canonical(spec.package)
 
 
@@ -314,16 +314,18 @@ def _declared_names(
 
 def _named_summary(
     path: str | Path, names: Mapping[int, str] | None, source: OutputNamesFrom,
-    root: str | Path | None,
+    root: str | Path | None, kind: str | None = None, *, frame: int = 0,
 ) -> OutputSummary:
-    summary = outputs.summarize_output(path, labels=names, root=root)
+    summary = outputs.summarize_output(
+        path, labels=names, root=root, artifact_kind=kind, frame=frame,
+    )
     summary["names_from"] = source
     return summary
 
 
 def _role_output(
     paths: Mapping[str, str], artifacts: Mapping[str, Artifact], role: str,
-) -> tuple[str, Mapping[int, str] | None, OutputNamesFrom]:
+) -> tuple[str, Mapping[int, str] | None, OutputNamesFrom, str | None]:
     """Return one role's path and the label names its artifact assigns.
 
     Raises:
@@ -334,13 +336,14 @@ def _role_output(
         raise LookupError(f"No output role {role!r}; available roles: {available}")
     entry = artifacts.get(role)
     names = None if entry is None else _artifact_names(entry)
-    return paths[role], names, None if names is None else "outputs"
+    kind = entry["kind"] if entry else None
+    return paths[role], names, None if names is None else "outputs", kind
 
 
-def _job_names(
+def _job_metadata(
     jobs: Jobs, path: str | Path, *, job_id: str | None, model_id: str | None,
-) -> tuple[Mapping[int, str] | None, OutputNamesFrom]:
-    """Names from the job's artifact for ``path``, then from ``model_id``'s declaration.
+) -> tuple[Mapping[int, str] | None, OutputNamesFrom, str | None]:
+    """Use the matching artifact type and names, or the declaration names for an unmatched file.
 
     Run outputs and ``path`` both resolve against the session root, so a
     symlink or ``./`` spelling still matches its artifact. A job that has not
@@ -355,14 +358,17 @@ def _job_names(
             for role, entry in artifacts.items():
                 names = _artifact_names(entry)
                 candidate = (jobs.root / Path(paths[role]).expanduser()).resolve()
-                if candidate == file and names is not None:
-                    return names, "outputs"
-    return _declared_names(model_id, None)
+                if candidate == file:
+                    if names is not None:
+                        return names, "outputs", entry["kind"]
+                    return None, None, entry["kind"]
+    names, source = _declared_names(model_id, None)
+    return names, source, None
 
 
 def summarize_job_output(
     jobs: Jobs, path: str | Path, *, job_id: str | None, model_id: str | None,
-    _read_path: str | Path | None = None,
+    frame: int = 0, _read_path: str | Path | None = None,
 ) -> OutputSummary:
     """Summarize an output for the MCP server, naming labels from a session job.
 
@@ -371,15 +377,15 @@ def summarize_job_output(
 
     Raises:
         LookupError: A job or model id is unknown.
-        ValueError: The file is not NIfTI.
+        ValueError: Unsupported image or mask format.
         FileNotFoundError: ``path`` does not exist.
         ImportError: nibabel is not installed.
     """
-    names, source = _job_names(jobs, path, job_id=job_id, model_id=model_id)
+    names, source, kind = _job_metadata(jobs, path, job_id=job_id, model_id=model_id)
     return output_runner.summarize_output(
         path if _read_path is None else _read_path,
         labels=names,
-        names_from=source,
+        names_from=source, artifact_kind=kind, frame=frame,
         root=jobs.root if _read_path is None else None,
     )
 
@@ -387,25 +393,27 @@ def summarize_job_output(
 def preview_job_output_with_summary(
     jobs: Jobs, path: str | Path, *, job_id: str | None, model_id: str | None,
     image_path: str | Path | None, _read_path: str | Path | None = None,
-    _read_image_path: str | Path | None = None,
+    _read_image_path: str | Path | None = None, frame: int = 0,
 ) -> tuple[bytes, OutputSummary]:
     """Render the job preview and its structured report from the same volume and label map."""
-    names, source = _job_names(jobs, path, job_id=job_id, model_id=model_id)
+    names, source, kind = _job_metadata(jobs, path, job_id=job_id, model_id=model_id)
     return output_runner.preview_with_summary(
         path if _read_path is None else _read_path,
         image_path=image_path if _read_path is None else _read_image_path,
         labels=names,
-        names_from=source,
+        names_from=source, artifact_kind=kind, frame=frame,
         root=jobs.root if _read_path is None else None,
     )
 
 
 def summarize_output(
     path: str | Path, *, model_id: str | None = None, root: str | Path | None = None,
-    labels: Mapping[int, str] | None = None,
+    labels: Mapping[int, str] | None = None, frame: int = 0,
 ) -> OutputSummary:
-    """Summarize a NIfTI output: geometry, and each label's voxels and volume in mL.
+    """Summarize NIfTI intensities or label volumes, or count labels in a PNG mask.
 
+    For NIfTI, shape retains all axes and measurements describe the selected
+    zero-based frame. The fourth axis varies fastest for higher-dimensional files.
     ``model_id`` names labels from that model's declaration and sets
     ``names_from`` to ``declaration``; otherwise ``labels`` supplies names and
     ``names_from`` is None. Relative paths resolve against ``root`` (the current
@@ -414,33 +422,46 @@ def summarize_output(
 
     Raises:
         LookupError: ``model_id`` is unknown.
-        ValueError: The file is not NIfTI.
+        ValueError: Unsupported image or mask format.
         FileNotFoundError: ``path`` does not exist.
         ImportError: nibabel is not installed.
     """
     names, source = _declared_names(model_id, labels)
-    return _named_summary(path, names, source, root)
+    return _named_summary(path, names, source, root, frame=frame)
 
 
 def preview_output(
     path: str | Path, *, model_id: str | None = None, image_path: str | Path | None = None,
-    root: str | Path | None = None, labels: Mapping[int, str] | None = None,
+    root: str | Path | None = None, labels: Mapping[int, str] | None = None, frame: int = 0,
 ) -> bytes:
     """Render a NIfTI slice as PNG bytes with a label legend, over ``image_path`` when given.
 
+    For NIfTI, frame selects the same zero-based frame in the output and any
+    multiframe background. A static background applies to every output frame.
     A model declaration or an explicit ``labels`` map supplies the legend names,
     as in ``summarize_output``. PNG text fields contain
     ``labels`` as JSON and ``names_from`` as ``declaration`` or ``null``.
 
     Raises:
         LookupError: ``model_id`` is unknown.
-        ValueError: A file is not NIfTI, or grids differ.
+        ValueError: Unsupported image format or mismatched grids.
         FileNotFoundError: A path does not exist.
         ImportError: nibabel or Pillow is not installed.
     """
+    png, _ = preview_with_summary(
+        path, model_id=model_id, image_path=image_path, root=root, labels=labels, frame=frame,
+    )
+    return png
+
+
+def preview_with_summary(
+    path: str | Path, *, model_id: str | None = None, image_path: str | Path | None = None,
+    root: str | Path | None = None, labels: Mapping[int, str] | None = None, frame: int = 0,
+) -> tuple[bytes, OutputSummary]:
+    """Return the rendered PNG and measurements from the same selected frame."""
     names, source = _declared_names(model_id, labels)
-    return outputs.preview_output(
-        path, image_path=image_path, labels=names, names_from=source, root=root,
+    return outputs.preview_with_summary(
+        path, image_path=image_path, labels=names, names_from=source, root=root, frame=frame,
     )
 
 
@@ -542,7 +563,9 @@ def check_run_arguments(
     """
     directory = _root_directory(root)
     spec = registry.get_model(model_id)
-    install = _install_check(spec, runtime_info()["mlx"], memory.ReadinessMemory())
+    mlx = runtime_info()["mlx"]
+    snapshot = memory.ReadinessMemory()
+    install = _install_check(spec, mlx, snapshot)
     reasons = [install["reason"]] if install["reason"] else []
     check: RunCheck = {
         "id": spec.id, "runtime_ready": install["runtime_ready"],
@@ -555,9 +578,26 @@ def check_run_arguments(
         bound = inspect.signature(runner).bind(**registry.bound_arguments(spec, runner, arguments))
         bound.apply_defaults()
         values = dict(bound.arguments)
+        if spec.validate_arguments is not None:
+            registry.resolve(spec.validate_arguments)(**values)
         check["path_checks"] = _check_paths(values, directory)
         check["weights"] = _weights(spec, values, directory)
         check["image_checks"] = _check_images(check["path_checks"])
+        if spec.estimate_peak_bytes and install["runtime_ready"] and all(
+            item["available"] for item in check["path_checks"]
+        ) and all(image["valid"] for image in check["image_checks"]):
+            images: list[EstimateImage] = [
+                {"parameter": image["parameter"], "shape": image["shape"],
+                 "spacing_mm": image.get("spacing_mm")}
+                for image in check["image_checks"] if image["shape"] is not None
+            ]
+            predicted = registry.resolve(spec.estimate_peak_bytes)(
+                arguments=values, images=images, device=mlx.get("device_info", {}),
+            )
+            if predicted is not None:
+                if type(predicted) is not int or predicted <= 0:
+                    raise ValueError("estimate_peak_bytes must return a positive int or None")
+                snapshot.apply_estimate(check["memory"], predicted)
         check["arguments_valid"] = True
         _judge(check, reasons, {"weights_path", *(name for name, _ in spec.weights_from)})
     except (TypeError, ValueError, ImportError, AttributeError) as error:
@@ -692,13 +732,13 @@ def _check_images(paths: list[PathCheck]) -> list[ImageCheck]:
         if not item["available"] or not item["path"].lower().endswith(_NIFTI_SUFFIXES):
             continue
         try:
-            shape = nifti_shape(item["path"])
+            shape, spacing = _nifti_dimensions(item["path"])
         except (OSError, ValueError, EOFError, struct.error) as error:
             checks.append({"parameter": item["parameter"], "path": item["path"],
                            "shape": None, "valid": False, "reason": str(error)})
             continue
         checks.append({"parameter": item["parameter"], "path": item["path"],
-                       "shape": shape, "valid": True, "reason": None})
+                       "shape": shape, "spacing_mm": spacing, "valid": True, "reason": None})
     return checks
 
 
@@ -709,6 +749,11 @@ def nifti_shape(path: str | Path) -> list[int]:
     the header. Raises ``ValueError`` when the file is not a NIfTI image or
     declares impossible dimensions.
     """
+    return _nifti_dimensions(path)[0]
+
+
+def _nifti_dimensions(path: str | Path) -> tuple[list[int], list[float] | None]:
+    """Read stored dimensions and spatial pixdim in mm without decoding any voxels."""
     path = Path(path)
     opener = gzip.open if path.name.lower().endswith(".gz") else open
     with opener(path, "rb") as stream:
@@ -720,6 +765,8 @@ def nifti_shape(path: str | Path) -> list[int]:
             and header[344:348] in (b"n+1\0", b"ni1\0")
         ):
             dims = struct.unpack(f"{order}8h", header[40:56])
+            zooms = struct.unpack_from(f"{order}3f", header, 80)
+            unit = header[123] & 7
             break
         if (
             len(header) >= 540
@@ -727,13 +774,21 @@ def nifti_shape(path: str | Path) -> list[int]:
             and header[4:8] in (b"n+2\0", b"ni2\0")
         ):
             dims = struct.unpack(f"{order}8q", header[16:80])
+            zooms = struct.unpack_from(f"{order}3d", header, 112)
+            unit = struct.unpack_from(f"{order}i", header, 500)[0] & 7
             break
     else:
         raise ValueError("not a NIfTI-1 or NIfTI-2 header")
     rank = dims[0]
     if not 1 <= rank <= 7 or any(size < 1 for size in dims[1:rank + 1]):
         raise ValueError(f"invalid NIfTI dimensions {list(dims)}")
-    return [int(size) for size in dims[1:rank + 1]]
+    scale = {0: 1.0, 1: 1000.0, 2: 1.0, 3: 0.001}.get(unit)
+    spacing = None
+    if scale is not None and rank >= 3 and all(
+        value > 0 and math.isfinite(value * scale) for value in zooms
+    ):
+        spacing = [value * scale for value in zooms]
+    return [int(size) for size in dims[1:rank + 1]], spacing
 
 
 def _path_values(value: object) -> list[object]:
@@ -899,17 +954,19 @@ class CaseResult:
     outputs_error: str | None
     result: JsonValue
     root: Path
+    stage_seconds: dict[str, float] = field(default_factory=dict[str, float])
 
-    def summarize(self, role: str) -> OutputSummary:
+    def summarize(self, role: str, *, frame: int = 0) -> OutputSummary:
         """Summarize this case's output ``role``; see ``RunResult.summarize``."""
-        path, names, source = _role_output(self.outputs, self.artifacts, role)
-        return _named_summary(path, names, source, self.root)
+        path, names, source, kind = _role_output(self.outputs, self.artifacts, role)
+        return _named_summary(path, names, source, self.root, kind, frame=frame)
 
-    def preview(self, role: str, image_path: str | Path | None = None) -> bytes:
+    def preview(self, role: str, image_path: str | Path | None = None, *, frame: int = 0) -> bytes:
         """Render this case's output ``role``; see ``RunResult.preview``."""
-        path, names, source = _role_output(self.outputs, self.artifacts, role)
+        path, names, source, kind = _role_output(self.outputs, self.artifacts, role)
         return outputs.preview_output(
             path, image_path=image_path, labels=names, names_from=source, root=self.root,
+            artifact_kind=kind, frame=frame,
         )
 
     @classmethod
@@ -933,7 +990,7 @@ class CaseResult:
                 paths, artifacts = validate_outputs(result)
         return cls(
             index, entry["ok"] is True, paths, artifacts, details, error, outputs_error, result,
-            root,
+            root, cast(dict[str, float], entry.get("stage_seconds", {})),
         )
 
 
@@ -963,7 +1020,12 @@ class RunResult:
     job: JobPayload
     root: Path
 
-    def summarize(self, role: str) -> OutputSummary:
+    @property
+    def stage_seconds(self) -> dict[str, float]:
+        """Seconds spent in each measured provider stage."""
+        return self.job.get("stage_seconds", {})
+
+    def summarize(self, role: str, *, frame: int = 0) -> OutputSummary:
         """Summarize the output file of ``role``, a key of ``outputs``.
 
         Label names come from this run's ``artifacts`` entry for the role, with
@@ -973,14 +1035,14 @@ class RunResult:
 
         Raises:
             LookupError: ``role`` is not a key of ``outputs``; the message lists them.
-            ValueError: The file is not NIfTI.
+            ValueError: Unsupported image or mask format.
             FileNotFoundError: The file does not exist.
             ImportError: nibabel is not installed.
         """
-        path, names, source = _role_output(self.outputs, self.artifacts, role)
-        return _named_summary(path, names, source, self.root)
+        path, names, source, kind = _role_output(self.outputs, self.artifacts, role)
+        return _named_summary(path, names, source, self.root, kind, frame=frame)
 
-    def preview(self, role: str, image_path: str | Path | None = None) -> bytes:
+    def preview(self, role: str, image_path: str | Path | None = None, *, frame: int = 0) -> bytes:
         """Render the output file of ``role`` as PNG bytes, over ``image_path`` when given.
 
         Labels are named as in ``summarize``; a relative ``image_path`` resolves
@@ -988,13 +1050,14 @@ class RunResult:
 
         Raises:
             LookupError: ``role`` is not a key of ``outputs``; the message lists them.
-            ValueError: A file is not NIfTI, or the grids differ.
+            ValueError: Unsupported image format or mismatched grids.
             FileNotFoundError: A file does not exist.
             ImportError: nibabel or Pillow is not installed.
         """
-        path, names, source = _role_output(self.outputs, self.artifacts, role)
+        path, names, source, kind = _role_output(self.outputs, self.artifacts, role)
         return outputs.preview_output(
             path, image_path=image_path, labels=names, names_from=source, root=self.root,
+            artifact_kind=kind, frame=frame,
         )
 
     @classmethod
@@ -1076,6 +1139,63 @@ class ModelRun:
         self.close()
 
 
+class TrainingRun(ModelRun):
+    """A trainer running in an isolated worker with cooperative checkpointing."""
+
+    def request_stop(self) -> None:
+        """Let the trainer finish at its next safe stopping point."""
+        job = self._jobs.get(self.job_id)
+        if job.state == "running":
+            (job.control_dir / "stop").touch()
+
+    def progress(self) -> Iterator[dict[str, JsonValue]]:
+        """Yield provider events from the beginning until the worker exits."""
+        job = self._jobs.get(self.job_id)
+        # Opening in append mode also creates the stream if the trainer is still loading.
+        with (job.control_dir / "progress.jsonl").open("a+b") as stream:
+            stream.seek(0)
+            while True:
+                finished = self._jobs.get(self.job_id).state != "running"
+                position = stream.tell()
+                line = stream.readline()
+                if line.endswith(b"\n"):
+                    yield json.loads(line)
+                elif finished:
+                    return
+                else:
+                    stream.seek(position)
+                    self._jobs.get(self.job_id, wait_seconds=0.05)
+
+
+def start_training(
+    model_id: str, arguments: dict[str, JsonValue], *, root: str | Path | None = None,
+) -> TrainingRun:
+    """Start the declared trainer. The supervisor supplies progress and stop callbacks."""
+    spec = registry.get_model(model_id)
+    if spec.train is None:
+        raise ValueError(f"{model_id} does not declare a trainer")
+    trainer = registry.resolve(spec.train)
+    if {"progress", "stop_requested"} & arguments.keys():
+        raise ValueError("progress and stop_requested are supplied by the training supervisor")
+    try:
+        inspect.signature(trainer).bind(**arguments, progress=None, stop_requested=None)
+    except TypeError as error:
+        raise ValueError(f"Invalid training arguments for {model_id}: {error}") from error
+    mlx = runtime_info()["mlx"]
+    if not mlx["usable"]:
+        raise RuntimeError(f"MLX is not usable: {mlx.get('reason')}. {_MLX_HINT}")
+    jobs = Jobs(_root_directory(root))
+    try:
+        job = jobs.start(
+            f"{model_id}:train", "medmlx.training:run",
+            {"trainer": spec.train, "arguments": arguments}, version=spec.version,
+        )
+    except BaseException:
+        jobs.close()
+        raise
+    return TrainingRun(jobs, job.job_id)
+
+
 def start(model_id: str, /, *, root: str | Path | None = None, **arguments: JsonValue) -> ModelRun:
     """Start a model in a supervised worker and return without waiting.
 
@@ -1111,9 +1231,153 @@ def start_run(
     return ModelRun(jobs, submitted["job_id"])
 
 
+def start_cohort_job(
+    jobs: Jobs,
+    model_id: str,
+    preparation: Mapping[str, JsonValue],
+    cases: Sequence[Mapping[str, JsonValue]],
+) -> JobPayload:
+    """Bind cohort preparation and check Metal before starting one cohort worker.
+
+    Raises:
+        LookupError: ``model_id`` is not a discovered model.
+        ValueError: ``cases`` is out of bounds, the model has no cohort loader, or
+            ``preparation`` does not match the loader's signature.
+        RuntimeError: MLX Metal is not usable on this host.
+    """
+    from medmlx.cohort import MAX_CASES
+
+    if not 1 <= len(cases) <= MAX_CASES:
+        raise ValueError(f"A cohort requires 1..{MAX_CASES} cases")
+    spec, arguments = _prepared_arguments(model_id, preparation)
+    arguments["cases"] = [dict(case) for case in cases]
+    job = jobs.start(
+        model_id, "medmlx.cohort:run", arguments,
+        peak_memory_gb=spec.peak_memory_gb, version=spec.version,
+    )
+    return job.to_payload()
+
+
+def _prepared_arguments(
+    model_id: str, preparation: Mapping[str, JsonValue],
+) -> tuple[registry.ModelSpec, dict[str, JsonValue]]:
+    """Bind model-specific loader defaults and admit the Metal runtime before launch."""
+    spec = registry.get_model(model_id)
+    if spec.cohort is None:
+        raise ValueError(f"{model_id} does not declare a prepared cohort adapter")
+    loader = registry.resolve(spec.cohort)
+    bound_preparation = registry.bound_arguments(spec, loader, preparation)
+    try:
+        inspect.signature(loader).bind(**bound_preparation)
+    except TypeError as error:
+        raise ValueError(f"Invalid preparation for {model_id}: {error}") from error
+    mlx = runtime_info()["mlx"]
+    if not mlx["usable"]:
+        raise RuntimeError(f"MLX is not usable: {mlx.get('reason')}. {_MLX_HINT}")
+    return spec, {
+        "prepare": spec.cohort, "operation": registry.operation(spec),
+        "preparation": bound_preparation,
+    }
+
+
+class ModelSession:
+    """One resident worker. Serial submissions return the same CaseResult as a cohort."""
+
+    def __init__(self, jobs: Jobs, job_id: str, channel: Connection, load_seconds: float) -> None:
+        self._jobs = jobs
+        self._job_id = job_id
+        self._channel = channel
+        self._lock = Lock()
+        self.load_seconds = load_seconds
+
+    def submit(self, **case: JsonValue) -> CaseResult:
+        """Run one case. Provider errors are returned in the case and leave the model usable."""
+        packet = json.dumps(case, allow_nan=False).encode()
+        with self._lock:
+            if self._channel.closed:
+                raise RuntimeError("Model session is closed")
+            try:
+                self._channel.send_bytes(packet)
+                entry = json.loads(self._channel.recv_bytes())
+            except (EOFError, ConnectionError) as error:
+                self._channel.close()
+                try:
+                    job = self._jobs.get(self._job_id, wait_seconds=None)
+                    raise ModelRunError(job.to_payload()) from error
+                finally:
+                    self._jobs.close()
+            except BaseException:
+                # An interrupted exchange cannot be paired with a subsequent request.
+                self._channel.close()
+                self._jobs.close()
+                raise
+            return CaseResult.from_entry(entry, self._jobs.root)
+
+    def close(self) -> None:
+        """Finish any current submission, close the provider and wait for GPU memory release."""
+        with self._lock:
+            if self._channel.closed:
+                return
+            self._channel.close()
+            try:
+                job = self._jobs.get(self._job_id, wait_seconds=None)
+                if job.state != "completed":
+                    raise ModelRunError(job.to_payload())
+            finally:
+                self._jobs.close()
+
+    def cancel(self) -> None:
+        """Stop an active submission from another thread and release the worker."""
+        self._jobs.cancel(self._job_id)
+        with self._lock:
+            if not self._channel.closed:
+                self._channel.close()
+                self._jobs.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+def open_session(
+    model_id: str, *, preparation: Mapping[str, JsonValue] | None = None,
+    root: str | Path | None = None,
+) -> ModelSession:
+    """Load a cohort-capable model once and accept cases until close or context exit.
+
+    The loader runs in the supervised worker with its memory reservation. Opening waits
+    for preparation. The returned session's load_seconds measures the provider loader.
+    """
+    spec, arguments = _prepared_arguments(model_id, preparation or {})
+    jobs = Jobs(_root_directory(root))
+    parent, child = Pipe()
+    try:
+        with child:
+            arguments["channel_fd"] = child.fileno()
+            job = jobs.start(
+                model_id, "medmlx.cohort:serve", arguments, channel_fd=child.fileno(),
+                peak_memory_gb=spec.peak_memory_gb, version=spec.version,
+            )
+        try:
+            load_seconds = float(json.loads(parent.recv_bytes()))
+        except (EOFError, ConnectionError) as error:
+            failed = jobs.get(job.job_id, wait_seconds=None)
+            raise ModelRunError(failed.to_payload()) from error
+        return ModelSession(jobs, job.job_id, parent, load_seconds)
+    except BaseException:
+        parent.close()
+        jobs.close()
+        raise
+
+
 def start_cohort(
-    model_id: str, *, preparation: dict[str, JsonValue],
-    cases: Sequence[dict[str, JsonValue]], root: str | Path | None = None,
+    model_id: str,
+    *,
+    preparation: Mapping[str, JsonValue] | None = None,
+    cases: Sequence[Mapping[str, JsonValue]],
+    root: str | Path | None = None,
 ) -> ModelRun:
     """Start a finite cohort with one prepared model in one supervised worker.
 
@@ -1124,37 +1388,19 @@ def start_cohort(
     ``wait()`` returns a ``RunResult`` whose ``cases`` are ``CaseResult`` entries
     in input order, each with ``ok``, its ``outputs`` and ``artifacts`` or its
     ``error``; ordinary case failures do not stop later cases.
-    The worker closes automatically after the last case. Its admission claim
+    The job result also reports the number of cases that succeeded or failed
+    in ``succeeded`` and ``failed``. The worker closes after the last case. Its admission claim
     covers loading through close; cancellation stops its entire process group.
     Start another cohort to select different weights or configuration.
     """
-    from medmlx.cohort import MAX_CASES
-
     directory = _root_directory(root)
-    if not 1 <= len(cases) <= MAX_CASES:
-        raise ValueError(f"A cohort requires 1..{MAX_CASES} cases")
-    spec = registry.get_model(model_id)
-    if spec.cohort is None:
-        raise ValueError(f"{model_id} does not declare a prepared cohort adapter")
-    loader = registry.resolve(spec.cohort)
-    preparation = registry.bound_arguments(spec, loader, preparation)
-    try:
-        inspect.signature(loader).bind(**preparation)
-    except TypeError as error:
-        raise ValueError(f"Invalid preparation for {model_id}: {error}") from error
-    mlx = runtime_info()["mlx"]
-    if not mlx["usable"]:
-        raise RuntimeError(f"MLX is not usable: {mlx.get('reason')}. {_MLX_HINT}")
     jobs = Jobs(directory)
     try:
-        job = jobs.start(model_id, "medmlx.cohort:run",
-                         {"prepare": spec.cohort, "operation": registry.operation(spec),
-                          "preparation": preparation, "cases": list(cases)},
-                         peak_memory_gb=spec.peak_memory_gb, version=spec.version)
+        submitted = start_cohort_job(jobs, model_id, preparation or {}, cases)
     except BaseException:
         jobs.close()
         raise
-    return ModelRun(jobs, job.job_id)
+    return ModelRun(jobs, submitted["job_id"])
 
 
 def run(model_id: str, /, *, root: str | Path | None = None, **arguments: JsonValue) -> RunResult:

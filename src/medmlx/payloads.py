@@ -60,6 +60,7 @@ class WorkerResponse(TypedDict):
     error: NotRequired[WorkerError]
     measured_peak_memory_gb: NotRequired[float]
     memory_metrics: NotRequired[RunMemory]
+    stage_seconds: NotRequired[dict[str, float]]
 
 
 class JobPayload(TypedDict):
@@ -77,6 +78,7 @@ class JobPayload(TypedDict):
     error: NotRequired[WorkerError | None]
     measured_peak_memory_gb: NotRequired[float]
     memory_metrics: NotRequired[RunMemory]
+    stage_seconds: NotRequired[dict[str, float]]
     outputs_error: NotRequired[str]
 
 
@@ -179,14 +181,15 @@ class ParameterPayload(TypedDict):
 class MemoryPeak(TypedDict):
     """Declared peak and the current version's highest measured MLX allocation peak.
 
-    ``effective_peak_memory_gb`` is the larger of the two, the figure compared with free memory;
-    ``peak_memory_source`` names which one, or is ``None`` when neither exists.
+    ``effective_peak_memory_gb`` is the figure compared with available memory. A run check
+    uses the provider's input estimate when available, otherwise the larger of the two
+    model-wide peaks. ``peak_memory_source`` identifies the value used.
     """
 
     peak_memory_gb: float | None
     measured_peak_memory_gb: float | None
     effective_peak_memory_gb: float | None
-    peak_memory_source: Literal["declared", "measured"] | None
+    peak_memory_source: Literal["declared", "measured", "input_estimate"] | None
 
 
 class ModelDescription(ModelListItem, MemoryPeak):
@@ -208,12 +211,18 @@ class LabelSummary(TypedDict):
 
     value: int
     name: str | None
-    voxels: int
-    volume_ml: float
+    voxels: int | None
+    volume_ml: float | None
+    pixels: NotRequired[int]
 
 
 class OutputSummary(TypedDict):
-    """A NIfTI output: geometry, then label sizes for masks or value range for images.
+    """Geometry, mask label sizes or image intensity range.
+
+    NIfTI shape includes canonical spatial and original nonspatial axes. For a
+    multiframe volume, frame identifies the zero-based frame measured.
+    PNG mask shapes are [height, width] and spacing_mm is empty. Each label
+    reports pixels, with voxels and volume_ml set to None.
 
     ``kind`` is ``"labels"`` for integer-valued masks (background 0 excluded from
     ``labels``) and ``"image"`` otherwise.
@@ -221,6 +230,7 @@ class OutputSummary(TypedDict):
 
     path: str
     shape: list[int]
+    frame: NotRequired[int]
     spacing_mm: list[float]
     dtype: str
     kind: str
@@ -315,6 +325,7 @@ class ImageCheck(TypedDict):
     parameter: str
     path: str
     shape: list[int] | None
+    spacing_mm: NotRequired[list[float] | None]
     valid: bool
     reason: str | None
 

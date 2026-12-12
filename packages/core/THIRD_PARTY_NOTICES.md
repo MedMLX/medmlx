@@ -1,5 +1,9 @@
 # Third-party notices
 
+The attention window operations in `src/medmlx_core/attention_windows.py` are
+derived from MedSAM2 and SAM 2. Copyright Meta Platforms, Inc. and affiliates.
+Licensed under the Apache License, Version 2.0.
+
 `src/medmlx_core/sliding_window.py` implements algorithms derived from MONAI
 1.6.0 `monai/inferers/utils.py` and `monai/data/utils.py`.
 
@@ -9,8 +13,8 @@ The NumPy/MLX implementation, restricted output/device API, and validation are
 modifications made in this extraction and licensed under Apache-2.0;
 the upstream MONAI portions retain their Apache license.
 
-`src/medmlx_core/channel_last.py` retains layer arithmetic translated from
-MONAI 1.4.0 for the source-pinned released network graphs. The shared class is
+`src/medmlx_core/channel_last.py` includes 3D attention-window layouts and layer
+arithmetic translated from MONAI 1.4.0 for the released networks. The shared class is
 used by the SwinUNETR and FlexibleUNet model packages. MONAI Consortium
 copyright and Apache-2.0 obligations apply; the complete original license is
 retained below.

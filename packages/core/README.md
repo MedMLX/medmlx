@@ -1,16 +1,22 @@
+<div align="center">
+
 # medmlx-core
 
 Shared MLX building blocks for MedMLX medical imaging models on Apple Silicon.
 
-[Models and weights](https://huggingface.co/MedMLX)
-
+[![PyPI](https://img.shields.io/pypi/v/medmlx-core)](https://pypi.org/project/medmlx-core/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/medmlx-core.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
+[![MedMLX](https://img.shields.io/badge/MedMLX-core-A51C30)](https://github.com/MedMLX/medmlx)
+
+[MedMLX](https://github.com/MedMLX/medmlx) · [Browse models](https://medmlx.org/models/) · [Weights](https://huggingface.co/MedMLX)
+
+**Apple Silicon · Metal · Python 3.13 / 3.14** · [uv](https://docs.astral.sh/uv/)
+
+</div>
 
 - 3D convolutions, resampling and sliding-window inference
 - Tensor layouts, precision helpers and checkpoint conversion
 - Saved-graph inference and registration geometry
-
-**Apple Silicon · Metal · Python 3.13 / 3.14** · [uv](https://docs.astral.sh/uv/)
 
 ## Quick start
 

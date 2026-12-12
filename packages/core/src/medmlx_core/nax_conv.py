@@ -732,6 +732,19 @@ def nax_conv3d(
         )
     width = int(packed.shape[-1])
     out_channels = int(bias.shape[-1])
+    # Large channels-last stages can split each input fragment in registers,
+    # avoiding a full padded volume and its write/read traffic.
+    if (
+        channels_last and exact and steps == (1, 1, 1) and not upsample
+        and affine is None and activation == "none" and output_scale == 1.0
+        and residual is None and bias.ndim == 1 and bias.dtype == mx.float32
+        and in_channels == width == out_channels and in_channels in (32, 64)
+        and w % 32 == 0 and 32768 <= d * h * w < 2**32
+    ):
+        from medmlx_core.nax_dual_conv import direct_conv3d
+
+        return direct_conv3d(x, packed, bias, mx)
+
     q, p = w + 2, (h + 2) * (w + 2)
     grid = tuple((n - 1) // s + 1 for n, s in zip((d, h, w), steps, strict=True))
     pack_ncdhw, pack_ndhwc, conv_kernel, reduce_kernel = _kernels(mx)
@@ -772,6 +785,17 @@ def nax_conv3d(
     if not upsample and channels >= _SPLIT_MIN_CHANNELS and can_split:
         while split < 9 and threadgroups * split < _SPLIT_TARGET_THREADGROUPS:
             split *= 3
+
+    # Keep the tap split fixed. Changing it would change FP32 reduction
+    # order. Smaller threadgroups expose more independent work on these grids.
+    if (
+        exact and channels_last and batch == 1 and not upsample
+        and steps == (1, 1, 1) and in_channels == out_channels and d == h == w
+    ):
+        if d == 32 and in_channels == 128:
+            simdgroup_rows = 2
+        elif d == 4 and in_channels == 320:
+            simdgroup_rows = 1
 
     zero_arr, one_arr = _scalars(mx)
     scaled = output_scale != 1.0

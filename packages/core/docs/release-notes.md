@@ -2,14 +2,20 @@
 
 ## 0.3.6
 
-Adds shared Metal 3D normalization and dual-input convolution kernels, cuts memory on large 3D convolutions, and speeds up sliding-window stitching.
+Adds shared Metal 3D normalization and fused convolutions, speeds up sliding-window stitching, and tightens NIfTI and weight-cache safety checks.
 
 ### Highlights
 
-- **Shared Metal 3D normalization and fused convolutions.** Adds native NDHWC instance and group normalization kernels (`instance_norm_affine_ndhwc`, `dual_instance_norm_add_act_ndhwc`, `group_norm_affine_ndhwc`), adds fused activation and residual options to `native_group_norm`, and adds `nax_dual_conv3d` to sum two 3×3×3 convolutions in one M5 kernel without concatenating inputs.
-- **Lower peak memory on large 3D convolutions.** Depth-slabbed 3D convolutions wait for the GPU between slabs so large volumes no longer hold a second output copy when the CPU is busy (on a loaded M5 Max, 6 of 130 convolutions on a 256×512×512 FP16 volume previously peaked near 10 GB instead of 5.3 GB; [measurements](https://github.com/MedMLX/medmlx/blob/core-v0.3.6/packages/core/docs/technical.md#3d-convolution-depth-slabs)). Full-precision 3D convolutions also check borders inline instead of allocating a padded input copy.
-- **Faster sliding-window accumulation and Metal streaming.** Sliding-window inference accumulates slabs in a ring buffer (`14.0 ms` vs `15.0 ms` per warm call on an M5 Max 16-channel CT crop), exports `MlxSlabAccumulator` from `medmlx_core.sliding_window`, and accepts an `mlx_sink` callback to reduce output slabs directly on Metal.
-- **Slab eligibility and runtime compatibility.** Exposes convolution slab eligibility checks before block compilation, applies model-specific NAX settings to flash attention, accepts local and post-release MLX builds (`0.32.5+metal`, `0.32.5.post1`), and adds the `medmlx-core[postprocess]` extra with support for nonstandard boolean arrays in largest-component filtering.
+- **More 3D operations on Metal.** Model runtimes can use shared Metal instance and group normalization, fused residual activations, and dual-input 3D convolutions without extra input copies.
+- **Faster sliding-window stitching.** Warm sliding-window calls drop from 15.0 ms to 14.0 ms on an M5 Max CT crop, and runtimes can stream stitched slabs directly on Metal with `MlxSlabAccumulator`.
+- **Safer image loading and weight caches.** `read_volume` and graph execution reject oversized NIfTI headers and tensors before allocating memory, and managed weight caches verify directory ownership and permissions.
+- **Optional postprocessing and selective weights.** Install `medmlx-core[postprocess]` for SciPy-backed largest-component filtering, and automatic downloads now support selective `siam-v4` model weights.
+
+### Fixes
+
+- **Prevent memory spikes in large 3D convolutions.** Under heavy CPU load, large 3D convolutions on M5 Macs could temporarily double peak memory (near 10 GB instead of 5.3 GB on a 256×512×512 FP16 volume). [Measurements](https://github.com/MedMLX/medmlx/blob/core-v0.3.6/packages/core/docs/technical.md#3d-convolution-depth-slabs)
+- **Accept local and post-release MLX versions.** Runtime checks now accept version strings such as `0.32.5+metal` and `0.32.5.post1`.
+- **Handle nonstandard boolean masks.** Largest-component filtering now handles arbitrary boolean byte values and raises a clear missing-dependency error when SciPy is not installed.
 
 ## 0.3.5
 

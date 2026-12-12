@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import monotonic, sleep
 
 import pytest
 
@@ -27,12 +29,16 @@ class Prepared:
     def run(self, *, image_path, output_path, seconds=0):
         if self.failed_case is not None and self.failed_case() is not None:
             raise RuntimeError("Failed case is still retained")
+        if image_path == "crash":
+            os._exit(3)
         if image_path == "invalid-result":
             class TensorOwner:
                 pass
             owner = TensorOwner()
             self.failed_case = weakref.ref(owner)
             return {"tensor": owner}
+        if seconds:
+            Path(output_path + ".started").touch()
         time.sleep(seconds)
         if Path(image_path).resolve() == Path(output_path).resolve():
             raise ValueError("Input/output alias")
@@ -73,7 +79,7 @@ def test_cohort_reuses_preparation_reports_case_errors_and_closes(
     result = medmlx.start_cohort("threshold", preparation={
         "close_path": str(closed), "weights_path": str(weights),
     }, cases=cases, root=tmp_path).wait(timeout=10)
-    assert result.result == {"cases": [
+    assert result.result == {"succeeded": 2, "failed": 2, "cases": [
         {"index": 0, "ok": True, "result": {"output_path": "a.json", "foreground": 2}},
         {"index": 1, "ok": False, "error": {"type": "ValueError", "message": "Input/output alias"}},
         {"index": 2, "ok": False, "error": {
@@ -144,3 +150,64 @@ def test_cohort_rejects_unbounded_and_case_configuration_before_output(
     assert not (tmp_path / "partial.json").exists()
     assert closed.exists()
     assert memory.active_runs() == []
+
+
+def test_session_accepts_later_cases_and_releases_reservation(
+    model_site: Path, tmp_path: Path,
+) -> None:
+    _provider(model_site)
+    weights = tmp_path / "weights.json"
+    closed = tmp_path / "closed"
+    preparation = {"weights_path": weights.name, "close_path": closed.name}
+    weights.write_text("0.1")
+    with medmlx.open_session("threshold", root=tmp_path, preparation=preparation) as session:
+        assert session.load_seconds > 0
+        weights.unlink()
+        bad = session.submit(image_path="absent.json", output_path="missing.json")
+        assert not bad.ok and bad.error and bad.error["type"] == "FileNotFoundError"
+        with pytest.raises(RuntimeError):
+            medmlx.open_session("threshold", root=tmp_path, preparation=preparation)
+        (tmp_path / "new.json").write_text("[0.2, 0.7]")
+        good = session.submit(image_path="new.json", output_path="mask.json")
+        assert good.ok and good.index == 1
+        assert json.loads((tmp_path / "mask.json").read_text()) == [False, True]
+    assert closed.exists()
+    assert memory.active_runs() == []
+    session.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        session.submit()
+    with pytest.raises(medmlx.ModelRunError, match=r"weights\.json"):
+        medmlx.open_session("threshold", root=tmp_path, preparation=preparation)
+    assert memory.active_runs() == []
+
+
+def test_session_worker_crash_releases_model(model_site: Path, tmp_path: Path) -> None:
+    _provider(model_site)
+    (tmp_path / "weights").write_text("0")
+    with medmlx.open_session("threshold", root=tmp_path, preparation={
+        "close_path": "closed", "weights_path": "weights",
+    }) as session, pytest.raises(medmlx.ModelRunError) as error:
+        session.submit(image_path="crash", output_path="unused")
+    assert error.value.job["exit_code"] == 3
+    assert memory.active_runs() == []
+
+
+def test_session_cancellation_interrupts_a_submission(model_site: Path, tmp_path: Path) -> None:
+    _provider(model_site)
+    (tmp_path / "weights").write_text("0")
+    with medmlx.open_session("threshold", root=tmp_path, preparation={
+        "close_path": "closed", "weights_path": "weights",
+    }) as session, ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(session.submit, image_path="case", output_path="unused", seconds=60)
+        deadline = monotonic() + 5
+        while not (tmp_path / "unused.started").exists():
+            if monotonic() >= deadline:
+                session.cancel()
+                pytest.fail("Worker did not start the submitted case")
+            sleep(0.01)
+        session.cancel()
+        with pytest.raises(medmlx.ModelRunError) as error:
+            pending.result(timeout=5)
+        assert error.value.state == "cancelled"
+    assert memory.active_runs() == []
+    assert not (tmp_path / "unused").exists()

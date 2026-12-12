@@ -60,16 +60,21 @@ def _labels(value: JsonValue) -> dict[int, str] | None:
 def _run(request: dict[str, JsonValue]) -> object:
     action = _string(request, "action")
     root = _optional_string(request, "root")
+    frame = request.get("frame", 0)
+    if type(frame) is not int:
+        raise ValueError("Medical output frame must be an integer")
     if action == "summarize":
         summary = outputs.summarize_output(
-            _string(request, "path"), labels=_labels(request.get("labels")), root=root,
+            _string(request, "path"), artifact_kind=_optional_string(request, "artifact_kind"),
+            labels=_labels(request.get("labels")), root=root, frame=frame,
         )
         summary["names_from"] = cast(OutputNamesFrom, request.get("names_from"))
         return summary
     if action == "preview":
         png, summary = outputs.preview_with_summary(
             _string(request, "path"), image_path=_optional_string(request, "image_path"),
-            root=root, labels=_labels(request.get("labels")),
+            artifact_kind=_optional_string(request, "artifact_kind"),
+            root=root, labels=_labels(request.get("labels")), frame=frame,
             names_from=cast(OutputNamesFrom, request.get("names_from")),
         )
         return {"png": base64.b64encode(png).decode("ascii"), "summary": summary}

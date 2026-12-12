@@ -27,6 +27,27 @@ class ChannelLastGraph:
         self.w = weights
         self.mx = mx
 
+    @staticmethod
+    def partition(x: Array, window: tuple[int, ...]) -> Array:
+        """Split a padded NDHWC volume into (batch * windows, tokens, channels).
+
+        Each spatial extent must be divisible by its window size. Windows and their
+        tokens both follow depth, height, width order, with width varying fastest.
+        """
+        import mlx.core as mx
+
+        b, d, h, w, c = x.shape
+        wd, wh, ww = window
+        grid = mx.reshape(x, (b, d // wd, wd, h // wh, wh, w // ww, ww, c))
+        return mx.reshape(mx.transpose(grid, (0, 1, 3, 5, 2, 4, 6, 7)), (-1, wd * wh * ww, c))
+
+    def reverse(self, x: Array, window: tuple[int, ...], shape: tuple[int, ...]) -> Array:
+        """Restore partitioned tokens to the padded NDHWC volume of the given shape."""
+        b, d, h, w, c = shape
+        wd, wh, ww = window
+        grid = self.mx.reshape(x, (b, d // wd, h // wh, w // ww, wd, wh, ww, c))
+        return self.mx.reshape(self.mx.transpose(grid, (0, 1, 4, 2, 5, 3, 6, 7)), shape)
+
     def conv(
         self, x: Array, name: str, *, padding: int = 0, stride: int = 1, groups: int = 1
     ) -> Array:

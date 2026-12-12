@@ -56,7 +56,7 @@ def test_outputs_report_named_volumes_and_a_preview(
     mask[2:6, 2:6, 4] = 1  # 16 voxels of 2 x 2 x 5 mm = 0.32 mL
     mask[10:12, 10:12, 4:6] = 2
     affine = np.diag([2.0, 2.0, 5.0, 1.0])
-    nib.save(nib.Nifti1Image(mask, affine), tmp_path / "mask.nii.gz")
+    nib.save(nib.Nifti1Image(np.stack((0 * mask, mask), axis=-1), affine), tmp_path / "mask.nii.gz")
     scan = ct_crop((20, 20, 10)).astype(np.int16)
     nib.save(nib.Nifti1Image(scan, affine), tmp_path / "ct.nii.gz")
 
@@ -66,15 +66,16 @@ def test_outputs_report_named_volumes_and_a_preview(
         assert description["labels"] == {"1": "liver", "2": "spleen"}
         assert description["example_arguments"] == {"seconds": 0}
         result = await client.call_tool(
-            "summarize_output", {"path": "mask.nii.gz", "model_id": "labelled"})
+            "summarize_output", {"path": "mask.nii.gz", "frame": 1, "model_id": "labelled"})
         summary = cast(OutputSummary, result.structured_content)
         assert summary["kind"] == "labels" and summary["spacing_mm"] == [2.0, 2.0, 5.0]
         assert summary["names_from"] == "declaration"
-        assert medmlx.summarize_output("mask.nii.gz", model_id="labelled", root=tmp_path) == summary
+        assert medmlx.summarize_output(
+            "mask.nii.gz", model_id="labelled", root=tmp_path, frame=1) == summary
         assert [(row["name"], row["voxels"], row["volume_ml"]) for row in summary["labels"]] == [
             ("liver", 16, 0.32), ("spleen", 8, 0.16)]
         preview = await client.call_tool(
-            "preview_output", {"path": "mask.nii.gz", "image_path": "ct.nii.gz",
+            "preview_output", {"path": "mask.nii.gz", "image_path": "ct.nii.gz", "frame": 1,
                                "model_id": "labelled"})
         assert preview.structured_content == summary
         image = next(item for item in preview.content if item.type == "image")
@@ -94,14 +95,21 @@ def test_output_tools_use_run_names_for_the_resolved_file(
 ) -> None:
     mask = tmp_path / "mask.nii.gz"
     nib.save(nib.Nifti1Image(np.array([0, 1, 2], dtype=np.uint8).reshape(3, 1, 1), np.eye(4)), mask)
+    Image.fromarray(np.array([[0, 255]], dtype=np.uint8)).save(tmp_path / "tools.png")
     alias = tmp_path / "alias.nii.gz"
     alias.symlink_to(mask)
+    nib.save(nib.Nifti1Image(np.arange(4, dtype=np.int16).reshape(2, 2, 1), np.eye(4)),
+             tmp_path / "scan.nii")
 
     async def run() -> None:
         async with Client(build_server(tmp_path)) as client:
             started = await client.call_tool("run_model", {"model_id": "labelled", "arguments": {
-                "outputs": {"other": "other/mask.nii.gz", "mask": "./mask.nii.gz"},
+                "outputs": {"other": "other/mask.nii.gz", "mask": "./mask.nii.gz",
+                            "tools": "tools.png", "scan": "scan.nii"},
                 "artifacts": {
+                    "scan": {"kind": "synthetic_image", "coordinate_space": "image_physical"},
+                    "tools": {"kind": "binary_mask", "coordinate_space": "pixel",
+                              "labels": [{"value": 255, "name": "tools"}]},
                     "other": {"kind": "binary_mask", "coordinate_space": "image_voxel",
                               "labels": [{"value": 1, "name": "wrong"}]},
                     "mask": {"kind": "label_map", "coordinate_space": "image_voxel",
@@ -128,6 +136,19 @@ def test_output_tools_use_run_names_for_the_resolved_file(
             with Image.open(io.BytesIO(base64.b64decode(image.data))) as picture:
                 assert picture.info["names_from"] == "outputs"
                 assert json.loads(picture.info["labels"]) == summary["labels"]
+
+            for file, kind in (("tools.png", "labels"), ("scan.nii", "image")):
+                args = {"path": file, "job_id": job_id}
+                measured = await client.call_tool("summarize_output", args)
+                rendered = await client.call_tool("preview_output", args)
+                values = cast(OutputSummary, measured.structured_content)
+                assert rendered.structured_content == values
+                assert values["kind"] == kind
+                if kind == "labels":
+                    assert values["labels"][0].get("pixels") == 1
+                    assert values["labels"][0]["name"] == "tools"
+                else:
+                    assert values["value_range"] == [0, 3]
 
     anyio.run(run)
 
@@ -231,17 +252,23 @@ def test_output_summary_treats_many_uint16_values_as_an_image(tmp_path: Path) ->
     assert summary["value_range"] == [float(data.min()), float(data.max())]
 
 
-def test_multiframe_summary_and_preview_match_the_first_spatial_frame(tmp_path: Path) -> None:
-    first, series = tmp_path / "first.nii.gz", tmp_path / "series.nii.gz"
+def test_multiframe_summary_and_preview_select_the_requested_frame(tmp_path: Path) -> None:
+    reference, series = tmp_path / "reference.nii.gz", tmp_path / "series.nii.gz"
     frame = np.arange(24, dtype=np.int16).reshape(2, 3, 4)
     affine = np.array([[0, 0, -4, 12], [-2, 0, 0, 4], [0, 3, 0, 0], [0, 0, 0, 1.]])
-    nib.save(nib.Nifti1Image(frame, affine), first)
     nib.save(nib.Nifti1Image(np.stack((frame, frame + 100), axis=-1), affine), series)
 
-    expected = medmlx.summarize_output(first)
-    expected["path"] = str(series.resolve())
-    assert medmlx.summarize_output(series) == expected
-    assert medmlx.preview_output(series) == medmlx.preview_output(first)
+    default = medmlx.summarize_output(series)
+    assert default["shape"] == [4, 2, 3, 2] and default.get("frame") == 0
+    for index, data in enumerate((frame, frame + 100)):
+        nib.save(nib.Nifti1Image(data, affine), reference)
+        expected = medmlx.summarize_output(reference)
+        summary = medmlx.summarize_output(series, frame=index)
+        assert summary["labels"] == expected["labels"] and summary.get("frame") == index
+        assert medmlx.preview_output(series, frame=index) == medmlx.preview_output(reference)
+    for outside in (-1, 2):
+        with pytest.raises(ValueError, match="frame"):
+            medmlx.summarize_output(series, frame=outside)
 
 
 def test_reoriented_2d_mask_and_overlay_match_a_single_slice_volume(tmp_path: Path) -> None:
@@ -278,25 +305,15 @@ def test_overlay_matches_a_scan_stored_with_a_reversed_slice_axis(tmp_path: Path
     affine = np.diag([2., 3., 4., 1.])
     scan = ct_crop(labels.shape).astype(np.int16)
     nib.save(nib.Nifti1Image(labels, affine), mask)
-    nib.save(nib.Nifti1Image(scan, affine), reference)
     # The first storage axis runs superior to inferior, followed by x and y.
     frame = scan[:, :, ::-1].transpose(2, 0, 1)
     native_affine = np.array([[0, 2, 0, 0], [0, 0, 3, 0], [-4, 0, 0, 24], [0, 0, 0, 1.]])
     nib.save(nib.Nifti1Image(np.stack([frame, -frame], axis=3), native_affine), native)
-    assert medmlx.preview_output(mask, image_path=native) == medmlx.preview_output(
-        mask, image_path=reference)
-
-
-@given(height=st.integers(1, 32), width=st.integers(1, 32), label=st.integers(0, 255))
-@settings(max_examples=24, deadline=None)
-def test_output_summary_rejects_a_mask_that_is_not_nifti(
-    height: int, width: int, label: int,
-) -> None:
-    with TemporaryDirectory() as directory:
-        mask = Path(directory) / "mask.png"
-        Image.fromarray(np.full((height, width), label, dtype=np.uint8)).save(mask)
-        with pytest.raises(ValueError, match="is not a NIfTI image"):
-            medmlx.summarize_output(mask)
+    nib.save(nib.Nifti1Image(np.stack((labels, labels), axis=-1), affine), mask)
+    for index, data in enumerate((scan, -scan)):
+        nib.save(nib.Nifti1Image(data, affine), reference)
+        assert medmlx.preview_output(mask, image_path=native, frame=index) == medmlx.preview_output(
+            mask, image_path=reference, frame=index)
 
 
 @pytest.mark.parametrize("difference", ["origin", "spacing", "shear", "units"])
@@ -364,13 +381,17 @@ def test_output_summary_uses_voxel_volume_for_sheared_affines(
 
 @pytest.fixture
 def dicom_folder(tmp_path: Path) -> Path:
+    return _write_dicom_stack(tmp_path, (0., 2., 4.))
+
+
+def _write_dicom_stack(tmp_path: Path, positions: tuple[float, ...]) -> Path:
     folder = tmp_path / "dicom"
     folder.mkdir()
     pixels = ct_crop((4, 5, 3)).astype(np.int16)
-    for index in range(3):
+    for index, z in enumerate(positions):
         plane = sitk.GetImageFromArray(pixels[:, :, index][None])
         plane.SetSpacing((0.5, 0.5, 2.0))
-        plane.SetOrigin((0.0, 0.0, index * 2.0))
+        plane.SetOrigin((0.0, 0.0, z))
         for tag, value in (("0008|0060", "CT"), ("0020|000e", "1.2.3"), ("0020|000d", "1.2"),
                            ("0020|0013", str(index + 1)), ("0008|103e", "Test series")):
             plane.SetMetaData(tag, value)
@@ -388,6 +409,38 @@ def test_dicom_series_converts_to_nifti_once(tmp_path: Path, dicom_folder: Path)
     assert converted["shape"] == [5, 4, 3] and converted["spacing_mm"] == [0.5, 0.5, 2.0]
     with pytest.raises(FileExistsError):
         medmlx.convert_dicom(dicom_folder, tmp_path / "ct.nii.gz")
+
+
+def test_dicom_conversion_rejects_displaced_slice(tmp_path: Path) -> None:
+    folder = _write_dicom_stack(tmp_path, (0., 1., 4.))
+    target = tmp_path / "ct.nii.gz"
+    with pytest.raises(ValueError, match="slice"):
+        medmlx.convert_dicom(folder, target)
+    assert not target.exists()
+
+
+def test_enhanced_ct_checks_each_frame_position(tmp_path: Path) -> None:
+    from pydicom.dataset import Dataset
+    from pydicom.filereader import dcmread
+
+    folder = tmp_path / "enhanced"
+    folder.mkdir()
+    file = folder / "scan.dcm"
+    image = sitk.GetImageFromArray(np.arange(60, dtype=np.int16).reshape(3, 4, 5))
+    image.SetSpacing((0.5, 0.5, 2.0))
+    image.SetMetaData("0008|0060", "CT")
+    sitk.WriteImage(image, str(file))
+    medmlx.convert_dicom(folder, tmp_path / "regular.nii")
+    header = dcmread(file)
+    groups = cast(list[Dataset], header.PerFrameFunctionalGroupsSequence)
+    planes = cast(list[Dataset], groups[1].PlanePositionSequence)
+    planes[0].ImagePositionPatient = [0., 0., 1.]
+    with file.open("wb") as stream:
+        header.save_as(stream)
+    target = tmp_path / "uneven.nii"
+    with pytest.raises(ValueError, match="slice"):
+        medmlx.convert_dicom(folder, target)
+    assert not target.exists()
 
 
 def test_restricted_dicom_conversion(tmp_path: Path, dicom_folder: Path) -> None:
@@ -429,3 +482,60 @@ def test_dicom_conversion_preserves_destination_on_write_failure_or_conflict(
         assert not target.exists()
     else:
         assert target.read_bytes() == b"concurrent output"
+
+
+def test_declared_ct_and_mask_with_identical_voxels(tmp_path: Path, labelled_site: Path) -> None:
+    array = np.arange(8, dtype=np.int16).reshape((2, 2, 2))
+    nifti = nib.Nifti1Image(array, np.eye(4))
+    for filename in ("ct.nii", "mask.nii"):
+        nib.save(nifti, tmp_path / filename)
+    result = medmlx.run(
+        "labelled", root=tmp_path, outputs={"ct": "ct.nii", "mask": "mask.nii"},
+        artifacts={
+            "ct": {"kind": "synthetic_image", "coordinate_space": "image_physical", "units": "HU"},
+            "mask": {"kind": "label_map", "coordinate_space": "image_voxel", "labels": []},
+        },
+    )
+    image = result.summarize("ct")
+    assert image["kind"] == "image" and image["value_range"] == [0, 7] and not image["labels"]
+    assert len(result.summarize("mask")["labels"]) == 7
+    with Image.open(io.BytesIO(result.preview("ct"))) as rendered:
+        pixels = np.asarray(rendered)
+        assert pixels.max() > pixels.min()
+        np.testing.assert_array_equal(pixels[..., 0], pixels[..., 1])
+        np.testing.assert_array_equal(pixels[..., 1], pixels[..., 2])
+
+
+@pytest.mark.parametrize("value", [1, 255])
+def test_pixel_mask_counts_and_oriented_overlay(tmp_path: Path, value: int) -> None:
+    pixels = np.zeros((20, 40), dtype=np.uint8)
+    pixels[:10, :20] = value
+    Image.fromarray(pixels).save(tmp_path / "mask.png")
+    Image.new("RGB", (40, 20), (20, 40, 60)).save(tmp_path / "frame.png")
+    labels = {value: "structure"}
+    summary = medmlx.summarize_output("mask.png", root=tmp_path, labels=labels)
+    assert summary["shape"] == [20, 40] and summary["spacing_mm"] == []
+    assert summary["labels"] == [
+        {"value": value, "name": "structure", "pixels": 200, "voxels": None, "volume_ml": None},
+    ]
+    rendered = medmlx.preview_output(
+        "mask.png", image_path="frame.png", root=tmp_path, labels=labels,
+    )
+    with Image.open(io.BytesIO(rendered)) as preview:
+        assert preview.getpixel((100, 60)) != (20, 40, 60)
+        assert preview.getpixel((400, 60)) == (20, 40, 60)
+        assert preview.getpixel((100, 200)) == (20, 40, 60)
+        assert json.loads(preview.info["labels"]) == summary["labels"]
+
+
+def test_radiograph_overlay_preserves_contrast_above_eight_bits(tmp_path: Path) -> None:
+    frame = np.full((16, 16), 512, dtype=np.uint16)
+    frame[:, 8:] = 4096
+    Image.fromarray(frame).save(tmp_path / "radiograph.png")
+    mask = np.zeros(frame.shape, dtype=np.uint8)
+    mask[0, 0] = 1
+    Image.fromarray(mask).save(tmp_path / "mask.png")
+    png = medmlx.preview_output("mask.png", image_path="radiograph.png", root=tmp_path)
+    with Image.open(io.BytesIO(png)) as preview:
+        assert preview.getpixel((64, 256)) == (0, 0, 0)
+        assert preview.getpixel((448, 256)) == (255, 255, 255)

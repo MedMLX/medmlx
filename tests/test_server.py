@@ -34,8 +34,8 @@ from tests.conftest import BROKEN_MLX, NO_METAL_MLX, add_distribution, set_mlx
 _TOOLS = {
     "cancel_job", "check_run", "describe_model", "get_job", "list_jobs", "list_models",
     "list_checkpoints", "list_packages", "model_readiness", "setup_model", "run_model",
-    "runtime_info", "list_dicom_series", "convert_dicom", "summarize_output", "preview_output",
-    "memory_status",
+    "run_cohort", "runtime_info", "list_dicom_series", "convert_dicom", "summarize_output",
+    "preview_output", "memory_status",
 }
 _SERVED = ["crashing", "failing", "sleeper", "threshold"]
 # Real MedMLX packages may be installed alongside the fakes; assertions look only at the fakes.
@@ -125,6 +125,67 @@ def test_run_model_executes_in_the_root_and_returns_the_result(
 
     _with_client(tmp_path, body, restricted=restricted)
     assert json.loads((tmp_path / "mask.json").read_text()) == [False, True, True]
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+def test_run_cohort_tool_executes_multiple_cases_and_enforces_root(
+    model_site: Path, tmp_path: Path, restricted: bool,
+) -> None:
+    provider = model_site / "fakemlx" / "__init__.py"
+    provider.write_text(
+        provider.read_text()
+        + '\nTHRESHOLD["cohort"] = "fakemlx:load_model"\n'
+        + "class _CohortModel:\n"
+        + "    def __init__(self, level=0.5):\n"
+        + "        self.level = level\n"
+        + "    def run(self, *, image_path, output_path):\n"
+        + "        return run(image_path, output_path, level=self.level)\n"
+        + "    def close(self):\n"
+        + "        pass\n"
+        + "def load_model(*, level=0.5):\n"
+        + "    return _CohortModel(level=level)\n"
+    )
+    (tmp_path / "a.json").write_text("[0.2, 0.8]")
+    (tmp_path / "b.json").write_text("[0.9, 0.9]")
+
+    async def body(client: Client) -> None:
+        started = await _call(
+            client,
+            "run_cohort",
+            {
+                "model_id": "threshold",
+                "preparation": {"level": 0.5},
+                "cases": [
+                    {"image_path": "a.json", "output_path": "out_a.json"},
+                    {"image_path": "b.json", "output_path": "out_b.json"},
+                ],
+            },
+            JobPayload,
+        )
+        job = await _call(
+            client, "get_job", {"job_id": started["job_id"], "wait_seconds": 60}, JobPayload,
+        )
+        assert job["state"] == "completed", job["log_tail"]
+        assert job.get("result") == {
+            "succeeded": 2, "failed": 0,
+            "cases": [
+                {"index": 0, "ok": True, "result": {"output_path": "out_a.json", "foreground": 1}},
+                {"index": 1, "ok": True, "result": {"output_path": "out_b.json", "foreground": 2}},
+            ]
+        }
+        if restricted:
+            blocked = await client.call_tool(
+                "run_cohort",
+                {
+                    "model_id": "threshold",
+                    "cases": [{"image_path": "/etc/hosts", "output_path": "out_c.json"}],
+                },
+            )
+            assert blocked.is_error
+
+    _with_client(tmp_path, body, restricted=restricted)
+    assert json.loads((tmp_path / "out_a.json").read_text()) == [False, True]
+    assert json.loads((tmp_path / "out_b.json").read_text()) == [True, True]
 
 
 def test_worker_failures_are_reported_and_the_server_keeps_serving(

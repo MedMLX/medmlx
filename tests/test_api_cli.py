@@ -52,6 +52,33 @@ def test_python_and_cli_execute_the_same_runner_and_report_failures(
     assert failed.returncode == 1
 
 
+def test_training_worker_streams_progress_and_stops_cooperatively(
+    model_site: Path, tmp_path: Path,
+) -> None:
+    provider = model_site / "fakemlx" / "__init__.py"
+    with provider.open("a") as stream:
+        stream.write("""
+THRESHOLD["train"] = "fakemlx:train"
+
+def train(*, progress, stop_requested):
+    import time
+    progress(epoch=1)
+    deadline = time.monotonic() + 10
+    while not stop_requested():
+        if time.monotonic() > deadline:
+            raise TimeoutError("trainer did not receive a stop request")
+        time.sleep(0.01)
+    progress(stage="exporting")
+    return {"status": "stopped"}
+""")
+    with medmlx.start_training("threshold", {}, root=tmp_path) as training:
+        events = training.progress()
+        assert next(events) == {"epoch": 1}
+        training.request_stop()
+        assert list(events) == [{"stage": "exporting"}]
+        assert training.wait().result == {"status": "stopped"}
+
+
 @pytest.mark.parametrize("text", ['{"x": [1e400]}', '{"x": NaN}', "[]", "{"])
 def test_arguments_reject_nonfinite_values_nonobjects_and_bad_json(
     tmp_path: Path, text: str,
@@ -144,3 +171,82 @@ def test_setup_cli_emits_only_progress_json_on_stderr(
         ]
     else:
         assert captured.err == ""
+
+
+def test_cli_memory_cohort_summarize_preview_and_dicom(
+    model_site: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exercise the new CLI subcommands against real outputs and a fake cohort provider."""
+    import nibabel as nib
+    import numpy as np
+
+    assert cli.main(["memory"]) == 0
+    mem = json.loads(capsys.readouterr().out)
+    assert "available_gb" in mem and "active_runs" in mem
+
+    # Cohort CLI runs multiple cases with one loaded provider.
+    provider = model_site / "fakemlx" / "__init__.py"
+    provider.write_text(
+        provider.read_text()
+        + '\nTHRESHOLD["cohort"] = "fakemlx:load_model"\n'
+        + "class _CliCohort:\n"
+        + "    def __init__(self, level=0.5):\n"
+        + "        self.level = level\n"
+        + "    def run(self, *, image_path, output_path):\n"
+        + "        return run(image_path, output_path, level=self.level)\n"
+        + "    def close(self):\n"
+        + "        pass\n"
+        + "def load_model(*, level=0.5):\n"
+        + "    return _CliCohort(level=level)\n"
+    )
+    (tmp_path / "in.json").write_text("[0.2, 0.9]")
+    prep_file = tmp_path / "prep.json"
+    prep_file.write_text('{"level": 0.5}')
+    cases_file = tmp_path / "cases.json"
+    for failures in (0, 1, 2):
+        cases_file.write_text(json.dumps([
+            {"image_path": "missing.json" if i < failures else "in.json",
+             "output_path": f"out{i}.json"} for i in range(2)
+        ]))
+        status = cli.main([
+            "cohort", "threshold", "--preparation", str(prep_file),
+            "--cases", str(cases_file), "--root", str(tmp_path),
+        ])
+        cohort_job = json.loads(capsys.readouterr().out)
+        assert status == int(failures > 0)
+        assert cohort_job["state"] == "completed"
+        assert cohort_job["result"]["succeeded"] == 2 - failures
+        assert cohort_job["result"]["failed"] == failures
+        assert [case["ok"] for case in cohort_job["result"]["cases"]] == [
+            i >= failures for i in range(2)
+        ]
+
+    mask = np.zeros((8, 8, 4), dtype=np.uint8)
+    mask[2:6, 2:6, 1:3] = 1
+    mask_path = tmp_path / "mask.nii.gz"
+    nib.save(nib.Nifti1Image(np.stack((np.zeros_like(mask), mask), axis=-1), np.eye(4)), mask_path)
+    assert cli.main(["summarize", "mask.nii.gz", "--frame", "1", "--root", str(tmp_path)]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["kind"] == "labels" and summary["labels"][0]["voxels"] == 32
+
+    assert cli.main([
+        "preview", "mask.nii.gz", "--frame", "1", "--output", "preview.png",
+        "--root", str(tmp_path),
+    ]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert (tmp_path / "preview.png").read_bytes().startswith(b"\x89PNG")
+    assert preview["summary"]["labels"][0]["voxels"] == 32
+    # Refuses overwrite without --overwrite.
+    assert cli.main([
+        "preview", "mask.nii.gz", "--frame", "1", "--output", "preview.png",
+        "--root", str(tmp_path),
+    ]) == 1
+    _ = capsys.readouterr()
+
+    # Empty folder is rejected cleanly by dicom-series / convert-dicom.
+    empty = tmp_path / "empty_dcm"
+    empty.mkdir()
+    assert cli.main(["dicom-series", "empty_dcm", "--root", str(tmp_path)]) == 0
+    assert json.loads(capsys.readouterr().out) == {"series": []}
+    assert cli.main(["convert-dicom", "empty_dcm", "scan.nii.gz", "--root", str(tmp_path)]) == 1
+    _ = capsys.readouterr()

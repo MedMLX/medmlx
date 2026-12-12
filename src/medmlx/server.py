@@ -45,7 +45,8 @@ research software: outputs require human review and are not for clinical use.
 Workflow: list_models -> describe_model (parameters, example_arguments, labels and
 the provider's instructions) -> convert_dicom when the input is a DICOM folder
 (list_dicom_series first if it holds several series) -> setup_model when weights
-are not cached -> check_run with the intended arguments -> run_model -> get_job
+are not cached -> check_run with the intended arguments -> run_model (or run_cohort
+for multiple cases with one loaded model) -> get_job
 until the state is terminal -> summarize_output and preview_output on the outputs.
 summarize_output reports label volumes in mL. Pass job_id for this run's label names,
 or model_id for declared names. preview_output returns a PNG and the same summary.
@@ -231,6 +232,18 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         with _tool_errors():
             return api.start_model(_jobs(ctx), model_id, arguments)
 
+    def run_cohort(
+        ctx: Context[Jobs, object],
+        model_id: str,
+        cases: list[dict[str, JsonValue]],
+        preparation: dict[str, JsonValue] | None = None,
+    ) -> JobPayload:
+        """Load a cohort-capable model once, run 1..256 cases in order, and return its job."""
+        prep = preparation or {}
+        check_paths({"preparation": prep, "cases": cast(list[JsonValue], cases)})
+        with _tool_errors():
+            return api.start_cohort_job(_jobs(ctx), model_id, prep, cases)
+
     def setup_model(ctx: Context[Jobs, object], model_id: str) -> JobPayload:
         """Download a model's pinned weights as a job and return it; poll get_job.
 
@@ -247,10 +260,11 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
 
     def summarize_output(
         ctx: Context[Jobs, object], path: str, model_id: str | None = None,
-        job_id: str | None = None,
+        job_id: str | None = None, frame: int = 0,
     ) -> OutputSummary:
-        """Report a NIfTI output's geometry and, for a mask, each label's voxels and mL.
+        """Report NIfTI intensities or label volumes, or count each label in a PNG mask.
 
+        frame selects a zero-based NIfTI frame.
         job_id supplies names from the run's artifacts for that file. Otherwise model_id
         supplies declared names. names_from reports outputs, declaration or null.
         Images report their value range. Nothing is interpreted.
@@ -265,20 +279,24 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                 with jobs.restricted_request({"input_path": path}) as request:
                     read_path = cast(str, request.arguments["input_path"])
                     summary = api.summarize_job_output(
-                        jobs, path, job_id=job_id, model_id=model_id, _read_path=read_path,
+                        jobs, path, job_id=job_id, model_id=model_id, frame=frame,
+                        _read_path=read_path,
                     )
                     summary["path"] = cast(str, request.canonical_arguments["input_path"])
                     return summary
-            return api.summarize_job_output(jobs, path, job_id=job_id, model_id=model_id)
+            return api.summarize_job_output(
+                jobs, path, job_id=job_id, model_id=model_id, frame=frame,
+            )
 
     def preview_output(
         ctx: Context[Jobs, object], path: str, image_path: str | None = None,
-        model_id: str | None = None, job_id: str | None = None,
+        model_id: str | None = None, job_id: str | None = None, frame: int = 0,
     ) -> Annotated[CallToolResult, OutputSummary]:
-        """Return a PNG and summary of a NIfTI output, over its scan when given.
+        """Return a NIfTI slice or PNG mask preview, optionally over its source image.
 
         Masks show the slice with the most labeled voxels, colored by label,
         in radiological orientation (patient right on the image left).
+        frame selects a zero-based NIfTI frame.
         job_id supplies output names before model_id supplies declared names.
         names_from reports outputs, declaration or null.
         """
@@ -296,7 +314,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                         jobs,
                         path,
                         job_id=job_id,
-                        model_id=model_id,
+                        model_id=model_id, frame=frame,
                         image_path=image_path,
                         _read_path=cast(str, request.arguments["input_path"]),
                         _read_image_path=cast(str | None, request.arguments["image_path"]),
@@ -304,7 +322,8 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                     summary["path"] = cast(str, request.canonical_arguments["input_path"])
             else:
                 png, summary = api.preview_job_output_with_summary(
-                    jobs, path, job_id=job_id, model_id=model_id, image_path=image_path,
+                    jobs, path, job_id=job_id, model_id=model_id, frame=frame,
+                    image_path=image_path,
                 )
         return CallToolResult(
             content=[Image(data=png, format="png").to_image_content(),
@@ -408,6 +427,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         (convert_dicom, _WRITES),
         (setup_model, _PREPARES),
         (run_model, _RUNS),
+        (run_cohort, _RUNS),
         (get_job, _READ_ONLY),
         (list_jobs, _READ_ONLY),
         (cancel_job, _CANCELS),

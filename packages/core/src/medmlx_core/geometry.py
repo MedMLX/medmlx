@@ -26,8 +26,25 @@ _SPLIT = 134217729.0
 __all__ = [
     "AFFINE_TOL", "Float64Array", "_bmm", "_fma", "_linspace_from_neg_one", "_mm",
     "affine_to_spacing", "compute_shape_offset", "fma", "linspace_from_neg_one",
-    "to_affine_nd", "torch_bmm", "torch_mm", "zoom_affine",
+    "same_grid", "to_affine_nd", "torch_bmm", "torch_mm", "zoom_affine",
 ]
+
+
+def same_grid(
+    shape: Sequence[int], affine_mm: Float64Array,
+    other_shape: Sequence[int], other_affine_mm: Float64Array, *, atol_mm: float,
+) -> bool:
+    """Compare voxel dimensions and finite voxel-to-world affine entries in millimeters.
+
+    Callers choose the absolute tolerance for their workflow. Translation magnitude
+    never increases it. Compare grids after any unit conversion and reorientation.
+    """
+    return (
+        tuple(shape) == tuple(other_shape)
+        and affine_mm.shape == other_affine_mm.shape == (4, 4)
+        and bool(np.isfinite(affine_mm).all() and np.isfinite(other_affine_mm).all())
+        and bool(np.allclose(affine_mm, other_affine_mm, atol=atol_mm, rtol=0))
+    )
 
 
 def to_affine_nd(rank: int, affine: npt.ArrayLike) -> Float64Array:

@@ -10,7 +10,9 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import NoReturn, cast
 
-from medmlx import api
+from medmlx_core.files import write_atomic
+
+from medmlx import api, outputs
 from medmlx.payloads import JsonValue
 
 
@@ -32,6 +34,24 @@ def read_arguments(path: Path) -> dict[str, JsonValue]:
     # JSON exponents such as 1e400 can overflow without invoking parse_constant.
     json.dumps(value, allow_nan=False)
     return cast(dict[str, JsonValue], value)
+
+
+def read_cases(path: Path) -> list[dict[str, JsonValue]]:
+    """Read a finite JSON array of cohort case argument objects."""
+    value: object = json.loads(path.read_text(), parse_constant=_reject_constant)
+    if not isinstance(value, list) or not all(
+        isinstance(item, dict) for item in cast(list[object], value)
+    ):
+        raise ValueError("Cohort cases must be a JSON array of objects")
+    json.dumps(value, allow_nan=False)
+    return cast(list[dict[str, JsonValue]], value)
+
+
+def _preview_destination(output: Path, root: Path) -> Path:
+    candidate = output.expanduser()
+    if candidate.is_absolute():
+        return candidate.resolve()
+    return (root.expanduser().resolve() / candidate).resolve()
 
 
 def inline_arguments(model_id: str, pairs: list[str]) -> dict[str, JsonValue]:
@@ -100,6 +120,7 @@ def _parser() -> argparse.ArgumentParser:
     checkpoints.add_argument("model_id", nargs="?", help="Show only this model's checkpoints.")
     commands.add_parser("packages", help="Show optional runtime families and versions.")
     commands.add_parser("runtime", help="Probe the MLX Metal runtime.")
+    commands.add_parser("memory", help="Show host memory and active MedMLX model runs.")
     describe = commands.add_parser("describe", help="Show a runner's keyword arguments.")
     describe.add_argument("model_id")
     ready = commands.add_parser("readiness", help="Check models are installed and Metal works.")
@@ -124,6 +145,70 @@ def _parser() -> argparse.ArgumentParser:
     setup.add_argument("--progress", action="store_true", help="Stream JSON progress on stderr.")
     run = commands.add_parser("run", help="Run a model and wait for its result.")
     _add_argument_options(run, "JSON keyword-argument file; inline pairs override it.")
+    train = commands.add_parser("train", help="Train a model. Ctrl-C requests a checkpointed stop.")
+    train.add_argument("model_id")
+    train.add_argument("--arguments", required=True, type=Path, help="Trainer arguments as JSON.")
+    train.add_argument("--root", type=Path, default=Path.cwd(), help="Base for relative paths.")
+    train.add_argument("--resume", action="store_true", help="Resume the saved training run.")
+    cohort = commands.add_parser(
+        "cohort", help="Run all cases and exit 1 if any case fails.",
+    )
+    cohort.add_argument("model_id")
+    cohort.add_argument(
+        "--cases", type=Path, required=True, help="JSON array of per-case argument objects.",
+    )
+    cohort.add_argument(
+        "--preparation", type=Path, help="Optional JSON object of load_model arguments.",
+    )
+    cohort.add_argument(
+        "--root", type=Path, default=Path.cwd(),
+        help="Resolve relative paths against this directory (default: current directory).",
+    )
+    summarize = commands.add_parser(
+        "summarize", help="Summarize a NIfTI volume or count pixels in a PNG mask.",
+    )
+    summarize.add_argument("path", help="NIfTI volume or PNG mask.")
+    summarize.add_argument("--model-id", help="Model ID supplying declared label names.")
+    summarize.add_argument(
+        "--root", type=Path, default=Path.cwd(),
+        help="Resolve relative paths against this directory (default: current directory).",
+    )
+    preview = commands.add_parser(
+        "preview", help="Preview a NIfTI slice or PNG mask and print its summary.",
+    )
+    preview.add_argument("path", help="NIfTI volume or PNG mask.")
+    preview.add_argument("--output", type=Path, required=True, help="Destination PNG path.")
+    preview.add_argument("--image", help="Matching NIfTI scan or PNG/JPEG source frame.")
+    preview.add_argument("--model-id", help="Model ID supplying declared label names.")
+    preview.add_argument("--overwrite", action="store_true", help="Replace an existing PNG.")
+    preview.add_argument(
+        "--root", type=Path, default=Path.cwd(),
+        help="Resolve relative paths against this directory (default: current directory).",
+    )
+    for command in (summarize, preview):
+        command.add_argument(
+            "--frame", type=int, default=0, help="Zero-based NIfTI frame (default 0).",
+        )
+    dicom_series = commands.add_parser(
+        "dicom-series", help="List the DICOM series in a directory.",
+    )
+    dicom_series.add_argument("directory", help="Folder containing DICOM files.")
+    dicom_series.add_argument(
+        "--root", type=Path, default=Path.cwd(),
+        help="Resolve relative paths against this directory (default: current directory).",
+    )
+    convert_dicom = commands.add_parser(
+        "convert-dicom", help="Convert one DICOM image series to NIfTI (.nii.gz).",
+    )
+    convert_dicom.add_argument("directory", help="Folder containing DICOM files.")
+    convert_dicom.add_argument("output_path", help="Destination NIfTI path (.nii or .nii.gz).")
+    convert_dicom.add_argument(
+        "--series-uid", help="Series Instance UID when the folder contains several series.",
+    )
+    convert_dicom.add_argument(
+        "--root", type=Path, default=Path.cwd(),
+        help="Resolve relative paths against this directory (default: current directory).",
+    )
     serve = commands.add_parser("serve", help="Serve MCP on stdio (requires the mcp extra).")
     serve.add_argument("--root", type=Path, default=Path.cwd())
     serve.add_argument(
@@ -240,17 +325,74 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
             return api.list_packages(), 0
         case "runtime":
             return api.runtime_info(), 0
+        case "memory":
+            return api.memory_status(), 0
         case "describe":
             return api.describe_model(options.model_id), 0
         case "readiness":
             return api.model_readiness(options.model_ids), 0
         case "check":
             arguments = _arguments(options.model_id, options.arguments, options.pairs)
-            return api.check_run_arguments(options.model_id, arguments, root=options.root), 0
+            check = api.check_run_arguments(options.model_id, arguments, root=options.root)
+            return check, int(check["run_ready"] is False)
         case "run":
             arguments = _arguments(options.model_id, options.arguments, options.pairs)
             with api.start_run(options.model_id, arguments, root=options.root) as model_run:
                 return model_run.wait().job, 0
+        case "train":
+            arguments = read_arguments(options.arguments)
+            if options.resume:
+                arguments["resume"] = True
+            with api.start_training(options.model_id, arguments, root=options.root) as training:
+                try:
+                    for event in training.progress():
+                        print(json.dumps(event), file=sys.stderr, flush=True)
+                    return training.wait().job, 0
+                except KeyboardInterrupt:
+                    training.request_stop()
+                    print("Stop requested. Waiting for the trainer.", file=sys.stderr, flush=True)
+                    return training.wait().job, 130
+        case "cohort":
+            preparation = (
+                {} if options.preparation is None else read_arguments(options.preparation)
+            )
+            cases = read_cases(options.cases)
+            with api.start_cohort(
+                options.model_id, preparation=preparation, cases=cases, root=options.root,
+            ) as model_run:
+                completed = model_run.wait()
+                return completed.job, int(any(not case.ok for case in completed.cases))
+        case "summarize":
+            return api.summarize_output(
+                options.path, model_id=options.model_id, root=options.root, frame=options.frame,
+            ), 0
+        case "preview":
+            destination = _preview_destination(options.output, options.root)
+            if destination.exists() and not options.overwrite:
+                raise FileExistsError(
+                    f"Output exists: {destination}; pass --overwrite to replace it"
+                )
+            png, summary = api.preview_with_summary(
+                options.path, model_id=options.model_id, image_path=options.image,
+                frame=options.frame, root=options.root,
+            )
+            write_atomic(
+                destination,
+                lambda tmp: tmp.write_bytes(png),
+                overwrite=options.overwrite,
+            )
+            return {"output_path": destination.as_posix(), "summary": summary}, 0
+        case "dicom-series":
+            return {
+                "series": outputs.list_dicom_series(options.directory, root=options.root),
+            }, 0
+        case "convert-dicom":
+            return outputs.convert_dicom(
+                options.directory,
+                options.output_path,
+                series_uid=options.series_uid,
+                root=options.root,
+            ), 0
         case "serve":
             return None, _serve(options.root, restrict=options.restrict_root)
         case "convert":
