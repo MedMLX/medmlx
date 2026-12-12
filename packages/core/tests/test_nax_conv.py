@@ -348,6 +348,8 @@ def test_nax_conv3d_batch_invariant_and_fp16_cache(layout: ConvLayout, dtype_nam
 @pytest.mark.parametrize(
     ("shape", "outputs", "activate"),
     [
+        ((2, 24, 17, 31, 64), 24, False),
+        ((2, 24, 17, 31, 64), 48, False),
         ((2, 32, 17, 31, 64), 32, False),
         ((2, 64, 17, 31, 64), 64, False),
         ((2, 48, 17, 31, 64), 48, False),
@@ -357,11 +359,13 @@ def test_nax_conv3d_batch_invariant_and_fp16_cache(layout: ConvLayout, dtype_nam
         ((2, 32, 33, 33, 32), 32, True),
         ((2, 48, 33, 33, 32), 48, True),
         ((1, 128, 32, 32, 32), 128, False),
+        ((1, 256, 20, 36, 36), 256, False),
         ((1, 320, 4, 4, 4), 320, False),
     ],
 )
 def test_channels_last_convolution_matches_packed_layout(
     shape: tuple[int, int, int, int, int], outputs: int, activate: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Check decoder tiles, per-sample affine, partial rows and nonzero bias."""
     mx = cast("MlxRuntime", import_mlx())
@@ -382,6 +386,11 @@ def test_channels_last_convolution_matches_packed_layout(
         mx.array(values), packed, bias, affine=affine, activation=activation,
         leaky_slope=0.13, mx=mx,
     )
+    if channels == 256:
+        # Exercise the head's four-plane tail and its halo against a single slab.
+        import medmlx_core.nax_conv as nax_mod
+
+        monkeypatch.setattr(nax_mod, "_SLAB_PACK_BYTES", 28 * 1024**2)
     actual = nax_conv3d(
         mx.array(np.moveaxis(values, 1, -1)), packed, bias, layout="ndhwc",
         affine=affine, activation=activation, leaky_slope=0.13, mx=mx,

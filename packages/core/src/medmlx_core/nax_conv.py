@@ -652,6 +652,15 @@ def _packed_plan(
         step_d = 4 // math.gcd(4, grid[1] * grid[2])
         slab = max(step_d, (slab // step_d) * step_d)
     single = steps != (1, 1, 1) or upsample or depth <= slab
+    # Four SIMD-group rows expose more parallel work on the large prediction
+    # heads. Keep the tap split fixed and cap the multi-slab packing workspace.
+    if (
+        channels_last and exact and not upsample and steps == (1, 1, 1)
+        and channels == out_channels == 256 and split == 1
+    ):
+        simdgroup_rows = 4
+        if not single:
+            slab = min(slab, 16)
     return _PackedPlan(grid, tile_width, simdgroup_rows, columns, split, slab, single)
 
 
@@ -742,21 +751,24 @@ def nax_conv3d(
         )
     width = int(packed.shape[-1])
     out_channels = int(bias.shape[-1])
-    # The decoder's concatenated input has twice as many channels as its output.
-    # Split these fragments in registers, in the packed kernel's tap order.
+    # Split fragments in registers, preserving the packed kernel's tap order.
+    # The decoder can concatenate two branches. A 24-channel layer uses a
+    # padded filter but keeps its input and output in the original layout.
     if (
         channels_last and exact and steps == (1, 1, 1) and not upsample
         and output_scale == 1.0 and packed.ndim == 2 and packed.dtype == mx.float16
         and residual is None and bias.ndim == 1 and bias.dtype == mx.float32
-        and width == out_channels and out_channels in (32, 48, 64)
         and w % 32 == 0 and 32768 <= d * h * w < 2**32
     ):
         from medmlx_core.nax_dual_conv import direct_conv3d
 
-        if affine is None and activation == "none" and in_channels in (width, 2 * width):
+        if affine is None and activation == "none" and (
+            (width == out_channels and width in (32, 48, 64) and in_channels in (width, 2 * width))
+            or (in_channels == 24 and (out_channels, width) in ((24, 32), (48, 48)))
+        ):
             return direct_conv3d(x, packed, bias, mx)
         if (
-            in_channels == width and width in (32, 48)
+            in_channels == width == out_channels and width in (32, 48)
             and affine is not None and activation == "leaky_relu"
             and affine.dtype == mx.float32 and affine.size == 2 * batch * in_channels
         ):

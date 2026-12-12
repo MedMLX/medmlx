@@ -156,8 +156,9 @@ const uint col0 = (BRANCH ? piece % (O / 32) : threadgroup_position_in_grid.x) *
 const uint batch = threadgroup_position_in_grid.z;
 const uint D = WIDTH ? WIDTH : left_shape[1], H = WIDTH ? WIDTH : left_shape[2];
 const uint W = WIDTH ? WIDTH : left_shape[3], S = D * H * W;
-// Low weight planes follow all 27 taps of the high weights.
-const ulong wlo = ulong(27 * C) * O;
+// Only the packed filter rounds the input stride up to a 16-channel tile.
+constexpr uint packed_channels = (C + 15) / 16 * 16;
+const ulong wlo = ulong(27 * packed_channels) * O;
 // Each SIMD group covers 32 consecutive output voxels. On aligned rows
 // all four lane fragments share depth and height, even at the border.
 if (output_row >= S) return;
@@ -228,7 +229,7 @@ for (short part = 0; part < PARTS; ++part) {
                     : 0;
             }
         }
-        const device half* bw = weight + (ulong(tap * C + fm) * O + col0 + fn);
+        const device half* bw = weight + (ulong(tap * packed_channels + fm) * O + col0 + fn);
         for (uint k = 0; k < C; k += 16) {
             hfrag high[2], low[2];
 #ifdef NORMALIZE_INPUT
@@ -242,7 +243,7 @@ for (short part = 0; part < PARTS; ++part) {
             float4 shift_value = float4(ab[0].yw, ab[1].yw);
 #endif
             for (short i = 0; i < 4; ++i) {
-                float4 val = valid[i]
+                float4 val = valid[i] && k + fn < C
                     ? *reinterpret_cast<const device float4*>(input + bases[i] + k) : float4(0);
 #ifdef NORMALIZE_INPUT
                 // Padding remains zero even when the affine has a nonzero offset.
@@ -303,7 +304,8 @@ for (short i = 0; i < 4; ++i) {
     uint v = output_row + fm + i * 8;
     if (v >= S) continue;
     for (short half_tile = 0; half_tile < short(tile_cols / 16); ++half_tile) {
-        ulong offset = (ulong(batch) * S + v) * O + col0 + 16 * half_tile + fn;
+        if (OUT != O && col0 + 16 * half_tile + fn >= OUT) continue;
+        ulong offset = (ulong(batch) * S + v) * OUT + col0 + 16 * half_tile + fn;
         short tile_index = half_tile == 2 ? 4 + i / 2 : (i / 2) * 2 + half_tile;
         for (short j = 0; j < 4; ++j) {
             float value = sums[tile_index][(i % 2) * 4 + j];
@@ -494,6 +496,7 @@ def _direct(
     """Specialize at compile time so unused input slots never load data."""
     batch, depth, height, width, channels = left.shape
     outputs = left_weight.shape[1]
+    out_channels = outputs if bias is None else bias.shape[-1]
     aligned = width % 32 == 0
     simdgroups = 8 if shift is not None else (2 if aligned else 4)
     rows_per_group = 32 * simdgroups
@@ -524,7 +527,7 @@ def _direct(
             template=[
                 ("C", channels), ("O", outputs), ("EXACT", True), ("SG", simdgroups),
                 ("ALIGNED", True), ("PARTS", 1), ("TABLE", True), ("REUSE", False),
-                ("BRANCH", False), ("WIDTH", 0), ("ADD_SKIP", False),
+                ("BRANCH", False), ("WIDTH", 0), ("ADD_SKIP", False), ("OUT", outputs),
             ],
             grid=(outputs // 32 * rows_per_group, rows * width // rows_per_group, 1),
             threadgroup=(rows_per_group, 1, 1),
@@ -534,7 +537,7 @@ def _direct(
         left, right, left_weight, right_weight, left if bias is None else bias,
         marks, table, finite,
     ]
-    shapes: list[tuple[int, ...]] = [(batch, depth, height, width, outputs)]
+    shapes: list[tuple[int, ...]] = [(batch, depth, height, width, out_channels)]
     if shift is not None:
         inputs.append(shift)
         shapes.append((batch, tiles, outputs, 1))
@@ -558,7 +561,7 @@ def _direct(
             ("PARTS", 2 if bias is None and not add_skip else 1),
             ("TABLE", False), ("REUSE", reuse),
             ("BRANCH", down_weight is not None), ("WIDTH", cube),
-            ("ADD_SKIP", add_skip),
+            ("ADD_SKIP", add_skip), ("OUT", out_channels),
         ],
         grid=grid, threadgroup=(threads, 1, 1),
         output_shapes=shapes,

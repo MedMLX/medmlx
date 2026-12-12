@@ -113,7 +113,12 @@ auto offset_of = [](int k) -> uint {
 };
 auto sample = [&](int row, uint offset, uint tap) -> float {
     if constexpr (VIRTUAL_PADDING && KT <= 32) {
-        if (!(valid_taps[row] & (1u << tap))) return 0.0f;
+        if constexpr (CS == 0) return 0.0f;
+        // Avoid divergent loads at the boundary. Padded taps read a safe
+        // address and clear every bit, even if X[0] is NaN or negative zero.
+        uint keep = (valid_taps[row] & (1u << tap)) ? ~0u : 0u;
+        uint address = (rowbase[row] + offset) & keep;
+        return as_type<float>(as_type<uint>(X[address]) & keep);
     } else if constexpr (VIRTUAL_PADDING) {
         if (!interior[row]) {
             int3 texel = origins[row] + int3(

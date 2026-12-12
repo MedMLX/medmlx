@@ -92,6 +92,23 @@ def test_virtual_padding_matches_explicit_zeros(kernel: tuple[int, int, int]) ->
     )
 
 
+@pytest.mark.parametrize("width", [0, 3])
+def test_padding_with_empty_or_nonfinite_input(width: int) -> None:
+    """Wholly padded voxels stay zero even when the first input is NaN."""
+    mx = cast(MlxRuntime, import_mlx())
+    ops = Float32Operators(mx, 1, 1e-5)
+    values = np.ones((2, 1, 1, 2, width), dtype=np.float32)
+    if width:
+        values.flat[0] = np.nan
+    weight = mx.ones((1, 1, 3, 3, 3))
+    padded = np.pad(values, [(0, 0), (0, 0), (3, 3), (3, 3), (3, 3)])
+    actual = ops.conv(mx.array(values), weight, None, padding=3, stride=1)
+    expected = ops.conv(mx.array(padded), weight, None, padding=0, stride=1)
+    np.testing.assert_array_equal(
+        np.asarray(actual).view(np.uint32), np.asarray(expected).view(np.uint32)
+    )
+
+
 def test_conv_uses_updated_weights() -> None:
     mx = cast(MlxRuntime, import_mlx())
     values = mx.ones((1, 1, 2, 2, 2))
