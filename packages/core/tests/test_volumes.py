@@ -419,6 +419,47 @@ def test_write_volume_and_write_like_produce_single_gzip_member(tmp_path: Path) 
     np.testing.assert_array_equal(read_volume(like_path, dtype=None).data, labels * 2)
 
 
+@pytest.mark.parametrize("native", [False, True])
+def test_read_volume_rejects_short_voxel_payload_even_with_valid_gzip(
+    tmp_path: Path, native: bool,
+) -> None:
+    file = tmp_path / "incomplete.nii.gz"
+    write_nifti(file, np.zeros((257, 257, 33), dtype=np.int16))
+    file.write_bytes(gzip.compress(file.read_bytes()[:-1], compresslevel=1))
+    with pytest.raises(InvalidInputError, match=r"^scan"):
+        read_volume(file, role="scan", dtype=None if native else np.float32)
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_fractional_scaling_across_slabs_matches_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compressed: bool,
+) -> None:
+    monkeypatch.setattr("medmlx_core.volumes._READ_SLAB_BYTES", 512)
+    monkeypatch.setattr("medmlx_core.volumes._READ_CHUNK_BYTES", 17)
+    stored = np.arange(-175, 175, dtype=np.int16).reshape(5, 7, 10)
+    path = tmp_path / ("scaled.nii.gz" if compressed else "scaled.nii")
+    write_nifti(path, stored, slope=-0.1, intercept=3.125)
+    if compressed:
+        path.write_bytes(gzip.compress(path.read_bytes()))
+    decoded = np.asarray(_NIB.load(path).dataobj)
+    native = read_volume(path, dtype=None).data
+    assert native.flags.f_contiguous and native.flags.writeable
+    np.testing.assert_array_equal(native, decoded, strict=True)
+    for dtype in (np.float32, np.float64):
+        converted = read_volume(path, dtype=dtype).data
+        assert converted.flags.c_contiguous and converted.flags.writeable
+        np.testing.assert_array_equal(converted, decoded.astype(dtype), strict=True)
+
+
+def test_read_rejects_nonfinite_voxel_before_last_slab(tmp_path: Path) -> None:
+    file = tmp_path / "invalid.nii"
+    data = np.zeros((256, 256, 35), dtype=np.float32)
+    data[1, 2, 18] = np.nan
+    write_nifti(file, data)
+    with pytest.raises(InvalidInputError, match="non-finite"):
+        read_volume(file)
+
+
 def test_read_volume_handles_large_single_and_multimember_nii_gz(tmp_path: Path) -> None:
     rng = np.random.default_rng(0)
     data = rng.integers(-1024, 3072, size=(256, 256, 48), dtype=np.int16)

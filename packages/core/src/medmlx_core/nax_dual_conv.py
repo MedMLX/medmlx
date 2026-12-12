@@ -151,7 +151,8 @@ const uint sg = simdgroup_index_in_threadgroup;
 const uint linear = thread_position_in_grid.x / 32;
 const uint piece = linear - linear / 5;
 const uint output_row = (BRANCH ? piece / (O / 32) : threadgroup_position_in_grid.y * SG + sg) * 32;
-const uint col0 = (BRANCH ? piece % (O / 32) : threadgroup_position_in_grid.x) * 32;
+constexpr uint tile_cols = O == 48 ? 48 : 32;
+const uint col0 = (BRANCH ? piece % (O / 32) : threadgroup_position_in_grid.x) * tile_cols;
 const uint batch = threadgroup_position_in_grid.z;
 const uint D = WIDTH ? WIDTH : left_shape[1], H = WIDTH ? WIDTH : left_shape[2];
 const uint W = WIDTH ? WIDTH : left_shape[3], S = D * H * W;
@@ -181,7 +182,7 @@ for (short i = 0; i < 4; ++i) {
     coords[i] = int3(v % W, (v / W) % H, v / (H * W));
 }
 // Independent accumulators preserve the rounding boundary of the two convolutions.
-facc sums[4];
+facc sums[6];
 for (short part = 0; part < PARTS; ++part) {
     // A decoder reuses only its skip contribution. Its upsampled
     // contribution has already accumulated in the original tap order.
@@ -202,6 +203,7 @@ for (short part = 0; part < PARTS; ++part) {
     const device half* weight = part == 0 ? left_weight : right_weight;
     facc c0 = facc(0), c1 = facc(0), c2 = facc(0), c3 = facc(0);
     facc l0 = facc(0), l1 = facc(0), l2 = facc(0), l3 = facc(0);
+    facc c4 = facc(0), c5 = facc(0), l4 = facc(0), l5 = facc(0);
     for (uint tap = 0; tap < 27; ++tap) {
         int3 offset = int3(tap % 3, (tap / 3) % 3, tap / 9) - 1;
         ulong bases[4];
@@ -234,6 +236,10 @@ for (short part = 0; part < PARTS; ++part) {
             float4 mean = *reinterpret_cast<const device float4*>(means + fn + k);
             float4 scale = *reinterpret_cast<const device float4*>(scales + fn + k);
             float4 shift_value = *reinterpret_cast<const device float4*>(shifts + fn + k);
+#elif defined(APPLY_AFFINE)
+            auto ab = reinterpret_cast<const device float4*>(affine + (batch * C + fn + k) * 2);
+            float4 scale = float4(ab[0].xz, ab[1].xz);
+            float4 shift_value = float4(ab[0].yw, ab[1].yw);
 #endif
             for (short i = 0; i < 4; ++i) {
                 float4 val = valid[i]
@@ -242,6 +248,9 @@ for (short part = 0; part < PARTS; ++part) {
                 // Padding remains zero even when the affine has a nonzero offset.
                 float4 u = metal::fma((val + offset) - mean, scale, shift_value);
                 val = valid[i] ? metal::max(u * slope[0], u) : float4(0);
+#elif defined(APPLY_AFFINE)
+                float4 y = val * scale + shift_value;
+                val = valid[i] ? select(y * slope[0], y, y >= 0.f) : float4(0);
 #endif
                 const half4 hi = half4(val);
                 const half4 lo = EXACT ? half4((val - float4(hi)) * 2048.0f) : half4(0);
@@ -251,6 +260,15 @@ for (short part = 0; part < PARTS; ++part) {
                 }
             }
             hfrag wh0 = load_frag(bw + ulong(k) * O, O);
+            // The 48-channel FP32 filter reuses both input fragments for its
+            // trailing 16 columns instead of loading the entire input again.
+            if (O == 48) {
+                hfrag wh2 = load_frag(bw + ulong(k) * O + 32, O);
+                hfrag wl2 = load_frag(bw + wlo + ulong(k) * O + 32, O);
+                mma_32x16x16(c4, c5, high[0], high[1], wh2);
+                mma_32x16x16(l4, l5, high[0], high[1], wl2);
+                mma_32x16x16(l4, l5, low[0], low[1], wh2);
+            }
             hfrag wh1 = load_frag(bw + ulong(k) * O + 16, O);
             mma_16x32x16(c0, c1, high[0], wh0, wh1);
             mma_16x32x16(c2, c3, high[1], wh0, wh1);
@@ -263,6 +281,10 @@ for (short part = 0; part < PARTS; ++part) {
                 mma_16x32x16(l2, l3, low[1], wh0, wh1);
             }
         }
+    }
+    if (O == 48) {
+        sums[4] = c4 + l4 * (1.0f / 2048);
+        sums[5] = c5 + l5 * (1.0f / 2048);
     }
     facc result[4] = {c0, c1, c2, c3};
     if (EXACT) {
@@ -280,10 +302,11 @@ for (short part = 0; part < PARTS; ++part) {
 for (short i = 0; i < 4; ++i) {
     uint v = output_row + fm + i * 8;
     if (v >= S) continue;
-    for (short half_tile = 0; half_tile < 2; ++half_tile) {
+    for (short half_tile = 0; half_tile < short(tile_cols / 16); ++half_tile) {
         ulong offset = (ulong(batch) * S + v) * O + col0 + 16 * half_tile + fn;
+        short tile_index = half_tile == 2 ? 4 + i / 2 : (i / 2) * 2 + half_tile;
         for (short j = 0; j < 4; ++j) {
-            float value = sums[(i / 2) * 2 + half_tile][(i % 2) * 4 + j];
+            float value = sums[tile_index][(i % 2) * 4 + j];
             if (ADD_SKIP) value += right[offset + j];
             else if (PARTS == 1 && !TABLE && (!BRANCH || W == 32))
                 value += bias[col0 + 16 * half_tile + fn + j];
@@ -318,6 +341,7 @@ def _match_kernel(mx: MlxRuntime) -> MetalKernel:
 @lru_cache(maxsize=8)
 def _kernel(
     mx: MlxRuntime, *, partials: bool = False, branch: bool = False, normalized: bool = False,
+    affine: bool = False,
 ) -> MetalKernel:
     names = [
         "left", "right", "left_weight", "right_weight", "bias", "marks", "table", "finite_filter",
@@ -336,6 +360,10 @@ def _kernel(
         names.extend(("means", "scales", "shifts", "offsets", "slope"))
         header += "\n#define NORMALIZE_INPUT 1\n"
         name += "_normalized"
+    elif affine:
+        names.extend(("affine", "slope"))
+        header += "\n#define APPLY_AFFINE 1\n"
+        name += "_affine"
     return mx.fast.metal_kernel(
         name=name, input_names=names,
         output_names=["out", "raw"] if partials else ["out"],
@@ -370,9 +398,12 @@ def nax_dual_conv3d(
     return _direct(left, right, left_weight, right_weight, None, compute_fp16, mx)[0]
 
 
-def direct_conv3d(x: array, packed: array, bias: array, mx: MlxRuntime) -> array:
+def direct_conv3d(
+    x: array, packed: array, bias: array, mx: MlxRuntime, *,
+    affine: tuple[array, array] | None = None,
+) -> array:
     """Apply one prevalidated FP32 filter without materializing a padded input."""
-    return _direct(x, x, packed, packed, bias, False, mx)[0]
+    return _direct(x, x, packed, packed, bias, False, mx, affine=affine)[0]
 
 
 def nax_conv3d_with_sums(
@@ -458,6 +489,7 @@ def _direct(
     bias: array | None, compute_fp16: bool, mx: MlxRuntime, *, shift: array | None = None,
     down_weight: array | None = None, add_skip: bool = False,
     activation: NaxActivation | None = None, reuse_rows: bool = True,
+    affine: tuple[array, array] | None = None,
 ) -> list[array]:
     """Specialize at compile time so unused input slots never load data."""
     batch, depth, height, width, channels = left.shape
@@ -469,7 +501,7 @@ def _direct(
     # These two high-resolution stages have enough repeated background to
     # amortize a row comparison. Each block contributes one row to the table.
     high_res = (
-        not compute_fp16 and batch == 1 and depth == height == width
+        affine is None and not compute_fp16 and batch == 1 and depth == height == width
         and channels == outputs
         and (width, channels) in ((128, 32), (64, 64))
     )
@@ -477,7 +509,7 @@ def _direct(
     # Only single-filter cubes omit entire padding planes.
     cube = width if down_weight is not None or (high_res and (bias is not None or add_skip)) else 0
     finite = mx.reshape(mx.all(mx.isfinite(left_weight)), (1,)) if cube else right
-    extra = [] if activation is None else list(activation)
+    extra = list(activation or affine or ())
     marks = table = right
     if reuse:
         rows = depth // 16 * (height // 16)
@@ -506,7 +538,8 @@ def _direct(
     if shift is not None:
         inputs.append(shift)
         shapes.append((batch, tiles, outputs, 1))
-    grid = (outputs // 32 * rows_per_group, tiles, batch)
+    tile_cols = 48 if outputs == 48 else 32
+    grid = (outputs // tile_cols * rows_per_group, tiles, batch)
     threads = rows_per_group
     if down_weight is not None:
         inputs.append(down_weight)
@@ -516,7 +549,7 @@ def _direct(
         threads = 128
     return _kernel(
         mx, partials=shift is not None, branch=down_weight is not None,
-        normalized=activation is not None,
+        normalized=activation is not None, affine=affine is not None,
     )(
         inputs=[*inputs, *extra],
         template=[

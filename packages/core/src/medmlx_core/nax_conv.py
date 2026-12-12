@@ -30,7 +30,7 @@ import re
 import weakref
 from collections.abc import Iterable
 from functools import lru_cache
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple
 
 if TYPE_CHECKING:
     from mlx.core import Dtype
@@ -431,15 +431,18 @@ def _to_torch_weight(weight: Array, layout: ConvLayout, mx: MlxRuntime) -> Array
     raise ValueError(f"Unsupported weight layout {layout!r}")
 
 
+def _output_width(out_channels: int) -> int:
+    if out_channels <= 16:
+        return 16
+    if out_channels == 48:
+        return 48
+    return out_channels + -out_channels % 32
+
+
 def _pad_channels(weight: Array, mx: MlxRuntime) -> Array:
     """Pad convolution weights to the accelerator channel alignment."""
     out_channels, in_channels = int(weight.shape[0]), int(weight.shape[1])
-    if out_channels <= 16:
-        out_padding = 16 - out_channels
-    elif out_channels == 48:
-        out_padding = 0
-    else:
-        out_padding = -out_channels % 32
+    out_padding = _output_width(out_channels) - out_channels
     return mx.pad(
         weight,
         [(0, out_padding), (0, -in_channels % 16), (0, 0), (0, 0), (0, 0)],
@@ -519,7 +522,16 @@ class PackedWeightCache:
             return hit[1]
         source = weight if weight.dtype == target_dtype else weight.astype(target_dtype)
         packed = (pack_upsample_weight if upsample else pack_weight)(source, mx, layout=layout)
-        self._entries[key] = (weakref.ref(weight, lambda _: self._entries.pop(key, None)), packed)
+        # The source can outlive a short-lived packing cache. Its callback must
+        # not keep the cache (and every packed tensor) alive until cyclic GC.
+        owner = weakref.ref(self)
+
+        def evict(_: weakref.ref[Array]) -> None:
+            cache = owner()
+            if cache is not None:
+                cache._entries.pop(key, None)
+
+        self._entries[key] = (weakref.ref(weight, evict), packed)
         return packed
 
     def drop(self, weights: Iterable[Array]) -> None:
@@ -577,51 +589,58 @@ def _resolve_columns(width: int, tile_width: int, simdgroup_rows: int) -> int:
     return 1
 
 
-def _slab_depth(
-    batch: int,
-    depth: int,
-    height: int,
-    width: int,
-    in_channels: int,
-    *,
-    exact: bool,
-    stride: int | tuple[int, int, int],
-    upsample: bool,
-    channels_last: bool,
-    out_channels: int | None,
-) -> tuple[int, bool]:
-    """Return ``(slab_depth, runs_single_slab)`` for ``nax_conv3d``."""
+def _steps(stride: int | tuple[int, int, int], upsample: bool) -> tuple[int, int, int]:
     steps = (stride, stride, stride) if isinstance(stride, int) else tuple(int(s) for s in stride)
     if len(steps) != 3 or any(s <= 0 for s in steps):
         raise ValueError(f"Invalid stride {stride!r}")
     if upsample and steps != (1, 1, 1):
         raise ValueError("upsample=True requires stride=1")
-    channels = in_channels + -in_channels % 16
+    return steps[0], steps[1], steps[2]
+
+
+class _PackedPlan(NamedTuple):
+    grid: tuple[int, ...]
+    tile_width: int
+    simdgroup_rows: int
+    columns: int
+    split: int
+    slab: int
+    single_slab: bool
+
+
+def _packed_plan(
+    batch: int,
+    depth: int,
+    height: int,
+    width: int,
+    channels: int,
+    *,
+    exact: bool,
+    steps: tuple[int, int, int],
+    upsample: bool,
+    channels_last: bool,
+    out_channels: int,
+    width_out: int,
+) -> _PackedPlan:
+    """Use the same tap split for the packed kernel and the slab-size query."""
     q = width + 2
     grid = tuple((n - 1) // s + 1 for n, s in zip((depth, height, width), steps, strict=True))
-    if out_channels is None:
-        width_out = channels
-    elif out_channels <= 16:
-        width_out = 16
-    elif out_channels == 48:
-        width_out = 48
-    else:
-        width_out = out_channels + -out_channels % 32
+    voxels = math.prod(grid)
     tile_width = 16 if width_out in (16, 48) else 32
     scale = 2 if upsample else 1
 
     def threadgroup_count(simdgroup_rows: int, columns: int) -> int:
-        tiles = -(-math.prod(grid) // (simdgroup_rows * 32))
+        tiles = -(-voxels // (simdgroup_rows * 32))
         return width_out // (tile_width * columns) * tiles * batch * scale**3
 
     simdgroup_rows = _SIMDGROUP_ROWS
     columns = _resolve_columns(width_out, tile_width, simdgroup_rows)
-    if threadgroup_count(simdgroup_rows, columns) < _SMALL_GRID_THREADGROUPS:
+    threadgroups = threadgroup_count(simdgroup_rows, columns)
+    if threadgroups < _SMALL_GRID_THREADGROUPS:
         simdgroup_rows = _SMALL_GRID_SIMDGROUP_ROWS
         columns = _resolve_columns(width_out, tile_width, simdgroup_rows)
-    threadgroups = threadgroup_count(simdgroup_rows, columns)
-    resolved_out = channels if out_channels is None else out_channels
-    can_split = (resolved_out % 4 == 0) if channels_last else (math.prod(grid) % 4 == 0)
+        threadgroups = threadgroup_count(simdgroup_rows, columns)
+    can_split = (out_channels if channels_last else voxels) % 4 == 0
     split = 1
     if not upsample and channels >= _SPLIT_MIN_CHANNELS and can_split:
         while split < 9 and threadgroups * split < _SPLIT_TARGET_THREADGROUPS:
@@ -632,7 +651,8 @@ def _slab_depth(
     if split > 1 and not channels_last:
         step_d = 4 // math.gcd(4, grid[1] * grid[2])
         slab = max(step_d, (slab // step_d) * step_d)
-    return slab, (steps != (1, 1, 1) or upsample or depth <= slab)
+    single = steps != (1, 1, 1) or upsample or depth <= slab
+    return _PackedPlan(grid, tile_width, simdgroup_rows, columns, split, slab, single)
 
 
 def nax_single_slab(
@@ -648,19 +668,14 @@ def nax_single_slab(
     channels_last: bool = False,
     out_channels: int | None = None,
 ) -> bool:
-    """Whether ``nax_conv3d`` executes in a single slab without calling ``mx.eval``."""
-    return _slab_depth(
-        batch,
-        depth,
-        height,
-        width,
-        in_channels,
-        exact=exact,
-        stride=stride,
-        upsample=upsample,
-        channels_last=channels_last,
-        out_channels=out_channels,
-    )[1]
+    """Whether the packed convolution fits in one slab without an internal evaluation."""
+    channels = in_channels + -in_channels % 16
+    return _packed_plan(
+        batch, depth, height, width, channels,
+        exact=exact, steps=_steps(stride, upsample), upsample=upsample, channels_last=channels_last,
+        out_channels=channels if out_channels is None else out_channels,
+        width_out=channels if out_channels is None else _output_width(out_channels),
+    ).single_slab
 
 
 def nax_conv3d(
@@ -696,12 +711,7 @@ def nax_conv3d(
         raise ValueError(f"Unsupported conv layout {layout!r}")
     channels_last = layout == "ndhwc"
 
-    steps = (stride, stride, stride) if isinstance(stride, int) else tuple(int(s) for s in stride)
-    if len(steps) != 3 or any(s <= 0 for s in steps):
-        raise ValueError(f"Invalid stride {stride!r}")
-    if upsample and steps != (1, 1, 1):
-        raise ValueError("upsample=True requires stride=1")
-
+    steps = _steps(stride, upsample)
     if channels_last:
         batch, d, h, w, in_channels = (int(size) for size in x.shape)
     else:
@@ -732,21 +742,34 @@ def nax_conv3d(
         )
     width = int(packed.shape[-1])
     out_channels = int(bias.shape[-1])
-    # Large channels-last stages can split each input fragment in registers,
-    # avoiding a full padded volume and its write/read traffic.
+    # The decoder's concatenated input has twice as many channels as its output.
+    # Split these fragments in registers, in the packed kernel's tap order.
     if (
         channels_last and exact and steps == (1, 1, 1) and not upsample
-        and affine is None and activation == "none" and output_scale == 1.0
+        and output_scale == 1.0 and packed.ndim == 2 and packed.dtype == mx.float16
         and residual is None and bias.ndim == 1 and bias.dtype == mx.float32
-        and in_channels == width == out_channels and in_channels in (32, 64)
+        and width == out_channels and out_channels in (32, 48, 64)
         and w % 32 == 0 and 32768 <= d * h * w < 2**32
     ):
         from medmlx_core.nax_dual_conv import direct_conv3d
 
-        return direct_conv3d(x, packed, bias, mx)
+        if affine is None and activation == "none" and in_channels in (width, 2 * width):
+            return direct_conv3d(x, packed, bias, mx)
+        if (
+            in_channels == width and width in (32, 48)
+            and affine is not None and activation == "leaky_relu"
+            and affine.dtype == mx.float32 and affine.size == 2 * batch * in_channels
+        ):
+            slope = mx.array([leaky_slope], dtype=mx.float32)
+            return direct_conv3d(x, packed, bias, mx, affine=(affine, slope))
 
     q, p = w + 2, (h + 2) * (w + 2)
-    grid = tuple((n - 1) // s + 1 for n, s in zip((d, h, w), steps, strict=True))
+    plan = _packed_plan(
+        batch, d, h, w, channels,
+        exact=exact, steps=steps, upsample=upsample, channels_last=channels_last,
+        out_channels=out_channels, width_out=width,
+    )
+    grid = plan.grid
     pack_ncdhw, pack_ndhwc, conv_kernel, reduce_kernel = _kernels(mx)
 
     if channels_last:
@@ -756,7 +779,6 @@ def nax_conv3d(
         while channels % (2 * chunk) == 0 and w * (2 * chunk + 2) * (4 if exact else 2) <= 16384:
             chunk *= 2
 
-    tile_width = 16 if width in (16, 48) else 32
     scale = 2 if upsample else 1
     out_spatial = tuple(scale * n for n in grid)
     output_shape = (
@@ -767,25 +789,7 @@ def nax_conv3d(
     if residual is not None and tuple(residual.shape) != output_shape:
         raise ValueError(f"residual shape {tuple(residual.shape)} != output {output_shape}")
 
-    def tile_count(voxels: int, simdgroup_rows: int) -> int:
-        return -(-voxels // (simdgroup_rows * 32))
-
-    def threadgroup_count(simdgroup_rows: int, columns: int) -> int:
-        tiles = tile_count(math.prod(grid), simdgroup_rows)
-        return width // (tile_width * columns) * tiles * batch * scale**3
-
-    simdgroup_rows = _SIMDGROUP_ROWS
-    columns = _resolve_columns(width, tile_width, simdgroup_rows)
-    if threadgroup_count(simdgroup_rows, columns) < _SMALL_GRID_THREADGROUPS:
-        simdgroup_rows = _SMALL_GRID_SIMDGROUP_ROWS
-        columns = _resolve_columns(width, tile_width, simdgroup_rows)
-    threadgroups = threadgroup_count(simdgroup_rows, columns)
-    can_split = (out_channels % 4 == 0) if channels_last else (math.prod(grid) % 4 == 0)
-    split = 1
-    if not upsample and channels >= _SPLIT_MIN_CHANNELS and can_split:
-        while split < 9 and threadgroups * split < _SPLIT_TARGET_THREADGROUPS:
-            split *= 3
-
+    simdgroup_rows = plan.simdgroup_rows
     # Keep the tap split fixed. Changing it would change FP32 reduction
     # order. Smaller threadgroups expose more independent work on these grids.
     if (
@@ -837,7 +841,7 @@ def nax_conv3d(
         )[0]
         part_grid = (out_depth, grid[1], grid[2])
         part_split = (
-            split if (channels_last or math.prod(part_grid) % 4 == 0) else 1
+            plan.split if (channels_last or math.prod(part_grid) % 4 == 0) else 1
         )
         part_spatial = tuple(scale * n for n in part_grid)
         part_shape = (
@@ -845,7 +849,7 @@ def nax_conv3d(
             if channels_last
             else (batch, out_channels, *part_spatial)
         )
-        tiles = tile_count(math.prod(part_grid), simdgroup_rows)
+        tiles = -(-math.prod(part_grid) // (simdgroup_rows * 32))
         conv_dims = mx.array(
             [part_grid[0], part_grid[1], part_grid[2], p, q, rows],
             dtype=mx.uint32,
@@ -874,13 +878,17 @@ def nax_conv3d(
                 ("RESIDUAL", part_residual is not None),
                 ("SCALED", scaled),
                 ("WM", simdgroup_rows),
-                ("WN", columns),
-                ("TN", tile_width),
+                ("WN", plan.columns),
+                ("TN", plan.tile_width),
                 ("EXACT", exact),
                 ("OT", dtype),
             ],
-            grid=(32 * simdgroup_rows * width // tile_width, tiles, batch * scale**3 * part_split),
-            threadgroup=(32 * simdgroup_rows * columns, 1, 1),
+            grid=(
+                32 * simdgroup_rows * width // plan.tile_width,
+                tiles,
+                batch * scale**3 * part_split,
+            ),
+            threadgroup=(32 * simdgroup_rows * plan.columns, 1, 1),
             output_shapes=[(part_split, *part_shape) if part_split > 1 else part_shape],
             output_dtypes=[mx.float32 if part_split > 1 else dtype],
         )[0]
@@ -911,20 +919,9 @@ def nax_conv3d(
             output_dtypes=[dtype],
         )[0]
 
-    slab, single_slab = _slab_depth(
-        batch,
-        d,
-        h,
-        w,
-        in_channels,
-        exact=exact,
-        stride=steps,
-        upsample=upsample,
-        channels_last=channels_last,
-        out_channels=out_channels,
-    )
-    if single_slab:
+    if plan.single_slab:
         return convolve(0, d, grid[0], residual)
+    slab = plan.slab
     depth_axis = 1 if channels_last else 2
     output = mx.zeros(output_shape, dtype=dtype)
     for start in range(0, d, slab):

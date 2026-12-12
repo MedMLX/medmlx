@@ -492,11 +492,14 @@ def sample_volume(
             output_dtypes=[mx.float32],
             stream=mx.gpu,
         )[0]
-        slab = np.array(result, dtype=np.float32)
+        # Materialize directly into the final host grid. The Metal view is
+        # read-only and ambiguous lanes need a writable destination.
+        slab = output[:, *slices]
+        slab[...] = np.asarray(result)
+        del result, source, packed
         if not nearest or grid is not None:
             with np.errstate(invalid="ignore", over="ignore"):
                 resolve_sample_rounding(slab, data, plan, coords, origin, mode, argmax, softmax)
-        output[:, *slices] = slab
     return output
 
 
@@ -545,14 +548,16 @@ def _identity_labels(data: Float32Array, softmax: SourceSoftmax) -> Float32Array
             output_dtypes=[mx.float32],
             stream=mx.gpu,
         )[0]
-        slab = np.array(labels, dtype=np.float32).ravel()
+        slab = result[0, start : start + step]
+        slab[...] = np.asarray(labels)
+        del labels
         bad = np.flatnonzero(np.isnan(slab))
         chunk = max(1, (1 << 17) // channels)
         for first in range(0, bad.size, chunk):
             ids = bad[first : first + chunk]
             values = source.reshape(channels, -1)[:, ids]
-            slab[ids] = softmax(values, ids + start * height * width).argmax(axis=0)
-        result[0, start : start + step] = slab.reshape(spatial)
+            slab.reshape(-1)[ids] = softmax(values, ids + start * height * width).argmax(axis=0)
+        del source
     return result
 
 

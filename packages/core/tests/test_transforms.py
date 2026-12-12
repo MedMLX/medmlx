@@ -224,6 +224,15 @@ def test_channel_argmax_matches_monai_on_strided_score_planes(monai: _Monai) -> 
     _assert_identical(transforms.channel_argmax(scores), cast(Float32Array, expected.numpy()))
 
 
+def test_large_orientation_preserves_reversed_planes_and_channel_order() -> None:
+    data = np.arange(2 * 129 * 123 * 135, dtype=np.int32).reshape(2, 129, 123, 135)
+    affine = np.diag([0.8, 0.9, 1.5, 1.0])
+    oriented, world = transforms.orient(data, affine, "IPL")
+    _assert_identical(oriented, data[:, ::-1, ::-1, ::-1].transpose(0, 3, 2, 1))
+    assert oriented.flags.c_contiguous
+    np.testing.assert_allclose(world @ [9, 7, 5, 1], affine @ [123, 115, 125, 1])
+
+
 @pytest.mark.parametrize("axcodes", ["RAS", "LPS", "PIR", "SAL"])
 def test_orientation_and_inverse_match_monai(monai: _Monai, axcodes: str) -> None:
     affine = _affine((0.7, 0.8, 2.5), angles=(0.1, 0.4, -0.3), flips=(-1, 1, -1))
@@ -409,7 +418,9 @@ def test_paired_fused_matches_cpu_round_and_fused_midpoint_ties(
     )
     _assert_identical(metal_affine, plan.affine)
 
-    expected = np.full(metal_values.shape, np.nan, dtype=np.float32)
+    # A multi-channel output tile can be a noncontiguous view of the final grid.
+    backing = np.full((*metal_values.shape, 2), np.nan, dtype=np.float32)
+    expected = backing[..., 0]
     coords = plan.axis_indices() if plan.separable else None
     transforms.resolve_sample_rounding(
         expected, data, plan, coords, (0, 0, 0), "bilinear", False, None

@@ -49,7 +49,8 @@ _UNIT_TO_MM = {0: 1.0, 1: 1000.0, 2: 1.0, 3: 0.001}
 _DEFLATE_CHUNK = 1 << 20
 _DEFLATE_WINDOW = 1 << 15
 _DEFLATE_WORKERS = min(8, os.cpu_count() or 1)
-_READ_SLAB_BYTES = 2 << 20
+_READ_SLAB_BYTES = 4 << 20
+_READ_CHUNK_BYTES = 512 << 10
 # Admission bounds include a 512 x 512 x 1024 float32 clinical volume.
 _MAX_NIFTI_AXIS = 32767
 _MAX_NIFTI_VOXELS = 256 << 20
@@ -121,17 +122,10 @@ class NiftiHeader(Protocol):
 
 class _ArrayProxy(Protocol):
     shape: tuple[int, ...]
-    dtype: np.dtype[np.generic]
+    dtype: np.dtype[StoredScalar]
     offset: int
     slope: float
     inter: float
-
-    def __init__(
-        self, stream: io.BufferedIOBase,
-        spec: tuple[tuple[int, ...], np.dtype[np.generic], int, float, float], *, mmap: bool,
-    ) -> None: ...
-
-    def __getitem__(self, key: tuple[slice, slice, slice], /) -> NDArray[StoredScalar]: ...
 
 
 class _NiftiImageWriter(Protocol):
@@ -228,7 +222,7 @@ def read_volume(
         dtype: ``np.float32`` (default) or ``np.float64`` returns a writable,
             C-contiguous array of that type. ``None`` returns NiBabel's decoded dtype
             in file storage order, preserving integer labels for unscaled masks.
-            Each slab is checked before it is copied into the output array.
+            Every slab is validated before the volume is returned.
 
     Returns:
         The voxels and header geometry; see ``Volume``. The affine and zooms are in
@@ -409,29 +403,63 @@ def _read_voxels(
     file: Path, proxy: _ArrayProxy, *, role: str,
     dtype: type[np.float32] | type[np.float64] | None, compressed: bool,
 ) -> NDArray[StoredScalar]:
-    """Copy scaled, contiguous file slabs into a detached volume in the requested order."""
+    """Stream file-order slabs, overlapping decompression with C-order conversion."""
+    from nibabel.volumeutils import apply_read_scaling
+
     shape = proxy.shape[:3]  # A fourth axis, when admitted, is a singleton.
-    depth = max(1, _READ_SLAB_BYTES // (shape[0] * shape[1] * max(8, proxy.dtype.itemsize)))
+    scaled = proxy.slope != 1.0 or proxy.inter != 0.0
+    itemsize = max(proxy.dtype.itemsize, 8 if scaled else 0)
+    depth = max(1, _READ_SLAB_BYTES // (shape[0] * shape[1] * itemsize))
     limit = float(np.finfo(np.float32).max)
-    output: NDArray[StoredScalar] | None = None
-    with gzip.open(file, "rb") if compressed else file.open("rb") as stream:
-        # Reuse the validated proxy geometry and scaling on one forward-only pass.
-        spec = (shape, proxy.dtype, proxy.offset, proxy.slope, proxy.inter)
-        reader = type(proxy)(stream, spec, mmap=False)
+
+    def store(block: NDArray[StoredScalar], target: NDArray[StoredScalar]) -> None:
+        if block.dtype.kind == "f":
+            low, high = float(block.min()), float(block.max())
+            if not (np.isfinite(low) and np.isfinite(high)):
+                raise InvalidInputError(f"{role} contains non-finite voxels")
+            if dtype is np.float32 and (low < -limit or high > limit):
+                raise InvalidInputError(f"{role} contains voxels outside the float32 range")
+        if block is not target:
+            target[...] = block
+
+    # Unscaled storage-order data can be read straight into its final allocation.
+    direct = dtype is None and not scaled
+    output: NDArray[StoredScalar] | None = (
+        np.empty(shape, dtype=proxy.dtype, order="F") if direct else None
+    )
+    pending: Future[None] | None = None
+    with (
+        gzip.open(file, "rb") if compressed else file.open("rb") as stream,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        stream.seek(proxy.offset)
         for start in range(0, shape[2], depth):
-            section = slice(start, min(start + depth, shape[2]))
-            block = reader[:, :, section]
-            if block.dtype.kind == "f":
-                low, high = float(block.min()), float(block.max())
-                if not (np.isfinite(low) and np.isfinite(high)):
-                    raise InvalidInputError(f"{role} contains non-finite voxels")
-                if dtype is np.float32 and (low < -limit or high > limit):
-                    raise InvalidInputError(f"{role} contains voxels outside the float32 range")
+            length = min(depth, shape[2] - start)
+            section = slice(start, start + length)
+            if direct:
+                assert output is not None
+                block = output[:, :, section]
+            else:
+                block = np.empty((*shape[:2], length), dtype=proxy.dtype, order="F")
+            # GzipFile can allocate the full requested byte count on readinto.
+            raw = memoryview(block.T).cast("B")
+            for offset in range(0, len(raw), _READ_CHUNK_BYTES):
+                chunk = raw[offset : offset + _READ_CHUNK_BYTES]
+                if stream.readinto(chunk) != len(chunk):
+                    raise EOFError("Incomplete NIfTI voxel data")
+            if scaled:
+                # Match ArrayProxy's promotion and rounding before the requested cast.
+                block = apply_read_scaling(block, proxy.slope, proxy.inter)
             if output is None:
-                # Scaling may promote integer storage; retain NiBabel's decoded dtype.
                 output = np.empty(shape, dtype=block.dtype if dtype is None else dtype,
                                   order="F" if dtype is None else "C")
-            output[:, :, section] = block
+            if pending is not None:
+                pending.result()
+            target = block if direct else output[:, :, section]
+            if dtype is not None and start + length < shape[2]:
+                pending = pool.submit(store, block, target)
+            else:
+                store(block, target)
         # A voxel read can stop before gzip checks the CRC and uncompressed length.
         while compressed and stream.read(_READ_SLAB_BYTES):
             if stream.tell() > _MAX_NIFTI_DECODED_BYTES:

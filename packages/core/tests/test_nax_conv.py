@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import weakref
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -36,6 +37,17 @@ if TYPE_CHECKING:
 type Float64Array = NDArray[np.float64]
 
 _RELATIVE_FP32 = 2e-6
+
+
+def test_discarding_cache_releases_packed_weight_while_source_is_live() -> None:
+    mx = cast("MlxRuntime", import_mlx())
+    source = mx.ones((32, 32, 3, 3, 3), dtype=mx.float32)
+    cache = PackedWeightCache()
+    packed = cache.get(source, mx=mx)
+    mx.eval(packed)
+    reference = weakref.ref(packed)
+    del packed, cache
+    assert reference() is None
 
 
 def _conv_reference(x: Float64Array, w: Float64Array, stride: tuple[int, int, int]) -> Float64Array:
@@ -334,24 +346,45 @@ def test_nax_conv3d_batch_invariant_and_fp16_cache(layout: ConvLayout, dtype_nam
 
 
 @pytest.mark.parametrize(
-    "shape", [(2, 32, 17, 31, 64), (2, 64, 17, 31, 64), (1, 128, 32, 32, 32), (1, 320, 4, 4, 4)],
+    ("shape", "outputs", "activate"),
+    [
+        ((2, 32, 17, 31, 64), 32, False),
+        ((2, 64, 17, 31, 64), 64, False),
+        ((2, 48, 17, 31, 64), 48, False),
+        ((2, 64, 17, 31, 64), 32, False),
+        ((2, 96, 17, 31, 64), 48, False),
+        ((2, 128, 17, 31, 64), 64, False),
+        ((2, 32, 33, 33, 32), 32, True),
+        ((2, 48, 33, 33, 32), 48, True),
+        ((1, 128, 32, 32, 32), 128, False),
+        ((1, 320, 4, 4, 4), 320, False),
+    ],
 )
 def test_channels_last_convolution_matches_packed_layout(
-    shape: tuple[int, int, int, int, int],
+    shape: tuple[int, int, int, int, int], outputs: int, activate: bool,
 ) -> None:
-    """Check direct rows, batch offsets and deep threadgroups with nonzero bias."""
+    """Check decoder tiles, per-sample affine, partial rows and nonzero bias."""
     mx = cast("MlxRuntime", import_mlx())
     if not nax_available(mx):
         pytest.skip("M5 NAX required")
     rng = np.random.default_rng(572)
     channels = shape[1]
     values = rng.standard_normal(shape, dtype=np.float32)
-    weight = rng.standard_normal((channels, channels, 3, 3, 3), dtype=np.float32)
+    weight = rng.standard_normal((outputs, channels, 3, 3, 3), dtype=np.float32)
     packed = pack_weight(mx.array(weight), mx)
-    bias = mx.array(rng.standard_normal(channels, dtype=np.float32))
-    expected = nax_conv3d(mx.array(values), packed, bias, mx=mx)
+    bias = mx.array(rng.standard_normal(outputs, dtype=np.float32))
+    affine = (
+        mx.array(rng.standard_normal(shape[0] * channels * 2, dtype=np.float32))
+        if activate else None
+    )
+    activation: PackActivation = "leaky_relu" if activate else "none"
+    expected = nax_conv3d(
+        mx.array(values), packed, bias, affine=affine, activation=activation,
+        leaky_slope=0.13, mx=mx,
+    )
     actual = nax_conv3d(
-        mx.array(np.moveaxis(values, 1, -1)), packed, bias, layout="ndhwc", mx=mx,
+        mx.array(np.moveaxis(values, 1, -1)), packed, bias, layout="ndhwc",
+        affine=affine, activation=activation, leaky_slope=0.13, mx=mx,
     )
     np.testing.assert_array_equal(
         np.asarray(actual, dtype=np.float32).view(np.uint32),

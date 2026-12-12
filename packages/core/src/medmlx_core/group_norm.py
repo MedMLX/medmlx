@@ -33,6 +33,18 @@ _THREADS = 256
 _ACTIVATIONS: dict[str, int] = {"none": 0, "silu": 1, "relu": 2, "leaky_relu": 3}
 
 
+_LOAD = r"""
+// MLX binds small inputs (including the unused residual) in constant memory.
+template <typename T>
+METAL_FUNC float4 load4(const device T* p) {
+  return float4(*reinterpret_cast<const device vec<T, 4>*>(p));
+}
+template <typename T>
+METAL_FUNC float4 load4(const constant T* p) {
+  return float4(p[0], p[1], p[2], p[3]);
+}
+"""
+
 _PARTIAL = r"""
 const uint SIZE = dims[0], CHUNKS = dims[1];
 const uint chunk = threadgroup_position_in_grid.x, bg = threadgroup_position_in_grid.y;
@@ -42,7 +54,7 @@ const float shift = float(x[base]);
 const uint start = chunk * CHUNK, stop = min(start + CHUNK, uint(SIZE));
 float s = 0.0f, ss = 0.0f;
 for (uint i = start + tid * 4; i < stop; i += TG * 4) {
-  const float4 v = float4(*reinterpret_cast<const device vec<T, 4>*>(x + base + i)) - shift;
+  const float4 v = load4(x + base + i) - shift;
   s += v.x + v.y + v.z + v.w;
   ss = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ss))));
 }
@@ -95,8 +107,8 @@ const uint bc = thread_position_in_grid.y;
 if (vector * 4 >= SPATIAL) return;
 const ulong index = ulong(bc) * SPATIAL + vector * 4;
 const float scale = affine[bc * 2], offset = affine[bc * 2 + 1];
-float4 y = float4(*reinterpret_cast<const device vec<T, 4>*>(x + index)) * scale + offset;
-if (ADD_RESIDUAL) y = y + float4(*reinterpret_cast<const device vec<RT, 4>*>(res + index));
+float4 y = load4(x + index) * scale + offset;
+if (ADD_RESIDUAL) y = y + load4(res + index);
 if (ACT == 1) {
   y = y / (1.0f + metal::precise::exp(-y));
 } else if (ACT == 2) {
@@ -116,6 +128,7 @@ def _kernels(mx: MlxRuntime) -> tuple[MetalKernel, MetalKernel, MetalKernel]:
             name="medmlx_group_norm_partial",
             input_names=["x", "dims"],
             output_names=["partials"],
+            header=_LOAD,
             source=_PARTIAL,
         ),
         mx.fast.metal_kernel(
@@ -128,6 +141,7 @@ def _kernels(mx: MlxRuntime) -> tuple[MetalKernel, MetalKernel, MetalKernel]:
             name="medmlx_group_norm_apply",
             input_names=["x", "affine", "res", "slope", "dims"],
             output_names=["out"],
+            header=_LOAD,
             source=_APPLY,
         ),
     )
@@ -185,7 +199,6 @@ def group_norm_affine(
     partials = partial_kernel(
         inputs=[x, partial_dims],
         template=[
-            ("T", x.dtype),
             ("CHUNK", _CHUNK),
             ("TG", _THREADS),
         ],
@@ -270,8 +283,6 @@ def native_group_norm(
     return _kernels(mx)[2](
         inputs=[x, affine, res_in, slope_arr, apply_dims],
         template=[
-            ("T", x.dtype),
-            ("RT", res_in.dtype),
             ("OT", out_dtype),
             ("ADD_RESIDUAL", residual is not None),
             ("ACT", _ACTIVATIONS[act_name]),

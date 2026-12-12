@@ -345,7 +345,31 @@ def orient[S: np.generic](
     order = [0, *(int(axis) + 1 for axis in np.argsort(ornt[:, 0]))]
     if order != [0, 1, 2, 3]:
         result = result.transpose(order)
-    return np.ascontiguousarray(result), torch_mm(affine_np, to_affine_nd(3, xform))
+    return _contiguous_orientation(result), torch_mm(affine_np, to_affine_nd(3, xform))
+
+
+def _contiguous_orientation[S: np.generic](view: npt.NDArray[S]) -> npt.NDArray[S]:
+    """Tile large plane-to-column transposes without a second volume-sized buffer."""
+    if (
+        view.nbytes < 16 << 20
+        or abs(view.strides[-1]) < 4096
+        or view.shape[-1] <= 32
+        or view.dtype.hasobject
+    ):
+        return np.ascontiguousarray(view)
+
+    # Walking an entire output row can touch hundreds of distant input planes.
+    # Each worker owns disjoint columns and reuses the same planes across rows.
+    output = np.empty(view.shape, dtype=view.dtype)
+
+    def copy_columns(start: int) -> None:
+        columns = slice(start, start + 32)
+        for first in range(0, view.shape[2], 8):
+            rows = slice(first, first + 8)
+            output[:, :, rows, columns] = view[:, :, rows, columns]
+
+    list(_thread_pool(os.getpid()).map(copy_columns, range(0, view.shape[3], 32)))
+    return output
 
 
 # --- Spacing and SpatialResample ------------------------------------------------------
@@ -949,7 +973,7 @@ def resolve_sample_rounding(
     argmax: bool,
     softmax: SourceSoftmax | None,
 ) -> None:
-    """Recompute ambiguous lanes in the bundle's original order, including special values."""
+    """Repair ambiguous lanes in place, including strided views of the final grid."""
     bad = np.flatnonzero(np.isnan(slab))
     # Bound the sparse path even for all ties or non-finite input.
     chunk = max(1, (1 << 16) // (data.shape[0] if argmax else 1))
@@ -962,7 +986,7 @@ def resolve_sample_rounding(
             idx = (coords[0][d], coords[1][h], coords[2][w])
         if mode == "nearest":
             indices = tuple(np.rint(a).astype(np.int64) for a in idx)
-            slab.ravel()[selection] = (
+            slab[c, d, h, w] = (
                 data[:, *indices].argmax(axis=0) if argmax else data[c, *indices]
             )
             continue
@@ -973,7 +997,7 @@ def resolve_sample_rounding(
                 _fused_lanes(data, np.broadcast_to(ch, c.shape), (axes[0], axes[1], axes[2]))
                 for ch in channels
             ]
-            slab.ravel()[selection] = np.argmax(scores, axis=0) if argmax else scores[0]
+            slab[c, d, h, w] = np.argmax(scores, axis=0) if argmax else scores[0]
             continue
         total = np.zeros((data.shape[0] if argmax else 1, c.size), dtype=np.float64)
         for z, y, x in product((0, 1), repeat=3):
@@ -998,7 +1022,7 @@ def resolve_sample_rounding(
             else:
                 total += term
         rounded = total.astype(np.float32)
-        slab.ravel()[selection] = rounded.argmax(axis=0) if argmax else rounded[0]
+        slab[c, d, h, w] = rounded.argmax(axis=0) if argmax else rounded[0]
 
 
 def _fused_lanes(

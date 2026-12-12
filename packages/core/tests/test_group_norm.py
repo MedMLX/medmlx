@@ -29,9 +29,10 @@ def _ref_group_norm(
     mean = x64.mean(axis=(2, 3, 4, 5), keepdims=True)
     var = x64.var(axis=(2, 3, 4, 5), keepdims=True)
     normed = ((x64 - mean) / np.sqrt(var + eps)).reshape(b, c, d, h, w)
-    return normed * weight.astype(np.float64)[None, :, None, None, None] + bias.astype(np.float64)[
-        None, :, None, None, None
-    ]
+    return (
+        normed * weight.astype(np.float64)[None, :, None, None, None]
+        + bias.astype(np.float64)[None, :, None, None, None]
+    )
 
 
 @pytest.mark.parametrize("activation", ["none", "silu", "relu", "leaky_relu"])
@@ -90,6 +91,35 @@ def test_native_group_norm_epilogue_matches_reference(
     np.testing.assert_allclose(
         np.asarray(out.astype(mx.float32), dtype=np.float32), expected_f32, rtol=rtol, atol=atol
     )
+
+
+@pytest.mark.parametrize("shape", [(1, 1, 1, 1, 4), (1, 2, 4, 4, 4)])
+@pytest.mark.parametrize("with_residual", [False, True])
+@pytest.mark.parametrize("dtype", [mx.float16, mx.float32])
+def test_native_group_norm_small_buffers(
+    shape: tuple[int, ...], with_residual: bool, dtype: mx.Dtype
+) -> None:
+    # MLX can put a small input or just the unused residual in constant memory.
+    rng = np.random.default_rng(157)
+    x = mx.array(rng.normal(size=shape), dtype=dtype)
+    w = rng.normal(size=shape[1]).astype(np.float32)
+    b = rng.normal(size=shape[1]).astype(np.float32)
+    residual = x if with_residual else None
+    out = native_group_norm(
+        x,
+        mx.array(w),
+        mx.array(b),
+        groups=1,
+        eps=1e-5,
+        mx=_MX,
+        residual=residual,
+        output_dtype=mx.float32,
+    )
+    x_np = np.asarray(x, dtype=np.float32)
+    expected = _ref_group_norm(x_np, w, b, groups=1)
+    if with_residual:
+        expected += x_np
+    np.testing.assert_allclose(np.asarray(out, dtype=np.float32), expected, rtol=1e-5, atol=1e-5)
 
 
 def test_native_group_norm_validation_errors() -> None:
