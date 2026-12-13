@@ -20,6 +20,7 @@ MODEL: ModelDeclaration = {
     "label": "CT segmentation and ROI radiomics",
     "task": "workflow",
     "run": "medmlx.workflows.segment_radiomics:run",
+    "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     "readiness": "medmlx.workflows.segment_radiomics:readiness",
     "weights_from": {"weights_path": "totalsegmentator"},
     "summary": "Segment named CT structures and extract radiomics for each label.",

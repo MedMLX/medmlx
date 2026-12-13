@@ -118,12 +118,80 @@ codex mcp add medmlx -- "$PWD/.venv/bin/medmlx" serve --root "$HOME/medmlx-work"
 
 Keep the checkout and its environment at that path so the client can start it.
 
+## Match available scans
+
+Use `list_models` with `modality` to discover models that use a scan type. CT
+alone finds AutoPET even though it also needs PET. To check a study against the
+declared inputs, pass `available_inputs` with one object per scan.
+
+```json
+{
+  "query": "autopet",
+  "available_inputs": [
+    {"modality": "CT", "units": "HU"},
+    {"modality": "PET", "tracer": "FDG", "units": "SUV"}
+  ]
+}
+```
+
+Each returned `input_requirements` entry is a complete alternative. Each image
+in that entry needs a distinct scan with every declared attribute. Extra scans
+are fine. Use the values in `describe_model`, including phase and sequence
+names. Matching ignores case. Models without declarations appear only when
+all input filters are omitted.
+
+For AutoPET, `image_paths.ct` and `image_paths.pet` become
+`"image_paths": {"ct": "ct.nii.gz", "pet": "pet.nii.gz"}` in the run arguments.
+Include any `arguments` from the chosen option. `same_grid: true` means the
+images must share a voxel grid. Discovery reads no files. `check_run` reports
+missing or unexpected channel names. Verify scan identity and alignment separately.
+
+### Match a DICOM folder
+
+Pass `dicom_dir` to `list_models` in place of `available_inputs`. For example,
+this request looks for the four MRI sequences that BraTS requires.
+
+```json
+{"dicom_dir":"scans","query":"brats"}
+```
+
+MedMLX reads one folder, excluding subfolders. It groups series by study and
+compares the headers of the slices in each series. Discovery creates no files.
+
+1. Inspect `dicom_series` even when no model matches. Each row gives the original
+   modality, normalized `image_input`, `review` notes and a proposed `suggested_path`.
+   An excluded series has a null `image_input`.
+2. Each model's `dicom_matches` lists candidate series UIDs by runner argument.
+   `option_index` selects a zero-based entry in that model's returned
+   `input_requirements`. If several candidates fit a channel, `input_arguments`
+   is null. Choose distinct series from the same study before proceeding.
+3. Verify the anatomy, acquisition and alignment. Call `convert_dicom` for each
+   selected UID with its `suggested_path` as `output_path`. Use the proposed
+   `input_arguments` with the remaining runner arguments, such as `output_dir`,
+   in `check_run`. Adjust paths if you chose different destinations.
+
+Automatic matching covers classic single-frame CT, MR and PET series. It skips
+localizers, derived images and multiframe objects. Phase and sequence names
+can come from the series description. Conflicts require review. A contrast
+agent name alone does not establish timing. Missing attributes cannot satisfy
+requirements for those attributes.
+
+The matcher uses the DICOM definitions for [CT units](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.8.2.html),
+[contrast phases](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.16.2.html),
+[MR acquisition contrast](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.8.13.3.html),
+[FDG](https://dicom.nema.org/medical/dicom/current/output/chtml/part16/sect_CID_3107.html)
+and [PET units](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.8.9.html).
+It recognizes FDG from the radiopharmaceutical name or code. PET activity
+concentration (`BQML`) needs a separate conversion to satisfy an SUV requirement.
+
 ## Run a model
 
 The client may expose these tools directly or let an agent call them on your
 behalf. A typical sequence is:
 
 1. Call `runtime_info` and `list_models` to inspect the host and available IDs.
+   For a liver CT cohort, pass `{"task":"segmentation","modality":"CT","output_label":"liver","cohort":true}`
+   to `list_models`. Inspect `matched_labels` for each model's label values.
 2. Call `describe_model` for the selected ID. Its `parameters` come from the
    runner signature, and `instructions` reproduce the provider's docstring.
    Follow the provider's requirements for inputs, weights, units, and output.
@@ -283,9 +351,9 @@ A failed job's `error` has the exception's `type` and `message`. It adds
 | --- | --- | --- |
 | `runtime_info` | None | Report server root, platform, package versions, and MLX/Metal status. |
 | `list_packages` | None | Show model families, runtime packages, installed versions, and discovery errors. |
-| `list_models` | Optional `task`, `family` | List discovered models; filters match declared task or `segment`, `generate`, or `vision` family. |
+| `list_models` | Optional `task`, `family`, `query`, `output_label`, `cohort`, `modality`, `available_inputs`, `dicom_dir` | Search metadata and labels with `query`. Require a full label name with `output_label`. [Filter by available scans](#match-available-scans) or [match a DICOM folder](#match-a-dicom-folder). |
 | `list_checkpoints` | Optional `model_id` | List cataloged source references and channel order; this neither downloads nor qualifies assets. |
-| `describe_model` | `model_id` | Show one runner's parameters, provider-authored instructions, declared `labels` and `example_arguments`, and declared, measured and effective peak memory. |
+| `describe_model` | `model_id` | Show the runner's parameters, instructions, all declared `input_requirements`, `labels`, `example_arguments` and peak memory. |
 | `model_readiness` | Optional `model_ids` | Check that models are installed and that Metal works. |
 | `check_run` | `model_id`, `arguments` | Check one run's argument binding, input and weight paths, weights and NIfTI headers without running it. |
 | `setup_model` | `model_id` | Download a model's pinned weights as a job; the result gives the `weights_path` folder. |
@@ -295,7 +363,7 @@ A failed job's `error` has the exception's `type` and `message`. It adds
 | `list_jobs` | None | List jobs in the current server session. |
 | `cancel_job` | `job_id` | Stop a running job and its child processes. |
 | `memory_status` | None | Report total and available memory and every MedMLX model run holding memory on this Mac, including the declared, measured and effective peaks used at admission. |
-| `list_dicom_series` | `directory` | List a folder's DICOM series with modality, description and file count. |
+| `list_dicom_series` | `directory` | List series with modality, description, file count, acquisition metadata and review notes. |
 | `convert_dicom` | `directory`, `output_path`, optional `series_uid` | Write one DICOM image series as NIfTI for model input; never replaces a file. |
 | `summarize_output` | `path`, optional `job_id`, `model_id`, `frame` | Report NIfTI geometry, intensities or label volumes, or PNG mask pixel counts. Names come from matching run outputs, then the explicit model declaration. Report `names_from`. |
 | `preview_output` | `path`, optional `image_path`, `job_id`, `model_id`, `frame` | Return a PNG with a label legend and the same structured summary as `summarize_output`. |

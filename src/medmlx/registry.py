@@ -69,6 +69,7 @@ from typing import cast
 
 from medmlx_core.cli import argument_descriptions
 
+from medmlx import inputs
 from medmlx.payloads import (
     DiscoveryError,
     DiscoveryWarning,
@@ -126,6 +127,7 @@ class ModelSpec:
     train: str | None = None
     validate_arguments: str | None = None
     estimate_peak_bytes: str | None = None
+    input_requirements: str | None = None
 
     def label_names(self) -> dict[int, str]:
         """Return the declared output label names by integer value."""
@@ -155,6 +157,8 @@ class ModelSpec:
             payload["cohort"] = self.cohort
         if self.train is not None:
             payload["train"] = self.train
+        if self.input_requirements is not None:
+            payload["input_requirements"] = json.loads(self.input_requirements)
         return payload
 
 
@@ -364,7 +368,7 @@ def _spec(entry_point: EntryPoint) -> tuple[ModelSpec, list[str]]:
         set(raw) - set(_REQUIRED) - set(_OPTIONAL)
         - {
             "requires_weights", "setup_supported", "labels", "example_arguments",
-            "peak_memory_gb", "weights_from",
+            "peak_memory_gb", "weights_from", "input_requirements",
         }
     )
     fields: dict[str, str | None] = {}
@@ -400,6 +404,7 @@ def _spec(entry_point: EntryPoint) -> tuple[ModelSpec, list[str]]:
     if weights_from and not requires_weights:
         raise ValueError("field 'weights_from' requires weights; remove requires_weights=False")
     spec = ModelSpec(
+        input_requirements=inputs.requirements(raw.get("input_requirements")),
         labels=_labels(raw.get("labels")),
         example_arguments=_example(raw.get("example_arguments")),
         peak_memory_gb=_peak(raw.get("peak_memory_gb")),

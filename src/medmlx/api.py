@@ -11,6 +11,7 @@ import gzip
 import inspect
 import json
 import math
+import re
 import struct
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -21,17 +22,18 @@ from types import TracebackType
 from typing import Literal, Self, cast, get_args, get_origin
 
 from medmlx_core.cli import annotation_members, evaluate_annotation
-from medmlx_core.declarations import EstimateImage
+from medmlx_core.declarations import EstimateImage, ImageInput
 from medmlx_core.outputs import Artifact, validate_outputs
 from medmlx_core.weights import cached_weights, weights_repo
 from packaging.utils import canonicalize_name
 
-from medmlx import catalog, families, memory, output_runner, outputs, registry
+from medmlx import catalog, families, inputs, memory, output_runner, outputs, registry
 from medmlx.jobs import Jobs
 from medmlx.payloads import (
     MAX_COHORT_BATCH_SIZE,
     CheckpointListPayload,
     CohortProgress,
+    DicomSeries,
     ImageCheck,
     JobPayload,
     JsonValue,
@@ -116,7 +118,45 @@ def list_packages() -> PackageListPayload:
     }
 
 
-def list_models(task: str | None = None, family: str | None = None) -> ModelListPayload:
+def _words(text: str) -> set[str]:
+    """Treat separators in provider names such as kidney_left as word boundaries."""
+    return set(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def _search_terms(field: str, text: str | None) -> set[str]:
+    if text is None:
+        return set()
+    terms = _words(text)
+    if not terms:
+        raise ValueError(f"{field} must contain at least one word")
+    return terms
+
+
+def _matching_labels(
+    spec: registry.ModelSpec, query: set[str], output_label: set[str],
+) -> dict[str, str] | None:
+    """Return matching labels, an empty mapping for a text-only hit, or None for a miss."""
+    metadata = (spec.id, spec.label, spec.task, spec.package or "", spec.summary or "")
+    remaining = query - _words(" ".join(metadata))
+    if output_label:
+        # An exact label request for "left kidney" must exclude "kidney_cyst_left".
+        if not remaining <= output_label:
+            return None
+        return {str(k): name for k, name in spec.labels if _words(name) == output_label} or None
+
+    # A description can mention "liver tumor" without declaring a tumor label.
+    # If the metadata alone matches, only report labels matching the full query.
+    required = remaining or query
+    matches = {str(k): name for k, name in spec.labels if required <= _words(name)}
+    return matches if matches or not remaining else None
+
+
+def list_models(
+    task: str | None = None, family: str | None = None, *, query: str | None = None,
+    output_label: str | None = None, cohort: bool | None = None,
+    modality: str | None = None, available_inputs: list[ImageInput] | None = None,
+    dicom_series: list[DicomSeries] | None = None,
+) -> ModelListPayload:
     """List installed model declarations and every failed declaration.
 
     Args:
@@ -124,26 +164,69 @@ def list_models(task: str | None = None, family: str | None = None) -> ModelList
         family: Keep only models whose runtime belongs to this extra
             (``segment``, ``generate`` or ``vision``). Models outside every
             family have ``family`` of ``None`` and never match a family filter.
+        query: Match all words across ID, title, task, package, summary and at most
+            one declared output label. Word order, case and separators are ignored.
+        output_label: Require the same set of words as one complete declared label.
+        cohort: True selects models with a cohort loader, False those without one.
+        modality: Require this modality in an input option, including multi-image options.
+        available_inputs: One description per available image. Each declared channel
+            needs a distinct image with all the declared facts. Extra images are allowed.
+            This compares metadata only. The runner checks the actual files and grid.
+        dicom_series: Rows from ``list_dicom_series`` in place of ``available_inputs``.
+            Each option must match within one study. Returned ``dicom_matches`` give
+            candidate series and proposed input arguments. No files are converted.
 
     Returns:
-        ``models`` (one row per valid declaration, with its ``family``) and
-        ``discovery_errors`` and ``discovery_warnings``, which are not filtered.
+        ``models`` contains one row per matching declaration. Text searches include
+        ``matched_labels`` keyed by label value, empty for a metadata-only match.
+        Input filters return only matching options. Models without declared image
+        requirements appear only when neither input filter is set.
+        Discovery errors and warnings are always returned unfiltered.
     """
+    terms = _search_terms("query", query)
+    label_terms = _search_terms("output_label", output_label)
+    if dicom_series is not None and available_inputs is not None:
+        raise ValueError("Choose either dicom_series or available_inputs")
+    groups = inputs.studies(dicom_series) if dicom_series is not None else None
+    available = inputs.inventory(available_inputs)
+    if modality is not None:
+        modality = modality.strip().casefold()
+        if not modality:
+            raise ValueError("modality must be non-empty text")
     discovery = registry.discover()
     members = families.family_index(families.families())
-    rows: list[ModelListItem] = [
-        {**spec.to_payload(), "family": members.get(_runtime_package(spec))}
-        for spec in discovery.models.values()
-    ]
-    return {
-        "models": [
-            row
-            for row in rows
-            if (task is None or row["task"] == task) and (family is None or row["family"] == family)
-        ],
+    rows: list[ModelListItem] = []
+    for spec in discovery.models.values():
+        if task is not None and spec.task != task:
+            continue
+        if cohort is not None and (spec.cohort is not None) != cohort:
+            continue
+        member = members.get(_runtime_package(spec))
+        if family is not None and member != family:
+            continue
+        row: ModelListItem = {**spec.to_payload(), "family": member}
+        if modality is not None or available is not None or groups is not None:
+            options = [option for option in row.get("input_requirements", [])
+                       if inputs.matches(option, modality, available)]
+            if groups is not None:
+                options, row["dicom_matches"] = inputs.dicom_matches(options, groups)
+            if not options:
+                continue
+            row["input_requirements"] = options
+        if terms or label_terms:
+            matches = _matching_labels(spec, terms, label_terms)
+            if matches is None:
+                continue
+            row["matched_labels"] = matches
+        rows.append(row)
+    result: ModelListPayload = {
+        "models": rows,
         "discovery_errors": discovery.errors,
         "discovery_warnings": discovery.warnings,
     }
+    if dicom_series is not None:
+        result["dicom_series"] = dicom_series
+    return result
 
 
 def list_checkpoints(model_id: str | None = None) -> CheckpointListPayload:
@@ -580,6 +663,8 @@ def check_run_arguments(
         bound = inspect.signature(runner).bind(**registry.bound_arguments(spec, runner, arguments))
         bound.apply_defaults()
         values = dict(bound.arguments)
+        if spec.input_requirements is not None and "image_paths" in values:
+            inputs.check_channels(json.loads(spec.input_requirements), values["image_paths"])
         if spec.validate_arguments is not None:
             registry.resolve(spec.validate_arguments)(**values)
         check["path_checks"] = _check_paths(values, directory)

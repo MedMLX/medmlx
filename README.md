@@ -109,7 +109,45 @@ the same working directory and settings to continue from the saved checkpoint.
 
 [Image credits](https://medmlx.org/assets/hero/credits.html)
 
-Model IDs are what `medmlx run` and `medmlx describe` take.
+Find installed segmentation models that accept CT, declare a liver label and
+support cohorts. Use the returned IDs with `medmlx describe` and `medmlx run`.
+
+```sh
+medmlx models --task segmentation --modality CT --output-label liver --cohort
+```
+
+In Python, call `medmlx.list_models(task="segmentation", modality="CT", output_label="liver", cohort=True)`.
+The `query` filter searches model names, IDs, packages, tasks, summaries and
+declared output labels. Use `output_label` for a complete label name. Word order,
+case and separators are ignored, so `left kidney` matches `kidney_left` and
+excludes `kidney_cyst_left`. The `matched_labels` map gives label values and
+names. It is empty for a text-only match. Models that determine labels from
+prompts or local weights may have no declared labels.
+
+`--modality CT` includes models that also need other scans. To narrow the
+search to the scans on hand, pass one description per image. For example,
+find renal models for a single arterial CT in Hounsfield units (HU).
+
+```sh
+medmlx models --query renal --available-inputs \
+  '[{"modality":"CT","contrast":"enhanced","phase":"arterial","units":"HU"}]'
+```
+
+UNesT accepts one arterial or portal venous CT. Renal SegResNet needs arterial,
+venous and excretory CT together. Each `input_requirements` entry describes one
+alternative. All its images are required. Input filters skip models without
+declared requirements.
+
+With the `dicom` extra, [match scans in a DICOM folder](docs/mcp.md#match-a-dicom-folder)
+by study. This reads headers and suggests inputs without converting files.
+
+```sh
+medmlx models --dicom-dir scans --query renal
+```
+
+In Python, use `medmlx.list_models(dicom_series=medmlx.list_dicom_series("scans"), query="renal")`.
+Review the proposed series, then use `medmlx describe` for the full requirements
+and `medmlx check` to check the arguments and converted files.
 
 | Model ID | Task | Input | Extra |
 | :--- | :--- | :--- | :--- |
@@ -125,8 +163,8 @@ Model IDs are what `medmlx run` and `medmlx describe` take.
 | `sam3` | Text-, box- or point-prompted image segmentation | 2D images, video frames | segment |
 | `biomedparse-v2` | Text-prompted segmentation | 3D volumes, 2D images | segment |
 | `swin-unetr` | 13 abdominal organs | Contrast CT | segment |
-| `segresnet-renal-cect` | Renal arteries, veins, ureters, tumors and parenchyma | Multiphase CT | segment |
-| `unest` | Kidney cortex, medulla and collecting system | CT | segment |
+| `segresnet-renal-cect` | Renal arteries, veins, ureters, tumors and parenchyma | Arterial, venous and excretory CT | segment |
+| `unest` | Kidney cortex, medulla and collecting system | Arterial or portal venous CT | segment |
 | `flexray` | Radiograph anatomy | Radiographs | segment |
 | `flexible-unet` | Surgical tools | Endoscopy frames | segment |
 | `lung-nodule` | Lung nodule detection | Chest CT | vision |

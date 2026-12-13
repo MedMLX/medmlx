@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, cast
 
 from medmlx.payloads import (
     ConvertedSeries,
+    DicomHeader,
     DicomSeries,
     OutputNamesFrom,
     OutputSummary,
@@ -550,7 +551,7 @@ def _series_reader() -> SimpleITK.ImageSeriesReader:
     return sitk.ImageSeriesReader()
 
 
-def _series_info(uid: str, files: tuple[str, ...]) -> DicomSeries:
+def _series_info(uid: str, files: tuple[str, ...]) -> DicomHeader:
     """Read the first file's header once for the requested series metadata."""
     import SimpleITK as sitk
 
@@ -717,13 +718,19 @@ def _check_slice_positions(
 def list_dicom_series(
     directory: str | Path, *, root: str | Path | None = None,
 ) -> list[DicomSeries]:
-    """List the DICOM series in a folder (not its subfolders), with modality and description.
+    """List series in one folder with acquisition metadata for model discovery.
+
+    Each row includes the original modality, a normalized image_input when usable,
+    and review notes for conflicting, unsupported or incomplete headers. No pixel
+    data is decoded. Pass these rows to list_models(dicom_series=...).
 
     Raises:
         NotADirectoryError: ``directory`` is not a folder.
         ValueError: The folder exceeds the medical-data policy.
         ImportError: SimpleITK is not installed.
     """
+    from medmlx.dicom_inputs import inspect_series
+
     folder = _resolve(directory, root)
     if not folder.is_dir():
         raise NotADirectoryError(folder)
@@ -736,7 +743,7 @@ def list_dicom_series(
     for uid in sorted(series):
         files = reader.GetGDCMSeriesFileNames(str(folder), uid)
         _admit_dicom_files(files)
-        result.append(_series_info(uid, files))
+        result.append(inspect_series(_series_info(uid, files), files, len(result) + 1))
     return result
 
 

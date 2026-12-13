@@ -54,11 +54,17 @@ def input_channels(
         InvalidInputError: ``image_paths`` is not a mapping, its keys differ from
             ``channels``, or a channel file does not exist.
     """
-    if not isinstance(cast(object, image_paths), Mapping):
+    check_channel_names(image_paths, channels)
+    return {name: input_file(f"image_paths[{name!r}]", image_paths[name]) for name in channels}
+
+
+def check_channel_names(image_paths: object, channels: Sequence[str]) -> None:
+    """Check the channel mapping before resolving or opening any files."""
+    if not isinstance(image_paths, Mapping):
         raise InvalidInputError(
             f"image_paths must map each channel to a file: {', '.join(channels)}"
         )
-    given = set(image_paths)
+    given = set(cast(Mapping[object, object], image_paths))
     expected = set(channels)
     if given != expected:
         missing = [name for name in channels if name not in given]
@@ -68,7 +74,6 @@ def input_channels(
         raise InvalidInputError(
             f"image_paths needs exactly {', '.join(channels)}; {'; '.join(problems)}"
         )
-    return {name: input_file(f"image_paths[{name!r}]", image_paths[name]) for name in channels}
 
 
 def output_targets(
@@ -216,6 +221,7 @@ def _same(first: Path, second: Path) -> bool:
 
 __all__ = [
     "PathLike",
+    "check_channel_names",
     "input_channels",
     "input_file",
     "output_targets",

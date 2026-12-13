@@ -14,7 +14,8 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.utilities.types import Image
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import Field
+from medmlx_core.declarations import ImageInput
+from pydantic import Field, with_config
 
 from medmlx import __version__, api, output_runner
 from medmlx.jobs import Jobs
@@ -39,6 +40,12 @@ from medmlx.probe import runtime_info as probe_runtime
 
 _MAX_WAIT_SECONDS = 60.0
 _WAIT_SLICE_SECONDS = 0.25
+
+
+@with_config(extra="forbid")
+class _AvailableImage(ImageInput):
+    """Reject misspelled scan attributes before MCP can discard them."""
+
 
 _INSTRUCTIONS = """\
 MedMLX runs medical imaging models natively on this Mac with MLX and Metal. It is
@@ -176,9 +183,39 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         """Show optional runtime families, installed versions and declared models."""
         return api.list_packages()
 
-    def list_models(task: str | None = None, family: str | None = None) -> ModelListPayload:
-        """List installed models, filtered by task or segment/generate/vision family."""
-        return api.list_models(task, family)
+    async def list_models(
+        ctx: Context[Jobs, object],
+        task: str | None = None, family: str | None = None, query: str | None = None,
+        output_label: str | None = None, cohort: bool | None = None,
+        modality: str | None = None, available_inputs: list[_AvailableImage] | None = None,
+        dicom_dir: str | None = None,
+    ) -> ModelListPayload:
+        """Find installed models by task, family (segment/generate/vision) and cohort support.
+
+        query matches all words across ID, title, task, package, summary and at most one
+        output label. Use output_label to require a complete declared label name, e.g.
+        "left kidney". Searches ignore case, separators and word order. matched_labels
+        maps values to names and is empty for a text-only match. Check input requirements
+        with describe_model. modality finds any option using that modality. Pass
+        available_inputs as one object per scan to require a complete input option.
+        Each entry in input_requirements is an alternative. Supply all its images
+        together and respect same_grid. Or pass dicom_dir to inspect one folder
+        and match within each study. Check dicom_series and dicom_matches review
+        notes. Convert selected UIDs to their suggested paths before using
+        input_arguments. Header matches do not verify anatomy or alignment.
+        """
+        series = None
+        if dicom_dir is not None:
+            if available_inputs is not None:
+                raise _failure("invalid_arguments", "Choose either dicom_dir or available_inputs")
+            series = (await list_dicom_series(ctx, dicom_dir))["series"]
+        with _tool_errors():
+            return api.list_models(
+                task, family, query=query, output_label=output_label, cohort=cohort,
+                modality=modality,
+                available_inputs=list(available_inputs) if available_inputs is not None else None,
+                dicom_series=series,
+            )
 
     def list_checkpoints(model_id: str | None = None) -> CheckpointListPayload:
         """List checkpoint source references and channel order; no downloads or qualification."""
@@ -350,7 +387,12 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
     async def list_dicom_series(
         ctx: Context[Jobs, object], directory: str,
     ) -> dict[str, list[DicomSeries]]:
-        """List the DICOM series in a folder with their modality and description."""
+        """Inspect one folder for modality, acquisition metadata and review notes.
+
+        image_input is null for excluded or conflicting series. suggested_path is a
+        proposed conversion destination only. Use list_models(dicom_dir=...) to
+        match model inputs by study.
+        """
         check_paths({"input_dir": directory})
         with _tool_errors():
             if restrict_paths:

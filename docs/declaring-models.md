@@ -43,6 +43,7 @@ is returned as `instructions`.
 | `requires_weights` | Defaults to `True`; set to `False` for weight-free runtimes. |
 | `setup_supported` | Defaults to `True`; set to `False` when assets must be supplied manually. |
 | `labels` | Integer label names, such as `{"1": "spleen"}`, for output summaries. |
+| `input_requirements` | [Image combinations](#image-combinations) accepted by the runner. |
 | `example_arguments` | One runnable argument object. |
 | `estimate_peak_bytes` | Optional `module:function` for `check`. Receives keyword arguments `arguments` (bound runner arguments), `images` (ordered `EstimateImage` header records), and `device` (MLX device info). Return estimated peak MLX allocation bytes as a positive integer, or `None` outside the supported domain. Use metadata only. |
 | `peak_memory_gb` | Measured peak memory in GB; readiness reports fit without blocking runs. |
@@ -56,6 +57,29 @@ Invalid declarations and import failures appear in `discovery_errors`.
 Duplicate IDs disable both declarations. Unknown fields appear in
 `discovery_warnings`; MedMLX 0.4.1 and earlier reject them, so new fields need
 a compatible MedMLX version.
+
+## Image combinations
+
+Declare one option per alternative. Each option lists every image required
+together, keyed by runner argument. For named channels, use `image_paths.<key>`.
+For example, AutoPET takes two images on a shared voxel grid.
+
+```python
+MODEL["input_requirements"] = [{
+    "images": {
+        "image_paths.ct": {"modality": "CT", "units": "HU"},
+        "image_paths.pet": {"modality": "PET", "tracer": "FDG", "units": "SUV"},
+    },
+    "same_grid": True,
+}]
+```
+
+Every image needs a `modality`. Add `phase`, `sequence`, `contrast`, `tracer`
+and `units` only when required. Use separate options for a single arterial
+or portal venous CT. Put all four BraTS sequences (`t1`, `t1ce`, `t2`, `flair`)
+in one option. Include fixed runner settings in `arguments`, such as
+`{"ct": True}` for SynthSeg CT. Callers pass these settings explicitly.
+Omit the declaration when the model's image requirements are unknown.
 
 ## Reporting outputs
 

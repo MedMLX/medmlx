@@ -14,7 +14,7 @@ import anyio
 import pytest
 from mcp import Client, StdioServerParameters
 
-from medmlx import api
+from medmlx import api, cli
 from medmlx.payloads import (
     CheckpointListPayload,
     DiscoveryError,
@@ -463,6 +463,100 @@ def test_package_import_loads_no_mlx_or_reference_stack() -> None:
         "assert not loaded & {'mlx', 'torch', 'monai'}, loaded\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+
+
+def test_find_cohort_by_declared_label_across_python_cli_and_mcp(
+    model_site: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    provider = model_site / "fakemlx" / "__init__.py"
+    with provider.open("a") as stream:
+        stream.write("""
+THRESHOLD.update(summary="Abdominal CT", labels={2: "kidney_right", 3: "kidney_left",
+                 4: "left adrenal gland", 23: "kidney_cyst_left"}, cohort="fakemlx:load_model")
+SLEEPER.update(summary="Abdominal CT", labels={7: "left kidney"})
+""")
+    search = api.list_models("segmentation", "segment", query="CT left kidney")
+    assert search["models"][0].get("matched_labels") == {
+        "3": "kidney_left", "23": "kidney_cyst_left",
+    }
+    found = api.list_models("segmentation", "segment", query="CT", output_label="left kidney")
+    assert [row["id"] for row in found["models"]] == ["threshold"]
+    assert found["models"][0].get("matched_labels") == {"3": "kidney_left"}
+    assert _fake_errors(found["discovery_errors"])
+
+    # Invalid providers still make the CLI exit nonzero, even with valid matches.
+    assert cli.main(["models", "--query", "ct", "--output-label", "LEFT kidney",
+                     "--cohort", "--family", "segment"]) == 1
+    assert json.loads(capsys.readouterr().out) == found
+
+    async def body(client: Client) -> None:
+        request: dict[str, object] = {
+            "family": "segment", "query": "CT", "output_label": "left kidney", "cohort": True,
+        }
+        assert await _call(client, "list_models", request, ModelListPayload) == found
+        request["cohort"] = False
+        other = await _call(client, "list_models", request, ModelListPayload)
+        assert [row["id"] for row in other["models"]] == ["sleeper"]
+        assert other["models"][0].get("matched_labels") == {"7": "left kidney"}
+
+    _with_client(tmp_path, body)
+
+
+def test_discovery_preserves_input_alternatives_and_runner_options(
+    model_site: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+THRESHOLD["input_requirements"] = [
+    {"images": {"image_path": {"modality": "MRI", "sequence": "t1"}}},
+    {"images": {"image_path": {"modality": "CT", "units": "HU"}}, "arguments": {"ct": True}},
+]
+""")
+    filtered = api.list_models(family="segment", modality="ct")
+    assert [row["id"] for row in filtered["models"]] == ["threshold"]
+    assert filtered["models"][0].get("input_requirements") == [
+        {"images": {"image_path": {"modality": "CT", "units": "HU"}}, "arguments": {"ct": True}},
+    ]
+    scans = '[{"modality":"MRI","sequence":"T2"},{"modality":"CT","units":"hu"}]'
+    assert cli.main(["models", "--family", "segment", "--available-inputs", scans]) == 1
+    assert json.loads(capsys.readouterr().out) == filtered
+    with pytest.raises(SystemExit) as invalid:
+        cli.main(["models", "--available-inputs", "null"])
+    assert invalid.value.code == 2
+
+    async def body(client: Client) -> None:
+        result = await _call(client, "list_models", {
+            "family": "segment", "available_inputs": json.loads(scans),
+        }, ModelListPayload)
+        assert result == filtered
+        typo = await client.call_tool("list_models", {
+            "available_inputs": [{"modality": "MRI", "seq": "T2"}],
+        })
+        assert typo.is_error
+        info = await _call(client, "describe_model", {"model_id": "threshold"}, ModelDescription)
+        assert len(info.get("input_requirements", [])) == 2
+
+    _with_client(tmp_path, body)
+    filtered["models"][0].get("input_requirements", []).clear()
+    assert len(api.describe_model("threshold").get("input_requirements", [])) == 2
+
+
+def test_model_search_distinguishes_mentions_from_declared_outputs(model_site: Path) -> None:
+    provider = model_site / "fakemlx" / "__init__.py"
+    with provider.open("a") as stream:
+        stream.write("""
+THRESHOLD.update(summary="Liver tumor MRI reconstruction",
+                 labels={1: "left kidney", 2: "right adrenal gland", 3: "liver"})
+""")
+    found = api.list_models(family="segment", query="MRI liver tumor")
+    assert _fake_ids(found["models"]) == ["threshold"]
+    assert found["models"][0].get("matched_labels") == {}
+    assert not api.list_models(family="segment", output_label="liver tumor")["models"]
+    assert not api.list_models(family="segment", query="right kidney")["models"]
+    assert not api.list_models(family="segment", output_label="right kidney")["models"]
+    assert not api.list_models(family="segment", query="CT")["models"]
+    with pytest.raises(ValueError, match="query"):
+        api.list_models(query="  --  ")
 
 
 def test_list_packages_shows_families_sub_packages_and_their_models(

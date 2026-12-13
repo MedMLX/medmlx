@@ -10,6 +10,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import NoReturn, cast
 
+from medmlx_core.declarations import ImageInput
 from medmlx_core.files import write_atomic
 
 from medmlx import api, outputs
@@ -45,6 +46,13 @@ def read_cases(path: Path) -> list[dict[str, JsonValue]]:
         raise ValueError("Cohort cases must be a JSON array of objects")
     json.dumps(value, allow_nan=False)
     return cast(list[dict[str, JsonValue]], value)
+
+
+def _available_inputs(text: str) -> list[ImageInput]:
+    value: object = json.loads(text)
+    if not isinstance(value, list):
+        raise argparse.ArgumentTypeError("expected a JSON array of image descriptions")
+    return cast(list[ImageInput], value)
 
 
 def _preview_destination(output: Path, root: Path) -> Path:
@@ -116,6 +124,16 @@ def _parser() -> argparse.ArgumentParser:
     models = commands.add_parser("models", help="List installed model declarations.")
     models.add_argument("--task")
     models.add_argument("--family", choices=("segment", "generate", "vision"))
+    models.add_argument("--query", help="Search metadata and declared labels by keyword.")
+    models.add_argument("--output-label", help="Match a full label name in any word order.")
+    models.add_argument("--cohort", action=argparse.BooleanOptionalAction,
+                        help="Filter by support for running cohorts.")
+    models.add_argument("--modality", help="Require a declared input modality, e.g. CT.")
+    scans = models.add_mutually_exclusive_group()
+    scans.add_argument("--available-inputs", type=_available_inputs,
+                       help="JSON array of available images, one object per scan.")
+    scans.add_argument("--dicom-dir", type=Path,
+                       help="Match headers in one DICOM folder by study, without conversion.")
     checkpoints = commands.add_parser("checkpoints", help="List checkpoint sources; no downloads.")
     checkpoints.add_argument("model_id", nargs="?", help="Show only this model's checkpoints.")
     commands.add_parser("packages", help="Show optional runtime families and versions.")
@@ -325,7 +343,13 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
                 download_progress=download_progress if options.progress else None,
             )["arguments"], 0
         case "models":
-            payload = api.list_models(options.task, options.family)
+            payload = api.list_models(
+                options.task, options.family, query=options.query,
+                output_label=options.output_label, cohort=options.cohort,
+                modality=options.modality, available_inputs=options.available_inputs,
+                dicom_series=(outputs.list_dicom_series(options.dicom_dir)
+                              if options.dicom_dir is not None else None),
+            )
             return payload, int(bool(payload["discovery_errors"]))
         case "checkpoints":
             return api.list_checkpoints(options.model_id), 0

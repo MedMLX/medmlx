@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Literal, NotRequired, TypedDict
 
+from medmlx_core.declarations import ImageInput, InputOption
+
 MAX_COHORT_BATCH_SIZE = 256
 
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
@@ -151,14 +153,28 @@ class ModelPayload(TypedDict):
     readiness: str | None
     entry_point: str
     requires_weights: bool
+    input_requirements: NotRequired[list[InputOption]]
     cohort: NotRequired[str]
     train: NotRequired[str]
+
+
+class DicomMatch(TypedDict):
+    """Candidate series per runner input for one study and one returned option."""
+
+    study_uid: str
+    option_index: int
+    candidates: dict[str, list[str]]
+    input_arguments: dict[str, JsonValue] | None
+    review: list[str]
 
 
 class ModelListItem(ModelPayload):
     """A model declaration with its optional runtime family, or ``None``."""
 
     family: str | None
+    #: Searches return the original numeric label values and names that matched.
+    matched_labels: NotRequired[dict[str, str]]
+    dicom_matches: NotRequired[list[DicomMatch]]
 
 
 class DiscoveryError(TypedDict):
@@ -181,6 +197,7 @@ class ModelListPayload(TypedDict):
     models: list[ModelListItem]
     discovery_errors: list[DiscoveryError]
     discovery_warnings: list[DiscoveryWarning]
+    dicom_series: NotRequired[list[DicomSeries]]
 
 
 class ParameterPayload(TypedDict):
@@ -289,13 +306,22 @@ class MemoryCheck(MemoryPeak):
     other_runs: list[ActiveRun]
 
 
-class DicomSeries(TypedDict):
+class DicomHeader(TypedDict):
     """One DICOM series in a folder, as SimpleITK groups it."""
 
     series_uid: str
     modality: str | None
     description: str | None
     files: int
+
+
+class DicomSeries(DicomHeader):
+    """Study and acquisition facts checked across all instances of a series."""
+
+    study_uid: str | None
+    image_input: ImageInput | None
+    review: list[str]
+    suggested_path: str | None
 
 
 class ConvertedSeries(TypedDict):

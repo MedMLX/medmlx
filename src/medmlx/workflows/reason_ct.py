@@ -24,6 +24,7 @@ MODEL: ModelDeclaration = {
     "label": "Reason-CT nodule tools",
     "task": "workflow",
     "run": "medmlx.workflows.reason_ct:run",
+    "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     "readiness": "medmlx.workflows.reason_ct:readiness",
     "weights_from": WEIGHTS,
     "summary": "Reason-CT calls nodule detection and MedSAM2; source-grid masks and review HTML.",
