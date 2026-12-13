@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 
 class NaxActivation(NamedTuple):
-    """Per-channel instance normalization and scalar LeakyReLU for an input tile."""
+    """Per-sample means and scales, shared channel biases and scalar LeakyReLU."""
 
     mean: array
     scale: array
@@ -32,14 +32,14 @@ const uint group = threadgroup_position_in_grid.x * 4 + simdgroup_index_in_threa
 const uint stripe = group / (18 * 18);
 const uint x = stripe % (W / 32) * 32;
 const uint block = stripe / (W / 32);
-const uint z0 = block / (W / 16) * 16, y0 = block % (W / 16) * 16;
+const uint z0 = block / (H / 16) * 16, y0 = block % (H / 16) * 16;
 const uint z = z0 + group / 18 % 18 - 1, y = y0 + group % 18 - 1;
-if (z >= W || y >= W) {
+if (z >= D || y >= H) {
     if (lane == 0) marks[group] = 0;
     return;
 }
-const uint row = (z * W + y) * W + x;
-const uint center = ((z0 + 8) * W + y0 + 8) * W + x;
+const uint row = (z * H + y) * W + x;
+const uint center = ((z0 + 8) * H + y0 + 8) * W + x;
 const uint start = x == 0 ? 0 : 1;
 const uint length = 32 + start + uint(x + 32 < W);
 const device uint4* a = reinterpret_cast<const device uint4*>(src + (row - start) * C);
@@ -234,8 +234,8 @@ for (short part = 0; part < PARTS; ++part) {
             hfrag high[2], low[2];
 #ifdef NORMALIZE_INPUT
             float4 offset = *reinterpret_cast<const device float4*>(offsets + fn + k);
-            float4 mean = *reinterpret_cast<const device float4*>(means + fn + k);
-            float4 scale = *reinterpret_cast<const device float4*>(scales + fn + k);
+            float4 mean = *reinterpret_cast<const device float4*>(means + batch * C + fn + k);
+            float4 scale = *reinterpret_cast<const device float4*>(scales + batch * C + fn + k);
             float4 shift_value = *reinterpret_cast<const device float4*>(shifts + fn + k);
 #elif defined(APPLY_AFFINE)
             auto ab = reinterpret_cast<const device float4*>(affine + (batch * C + fn + k) * 2);
@@ -324,11 +324,13 @@ for (short i = 0; i < 4; ++i) {
 _SUMS = r"""
 threadgroup_barrier(mem_flags::mem_device);
 if (sg == 0) {
-    float offset = shift[lane], sum = 0.0f;
+    const uint c = col0 + lane;
+    const ulong start = ulong(batch) * S + output_row;
+    float offset = shift[c], sum = 0.0f;
     #pragma clang loop unroll_count(8)
     for (uint i = 0; i < 256; ++i)
-        sum += out[(output_row + i) * 32 + lane] + offset;
-    raw[(output_row / 256) * 32 + lane] = sum;
+        sum += out[(start + i) * O + c] + offset;
+    raw[(start / 256) * O + c] = sum;
 }
 """
 
@@ -408,11 +410,20 @@ def direct_conv3d(
     return _direct(x, x, packed, packed, bias, False, mx, affine=affine)[0]
 
 
+def supports_nax_sums(shape: tuple[int, ...]) -> bool:
+    """Require complete 256-voxel partitions so all SIMD groups reach the barrier."""
+    if len(shape) != 5 or min(shape) < 1 or shape[-1] not in (32, 64):
+        return False
+    _, depth, height, width, _ = shape
+    spatial = depth * height * width
+    return spatial < 2**32 and spatial % 256 == 0
+
+
 def nax_conv3d_with_sums(
     x: array, packed: array, shift: array, *, skip: tuple[array, array] | None = None,
     activation: NaxActivation | None = None, reuse_rows: bool = True, mx: MlxRuntime,
 ) -> tuple[array, array]:
-    """Return unbiased 128³ features and sums of 256 successive biased voxels per channel.
+    """Return unbiased NDHWC features and ordered sums of 256 biased voxels per channel.
 
     The optional skip supplies a second input and packed filter. As in the
     decoder, each convolution rounds independently before the two are added.
@@ -421,21 +432,25 @@ def nax_conv3d_with_sums(
     Disable row matching for dense decoder inputs.
     """
     right, right_weight = (x, packed) if skip is None else skip
+    if not supports_nax_sums(x.shape):
+        raise ValueError("expected complete spatial partitions and 32 or 64 channels")
+    batch, channels = x.shape[0], x.shape[-1]
     if (
-        x.shape != (1, 128, 128, 128, 32) or right.shape != x.shape
+        right.shape != x.shape
         or x.dtype != mx.float32 or right.dtype != mx.float32
-        or packed.shape != (2 * 27 * 32, 32) or right_weight.shape != packed.shape
+        or packed.shape != (2 * 27 * channels, channels) or right_weight.shape != packed.shape
         or packed.dtype != mx.float16 or right_weight.dtype != mx.float16
-        or shift.shape != (32,) or shift.dtype != mx.float32
+        or shift.shape != (channels,) or shift.dtype != mx.float32
     ):
-        raise ValueError("expected 128³ FP32 features, packed split filters and 32 FP32 offsets")
+        raise ValueError("expected matching FP32 features, packed split filters and FP32 offsets")
     if activation is not None and (
-        skip is not None or activation.mean.shape != (1, 32) or activation.scale.shape != (1, 32)
-        or activation.bias.shape != (32,) or activation.offsets.shape != (32,)
+        skip is not None or activation.mean.shape != (batch, channels)
+        or activation.scale.shape != (batch, channels)
+        or activation.bias.shape != (channels,) or activation.offsets.shape != (channels,)
         or activation.slope.shape != (1,) or any(v.dtype != mx.float32 for v in activation)
     ):
-        raise ValueError("expected a single input with 32 FP32 channels and one slope")
-    bias = mx.zeros((32,), dtype=mx.float32) if skip is None else None
+        raise ValueError("expected one input, per-sample FP32 statistics and one slope")
+    bias = mx.zeros((channels,), dtype=mx.float32) if skip is None else None
     values, raw = _direct(
         x, right, packed, right_weight, bias, False, mx, shift=shift, activation=activation,
         reuse_rows=reuse_rows,
@@ -508,7 +523,12 @@ def _direct(
         and channels == outputs
         and (width, channels) in ((128, 32), (64, 64))
     )
-    reuse = high_res and reuse_rows and not add_skip
+    # Only share a row within a sample, and only for complete 16x16 blocks.
+    tiled = (
+        shift is not None and batch == 1 and aligned and depth % 16 == height % 16 == 0
+        and depth * height * width * channels < 2**32
+    )
+    reuse = (high_res or tiled) and reuse_rows and not add_skip
     # Only single-filter cubes omit entire padding planes.
     cube = width if down_weight is not None or (high_res and (bias is not None or add_skip)) else 0
     finite = mx.reshape(mx.all(mx.isfinite(left_weight)), (1,)) if cube else right
@@ -516,21 +536,25 @@ def _direct(
     marks = table = right
     if reuse:
         rows = depth // 16 * (height // 16)
+        # Keep the qualified cube geometry. Other reference tables need no
+        # 256-voxel reduction and may have just 49 rows of 128 voxels.
+        table_groups = simdgroups if high_res else (2 if rows * width % 64 == 0 else 1)
+        table_threads = 32 * table_groups
         nmarks = rows * (width // 32) * 18 * 18
         marks = _match_kernel(mx)(
-            inputs=[right], template=[("W", width), ("C", channels)],
+            inputs=[right], template=[("D", depth), ("H", height), ("W", width), ("C", channels)],
             grid=(nmarks * 32, 1, 1), threadgroup=(128, 1, 1),
             output_shapes=[(nmarks,)], output_dtypes=[mx.uint32],
         )[0]
         table = _kernel(mx, normalized=activation is not None)(
             inputs=[right, right, right_weight, right_weight, right, marks, right, right, *extra],
             template=[
-                ("C", channels), ("O", outputs), ("EXACT", True), ("SG", simdgroups),
+                ("C", channels), ("O", outputs), ("EXACT", True), ("SG", table_groups),
                 ("ALIGNED", True), ("PARTS", 1), ("TABLE", True), ("REUSE", False),
                 ("BRANCH", False), ("WIDTH", 0), ("ADD_SKIP", False), ("OUT", outputs),
             ],
-            grid=(outputs // 32 * rows_per_group, rows * width // rows_per_group, 1),
-            threadgroup=(rows_per_group, 1, 1),
+            grid=(outputs // 32 * table_threads, rows * width // table_threads, 1),
+            threadgroup=(table_threads, 1, 1),
             output_shapes=[(rows, width, outputs)], output_dtypes=[mx.float32],
         )[0]
     inputs = [
