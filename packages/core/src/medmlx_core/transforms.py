@@ -32,6 +32,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from itertools import product
@@ -1106,14 +1107,31 @@ def scale_intensity_range(
     """
     values = np.asarray(data)
     scalar = np.float64 if values.dtype == np.float64 else np.float32
-    result = np.subtract(values, scalar(a_min), dtype=scalar)
-    if a_max - a_min == 0.0:
-        result += scalar(b_min)
+    result = np.empty_like(values, dtype=scalar)
+
+    def scale(
+        source: npt.NDArray[np.generic], target: npt.NDArray[np.float32 | np.float64]
+    ) -> None:
+        np.subtract(source, scalar(a_min), dtype=scalar, out=target)
+        if a_max - a_min == 0.0:
+            target += scalar(b_min)
+        else:
+            target /= scalar(a_max - a_min)
+            target *= scalar(b_max - b_min)
+            target += scalar(b_min)
+            np.clip(target, scalar(b_min), scalar(b_max), out=target)
+
+    if values.dtype == np.float32 and values.flags.c_contiguous and values.size >= 1 << 21:
+        # Finish each block while it is hot. Both flattened arrays must be views.
+        src, dst = values.reshape(-1), result.reshape(-1)
+        pool = _thread_pool(os.getpid())
+        blocks = (slice(i, i + _BLOCK_VALUES) for i in range(0, src.size, _BLOCK_VALUES))
+        # NumPy's floating-point error policy belongs to the caller's context.
+        jobs = [pool.submit(copy_context().run, scale, src[b], dst[b]) for b in blocks]
+        for job in jobs:
+            job.result()
     else:
-        result /= scalar(a_max - a_min)
-        result *= scalar(b_max - b_min)
-        result += scalar(b_min)
-        np.clip(result, scalar(b_min), scalar(b_max), out=result)
+        scale(values, result)
     return result.astype(np.float32, copy=False)
 
 

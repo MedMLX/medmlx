@@ -621,6 +621,7 @@ def _packed_plan(
     channels_last: bool,
     out_channels: int,
     width_out: int,
+    match_single: bool = False,
 ) -> _PackedPlan:
     """Use the same tap split for the packed kernel and the slab-size query."""
     q = width + 2
@@ -629,9 +630,13 @@ def _packed_plan(
     tile_width = 16 if width_out in (16, 48) else 32
     scale = 2 if upsample else 1
 
+    # Splitting the taps changes FP32 addition order. For independent views,
+    # plan the reduction as one sample but charge every sample to the slab.
+    grid_batch = 1 if match_single else batch
+
     def threadgroup_count(simdgroup_rows: int, columns: int) -> int:
         tiles = -(-voxels // (simdgroup_rows * 32))
-        return width_out // (tile_width * columns) * tiles * batch * scale**3
+        return width_out // (tile_width * columns) * tiles * grid_batch * scale**3
 
     simdgroup_rows = _SIMDGROUP_ROWS
     columns = _resolve_columns(width_out, tile_width, simdgroup_rows)
@@ -702,13 +707,15 @@ def nax_conv3d(
     trilinear: bool = False,
     output_scale: float = 1.0,
     residual: Array | None = None,
+    match_single: bool = False,
     mx: MlxRuntime,
 ) -> Array:
     """Padding-1 3x3x3 convolution on M5 NAX in ``ncdhw`` or ``ndhwc`` layout.
 
     Float16 ``x`` runs native FP16 matrix tiles with FP32 accumulation and
     returns float16. Float32 ``x`` runs split-FP16 exact mode (~2^-22 relative
-    error) and returns float32.
+    error) and returns float32. Set ``match_single`` to keep the single-sample
+    tap partition when batching independent inputs.
     """
     if silu:
         if activation != "none":
@@ -779,7 +786,7 @@ def nax_conv3d(
     plan = _packed_plan(
         batch, d, h, w, channels,
         exact=exact, steps=steps, upsample=upsample, channels_last=channels_last,
-        out_channels=out_channels, width_out=width,
+        out_channels=out_channels, width_out=width, match_single=match_single,
     )
     grid = plan.grid
     pack_ncdhw, pack_ndhwc, conv_kernel, reduce_kernel = _kernels(mx)
@@ -802,16 +809,25 @@ def nax_conv3d(
         raise ValueError(f"residual shape {tuple(residual.shape)} != output {output_shape}")
 
     simdgroup_rows = plan.simdgroup_rows
+    columns = plan.columns
     # Keep the tap split fixed. Changing it would change FP32 reduction
     # order. Smaller threadgroups expose more independent work on these grids.
     if (
-        exact and channels_last and batch == 1 and not upsample
+        exact and channels_last and (batch == 1 or match_single) and not upsample
         and steps == (1, 1, 1) and in_channels == out_channels and d == h == w
     ):
         if d == 32 and in_channels == 128:
             simdgroup_rows = 2
         elif d == 4 and in_channels == 320:
             simdgroup_rows = 1
+        elif (
+            width == out_channels
+            and (d, in_channels) in ((48, 128), (24, 256), (12, 320), (6, 320))
+            and mx.device_info().get("architecture") == "applegpu_g17s"
+        ):
+            # Four SIMD groups per threadgroup on the 192-cube pyramid.
+            # Leave the tap partition and the packing budget alone.
+            simdgroup_rows = columns = 2
 
     zero_arr, one_arr = _scalars(mx)
     scaled = output_scale != 1.0
@@ -890,7 +906,7 @@ def nax_conv3d(
                 ("RESIDUAL", part_residual is not None),
                 ("SCALED", scaled),
                 ("WM", simdgroup_rows),
-                ("WN", plan.columns),
+                ("WN", columns),
                 ("TN", plan.tile_width),
                 ("EXACT", exact),
                 ("OT", dtype),
@@ -900,7 +916,7 @@ def nax_conv3d(
                 tiles,
                 batch * scale**3 * part_split,
             ),
-            threadgroup=(32 * simdgroup_rows * plan.columns, 1, 1),
+            threadgroup=(32 * simdgroup_rows * columns, 1, 1),
             output_shapes=[(part_split, *part_shape) if part_split > 1 else part_shape],
             output_dtypes=[mx.float32 if part_split > 1 else dtype],
         )[0]

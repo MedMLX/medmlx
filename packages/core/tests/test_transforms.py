@@ -252,11 +252,12 @@ def test_orientation_and_inverse_match_monai(monai: _Monai, axcodes: str) -> Non
     "bounds", [(-175.0, 250.0, 0.0, 1.0), (-963.8247715525971, 1053.678477684517, 0.0, 1.0),
                (-1000.0, 1000.0, -1.0, 2.0), (40.0, 40.0, 0.5, 1.0)]
 )
+@pytest.mark.parametrize("shape", [(6, 7, 8), (193, 173, 65)])
 def test_scale_intensity_range_matches_monai(
-    monai: _Monai, bounds: tuple[float, float, float, float]
+    monai: _Monai, bounds: tuple[float, float, float, float], shape: tuple[int, int, int]
 ) -> None:
     a_min, a_max, b_min, b_max = bounds
-    data = _image((6, 7, 8), channels=1)
+    data = _image(shape, channels=1)
     expected = monai.transform(
         "ScaleIntensityRange", a_min=a_min, a_max=a_max, b_min=b_min, b_max=b_max, clip=True
     )(monai.tensor(data, np.eye(4)))

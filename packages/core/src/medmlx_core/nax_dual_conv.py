@@ -29,17 +29,20 @@ class NaxActivation(NamedTuple):
 _MATCH = r"""
 const uint lane = thread_index_in_simdgroup;
 const uint group = threadgroup_position_in_grid.x * 4 + simdgroup_index_in_threadgroup;
+// The halo and its reference row are local to one sample.
+const uint bi = threadgroup_position_in_grid.z;
+const uint mark = bi * (D / 16) * (H / 16) * (W / 32) * 18 * 18 + group;
 const uint stripe = group / (18 * 18);
 const uint x = stripe % (W / 32) * 32;
 const uint block = stripe / (W / 32);
 const uint z0 = block / (H / 16) * 16, y0 = block % (H / 16) * 16;
 const uint z = z0 + group / 18 % 18 - 1, y = y0 + group % 18 - 1;
 if (z >= D || y >= H) {
-    if (lane == 0) marks[group] = 0;
+    if (lane == 0) marks[mark] = 0;
     return;
 }
-const uint row = (z * H + y) * W + x;
-const uint center = ((z0 + 8) * H + y0 + 8) * W + x;
+const uint row = ((bi * D + z) * H + y) * W + x;
+const uint center = ((bi * D + z0 + 8) * H + y0 + 8) * W + x;
 const uint start = x == 0 ? 0 : 1;
 const uint length = 32 + start + uint(x + 32 < W);
 const device uint4* a = reinterpret_cast<const device uint4*>(src + (row - start) * C);
@@ -51,7 +54,7 @@ if (simd_all(hit)) {
     }
 }
 const bool match = simd_all(hit);
-if (lane == 0) marks[group] = match;
+if (lane == 0) marks[mark] = match;
 """
 
 # Four NAX groups project the skip for each FP32 group downsampling the
@@ -122,6 +125,10 @@ _DOWNSAMPLE = r"""
 const uint group = thread_position_in_grid.x / 32;
 if (group % 5 == 4) {
     constexpr int W = WIDTH / 2;
+    const uint b = threadgroup_position_in_grid.z;
+    // Keep the padding tests relative to the sample, including the first z plane.
+    const device float* sample = left + b * WIDTH * WIDTH * WIDTH * C;
+    device float* dst = down + b * W * W * W * (2 * C);
     const uint tile = (group / 5) / (2 * C / 32);
     const uint oc = (group / 5) % (2 * C / 32) * 32;
     const uint lane = thread_index_in_simdgroup;
@@ -129,15 +136,16 @@ if (group % 5 == 4) {
     const uint start = tile / (W / 16) * (2 * W) + tile % (W / 16) * 16;
     if (REUSE) {
         const uint z = 2 * (start / (W * W)), y = 2 * (start / W % W);
-        const uint stripe = ((z / 16) * (WIDTH / 16) + y / 16) * (WIDTH / 32) + start % W / 16;
+        const uint stripe = (((b * WIDTH + z) / 16) * (WIDTH / 16) + y / 16)
+                          * (WIDTH / 32) + start % W / 16;
         const uint halo = stripe * 18 * 18 + (z % 16) * 18 + y % 16;
         const bool match = lane >= 15 || marks[halo + (lane / 5) * 18 + lane % 5];
         if (simd_all(match)) {
-            project_rows<W, C, 2>(left, down_weight, down, start, oc, lane);
+            project_rows<W, C, 2>(sample, down_weight, dst, start, oc, lane);
             return;
         }
     }
-    project_rows<W, C, 4>(left, down_weight, down, start, oc, lane);
+    project_rows<W, C, 4>(sample, down_weight, dst, start, oc, lane);
     return;
 }
 """
@@ -167,7 +175,7 @@ const uint z = output_row / (W * rows), y = output_row / W % rows, x0 = output_r
 // The table repeats the center row across all nine depth-height taps.
 // The one-row border lets neighboring blocks use different center rows.
 const uint row0 = TABLE ? ((z * 16 + 8) * H + y * 16 + 8) * W + x0 : output_row;
-const uint index = ((z / 16) * (H / 16) + y / 16) * W + x0;
+const uint index = (((batch * D + z) / 16) * (H / 16) + y / 16) * W + x0;
 bool hit = REUSE;
 if (hit) {
     const uint halo = (index / 32) * 18 * 18 + (z % 16) * 18 + y % 16;
@@ -305,7 +313,9 @@ for (short i = 0; i < 4; ++i) {
     if (v >= S) continue;
     for (short half_tile = 0; half_tile < short(tile_cols / 16); ++half_tile) {
         if (OUT != O && col0 + 16 * half_tile + fn >= OUT) continue;
-        ulong offset = (ulong(batch) * S + v) * OUT + col0 + 16 * half_tile + fn;
+        // Reference tables store a single row per 16 by 16 block of rows.
+        const uint stride = TABLE ? S / 256 : S;
+        ulong offset = (ulong(batch) * stride + v) * OUT + col0 + 16 * half_tile + fn;
         short tile_index = half_tile == 2 ? 4 + i / 2 : (i / 2) * 2 + half_tile;
         for (short j = 0; j < 4; ++j) {
             float value = sums[tile_index][(i % 2) * 4 + j];
@@ -458,12 +468,16 @@ def nax_conv3d_with_sums(
     return values, raw
 
 
-SKIP_SHAPES = ((1, 128, 128, 128, 32), (1, 64, 64, 64, 64), (1, 32, 32, 32, 128))
+SKIP_SHAPES = tuple(
+    (batch, width, width, width, channels)
+    for batch in (1, 2, 4)
+    for width, channels in ((128, 32), (64, 64), (32, 128))
+)
 
 
 def _check_skip(x: array, packed: array, mx: MlxRuntime) -> None:
     if x.shape not in SKIP_SHAPES or x.dtype != mx.float32:
-        raise ValueError("expected a single FP32 skip volume at a supported resolution")
+        raise ValueError("expected FP32 skip volumes at a supported resolution")
     c = x.shape[-1]
     if packed.shape != (2 * 27 * c, c) or packed.dtype != mx.float16:
         raise ValueError("expected a packed split 3x3x3 filter for the skip volume")
@@ -519,14 +533,16 @@ def _direct(
     # These two high-resolution stages have enough repeated background to
     # amortize a row comparison. Each block contributes one row to the table.
     high_res = (
-        affine is None and not compute_fp16 and batch == 1 and depth == height == width
+        affine is None and not compute_fp16 and batch in (1, 2, 4)
+        and depth == height == width
         and channels == outputs
         and (width, channels) in ((128, 32), (64, 64))
     )
     # Only share a row within a sample, and only for complete 16x16 blocks.
     tiled = (
-        shift is not None and batch == 1 and aligned and depth % 16 == height % 16 == 0
-        and depth * height * width * channels < 2**32
+        shift is not None and batch in (1, 2, 4) and aligned
+        and depth % 16 == height % 16 == 0
+        and batch * depth * height * width * channels < 2**32
     )
     reuse = (high_res or tiled) and reuse_rows and not add_skip
     # Only single-filter cubes omit entire padding planes.
@@ -543,8 +559,8 @@ def _direct(
         nmarks = rows * (width // 32) * 18 * 18
         marks = _match_kernel(mx)(
             inputs=[right], template=[("D", depth), ("H", height), ("W", width), ("C", channels)],
-            grid=(nmarks * 32, 1, 1), threadgroup=(128, 1, 1),
-            output_shapes=[(nmarks,)], output_dtypes=[mx.uint32],
+            grid=(nmarks * 32, 1, batch), threadgroup=(128, 1, 1),
+            output_shapes=[(batch, nmarks)], output_dtypes=[mx.uint32],
         )[0]
         table = _kernel(mx, normalized=activation is not None)(
             inputs=[right, right, right_weight, right_weight, right, marks, right, right, *extra],
@@ -553,9 +569,9 @@ def _direct(
                 ("ALIGNED", True), ("PARTS", 1), ("TABLE", True), ("REUSE", False),
                 ("BRANCH", False), ("WIDTH", 0), ("ADD_SKIP", False), ("OUT", outputs),
             ],
-            grid=(outputs // 32 * table_threads, rows * width // table_threads, 1),
+            grid=(outputs // 32 * table_threads, rows * width // table_threads, batch),
             threadgroup=(table_threads, 1, 1),
-            output_shapes=[(rows, width, outputs)], output_dtypes=[mx.float32],
+            output_shapes=[(batch, rows, width, outputs)], output_dtypes=[mx.float32],
         )[0]
     inputs = [
         left, right, left_weight, right_weight, left if bias is None else bias,
@@ -570,9 +586,9 @@ def _direct(
     threads = rows_per_group
     if down_weight is not None:
         inputs.append(down_weight)
-        shapes.append((1, depth // 2, height // 2, width // 2, 2 * channels))
+        shapes.append((batch, depth // 2, height // 2, width // 2, 2 * channels))
         groups = depth * height * width // 32 * (channels // 32)
-        grid = (groups // 4 * 5 * 32, 1, 1)
+        grid = (groups // 4 * 5 * 32, 1, batch)
         threads = 128
     return _kernel(
         mx, partials=shift is not None, branch=down_weight is not None,
