@@ -372,6 +372,9 @@ def test_independent_nax_views_keep_single_sample_tap_order(
     [
         ((2, 24, 17, 31, 64), 24, False),
         ((2, 24, 17, 31, 64), 48, False),
+        ((2, 4, 17, 21, 112), 32, False),
+        ((2, 32, 17, 21, 112), 32, False),
+        ((1, 4, 17, 31, 64), 32, False),
         ((2, 32, 17, 31, 64), 32, False),
         ((2, 64, 17, 31, 64), 64, False),
         ((2, 48, 17, 31, 64), 48, False),

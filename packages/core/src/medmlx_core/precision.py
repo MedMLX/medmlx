@@ -46,8 +46,8 @@ def _precision_kernels(mx: MlxRuntime) -> dict[str, MetalKernel]:
 # from the padded NCDHW input: row r and reduction index k = ch * KT + tap read
 # X[rowbase(r) + offset(k)], with no im2col tile, threadgroup staging or barriers.
 # Fragments stay in float2 registers using MLX's 8x8 lane layout. Every output
-# keeps the arithmetic of the earlier K32-staged kernel: bias + 0 first, then one
-# simdgroup MMA per K8 chunk in ascending k over the same zero-padded chunk count.
+# keeps the arithmetic of the earlier K32-staged kernel. Start with bias + 0,
+# then visit padded K8 chunks in order, skipping only identity updates.
 _CONV_SOURCE = """
 constexpr int KT = KZ * KY * KX;
 constexpr int K = CI * KT;
@@ -133,8 +133,11 @@ auto sample = [&](int row, uint offset, uint tap) -> float {
 };
 // Each lane advances its two reduction offsets by 8 through per-tap tables:
 // moving from tap t to tap (t + 8) % KT adds the spatial delta plus channel wraps.
-threadgroup int delta_table[KT];
-threadgroup ushort next_table[KT];
+// Keep both tables aligned under Metal shader validation. Odd lengths can
+// otherwise corrupt the tap offsets for 3x3x3 and 5x5x5 filters.
+constexpr int TABLE_SIZE = (KT + 15) / 16 * 16;
+threadgroup int delta_table[TABLE_SIZE];
+threadgroup ushort next_table[TABLE_SIZE];
 for (uint t = thread_position_in_threadgroup.x; t < uint(KT); t += 32 * WM) {
     auto tap_offset = [](uint tap) -> int {
         return int((tap / (KY * KX)) * (HP * XP) + ((tap / KX) % KY) * XP + tap % KX);
@@ -181,6 +184,26 @@ for (int chunk = 0; chunk < CHUNKS; ++chunk) {
             w[j] = float2(
                 (kw < K && (FULL_OUTPUT || oc < CO)) ? W[kw * CO + oc] : 0.0f,
                 (kw < K && (FULL_OUTPUT || oc + 1 < CO)) ? W[kw * CO + oc + 1] : 0.0f);
+        }
+    }
+    // ReLU often clears an entire input fragment. Skip this K8 step only
+    // when every lane sees zeros, all weights are finite, and the addition
+    // cannot turn an underflowed negative zero into positive zero.
+    if constexpr (KT == 27 && CI >= 32) {
+        uint2 bits = uint2(0);
+        #pragma unroll
+        for (short i = 0; i < TM; ++i) bits |= as_type<uint2>(a[i]);
+        if (simd_all(((bits.x | bits.y) << 1) == 0)) {
+            bool can_skip = true;
+            #pragma unroll
+            for (short j = 0; j < TN; ++j) can_skip &= all(isfinite(w[j]));
+            #pragma unroll
+            for (short i = 0; i < TM; ++i) {
+                #pragma unroll
+                for (short j = 0; j < TN; ++j)
+                    can_skip &= all(as_type<uint2>(acc[i][j]) != uint2(0x80000000u));
+            }
+            if (simd_all(can_skip)) continue;
         }
     }
     #pragma unroll
@@ -241,6 +264,19 @@ _SOURCES = {
           float x=X[g*N+t*64+j*4+lane], delta=x-m;
           m=fma(1.0f/float(j+1), delta, m);
           v=fma(delta, x-m, v);
+        }
+        if (N % 512 == 0) {
+          // Combine eight neighboring 64-element tiles in their original order.
+          for (ushort step = 4; step <= 16; step *= 2) {
+            float right_m = simd_shuffle_down(m, step);
+            float right_v = simd_shuffle_down(v, step);
+            float delta = right_m - m;
+            float cd = 0.5f * delta;
+            m += cd;
+            v = fma(delta * float(4 * step), cd, v + right_v);
+          }
+          if (i % 32 >= 4) return;
+          i = i / 32 * 4 + lane;
         }
         M[i]=m; V[i]=v;
         """,
@@ -324,7 +360,9 @@ _SOURCES = {
         uint i=thread_position_in_grid.x;
         if (i>=SIZE) return;
         uint c=i/SPATIAL;
-        Y[i]=fma(S[c],X[i],B[c]);
+        float v=fma(S[c],X[i],B[c]);
+        // MLX maximum(v, +0) propagates NaNs and returns +0 on a tie.
+        Y[i]=P[2] && v <= 0.0f ? 0.0f : v;
         """,
     ),
 }
@@ -334,8 +372,8 @@ class Float32Operators:
     """Metal convolution and GroupNorm kernels with a fixed float32 accumulation order.
 
     MLX's standard convolutions and reductions do not expose their accumulation
-    order, so these kernels fix it: the convolution accumulates in ascending
-    reduction index with one simdgroup MMA per 8-wide chunk, and the group
+    order. The convolution visits 8-wide chunks in ascending reduction order,
+    omitting a simdgroup MMA only when its result is unchanged. Group
     statistics use four-lane Welford moments merged in a fixed tree. The
     constructor compiles the kernels, and arrays are float32 NCDHW. Inputs are
     not validated here, so callers must pass float32 arrays of matching shapes.
@@ -360,7 +398,7 @@ class Float32Operators:
         self._zero_bias: dict[int, Array] = {}
 
     def _run(
-        self, name: str, inputs: list[Array], shape: tuple[int, ...], *sizes: int
+        self, name: str, inputs: list[Array], shape: tuple[int, ...], *sizes: int, lanes: int = 1
     ) -> list[Array]:
         # Sizes are runtime uint32 values rather than template constants, so each
         # normalization kernel compiles once instead of once per shape and merge level.
@@ -368,7 +406,7 @@ class Float32Operators:
         return self.kernels[name](
             inputs=[*inputs, parameters],
             template=[],
-            grid=(math.prod(shape), 1, 1),
+            grid=(math.prod(shape) * lanes, 1, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[shape] * len(_SOURCES[name][1]),
             output_dtypes=[self.mx.float32] * len(_SOURCES[name][1]),
@@ -486,8 +524,14 @@ class Float32Operators:
         size = int(values.size) // groups
         vectors = size // 4
         tiles = max(1, (vectors + 15) // 16)
-        mean, variance = self._run("tile", [values], (groups, tiles, 4), groups, tiles, size)
-        count = 16
+        # Each lane reduces 16 values. A full SIMD group can also complete
+        # three equal-size merges before writing its four partial moments.
+        lanes = 8 if size % 512 == 0 else 1
+        mean, variance = self._run(
+            "tile", [values], (groups, tiles // lanes, 4), groups, tiles, size, lanes=lanes,
+        )
+        count = 16 * lanes
+        tiles //= lanes
         remainders: list[tuple[Array, Array, int]] = []
         # Keep the rightmost partial blocks in ascending order, as in MONAI's CPU reference.
         while tiles > 1:
@@ -525,11 +569,14 @@ class Float32Operators:
         )
         return mean, variance
 
-    def norm(self, values: Array, weight: Array, bias: Array) -> Array:
+    def norm(
+        self, values: Array, weight: Array, bias: Array, *, relu: bool = False
+    ) -> Array:
         """GroupNorm over ``self.groups`` channel groups of NCDHW ``values``.
 
         ``weight`` and ``bias`` are per-channel ``(C,)`` scale and shift. The result
-        has the shape of ``values``.
+        has the shape of ``values``. With ``relu``, apply the pointwise maximum
+        with zero in the same pass as the affine transform.
         """
         mean, variance = self._moments(values)
         batch, channels = map(int, values.shape[:2])
@@ -547,4 +594,5 @@ class Float32Operators:
             tuple(values.shape),
             int(values.size),
             math.prod(values.shape[2:]),
+            int(relu),
         )[0]

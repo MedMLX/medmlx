@@ -759,18 +759,24 @@ def nax_conv3d(
     width = int(packed.shape[-1])
     out_channels = int(bias.shape[-1])
     # Split fragments in registers, preserving the packed kernel's tap order.
-    # The decoder can concatenate two branches. A 24-channel layer uses a
-    # padded filter but keeps its input and output in the original layout.
+    # The decoder can concatenate two branches. Four- and 24-channel inputs
+    # use padded filters but keep their original input and output strides.
     if (
         channels_last and exact and steps == (1, 1, 1) and not upsample
         and output_scale == 1.0 and packed.ndim == 2 and packed.dtype == mx.float16
         and residual is None and bias.ndim == 1 and bias.dtype == mx.float32
-        and w % 32 == 0 and 32768 <= d * h * w < 2**32
+        and 32768 <= d * h * w < 2**32
+        # A 32-voxel tile can straddle two rows of a 16-aligned MRI grid.
+        and (w % 32 == 0 or (
+            w % 16 == 0 and affine is None and width == out_channels == 32
+            and in_channels in (4, 32)
+        ))
     ):
         from medmlx_core.nax_dual_conv import direct_conv3d
 
         if affine is None and activation == "none" and (
             (width == out_channels and width in (32, 48, 64) and in_channels in (width, 2 * width))
+            or (in_channels == 4 and out_channels == width == 32)
             or (in_channels == 24 and (out_channels, width) in ((24, 32), (48, 48)))
         ):
             return direct_conv3d(x, packed, bias, mx)

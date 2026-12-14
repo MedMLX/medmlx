@@ -120,3 +120,55 @@ def test_conv_uses_updated_weights() -> None:
         np.testing.assert_array_equal(
             np.asarray(output, dtype=np.float32), np.full(values.shape, scale)
         )
+
+
+def test_zero_channels_preserve_signed_zeros_and_nonfinite_products() -> None:
+    """Adding an inactive channel must keep the bits of the padded K reduction."""
+    mx = cast(MlxRuntime, import_mlx())
+    ops = Float32Operators(mx, 1, 1e-5)
+    rng = np.random.default_rng(32)
+    values = np.zeros((1, 32, 4, 5, 35), dtype=np.float32)
+    values[:, :2] = rng.standard_normal(values[:, :2].shape, dtype=np.float32) * 1e-26
+    values[:, 3::2] = -0.0
+    weights = rng.standard_normal((33, 32, 3, 3, 3), dtype=np.float32) * 1e-26
+    weights[0, 12, 1, 1, 1] = np.inf
+    weights[-1, 20, 0, 0, 0] = np.nan
+
+    def convolve(channels: int) -> npt.NDArray[np.uint32]:
+        result = ops.conv(
+            mx.array(values[:, :channels]), mx.array(weights[:, :channels]), None,
+            padding=1, stride=1,
+        )
+        return np.asarray(result).view(np.uint32)
+
+    np.testing.assert_array_equal(convolve(32), convolve(31))
+
+
+@pytest.mark.parametrize("size", [511, 512, 513, 1536])
+def test_group_norm_independent_samples_and_groups(size: int) -> None:
+    """Full and partial reduction groups keep independent means and variances."""
+    mx = cast(MlxRuntime, import_mlx())
+    values = np.random.default_rng(size).standard_normal((2, 2, 1, 1, size), dtype=np.float32)
+    values[1] += 3
+    values[:, 1] *= 2
+    actual = Float32Operators(mx, 2, 1e-5).norm(mx.array(values), mx.ones((2,)), mx.zeros((2,)))
+    source = values.astype(np.float64)
+    expected = (source - source.mean(-1, keepdims=True)) / np.sqrt(
+        source.var(-1, keepdims=True) + 1e-5
+    )
+    np.testing.assert_allclose(np.asarray(actual, dtype=np.float32), expected, rtol=1e-5, atol=1e-6)
+
+
+def test_group_norm_relu_matches_maximum_bitwise() -> None:
+    """The fused output must preserve NaNs and select positive zero on ties."""
+    mx = cast(MlxRuntime, import_mlx())
+    ops = Float32Operators(mx, 2, 1e-5)
+    rng = np.random.default_rng(65)
+    values = mx.array(rng.standard_normal((2, 4, 4, 4, 16), dtype=np.float32))
+    scale = mx.array([0.0, -1.0, 1.0, 0.5])
+    offset = mx.array([-0.0, 0.25, -0.25, float("nan")])
+    expected = mx.maximum(ops.norm(values, scale, offset), 0.0)
+    actual = ops.norm(values, scale, offset, relu=True)
+    np.testing.assert_array_equal(
+        np.asarray(actual).view(np.uint32), np.asarray(expected).view(np.uint32)
+    )

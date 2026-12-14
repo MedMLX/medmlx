@@ -808,7 +808,10 @@ def load_tensors(
             raise fail("mismatched", f"tensor {name} has dtype {value.dtype}, expected {expected}")
     floating = [name for name, value in tensors.items() if mx.issubdtype(value.dtype, mx.floating)]
     if floating:
-        checks = [mx.all(mx.isfinite(tensors[name])) for name in floating]
+        # One rank lets all checkpoint shapes share the fused NaN and infinity
+        # checks. Keep separate reductions so errors still identify the tensor.
+        finite = mx.compile(mx.isfinite, shapeless=True)
+        checks = [mx.all(finite(mx.reshape(tensors[name], (-1,)))) for name in floating]
         runtime.eval(checks)
         for name, check in zip(floating, checks, strict=True):
             if not bool(check.item()):

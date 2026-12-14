@@ -917,6 +917,8 @@ def test_load_tensors_accepts_a_declared_non_float32_dtype(tmp_path: Path) -> No
         ({"a": ((2,), 1.0), "b": ((1,), 1.0), "c": ((1,), 1.0)}, "mismatched"),
         ({"a": ((3,), 1.0), "b": ((1,), 1.0)}, "mismatched"),
         ({"a": ((2,), float("nan")), "b": ((1,), 1.0)}, "mismatched"),
+        ({"a": ((2,), 1.0), "b": ((1,), float("inf"))}, "mismatched"),
+        ({"a": ((2,), 1.0), "b": ((1,), -float("inf"))}, "mismatched"),
     ],
 )
 def test_load_tensors_rejects_wrong_inventory_shape_or_values(
