@@ -61,7 +61,7 @@ medmlx run mlx-segment-ct image_path=ct.nii.gz output_dir=segment-ct
 
 ## Models
 
-<img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/gallery.jpg" alt="Outputs across CT, PET/CT, radiographs, endoscopy and MRI" width="100%">
+<img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/gallery.jpg" alt="Outputs across CT, simulated FDG PET, radiographs, endoscopy and MRI" width="100%">
 
 [Image credits](https://medmlx.org/assets/hero/credits.html)
 
