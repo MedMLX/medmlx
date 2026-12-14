@@ -1,0 +1,3 @@
+"""nnU-Net v2.8.1 base trainer class used by the PANTHER pancreas recipe."""
+
+class nnUNetTrainer: ...

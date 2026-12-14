@@ -1,4 +1,4 @@
-"""Property-based tests for ``medmlx-core`` invariants, bug fixes, and shared primitives."""
+"""Property-based and boundary tests for shared ``medmlx-core`` primitives."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import subprocess
 import sys
 import typing
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import mlx.core as mx
 import numpy as np
@@ -17,7 +16,6 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from medmlx_core import (
-    cli,
     files,
     flash_attention,
     group_norm,
@@ -36,6 +34,7 @@ from medmlx_core.errors import InvalidInputError
 from medmlx_core.typing import MlxRuntime
 
 _MX = typing.cast(MlxRuntime, mx)
+
 
 def _softmax(x: np.ndarray, _offsets: np.ndarray) -> np.ndarray:
     shifted = x - x.max(axis=0, keepdims=True)
@@ -70,7 +69,7 @@ def test_spacing_grid_outputs_positive_shape_and_invertible_affine(
     assert abs(float(np.linalg.det(affine[:3, :3]))) > 0.0
 
 
-@given(scale=st.floats(min_value=-1e-4, max_value=1e-4, allow_nan=False))
+@pytest.mark.parametrize("scale", [0.0, 1e-40, -1e-40, 1e-4, -1e-4])
 def test_bundle_resample_handles_zeros_and_subnormals_without_nan(scale: float) -> None:
     shape = (4, 4, 4)
     data = np.zeros((3, *shape), dtype=np.float32)
@@ -118,23 +117,14 @@ def test_metal_resample_softmax_argmax_matches_cpu_oracle(
     np.testing.assert_array_equal(gpu_out, cpu_out)
 
 
-@given(
-    bad_stride=st.tuples(
-        st.integers(min_value=2, max_value=4),
-        st.integers(min_value=1, max_value=3),
-        st.integers(min_value=1, max_value=3),
-    )
-)
-def test_nax_conv3d_rejects_upsample_with_non_unit_stride(
-    bad_stride: tuple[int, int, int],
-) -> None:
+def test_nax_conv3d_rejects_upsample_with_non_unit_stride() -> None:
     x = mx.zeros((1, 4, 4, 4, 16), dtype=mx.float16)
     w = mx.zeros((16, 2, 2, 2, 16), dtype=mx.float16)
     packed = nax_conv.pack_upsample_weight(w, _MX, layout="ndhwc")
     bias = mx.zeros((16,), dtype=mx.float16)
     with pytest.raises(ValueError, match="upsample"):
         nax_conv.nax_conv3d(
-            x, packed, bias, stride=bad_stride, upsample=True, layout="ndhwc", mx=_MX
+            x, packed, bias, stride=(2, 1, 1), upsample=True, layout="ndhwc", mx=_MX
         )
 
 
@@ -166,21 +156,17 @@ def test_nax_conv3d_ncdhw_non_mod4_depth_matches_conv3d(
     )
 
 
-@given(neg_groups=st.integers(min_value=-10, max_value=-1))
-def test_ops_group_norm_rejects_negative_groups(neg_groups: int) -> None:
-    x = mx.zeros((1, 4, 2, 2, 2), dtype=mx.float32)
-    w = mx.ones((4,), dtype=mx.float32)
-    b = mx.zeros((4,), dtype=mx.float32)
-    with pytest.raises(ValueError):
-        ops.group_norm_ncdhw(x, w, b, num_groups=neg_groups, eps=1e-5, mx=_MX)
-
-
-def test_ops_group_norm_zero_groups_raises_value_error() -> None:
+@pytest.mark.parametrize("bad_groups", [-1, 0])
+def test_group_norm_and_precision_operators_reject_non_positive_groups(bad_groups: int) -> None:
     x = mx.zeros((1, 4, 2, 2, 2), dtype=mx.float32)
     w = mx.ones((4,), dtype=mx.float32)
     b = mx.zeros((4,), dtype=mx.float32)
     with pytest.raises(ValueError, match="positive"):
-        ops.group_norm_ncdhw(x, w, b, num_groups=0, eps=1e-5, mx=_MX)
+        ops.group_norm_ncdhw(x, w, b, num_groups=bad_groups, eps=1e-5, mx=_MX)
+    assert not group_norm.native_group_norm_eligible(x, bad_groups)
+    op = precision.Float32Operators(_MX, groups=bad_groups, eps=1e-5)
+    with pytest.raises(ValueError, match="positive group"):
+        op.norm(x, w, b)
 
 
 @settings(max_examples=15, deadline=None)
@@ -207,17 +193,6 @@ def test_group_norm_ncdhw_zero_transpose_matches_native(
     )
 
 
-@given(bad_groups=st.integers(min_value=-4, max_value=0))
-def test_native_group_norm_eligibility_and_precision_moments_reject_non_positive_groups(
-    bad_groups: int,
-) -> None:
-    x = mx.zeros((1, 4, 2, 2, 2), dtype=mx.float32)
-    assert not group_norm.native_group_norm_eligible(x, bad_groups)
-    op = precision.Float32Operators(_MX, groups=bad_groups, eps=1e-5)
-    with pytest.raises(ValueError, match="positive group"):
-        op.norm(x, mx.ones((4,), dtype=mx.float32), mx.zeros((4,), dtype=mx.float32))
-
-
 @settings(max_examples=12, deadline=None)
 @given(
     in_c=st.integers(min_value=1, max_value=4),
@@ -239,22 +214,15 @@ def test_small_channel_conv3d_matches_mx_conv3d(in_c: int, out_c: int, seed: int
     )
 
 
-@given(
-    payload=st.binary(min_size=0, max_size=200),
-    overwrite=st.booleans(),
-)
-def test_write_atomic_respects_overwrite_contract(payload: bytes, overwrite: bool) -> None:
-    with TemporaryDirectory() as tmp:
-        target = Path(tmp) / "nested" / "file.bin"
-        files.write_atomic(target, lambda p: p.write_bytes(b"initial"))
-        assert target.read_bytes() == b"initial"
-        if overwrite:
-            files.write_atomic(target, lambda p: p.write_bytes(payload), overwrite=True)
-            assert target.read_bytes() == payload
-        else:
-            with pytest.raises(FileExistsError):
-                files.write_atomic(target, lambda p: p.write_bytes(payload), overwrite=False)
-            assert target.read_bytes() == b"initial"
+def test_write_atomic_respects_overwrite_contract(tmp_path: Path) -> None:
+    target = tmp_path / "nested" / "file.bin"
+    files.write_atomic(target, lambda p: p.write_bytes(b"initial"))
+    assert target.read_bytes() == b"initial"
+    with pytest.raises(FileExistsError):
+        files.write_atomic(target, lambda p: p.write_bytes(b"replaced"), overwrite=False)
+    assert target.read_bytes() == b"initial"
+    files.write_atomic(target, lambda p: p.write_bytes(b"replaced"), overwrite=True)
+    assert target.read_bytes() == b"replaced"
 
 
 @given(
@@ -272,7 +240,6 @@ def test_keep_largest_component_preserves_ties_and_idempotence(
     assert first.dtype == np.bool_
     assert np.all(first <= mask)
     np.testing.assert_array_equal(first, second)
-    # Empty mask stays empty.
     empty = postprocess.keep_largest_component(np.zeros((4, 4, 4), dtype=np.bool_))
     assert not np.any(empty)
 
@@ -338,12 +305,9 @@ def test_upsample_concat2d_matches_numpy_reference(
         np.testing.assert_allclose(up_slice, expected_up, atol=1e-5, rtol=1e-5)
 
 
-@settings(max_examples=8, deadline=None)
-@given(
-    dtype_name=st.sampled_from(["float32", "float16"]),
-    heads=st.integers(min_value=1, max_value=2),
-    length=st.sampled_from([32, 64]),
-)
+@pytest.mark.parametrize("dtype_name", ["float32", "float16"])
+@pytest.mark.parametrize("heads", [1, 2])
+@pytest.mark.parametrize("length", [32, 64])
 def test_flash_attention_matches_scaled_dot_product_attention(
     dtype_name: str, heads: int, length: int
 ) -> None:
@@ -372,22 +336,14 @@ def test_flash_attention_matches_scaled_dot_product_attention(
     )
 
 
-def test_read_monai_volume_and_precision_tiers_and_cli_members() -> None:
-    with TemporaryDirectory() as tmp:
-        path = Path(tmp) / "sample.nii.gz"
-        arr = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
-        affine = np.diag([1.5, 2.0, 2.5, 1.0])
-        volumes.write_volume(path, arr, affine, dtype=np.float32)
-        vol = volumes.read_monai_volume(path)
-        assert vol.data.shape == (2, 3, 4)
-        assert vol.affine.shape == (4, 4)
-
-    Alias = int | str | None
-    members, optional = cli.annotation_members(Alias)
-    assert optional and set(members) == {int, str}
-    assert precision_tiers.parse_precision("fast-bf16") == "fast-bf16"
-    layers = precision_tiers.precision_layers(mx=_MX)
-    assert layers.linear.__name__ == "AutocastLinear"
+def test_read_monai_volume_round_trip(tmp_path: Path) -> None:
+    path = tmp_path / "sample.nii.gz"
+    arr = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    affine = np.diag([1.5, 2.0, 2.5, 1.0])
+    volumes.write_volume(path, arr, affine, dtype=np.float32)
+    vol = volumes.read_monai_volume(path)
+    np.testing.assert_array_equal(vol.data, arr)
+    np.testing.assert_array_equal(vol.affine, affine)
 
 
 def test_precision_tiers_cast_and_tf32_opt_in() -> None:

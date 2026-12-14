@@ -8,18 +8,25 @@ import json
 import os
 import platform
 import resource
-from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 
-from medmlx_convert.boundary import Array, as_array, attribute, function, item, library
+from medmlx_convert.boundary import (
+    Array,
+    as_array,
+    as_float,
+    as_int,
+    as_sequence,
+    as_str,
+    as_str_dict,
+)
 from medmlx_convert.evidence import (
     EXPORT_EVIDENCE_SCHEMA_VERSION,
     RUNTIME_FIXTURE_SCHEMA_VERSION,
@@ -34,6 +41,12 @@ from medmlx_convert.guidance import (
     native_comparison_verdict,
 )
 from medmlx_convert.provenance import SourceRevision
+
+if TYPE_CHECKING:
+    from coreai.runtime import AIModel, InferenceFunction, NDArray
+    from coreai.runtime._ndarray import StorageKind
+    from coremltools.models import MLModel
+    from PIL.Image import Image
 
 RUNTIME_RUN_SCHEMA_VERSION = 4
 
@@ -76,42 +89,9 @@ class Profile(StrEnum):
         )
 
 
-def mapping(value: object) -> dict[str, object]:
-    """Require a JSON object with string keys."""
-    if not isinstance(value, dict):
-        raise TypeError("Expected a JSON object")
-    entries = cast(dict[object, object], value)
-    if not all(isinstance(key, str) for key in entries):
-        raise TypeError("Expected a JSON object with string keys")
-    return cast(dict[str, object], value)
-
-
-def sequence(value: object) -> list[object]:
-    """Require a JSON list."""
-    if not isinstance(value, list):
-        raise TypeError("Expected a JSON list")
-    return cast(list[object], value)
-
-
-def text(value: object) -> str:
-    """Require a string."""
-    if not isinstance(value, str):
-        raise TypeError("Expected a string")
-    return value
-
-
-def integer(value: object) -> int:
-    """Require a plain integer, rejecting bools and floats."""
-    if type(value) is not int:
-        raise TypeError("Expected an integer")
-    return value
-
-
-def number(value: object) -> float:
+def _nonnegative_number(value: object) -> float:
     """Require a finite nonnegative number and return it as float."""
-    if type(value) not in (int, float):
-        raise TypeError("Expected a number")
-    result = float(cast(int | float, value))
+    result = as_float(value)
     if not np.isfinite(result) or result < 0:
         raise ValueError("Expected a finite nonnegative number")
     return result
@@ -139,35 +119,35 @@ class Workload:
             raise ValueError("Fixture does not match the build")
         # MLX shares the native source oracle and admits its checkpoint before loading.
         native_backend = "coreml" if backend == "mlx" else backend
-        receipt = mapping(json.loads(stem.with_suffix(".verification.json").read_text()))
-        if integer(receipt["schema_version"]) != EXPORT_EVIDENCE_SCHEMA_VERSION:
+        receipt = as_str_dict(json.loads(stem.with_suffix(".verification.json").read_text()))
+        if as_int(receipt["schema_version"]) != EXPORT_EVIDENCE_SCHEMA_VERSION:
             raise ValueError("Unsupported export receipt schema")
-        if text(receipt["model"]) != stem.name:
+        if as_str(receipt["model"]) != stem.name:
             raise ValueError("Export evidence model does not match the build")
-        build_profile = BuildProfile(text(receipt["build_profile"]))
+        build_profile = BuildProfile(as_str(receipt["build_profile"]))
         inputs: list[InputTensor] = []
-        for raw in sequence(receipt["inputs"]):
-            spec = mapping(raw)
-            shape = tuple(integer(dim) for dim in sequence(spec["shape"]))
+        for raw in as_sequence(receipt["inputs"]):
+            spec = as_str_dict(raw)
+            shape = tuple(as_int(dim) for dim in as_sequence(spec["shape"]))
             if not shape or any(dim < 1 for dim in shape):
                 raise ValueError("Input dimensions must be positive")
-            dtype = text(spec["dtype"])
+            dtype = as_str(spec["dtype"])
             if dtype not in ("float32", "int32", "int64"):
                 raise ValueError(f"FP32 or integer inputs required; found {dtype}")
-            inputs.append(InputTensor(text(spec["name"]), shape,
+            inputs.append(InputTensor(as_str(spec["name"]), shape,
                                       "int32" if dtype == "int64" else dtype))
         tolerances: dict[str, float] = {}
         requirements: list[LabelRequirement] = []
-        for raw in sequence(receipt["comparisons"]):
-            comparison = mapping(raw)
-            if Verdict(text(comparison["verdict"])) != Verdict.PASS:
+        for raw in as_sequence(receipt["comparisons"]):
+            comparison = as_str_dict(raw)
+            if Verdict(as_str(comparison["verdict"])) != Verdict.PASS:
                 raise ValueError("Refusing to benchmark a failed export")
-            if text(comparison["framework"]) != native_backend:
+            if as_str(comparison["framework"]) != native_backend:
                 continue
-            name = text(comparison["output"])
+            name = as_str(comparison["output"])
             if name in tolerances:
                 raise ValueError(f"Duplicate output comparison: {name}")
-            tolerances[name] = number(comparison["tolerance"])
+            tolerances[name] = _nonnegative_number(comparison["tolerance"])
             raw_requirement = comparison["label_requirement"]
             if raw_requirement is not None:
                 requirement = LabelRequirement.parse(raw_requirement)
@@ -245,15 +225,15 @@ class Session(Protocol):
 class CoreMLSession:
     """One Core ML model loaded under the profile's compute units."""
 
-    model: object
+    model: MLModel
     workload: Workload
 
     async def infer(self) -> Call:
         """Time host input through prediction to converted host outputs."""
         started = perf_counter()
-        result = function(self.model, "predict")(self.workload.arrays)
+        result = self.model.predict(self.workload.arrays)
         executed = perf_counter()
-        outputs = {name: as_array(item(result, name)) for name in self.workload.references}
+        outputs = {name: as_array(result[name]) for name in self.workload.references}
         finished = perf_counter()
         return Call(Timing(0, executed - started, finished - executed, finished - started),
                     outputs)
@@ -261,27 +241,33 @@ class CoreMLSession:
 
 @dataclass(frozen=True)
 class CoreAISession:
-    """One Core AI function with its input constructor and optional prepared arrays."""
+    """One Core AI function with its backing storage and optional prepared arrays."""
 
-    model: object
+    model: AIModel
     workload: Workload
-    invoke: Callable[[dict[str, object]], Awaitable[object]]
-    array_constructor: Callable[..., object]
-    backing: object
-    prepared: dict[str, object] | None
+    invoke: InferenceFunction
+    backing: StorageKind
+    prepared: dict[str, NDArray | Image] | None
 
     async def infer(self) -> Call:
         """Run one call, reusing prepared inputs when the profile requests it."""
+        from coreai.runtime import NDArray
+
         started = perf_counter()
-        inputs = self.prepared
-        if inputs is None:
-            inputs = {name: self.array_constructor(value, backing=self.backing)
-                      for name, value in self.workload.arrays.items()}
+        inputs: dict[str, NDArray | Image] = (
+            self.prepared if self.prepared is not None
+            else {name: NDArray(value, backing=self.backing)
+                  for name, value in self.workload.arrays.items()}
+        )
         prepared = perf_counter()
         result = await self.invoke(inputs)
         executed = perf_counter()
-        outputs = {name: as_array(function(item(result, name), "numpy")())
-                   for name in self.workload.references}
+        outputs: dict[str, Array] = {}
+        for name in self.workload.references:
+            value = result[name]
+            if not isinstance(value, NDArray):
+                raise TypeError(f"Expected a Core AI tensor output for {name}")
+            outputs[name] = as_array(value.numpy(), name)
         finished = perf_counter()
         return Call(Timing(prepared - started, executed - prepared,
                            finished - executed, finished - started), outputs)
@@ -289,16 +275,14 @@ class CoreAISession:
 
 def load_coreml(workload: Workload, profile: Profile) -> CoreMLSession:
     """Load an ``.mlpackage`` with the profile's compute units and specialization hints."""
-    ct = library("coremltools")
-    units = attribute(ct, "ComputeUnit")
-    unit = profile.coreml_compute_unit
-    hints = None
+    import coremltools as ct
+
+    hints: dict[str, object] | None = None
     if profile == Profile.COREML_FAST:
-        hints = {"specializationStrategy": attribute(
-            attribute(ct, "SpecializationStrategy"), "FastPrediction",
-        )}
-    model = function(attribute(ct, "models"), "MLModel")(
-        str(workload.stem.with_suffix(".mlpackage")), compute_units=attribute(units, unit),
+        hints = {"specializationStrategy": ct.SpecializationStrategy.FastPrediction}
+    model = ct.models.MLModel(
+        str(workload.stem.with_suffix(".mlpackage")),
+        compute_units=ct.ComputeUnit[profile.coreml_compute_unit],
         optimization_hints=hints,
     )
     return CoreMLSession(model, workload)
@@ -306,32 +290,33 @@ def load_coreml(workload: Workload, profile: Profile) -> CoreMLSession:
 
 async def load_coreai(workload: Workload, profile: Profile) -> tuple[CoreAISession, float]:
     """Load an ``.aimodel`` on OS Core AI and return its session and input-preparation seconds."""
+    from coreai.runtime import AIModel, ComputeUnitKind, NDArray, SpecializationOptions
+    from coreai.runtime._ndarray import StorageKind
+
     if "USE_LOCAL_COREAI" in os.environ:
         raise RuntimeError("Unset USE_LOCAL_COREAI; this benchmark requires OS Core AI")
-    runtime = library("coreai.runtime")
-    options_class = attribute(runtime, "SpecializationOptions")
-    if function(options_class, "is_supported")() is not True:
+    if not SpecializationOptions.is_supported():
         raise RuntimeError("OS Core AI required; set USE_OS_COREAI=1, unset USE_LOCAL_COREAI")
-    options = function(options_class, "default")()
+    options = SpecializationOptions.default()
     if profile in (Profile.COREAI_GPU, Profile.COREAI_NE):
-        name = "gpu" if profile == Profile.COREAI_GPU else "neural_engine"
-        kind = function(attribute(runtime, "ComputeUnitKind"), name)()
-        options = function(options_class, "from_preferred_compute_unit_kind")(kind)
-    load = cast(Callable[..., Awaitable[object]], function(attribute(runtime, "AIModel"),
-                                                        "load"))
-    model = await load(workload.stem.with_suffix(".aimodel"), specialization_options=options)
-    invoke = cast(Callable[[dict[str, object]], Awaitable[object]], function(
-        function(model, "load_function")("main"), "__call__",
-    ))
-    backing_name = {Profile.COREAI_REUSE_METAL: "METAL",
-                    Profile.COREAI_REUSE_IOSURFACE: "IO_SURFACE"}.get(profile, "BYTES")
-    backing = attribute(attribute(runtime, "StorageKind"), backing_name)
-    constructor = function(runtime, "NDArray")
+        kind = (ComputeUnitKind.gpu() if profile == Profile.COREAI_GPU
+                else ComputeUnitKind.neural_engine())
+        options = SpecializationOptions.from_preferred_compute_unit_kind(kind)
+    model = await AIModel.load(
+        workload.stem.with_suffix(".aimodel"), specialization_options=options,
+    )
+    invoke = model.load_function("main")
+    backing = {
+        Profile.COREAI_REUSE_METAL: StorageKind.METAL,
+        Profile.COREAI_REUSE_IOSURFACE: StorageKind.IO_SURFACE,
+    }.get(profile, StorageKind.BYTES)
     started = perf_counter()
-    prepared = ({name: constructor(value, backing=backing)
-                 for name, value in workload.arrays.items()} if profile.reuses_inputs else None)
+    prepared: dict[str, NDArray | Image] | None = (
+        {name: NDArray(value, backing=backing) for name, value in workload.arrays.items()}
+        if profile.reuses_inputs else None
+    )
     prepare_s = perf_counter() - started
-    return CoreAISession(model, workload, invoke, constructor, backing, prepared), prepare_s
+    return CoreAISession(model, workload, invoke, backing, prepared), prepare_s
 
 
 class CallPhase(StrEnum):
@@ -480,59 +465,58 @@ class PlannedOperation:
 async def inspect_coreai(session: Session, workload: Workload
                          ) -> tuple[list[ProfileEvent], CallCheck]:
     """Profile a separate inference and retain its own source-parity decision."""
+    from coreai.runtime import LogEvent, Profiler
+
     if not isinstance(session, CoreAISession):
         raise TypeError("Core AI inspection requires a Core AI session")
     events: list[ProfileEvent] = []
 
-    def record(event: object, kind: str, interval: int | None = None) -> None:
-        events.append(ProfileEvent(integer(attribute(event, "timestamp")),
-                                   text(attribute(event, "event_id")),
-                                   text(attribute(event, "phase")), text(attribute(event, "data")),
-                                   kind, interval))
+    def record(event: LogEvent, kind: str, interval: int | None = None) -> None:
+        events.append(ProfileEvent(
+            as_int(event.timestamp), as_str(event.event_id),
+            as_str(event.phase), as_str(event.data), kind, interval,
+        ))
 
-    def on_event(event: object) -> None:
+    def on_event(event: LogEvent) -> None:
         record(event, "event")
 
-    def on_begin(event: object) -> int:
+    def on_begin(event: LogEvent) -> int:
         interval = len(events)
         record(event, "begin", interval)
         return interval
 
-    def on_end(event: object, interval: int) -> None:
+    def on_end(event: LogEvent, interval: int) -> None:
         record(event, "end", interval)
 
-    profiler = function(library("coreai.runtime"), "Profiler")(
+    profiler = Profiler(
         on_log_event=on_event, on_log_event_begin=on_begin, on_log_event_end=on_end,
     )
-    profiled = function(session.model, "load_function")("main", profiler=profiler)
-    invoke = cast(Callable[[dict[str, object]], Awaitable[object]],
-                  function(profiled, "__call__"))
-    call = await replace(session, invoke=invoke).infer()
+    profiled = session.model.load_function("main", profiler=profiler)
+    call = await replace(session, invoke=profiled).infer()
     return events, _check_call(workload, "coreai", CallPhase.INSPECTION, 1, call)
 
 
 def inspect_coreml(session: Session, profile: Profile) -> list[PlannedOperation]:
     """Read the compute plan's planned operations, preferred devices and cost weights."""
-    ct = library("coremltools")
-    plan_class = attribute(attribute(attribute(ct, "models"), "compute_plan"), "MLComputePlan")
-    unit_name = profile.coreml_compute_unit
-    plan = function(plan_class, "load_from_path")(
-        function(session.model, "get_compiled_model_path")(),
-        compute_units=attribute(attribute(ct, "ComputeUnit"), unit_name),
+    import coremltools as ct
+
+    if not isinstance(session, CoreMLSession):
+        raise TypeError("Core ML inspection requires a Core ML session")
+    plan = ct.models.compute_plan.MLComputePlan.load_from_path(
+        session.model.get_compiled_model_path(),
+        compute_units=ct.ComputeUnit[profile.coreml_compute_unit],
     )
-    program = attribute(attribute(plan, "model_structure"), "program")
+    program = plan.model_structure.program
     if program is None:
         raise ValueError("Expected an ML Program compute plan")
-    main = item(attribute(program, "functions"), "main")
-    operations = cast(list[object], attribute(attribute(main, "block"), "operations"))
+    main = program.functions["main"]
     rows: list[PlannedOperation] = []
-    for operation in operations:
-        usage = function(plan, "get_compute_device_usage_for_mlprogram_operation")(operation)
-        cost = function(plan, "get_estimated_cost_for_mlprogram_operation")(operation)
-        device = (None if usage is None
-                  else type(attribute(usage, "preferred_compute_device")).__name__)
-        weight = None if cost is None else number(attribute(cost, "weight"))
-        rows.append(PlannedOperation(text(attribute(operation, "operator_name")), device, weight))
+    for operation in main.block.operations:
+        usage = plan.get_compute_device_usage_for_mlprogram_operation(operation)
+        cost = plan.get_estimated_cost_for_mlprogram_operation(operation)
+        device = None if usage is None else type(usage.preferred_compute_device).__name__
+        weight = None if cost is None else _nonnegative_number(cost.weight)
+        rows.append(PlannedOperation(as_str(operation.operator_name), device, weight))
     return rows
 
 

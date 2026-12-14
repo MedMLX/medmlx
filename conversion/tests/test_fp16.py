@@ -11,7 +11,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from medmlx_convert import export_and_check
-from medmlx_convert.boundary import Module, as_tensor, as_tensors, function
+from medmlx_convert.boundary import as_tensor, as_tensors
 from medmlx_convert.evidence import LabelMode, LabelRequirement, Verdict, compare_output
 from medmlx_convert.guidance import BuildProfile, graph_stages, native_comparison_verdict
 from medmlx_convert.precision import SourceDevice, prepare_fp16
@@ -53,7 +53,7 @@ def test_fp16_gate_preserves_absolute_failure_and_rejects_identical_bad_labels()
     assert native_comparison_verdict(labels, BuildProfile.FP16) == Verdict.FAIL
 
 
-class TinyLungNetwork(Module):
+class TinyLungNetwork(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.conv = torch.nn.Conv2d(1, 3, 1)
@@ -88,7 +88,7 @@ def test_tiled_norm_fp16_retains_original_affine_parameters() -> None:
 
 def test_fp16_mps_3d_compatibility_runs_both_saved_native_formats() -> None:
     """Prevent unsupported MPS 3D ops from reappearing in either backend's source."""
-    function(torch, "manual_seed")(7)
+    torch.default_generator.manual_seed(7)
     model = torch.nn.Sequential(
         torch.nn.Conv3d(1, 2, 1), torch.nn.MaxPool3d(2),
         torch.nn.AvgPool3d(2), torch.nn.ConvTranspose3d(2, 3, 2, stride=2),
@@ -106,7 +106,7 @@ def test_fp16_mps_3d_compatibility_runs_both_saved_native_formats() -> None:
 
 def test_fp16_saved_artifacts_and_runtime_use_the_admitted_precision_policy() -> None:
     """Exercise both real converters/runtimes, then reapply FP16 gates during replay."""
-    function(torch, "manual_seed")(4)
+    torch.default_generator.manual_seed(4)
     model = TinyLungNetwork().eval()
     image = torch.rand((1, 1, 16, 16), generator=torch.Generator().manual_seed(5))
     stem = Path("build/fp16_roundtrip/network")

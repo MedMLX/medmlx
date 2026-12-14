@@ -12,7 +12,6 @@ if TYPE_CHECKING:
     )
 
 from medmlx_core.checkpoints import (
-    load_torch_checkpoint,
     mapping_from_pairs,
     tensor_mapping_from_payload,
 )
@@ -98,7 +97,6 @@ __all__ = [
     "group_norm_ncdhw",
     "import_mlx",
     "linear",
-    "load_torch_checkpoint",
     "mapping_from_pairs",
     "mlx_default_device_name",
     "pad_spatial_trailing_ncdhw",

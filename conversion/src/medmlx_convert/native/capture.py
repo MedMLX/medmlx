@@ -10,9 +10,10 @@ nonpersistent buffers and lifted constants share the same storage boundary.
 from __future__ import annotations
 
 import operator
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
 import torch
@@ -29,11 +30,21 @@ from medmlx_core.graph.schema import (
     Tensor,
     Value,
 )
+from medmlx_core.typing import MlxRuntime
+from torch._ops import OperatorBase
 from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
 from torch.fx import Node
 
-from medmlx_convert.boundary import as_sequence, as_tensors, attribute, function
+from medmlx_convert.boundary import as_tensors
 from medmlx_convert.native.torch_ops import OPERATORS, lower_call
+
+
+class _DecomposableProgram(Protocol):
+    """Typed protocol for ``ExportedProgram.run_decompositions`` (partially untyped upstream)."""
+
+    def run_decompositions(
+        self, decomp_table: dict[OperatorBase, Callable[..., object]] | None = None,
+    ) -> torch.export.ExportedProgram: ...
 
 if TYPE_CHECKING:
     import mlx.core as mx
@@ -79,17 +90,17 @@ def _call(node: Node) -> Call:
         raise ValueError(f"Unsupported graph target: {target}")
     args: list[Argument] = []
     # Bind defaults from the installed source schema, never a copied signature.
-    schema = attribute(target, "_schema")
-    for index, arg in enumerate(as_sequence(attribute(schema, "arguments"))):
-        name = attribute(arg, "name")
-        if not isinstance(name, str):
-            raise ValueError("ATen schema argument requires a name")
+    schema: object = getattr(target, "_schema", None)
+    if not isinstance(schema, torch.FunctionSchema):
+        raise ValueError(f"Unsupported graph target: {target}")
+    for index, arg in enumerate(schema.arguments):
+        name = arg.name
         if name in node.kwargs:
             value = node.kwargs[name]
         elif index < len(node.args):
             value = node.args[index]
-        elif function(arg, "has_default_value")():
-            value = attribute(arg, "default_value")
+        elif arg.has_default_value():
+            value = arg.default_value
         else:
             raise ValueError(f"Missing {name} at {node.name}")
         args.append(Argument(name, _value(value)))
@@ -151,10 +162,7 @@ def convert(model: torch.nn.Module, inputs: tuple[torch.Tensor, ...], folder: Pa
         raise ValueError("Conversion requires tensor inputs and an eval-mode model")
     program = torch.export.export(model, inputs, strict=True)
     raw_program = program
-    functional = function(program, "run_decompositions")({})
-    if not isinstance(functional, torch.export.ExportedProgram):
-        raise TypeError("Torch functionalization did not return an ExportedProgram")
-    program = functional
+    program = cast(_DecomposableProgram, program).run_decompositions({})
     if any(entry.kind != OutputKind.USER_OUTPUT for entry in program.graph_signature.output_specs):
         raise ValueError("State/input mutation and training outputs are unsupported")
     with torch.no_grad():
@@ -188,6 +196,6 @@ def convert(model: torch.nn.Module, inputs: tuple[torch.Tensor, ...], folder: Pa
     import mlx.core as mx
 
     folder.mkdir(parents=True)
-    function(mx, "save_safetensors")(folder / "weights.safetensors", arrays)
+    cast(MlxRuntime, mx).save_safetensors(folder / "weights.safetensors", arrays)
     (folder / "graph.json").write_text(dumps(graph))
     return Conversion(graph, captured_outputs, functional_outputs)

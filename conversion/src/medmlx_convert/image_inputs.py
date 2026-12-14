@@ -10,8 +10,6 @@ import torch
 from numpy.typing import NDArray
 from PIL import Image
 
-from medmlx_convert.boundary import as_tensor, function
-
 
 def ct_input(
     shape: tuple[int, ...] = (1, 1, 8, 8, 8),
@@ -83,13 +81,13 @@ def ct_tensor(
     shape: tuple[int, ...], *, hu_window: tuple[float, float] | None = None,
 ) -> torch.Tensor:
     """Expose the CT array at the upstream Torch network boundary."""
-    return as_tensor(function(torch, "from_numpy")(ct_input(shape, hu_window=hu_window)))
+    return torch.as_tensor(ct_input(shape, hu_window=hu_window))
 
 
 def chest_tensor(
     size: tuple[int, int], *, normalized: bool = True, channels: Literal[1, 3] = 3,
 ) -> torch.Tensor:
     """Expose the resized radiograph at the upstream Torch network boundary."""
-    return as_tensor(function(torch, "from_numpy")(
+    return torch.as_tensor(
         chest_input(size, normalized=normalized, channels=channels),
-    ))
+    )

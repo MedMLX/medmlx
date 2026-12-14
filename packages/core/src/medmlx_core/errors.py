@@ -20,10 +20,10 @@ class MissingDependencyError(MedmlxError, ImportError):
 
     Args:
         message: Human-readable description of the missing dependency.
-        extra: The pip extra that provides the dependency (e.g. ``"conversion"``),
+        extra: The pip extra that provides the dependency (e.g. ``"nifti"``),
             or ``None`` when no single extra covers it.
         hint: An actionable install/setup hint, e.g.
-            ``"Install medmlx-core[conversion]"``.
+            ``"Install medmlx-core[nifti]"``.
 
     Attributes:
         extra (str | None): The pip extra carrying the dependency.

@@ -183,7 +183,6 @@ class Discovery:
         return self.models[model_id]
 
 
-_ORIG_ENTRY_POINTS = entry_points
 type _DiscoveryKey = tuple[tuple[str, tuple[int, int, int] | None], ...]
 _DISCOVERY_CACHE: dict[_DiscoveryKey, Discovery] = {}
 _DISCOVERY_CACHE_LIMIT = 16
@@ -225,12 +224,10 @@ def discover() -> Discovery:
     point name.
     """
 
-    cache_key: _DiscoveryKey | None = None
-    if entry_points is _ORIG_ENTRY_POINTS:
-        cache_key = tuple((path, _path_stamp(path)) for path in sys.path)
-        cached = _DISCOVERY_CACHE.get(cache_key)
-        if cached is not None:
-            return cached.copy()
+    cache_key = tuple((path, _path_stamp(path)) for path in sys.path)
+    cached = _DISCOVERY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached.copy()
 
     models: dict[str, ModelSpec] = {}
     errors: list[DiscoveryError] = []
@@ -265,10 +262,9 @@ def discover() -> Discovery:
                 }
             )
     discovery = Discovery(models=models, errors=errors, warnings=warnings)
-    if cache_key is not None:
-        if len(_DISCOVERY_CACHE) >= _DISCOVERY_CACHE_LIMIT:
-            _DISCOVERY_CACHE.pop(next(iter(_DISCOVERY_CACHE)))
-        _DISCOVERY_CACHE[cache_key] = discovery.copy()
+    if len(_DISCOVERY_CACHE) >= _DISCOVERY_CACHE_LIMIT:
+        _DISCOVERY_CACHE.pop(next(iter(_DISCOVERY_CACHE)))
+    _DISCOVERY_CACHE[cache_key] = discovery.copy()
     return discovery
 
 

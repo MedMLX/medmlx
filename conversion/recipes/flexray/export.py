@@ -5,6 +5,7 @@ import types
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Protocol, cast
 
 import torch
 import yaml
@@ -15,7 +16,6 @@ from medmlx_convert.boundary import (
     as_str_dict,
     hf_snapshot,
     load_safetensors,
-    module_class,
 )
 from medmlx_convert.evidence import LabelMode, LabelRequirement
 from medmlx_convert.image_inputs import chest_tensor
@@ -29,6 +29,12 @@ REVISION = "6b63ddf09cfdff99aea494e3738cf243a4e22cdb"
 SOURCE_REPO = "VictorButoi/FleXray"
 SOURCE_REVISION = "bf6d01426fd3ae012aff9253ec9c9952c58bc960"
 SOURCE_FILES = ("models/unet.py", "models/nn/__init__.py", "models/nn/blocks.py")
+
+
+class _UNetModule(Protocol):
+    """Runtime-fetched ``fxr.models.unet`` module surface."""
+
+    UNet: object
 
 
 def keep_source(path: str) -> str | None:
@@ -50,7 +56,10 @@ def fxr_unet(workspace: Path) -> type[torch.nn.Module]:
         module = types.ModuleType(package)
         module.__path__ = [str(directory)]
         sys.modules[package] = module
-    return module_class(import_module("fxr.models.unet"), "UNet")
+    unet_cls = cast(_UNetModule, import_module("fxr.models.unet")).UNet
+    if not isinstance(unet_cls, type) or not issubclass(unet_cls, torch.nn.Module):
+        raise TypeError("fxr.models.unet.UNet is not a torch.nn.Module subclass")
+    return unet_cls
 
 
 options = recipe_args("flexray")

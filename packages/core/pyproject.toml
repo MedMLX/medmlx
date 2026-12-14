@@ -26,9 +26,6 @@ Repository = "https://github.com/MedMLX/medmlx"
 Issues = "https://github.com/MedMLX/medmlx/issues"
 
 [project.optional-dependencies]
-conversion = [
-  "torch>=2.6,<3",
-]
 nifti = [
   "nibabel>=5.4.2,<6",
 ]

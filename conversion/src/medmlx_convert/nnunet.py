@@ -7,18 +7,14 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
-from medmlx_core import load_torch_checkpoint
 from numpy._core.multiarray import scalar as numpy_scalar
 
 from medmlx_convert.boundary import (
     as_int,
     as_ints,
+    as_module,
     as_state_dict,
     as_str_dict,
-    attribute,
-    function,
-    library,
-    module,
 )
 from medmlx_convert.check import CoreMLProfile, export_and_check
 from medmlx_convert.guidance import BuildProfile
@@ -57,7 +53,8 @@ def load_nnunet_network(folder: Path, fold: int | str = 0) -> NnUNetNetwork:
         type(np.dtype(np.float32)),
         type(np.dtype(np.float64)),
     ]):
-        payload = load_torch_checkpoint(checkpoint)
+        loaded: object = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    payload = as_str_dict(loaded, f"nnU-Net checkpoint {checkpoint.name}")
     trainer_name = payload.get("trainer_name")
     if not isinstance(trainer_name, str) or not trainer_name:
         raise TypeError("nnU-Net checkpoint trainer_name must be non-empty text")
@@ -72,10 +69,10 @@ def load_nnunet_network(folder: Path, fold: int | str = 0) -> NnUNetNetwork:
     mirroring_axes = (
         None if raw_axes is None else as_ints(raw_axes, "inference_allowed_mirroring_axes")
     )
-    predictor_type = function(
-        library("nnunetv2.inference.predict_from_raw_data"), "nnUNetPredictor"
-    )
-    predictor = predictor_type(
+    from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
+    from nnunetv2.utilities.label_handling.label_handling import determine_num_input_channels
+
+    predictor = nnUNetPredictor(
         device=torch.device("cpu"), use_mirroring=False, perform_everything_on_device=False
     )
     with TemporaryDirectory(prefix="medmlx-nnunet-") as directory:
@@ -93,17 +90,18 @@ def load_nnunet_network(folder: Path, fold: int | str = 0) -> NnUNetNetwork:
             },
             admitted_fold / "checkpoint_final.pth",
         )
-        function(predictor, "initialize_from_trained_model_folder")(
+        predictor.initialize_from_trained_model_folder(
             str(admitted), use_folds=(fold_name,)
         )
-    plans = attribute(predictor, "plans_manager")
-    configuration_manager = attribute(predictor, "configuration_manager")
-    channels = as_int(function(
-        library("nnunetv2.utilities.label_handling.label_handling"),
-        "determine_num_input_channels",
-    )(plans, configuration_manager, attribute(predictor, "dataset_json")))
-    patch = as_ints(attribute(configuration_manager, "patch_size"))
-    return NnUNetNetwork(module(predictor, "network"), (1, channels, *patch), configuration)
+    plans = predictor.plans_manager
+    configuration_manager = predictor.configuration_manager
+    channels = as_int(determine_num_input_channels(
+        plans, configuration_manager, predictor.dataset_json,
+    ))
+    patch = as_ints(configuration_manager.patch_size)
+    return NnUNetNetwork(
+        as_module(predictor.network, "network"), (1, channels, *patch), configuration,
+    )
 
 
 def export_nnunet_folds(

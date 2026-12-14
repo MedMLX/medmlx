@@ -1,13 +1,11 @@
-"""Typed access to untyped upstream code, with explicit checks at typed boundaries.
+"""Runtime boundary validators and pinned Hub/Safetensors loaders.
 
-``attribute`` and ``item`` return an unvalidated object; the ``as_*`` helpers
-check only the types they name, not scientific values or tensor contents.
+The ``as_*`` helpers validate only the runtime Python/NumPy/Torch types they name,
+not scientific values or tensor contents. Integer and float validators reject
+``bool`` values explicitly.
 """
 
-from collections.abc import Callable
-from importlib import import_module
 from pathlib import Path
-from types import ModuleType
 from typing import cast
 
 import numpy as np
@@ -17,47 +15,11 @@ import torch
 Array = npt.NDArray[np.generic]
 
 
-def library(name: str) -> ModuleType:
-    """Import a package that ships no type information."""
-    return import_module(name)
-
-
-def attribute(owner: object, name: str) -> object:
-    """Return an attribute of untyped upstream code without checking it."""
-    return getattr(owner, name)
-
-
-def function(owner: object, name: str) -> Callable[..., object]:
-    """Return a callable attribute or reject a non-callable value."""
-    value = getattr(owner, name)
-    if not callable(value):
-        raise TypeError(f"{name} is {type(value).__name__}, not callable")
-    return value
-
-
-def class_(owner: object, name: str) -> type:
-    """Return a class attribute or reject a non-class value."""
-    value = getattr(owner, name)
-    if not isinstance(value, type):
-        raise TypeError(f"{name} is {type(value).__name__}, not a class")
-    return value
-
-
-def module(owner: object, name: str) -> torch.nn.Module:
-    """Return a ``torch.nn.Module`` attribute or reject another type."""
-    return as_module(getattr(owner, name), name)
-
-
 def as_module(value: object, what: str = "value") -> torch.nn.Module:
     """Require a ``torch.nn.Module`` and return it unchanged."""
     if not isinstance(value, torch.nn.Module):
         raise TypeError(f"{what} is {type(value).__name__}, not a torch.nn.Module")
     return value
-
-
-def tensor(owner: object, name: str) -> torch.Tensor:
-    """Return a tensor attribute or reject another type."""
-    return as_tensor(getattr(owner, name), name)
 
 
 def as_tensor(value: object, what: str = "value") -> torch.Tensor:
@@ -72,7 +34,7 @@ def as_tensors(value: object, what: str = "value") -> tuple[torch.Tensor, ...]:
     if not isinstance(value, tuple | list):
         raise TypeError(f"{what} is {type(value).__name__}, not a sequence of tensors")
     items = cast(tuple[object, ...] | list[object], value)
-    return tuple(as_tensor(item, f"{what}[{i}]") for i, item in enumerate(items))
+    return tuple(as_tensor(entry, f"{what}[{i}]") for i, entry in enumerate(items))
 
 
 def as_array(value: object, what: str = "value") -> Array:
@@ -82,39 +44,60 @@ def as_array(value: object, what: str = "value") -> Array:
     return cast(Array, value)
 
 
-def item(mapping: object, key: str) -> object:
-    """``mapping[key]`` for an untyped mapping."""
-    return function(mapping, "__getitem__")(key)
+def as_str(value: object, what: str = "value") -> str:
+    """Require a Python string and return it unchanged."""
+    if not isinstance(value, str):
+        raise TypeError(f"{what} is {type(value).__name__}, not a string")
+    return value
+
+
+def as_int(value: object, what: str = "value") -> int:
+    """Require a plain Python int, rejecting ``bool``."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"{what} is {type(value).__name__}, not an integer")
+    return value
+
+
+def as_ints(value: object, what: str = "value") -> tuple[int, ...]:
+    """Require a list or tuple of plain Python ints, rejecting ``bool``."""
+    if not isinstance(value, tuple | list):
+        raise TypeError(f"{what} is {type(value).__name__}, not a sequence of integers")
+    items = cast(tuple[object, ...] | list[object], value)
+    return tuple(as_int(v, f"{what}[{i}]") for i, v in enumerate(items))
 
 
 def as_int_pair(value: object, what: str = "value") -> tuple[int, int]:
-    """Require a two-item list or tuple of Python ints, including bool subclasses."""
+    """Require a two-item list or tuple of plain Python ints, rejecting ``bool``."""
     if not isinstance(value, tuple | list):
         raise TypeError(f"{what} is {type(value).__name__}, not a pair")
     items = cast(tuple[object, ...] | list[object], value)
-    if len(items) != 2 or not all(isinstance(v, int) for v in items):
+    if len(items) != 2:
         raise TypeError(f"{what} is not two integers: {items}")
-    return cast(int, items[0]), cast(int, items[1])
+    return as_int(items[0], f"{what}[0]"), as_int(items[1], f"{what}[1]")
 
 
-class Module(torch.nn.Module):
-    """torch.nn.Module with a typed constructor; torch leaves ``Module.__init__`` unannotated."""
+def as_float(value: object, what: str = "value") -> float:
+    """Convert a plain Python int or float, rejecting ``bool``; do not check finiteness."""
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        raise TypeError(f"{what} is {type(value).__name__}, not a number")
+    return float(value)
 
-    def __init__(self) -> None:
-        """Initialize the underlying ``torch.nn.Module``."""
-        function(torch.nn.Module, "__init__")(self)
+
+def as_sequence(value: object, what: str = "value") -> tuple[object, ...]:
+    """Return a tuple copy of a list or tuple, rejecting any other value."""
+    if not isinstance(value, tuple | list):
+        raise TypeError(f"{what} is {type(value).__name__}, not a sequence")
+    return tuple(cast(tuple[object, ...] | list[object], value))
 
 
-def interpolate_bilinear(
-    x: torch.Tensor, scale_factor: tuple[float, float], align_corners: bool | None,
-    recompute_scale_factor: bool | None,
-) -> torch.Tensor:
-    """Apply bilinear interpolation with the source's scale-factor semantics."""
-    result = function(torch.nn.functional, "interpolate")(
-        x, scale_factor=scale_factor, mode="bilinear", align_corners=align_corners,
-        recompute_scale_factor=recompute_scale_factor,
-    )
-    return as_tensor(result, "interpolate result")
+def as_str_dict(value: object, what: str = "value") -> dict[str, object]:
+    """Require a dict with string keys; values and the original dict are unchanged."""
+    if not isinstance(value, dict):
+        raise TypeError(f"{what} is {type(value).__name__}, not a mapping")
+    entries = cast(dict[object, object], value)
+    if not all(isinstance(k, str) for k in entries):
+        raise TypeError(f"{what} has non-string keys")
+    return cast(dict[str, object], entries)
 
 
 def as_state_dict(value: object, what: str = "checkpoint") -> dict[str, torch.Tensor]:
@@ -140,71 +123,22 @@ def unwrap(value: object, key: str) -> object:
     return result
 
 
-def module_class(owner: object, name: str) -> type[torch.nn.Module]:
-    """Return a class that subclasses ``torch.nn.Module``, or reject it."""
-    value = class_(owner, name)
-    if not issubclass(value, torch.nn.Module):
-        raise TypeError(f"{name} is not a torch.nn.Module subclass")
-    return value
-
-
-def as_ints(value: object, what: str = "value") -> tuple[int, ...]:
-    """Require a list or tuple of Python ints, including bool subclasses."""
-    if not isinstance(value, tuple | list):
-        raise TypeError(f"{what} is {type(value).__name__}, not a sequence of integers")
-    items = cast(tuple[object, ...] | list[object], value)
-    if not all(isinstance(v, int) for v in items):
-        raise TypeError(f"{what} is not all integers: {items}")
-    return tuple(cast(int, v) for v in items)
-
-
-def as_str_dict(value: object, what: str = "value") -> dict[str, object]:
-    """Require a dict with string keys; values and the original dict are unchanged."""
-    if not isinstance(value, dict):
-        raise TypeError(f"{what} is {type(value).__name__}, not a mapping")
-    entries = cast(dict[object, object], value)
-    if not all(isinstance(k, str) for k in entries):
-        raise TypeError(f"{what} has non-string keys")
-    return cast(dict[str, object], entries)
-
-
 def hf_download(repo: str, filename: str, revision: str) -> Path:
     """One file from a pinned Hugging Face revision."""
-    path = function(library("huggingface_hub"), "hf_hub_download")(
-        repo, filename, revision=revision
-    )
-    return Path(str(path))
+    from huggingface_hub import hf_hub_download
+
+    return Path(hf_hub_download(repo, filename, revision=revision))
 
 
 def hf_snapshot(repo: str, revision: str, patterns: list[str]) -> Path:
     """The files matching ``patterns`` from a pinned Hugging Face revision."""
-    path = function(library("huggingface_hub"), "snapshot_download")(
-        repo, revision=revision, allow_patterns=patterns
-    )
-    return Path(str(path))
+    from huggingface_hub import snapshot_download
+
+    return Path(snapshot_download(repo, revision=revision, allow_patterns=patterns))
 
 
 def load_safetensors(path: Path) -> dict[str, torch.Tensor]:
     """Load a Safetensors file as a copied string-keyed tensor state dict."""
-    return as_state_dict(function(library("safetensors.torch"), "load_file")(path), str(path))
+    from safetensors.torch import load_file
 
-
-def as_sequence(value: object, what: str = "value") -> tuple[object, ...]:
-    """Return a tuple copy of a list or tuple, rejecting any other value."""
-    if not isinstance(value, tuple | list):
-        raise TypeError(f"{what} is {type(value).__name__}, not a sequence")
-    return tuple(cast(tuple[object, ...] | list[object], value))
-
-
-def as_float(value: object, what: str = "value") -> float:
-    """Convert a Python int or float, including bool; do not check finiteness."""
-    if not isinstance(value, int | float):
-        raise TypeError(f"{what} is {type(value).__name__}, not a number")
-    return float(value)
-
-
-def as_int(value: object, what: str = "value") -> int:
-    """Require a Python int; ``bool`` is accepted as an int subclass."""
-    if not isinstance(value, int):
-        raise TypeError(f"{what} is {type(value).__name__}, not an integer")
-    return value
+    return as_state_dict(load_file(path), str(path))

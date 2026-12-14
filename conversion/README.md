@@ -115,8 +115,9 @@ and returns whether all numerical checks pass. Start from
    the recipe, source revision and source declarations.
 6. Update the table above and the model's entry in the survey.
 
-Untyped upstream code goes through `medmlx_convert.boundary`. Its typed helpers
-check the kinds they document; raw attribute and item access is unvalidated. `make qualify` picks up the new recipe automatically; use
+Third-party libraries without complete type information are typed through local
+stubs under `typings/`, and runtime boundary checks live in
+`medmlx_convert.boundary`. `make qualify` picks up the new recipe automatically; use
 `make qualify PYTEST_ARGS='-k model_name'` for just the affected recipe.
 
 ## License

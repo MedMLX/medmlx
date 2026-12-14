@@ -35,11 +35,8 @@ def parse_precision(value: object) -> Precision:
 
 def reduced_float32_matmul(mx: MlxRuntime | None = None) -> bool:
     """Whether float32 matmuls currently run in reduced TF32 precision."""
-    if mx is None or cast(object, mx) is import_module("mlx.core"):
-        return tf32_active()
-    value = mx.full((2, 2), 1.0 + 2.0**-15, dtype=mx.float32)
-    product = mx.matmul(value, mx.ones((2, 2), dtype=mx.float32))
-    return product[0, 0].item() != 2.0 + 2.0**-14
+    del mx
+    return tf32_active()
 
 
 def request_precision(precision: Precision) -> None:

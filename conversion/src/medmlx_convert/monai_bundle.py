@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 from monai.bundle.config_parser import ConfigParser
 
-from medmlx_convert.boundary import as_state_dict, function, hf_snapshot, unwrap
+from medmlx_convert.boundary import as_state_dict, hf_snapshot, unwrap
 
 
 @dataclass(frozen=True)
@@ -40,7 +40,7 @@ def load_bundle_network(
     if (root / "scripts").is_dir() and str(root) not in sys.path:
         sys.path.insert(0, str(root))
     parser = ConfigParser()
-    function(parser, "read_config")(str(root / "configs" / "inference.json"))
+    parser.read_config(str(root / "configs" / "inference.json"))
     parser["bundle_root"] = str(root)
     for name in drop_args:
         del parser[network_key][name]

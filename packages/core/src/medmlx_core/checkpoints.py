@@ -8,7 +8,6 @@ from typing import cast
 import numpy as np
 from numpy.typing import NDArray
 
-from medmlx_core.conversion import load_torch_checkpoint
 from medmlx_core.errors import InvalidInputError
 
 HostArray = NDArray[np.generic]
@@ -37,7 +36,7 @@ def tensor_mapping_from_payload(payload: object, *, what: str) -> dict[str, Host
     an ndarray. Keys are converted with ``str``.
 
     Args:
-        payload: Mapping from ``load_torch_checkpoint`` or an equivalent object.
+        payload: Mapping returned by a checkpoint loader or an equivalent object.
         what: Checkpoint label used in error messages.
 
     Returns:
@@ -81,7 +80,6 @@ def _maybe_array(value: object) -> HostArray | None:
 __all__ = [
     "HostArray",
     "_maybe_array",
-    "load_torch_checkpoint",
     "mapping_from_pairs",
     "tensor_mapping_from_payload",
 ]

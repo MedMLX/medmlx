@@ -14,7 +14,6 @@ from typing import cast
 from medmlx.payloads import MlxProbe, RuntimePayload
 
 _TIMEOUT_SECONDS = 60
-_ORIG_SUBPROCESS_RUN = subprocess.run
 type _ProbeKey = tuple[
     str, tuple[str, ...], str | None, str | None, str | None, str | None, str | None
 ]
@@ -43,20 +42,18 @@ def runtime_info() -> RuntimePayload:
     """
 
     packages = {name: _version(name) for name in ("mlx", "medmlx-core", "mcp")}
-    cache_key: _ProbeKey | None = None
-    if subprocess.run is _ORIG_SUBPROCESS_RUN:
-        cache_key = (
-            sys.executable,
-            tuple(sys.path),
-            os.environ.get("PYTHONPATH"),
-            os.environ.get("MLX_ENABLE_TF32"),
-            packages["mlx"],
-            packages["medmlx-core"],
-            packages["mcp"],
-        )
-        cached = _CACHE.get(cache_key)
-        if cached is not None:
-            return deepcopy(cached)
+    cache_key: _ProbeKey = (
+        sys.executable,
+        tuple(sys.path),
+        os.environ.get("PYTHONPATH"),
+        os.environ.get("MLX_ENABLE_TF32"),
+        packages["mlx"],
+        packages["medmlx-core"],
+        packages["mcp"],
+    )
+    cached = _CACHE.get(cache_key)
+    if cached is not None:
+        return deepcopy(cached)
 
     payload: RuntimePayload = {
         "platform": platform.platform(),
@@ -83,7 +80,7 @@ def runtime_info() -> RuntimePayload:
         payload["mlx"] = {"usable": False, "reason": f"probe failed: {detail[0]}"}
         return payload
     payload["mlx"] = cast(MlxProbe, json.loads(completed.stdout))
-    if cache_key is not None and payload["mlx"]["usable"]:
+    if payload["mlx"]["usable"]:
         _CACHE[cache_key] = deepcopy(payload)
     return payload
 

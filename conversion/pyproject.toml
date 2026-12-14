@@ -53,12 +53,13 @@ line-length = 100
 target-version = "py313"
 
 [tool.ruff.lint]
-extend-select = ["TID251", "TID252"]
+extend-select = ["TID251", "TID252", "ANN401"]
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.pyright]
-include = ["recipes","src","tests","scripts"]
+include = ["recipes", "src", "tests", "scripts", "typings"]
 extraPaths = ["src"]
+stubPath = "typings"
 pythonVersion = "3.13"
 typeCheckingMode = "strict"
 enableTypeIgnoreComments = false
@@ -72,6 +73,8 @@ testpaths = ["tests"]
 ban-relative-imports = "all"
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.Any" = {msg = "Use a precise type and parse untyped values at the boundary."}
+"typing_extensions.Any" = {msg = "Use a precise type and parse untyped values at the boundary."}
 
 [tool.uv]
 constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.3.0", "certifi>=2026.10.19", "urllib3>=2.8.0"]

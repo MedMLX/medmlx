@@ -6,13 +6,14 @@ import json
 from dataclasses import asdict, dataclass
 from importlib.metadata import version
 from pathlib import Path
+from typing import cast
 
 import mlx.core as mx
 import numpy as np
 import torch
 from medmlx_core.graph.runtime import Session
 
-from medmlx_convert.boundary import as_array, as_tensors, function
+from medmlx_convert.boundary import Array, as_array, as_tensors
 from medmlx_convert.evidence import OutputComparison, Verdict, compare_output
 from medmlx_convert.native.capture import convert
 from medmlx_convert.provenance import BuildSource
@@ -57,13 +58,17 @@ def convert_and_check(
         if len(outputs) != len(references):
             raise ValueError(f"{stage}: output count differs from original source")
         for index, (actual, expected) in enumerate(zip(outputs, references, strict=True)):
-            host = (actual.detach().numpy() if isinstance(actual, torch.Tensor)
-                    else as_array(function(np, "asarray")(actual)))
+            host: Array = (
+                actual.detach().numpy() if isinstance(actual, torch.Tensor)
+                else cast(Array, np.asarray(actual))
+            )
             comparisons.append(compare_output(stage, f"output_{index}", as_array(host),
-                                               expected.detach().numpy(), tolerance))
-    fixtures = {f"input_{i}": value.detach().numpy() for i, value in enumerate(inputs)}
+                                              expected.detach().numpy(), tolerance))
+    fixtures: dict[str, Array] = {
+        f"input_{i}": value.detach().numpy() for i, value in enumerate(inputs)
+    }
     fixtures.update({f"output_{i}": value.detach().numpy() for i, value in enumerate(references)})
-    function(np, "savez")(folder / "source.npz", **fixtures)
+    np.savez(folder / "source.npz", allow_pickle=False, **fixtures)
     assets = ("graph.json", "weights.safetensors", "source.npz")
     verdict = Verdict.PASS if all(c.verdict == Verdict.PASS for c in comparisons) else Verdict.FAIL
     evidence = NativeEvidence(source, tuple(comparisons), assets,

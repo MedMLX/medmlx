@@ -11,7 +11,6 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from medmlx_convert import recipe_args
-from medmlx_convert.boundary import class_, library
 from medmlx_convert.nnunet import export_nnunet_folds
 from medmlx_convert.sources import checkpoint_archive
 
@@ -20,7 +19,9 @@ def inference_trainer(name: str) -> type:
     """Map PANTHER's LR-only trainer name to the inherited nnU-Net inference trainer."""
     if name != "nnUNetTrainer1e3":
         raise ValueError(f"Unexpected PANTHER checkpoint trainer: {name}")
-    return class_(library("nnunetv2.training.nnUNetTrainer.nnUNetTrainer"), "nnUNetTrainer")
+    from nnunetv2.training.nnUNetTrainer.nnUNetTrainer import nnUNetTrainer
+
+    return nnUNetTrainer
 
 
 options = recipe_args("nnunet_pancreas")

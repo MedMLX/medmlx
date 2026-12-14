@@ -10,7 +10,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from medmlx_convert.boundary import Array
+from medmlx_convert.boundary import Array, as_float, as_int, as_int_pair, as_ints
 from medmlx_convert.evidence import (
     Verdict,
     compare_output,
@@ -93,3 +93,20 @@ def test_benchmark_rejects_failed_missing_or_incompatible_export(backend: str) -
             receipt.write_text(json.dumps(invalid))
             with pytest.raises(ValueError):
                 Workload.load(stem, fixture, backend)
+
+
+def test_numeric_boundary_validators_reject_bool() -> None:
+    assert as_int(3) == 3
+    assert as_ints([1, 2]) == (1, 2)
+    assert as_int_pair((3, 4)) == (3, 4)
+    assert as_float(2) == 2.0
+    assert as_float(1.5) == 1.5
+    for flag in (True, False):
+        with pytest.raises(TypeError):
+            as_int(flag)
+        with pytest.raises(TypeError):
+            as_ints([1, flag])
+        with pytest.raises(TypeError):
+            as_int_pair((flag, 1))
+        with pytest.raises(TypeError):
+            as_float(flag)

@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 
 from medmlx_convert import export_and_check, load_bundle_network, recipe_args
-from medmlx_convert.boundary import Module, as_tensors
+from medmlx_convert.boundary import as_tensors
 from medmlx_convert.image_inputs import ct_tensor
 from medmlx_convert.provenance import BuildSource
 from medmlx_convert.rewrites import COREAI_3D, COREML_3D
@@ -17,7 +17,7 @@ OUTPUTS = [f"classification_{i}" for i in range(LEVELS)] + [
 ]
 
 
-class HeadOutputs(Module):
+class HeadOutputs(torch.nn.Module):
     """The network's per-level head maps; anchors, decoding and NMS stay on the host."""
 
     def __init__(self, model: torch.nn.Module) -> None:
