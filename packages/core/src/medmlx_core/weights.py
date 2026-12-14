@@ -92,6 +92,16 @@ class _HubSource:
     allow_patterns: tuple[str, ...] = ()
 
 
+def _nnunet_hub(task: str, dataset: str, revision: str) -> _HubSource:
+    """Select the full-training-set checkpoint without downloading the CV folds."""
+    folder = f"{dataset}/nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres"
+    checkpoint = "fold_all/checkpoint_final.safetensors"
+    return _HubSource(
+        f"MIC-DKFZ/nnUNet_{task}", subfolder=folder, filename=checkpoint, revision=revision,
+        allow_patterns=(f"{folder}/dataset.json", f"{folder}/plans.json", f"{folder}/{checkpoint}"),
+    )
+
+
 _SOURCES = {
     "musclemap": _HubSource(
         "MedMLX/musclemap-mlx", revision="52bb2c3c4c5c0a9eb1e130cfa36b51d103ef0ab4"
@@ -135,17 +145,26 @@ _SOURCES = {
     "mlx-segment-ctmr": _HubSource(
         "MedMLX/vista3d-ctmr-mlx", revision="f94d15a85b45c9fd4f179d21989a771f2b226d2d"
     ),
+    "nnunet-atlas2023-liver": _nnunet_hub(
+        "atlas2023-liver", "Dataset097_atlas_bourgogne", "7710a8f5ceeeabfe5025dfedc9ac6ae97a59996c",
+    ),
     "nnunet-autopet": _HubSource(
         "MedMLX/nnunet-autopet-mlx", revision="64e9347665d1a5c17b3b0a3417569f3f23cbb17c"
     ),
     "nnunet-brats2021": _HubSource(
         "MedMLX/nnunet-brats-mlx", revision="5c409d77a739d32d64fd06f15e51616fbc599212"
     ),
+    "nnunet-hepaticvessel": _nnunet_hub(
+        "msd-hepaticvessel", "Dataset008_HepaticVessel", "df887f3a3be3b7a3cc396cfc68556658573c2736",
+    ),
     "nnunet-liver": _HubSource(
         "MedMLX/nnunet-liver-mlx", revision="efdb43a4944f5e9deb7890b8a122218972685fee"
     ),
     "nnunet-pancreas": _HubSource(
         "MedMLX/nnunet-pancreas-mlx", revision="d343c069000c65e20bf74cb8cba3f4867cbcb557"
+    ),
+    "nnunet-veela": _nnunet_hub(
+        "veela", "Dataset164_VEELA2025", "552934d9fb8b694d1716f46d062b475f30f3f4a0",
     ),
     "radimagenet-densenet121": _HubSource(
         "MedMLX/radimagenet-mlx", filename="RadImageNet-DenseNet121_notop.safetensors",
