@@ -87,7 +87,8 @@ def output_targets(
 
     Raises:
         InvalidInputError: ``overwrite`` is not a bool; ``output_dir`` or one of its
-            parents is not a directory; a target is a directory, or exists (a
+            parents is not a directory; a name is empty, absolute or contains
+            a parent traversal; a target is a directory, or exists (a
             dangling symlink counts) without ``overwrite``; or a target is the same
             path or file as an input or another target.
     """
@@ -96,7 +97,12 @@ def output_targets(
     root = _path("output_dir", output_dir).absolute()
     if any(path.exists() and not path.is_dir() for path in (root, *root.parents)):
         raise InvalidInputError(f"output_dir is not a directory: {root}")
-    targets = {role: root / name for role, name in files.items()}
+    targets: dict[str, Path] = {}
+    for role, name in files.items():
+        relative = Path(name)
+        if not relative.name or relative.is_absolute() or ".." in relative.parts:
+            raise InvalidInputError(f"Output {role} must name a file inside output_dir")
+        targets[role] = root / relative
     for path in targets.values():
         if path.is_dir():
             raise InvalidInputError(f"Output path is a directory: {path}")

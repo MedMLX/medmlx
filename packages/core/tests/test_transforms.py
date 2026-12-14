@@ -382,6 +382,35 @@ def test_unsupported_inputs_raise() -> None:
         transforms.orient(data, np.eye(4), "RAR")
 
 
+def _probabilities(values: Float32Array, _: npt.NDArray[np.int64]) -> Float32Array:
+    exponent = np.exp(values - values.max(axis=0))
+    return exponent / exponent.sum(axis=0, dtype=np.float32)
+
+
+def test_softmax_labels_preserve_mixed_corners_and_ties_across_slabs() -> None:
+    """A strong minority corner can outweigh the nearest class after softmax."""
+    from medmlx_core.metal_resample import bundle_resample
+
+    logits = np.zeros((128, 34), dtype=np.float32)
+    logits[-1] = 0.25
+    logits[1, 8:16] = 8.0
+    logits[3, [2, 12, 20]] = np.nan, np.inf, -np.inf
+    logits[:, 24:27] = 0.0
+    logits[1, 24:27] = 1e-9  # Rounded softmax ties go to class zero.
+    shape = (34, 51, 49)
+    source = np.broadcast_to(logits[:, :, None, None], (128, *shape))
+    target = np.eye(4)
+    target[0, 3] = 0.25
+    labels, _ = bundle_resample(
+        source, np.eye(4), target, shape, arithmetic="paired", argmax=True, softmax=_probabilities,
+    )
+    with np.errstate(invalid="ignore"):
+        low = _probabilities(logits, np.arange(34, dtype=np.int64))
+    high = np.concatenate((low[:, 1:], low[:, -1:]), axis=1)
+    expected = (0.75 * low + 0.25 * high).argmax(axis=0).astype(np.float32)
+    np.testing.assert_array_equal(labels, np.broadcast_to(expected[:, None, None], (1, *shape)))
+
+
 def test_rounded_source_softmax_tie_restores_first_class() -> None:
     from medmlx_core.metal_resample import bundle_resample
 
@@ -389,16 +418,12 @@ def test_rounded_source_softmax_tie_restores_first_class() -> None:
     logits = np.zeros((4, 5, 7, 9), dtype=np.float32)
     logits[1] = 1e-9
 
-    def probabilities(values: Float32Array, _: npt.NDArray[np.int64]) -> Float32Array:
-        exponent = np.exp(values - values.max(axis=0))
-        return exponent / exponent.sum(axis=0, dtype=np.float32)
-
     target = np.eye(4)
     for shear in (0.0, 0.17):
         target[1, 0] = shear
         labels, _ = bundle_resample(
             logits, np.eye(4), target, (5, 7, 9), arithmetic="paired",
-            softmax=probabilities, argmax=True,
+            softmax=_probabilities, argmax=True,
         )
         np.testing.assert_array_equal(labels, np.zeros((1, 5, 7, 9), dtype=np.float32))
 

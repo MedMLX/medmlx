@@ -48,7 +48,8 @@ type StoredScalar = np.integer | np.floating
 _UNIT_TO_MM = {0: 1.0, 1: 1000.0, 2: 1.0, 3: 0.001}
 _DEFLATE_CHUNK = 1 << 20
 _DEFLATE_WINDOW = 1 << 15
-_DEFLATE_WORKERS = min(8, os.cpu_count() or 1)
+_VOLUME_WORKERS = min(8, os.cpu_count() or 1)
+_MAX_REORDER_BYTES = 128 << 20
 _READ_SLAB_BYTES = 4 << 20
 _READ_CHUNK_BYTES = 512 << 10
 # Admission bounds include a 512 x 512 x 1024 float32 clinical volume.
@@ -419,7 +420,14 @@ def _read_voxels(
                 raise InvalidInputError(f"{role} contains non-finite voxels")
             if dtype is np.float32 and (low < -limit or high > limit):
                 raise InvalidInputError(f"{role} contains voxels outside the float32 range")
-        if block is not target:
+        # A plain file can supply slabs faster than a serial file-to-C-order
+        # copy. For gzip the existing worker already overlaps that copy with decoding.
+        if (
+            not compressed and dtype is not None and not target.flags.c_contiguous
+            and block.nbytes >= 1 << 20 and block.shape[0] >= 64
+        ):
+            _copy_strips(block, target)
+        elif block is not target:
             target[...] = block
 
     # Unscaled storage-order data can be read straight into its final allocation.
@@ -579,7 +587,7 @@ def write_like[S: np.generic](
     save_nifti(image, path)
 
 
-def _deflate_chunk(chunk: bytes, window: bytes, *, final: bool) -> bytes:
+def _deflate_chunk(chunk: bytearray, window: bytes, *, final: bool) -> bytes:
     """Compress a byte-aligned part of the gzip member's raw deflate stream."""
     compressor = zlib.compressobj(1, zlib.DEFLATED, -zlib.MAX_WBITS, zdict=window)
     return compressor.compress(chunk) + compressor.flush(
@@ -627,13 +635,14 @@ class _ParallelGzip(io.RawIOBase):
         return size
 
     def _submit(self, *, final: bool) -> None:
-        chunk = bytes(self._buffer)
-        self._buffer.clear()
+        # Transfer ownership to the worker. Only the dictionary needs a copy.
+        chunk = self._buffer
+        self._buffer = bytearray()
         # The previous 32 KiB lets deflate matches cross chunk boundaries.
         self._pending.append(self._pool.submit(_deflate_chunk, chunk, self._window, final=final))
-        self._window = chunk[-_DEFLATE_WINDOW:]
+        self._window = bytes(memoryview(chunk)[-_DEFLATE_WINDOW:])
         self._checksum = zlib.crc32(chunk, self._checksum)
-        if len(self._pending) == _DEFLATE_WORKERS:
+        if len(self._pending) == _VOLUME_WORKERS:
             self._stream.write(self._pending.popleft().result())
 
     def finish(self) -> None:
@@ -645,9 +654,17 @@ class _ParallelGzip(io.RawIOBase):
 
 
 @lru_cache(maxsize=1)
-def _deflate_pool(_pid: int) -> ThreadPoolExecutor:
+def _volume_pool(_pid: int) -> ThreadPoolExecutor:
     """Reuse workers within a process. Forked children need their own threads."""
-    return ThreadPoolExecutor(max_workers=_DEFLATE_WORKERS)
+    return ThreadPoolExecutor(max_workers=_VOLUME_WORKERS)
+
+
+def _copy_strips(source: HostArray, target: HostArray) -> None:
+    """Convert between file and C order in disjoint strips of 32 adjacent X voxels."""
+    def copy_strip(start: int) -> None:
+        target[start : start + 32] = source[start : start + 32]
+
+    list(_volume_pool(os.getpid()).map(copy_strip, range(0, source.shape[0], 32)))
 
 
 def save_nifti(image: _NiftiImageWriter, path: PathLike) -> None:
@@ -658,7 +675,7 @@ def save_nifti(image: _NiftiImageWriter, path: PathLike) -> None:
         image.to_filename(target)
         return
     with target.open("wb") as stream:
-        compressor = _ParallelGzip(stream, _deflate_pool(os.getpid()))
+        compressor = _ParallelGzip(stream, _volume_pool(os.getpid()))
         image.to_stream(compressor)
         compressor.finish()
     image.set_filename(str(target))
@@ -668,6 +685,17 @@ def _cast_volume(data: HostArray, dtype: type[np.generic]) -> HostArray:
     array = np.asarray(data)
     if array.ndim != 3:
         raise InvalidInputError(f"Output volume must be 3D; got shape {array.shape}")
+    # NiBabel serializes one XY plane at a time. On C-order masks this walks
+    # the entire volume with a long stride for every Z. Copy disjoint strips
+    # in parallel, bounding the extra storage even for very large scans.
+    if (
+        array.dtype == dtype and array.dtype.kind in "iuf" and array.flags.c_contiguous
+        and not array.flags.f_contiguous and array.strides[0] >= 4096
+        and 16 << 20 <= array.nbytes <= _MAX_REORDER_BYTES
+    ):
+        ordered = np.empty(array.shape, dtype=array.dtype, order="F")
+        _copy_strips(array, ordered)
+        return ordered
     return array.astype(dtype, copy=False)
 
 

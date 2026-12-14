@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator, Callable, Generator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from pathlib import Path
 from typing import Annotated, cast
 
@@ -22,6 +22,7 @@ from medmlx.jobs import Jobs
 from medmlx.payloads import (
     MAX_COHORT_BATCH_SIZE,
     CheckpointListPayload,
+    CohortPlan,
     ConvertedSeries,
     DicomSeries,
     JobListPayload,
@@ -32,6 +33,8 @@ from medmlx.payloads import (
     ModelListPayload,
     OutputSummary,
     PackageListPayload,
+    QCReport,
+    QCRule,
     ReadinessPayload,
     RunCheck,
     RuntimeToolPayload,
@@ -47,6 +50,11 @@ class _AvailableImage(ImageInput):
     """Reject misspelled scan attributes before MCP can discard them."""
 
 
+@with_config(extra="forbid", strict=True)
+class _QCRule(QCRule):
+    """Accept only explicit, correctly typed label expectations."""
+
+
 _INSTRUCTIONS = """\
 MedMLX runs medical imaging models natively on this Mac with MLX and Metal. It is
 research software: outputs require human review and are not for clinical use.
@@ -56,6 +64,11 @@ the provider's instructions) -> convert_dicom when the input is a DICOM folder
 are not cached -> check_run with the intended arguments -> run_model (or run_cohort
 for batches of cases) -> get_job
 until the state is terminal -> summarize_output and preview_output on the outputs.
+For nested DICOM studies, start with discover_cohort and review missing inputs,
+candidate series and grid errors. prepare_cohort converts eligible studies into
+a new directory. Use its execution field to select run_model or run_cohort.
+After a segmentation cohort, pass the original cases and completed job_id to
+qc_cohort for measurements, a CSV and overlays of flagged cases.
 summarize_output reports label volumes in mL. Pass job_id for this run's label names,
 or model_id for declared names. preview_output returns a PNG and the same summary.
 Both report names_from. Neither interprets findings.
@@ -201,7 +214,8 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         Each entry in input_requirements is an alternative. Supply all its images
         together and respect same_grid. Or pass dicom_dir to inspect one folder
         and match within each study. Check dicom_series and dicom_matches review
-        notes. Convert selected UIDs to their suggested paths before using
+        notes. With query or output_label, unmatched_inputs explains missing
+        acquisitions by study. Convert selected UIDs to their suggested paths before using
         input_arguments. Header matches do not verify anatomy or alignment.
         """
         series = None
@@ -239,7 +253,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
     def check_run(
         ctx: Context[Jobs, object], model_id: str, arguments: dict[str, JsonValue],
     ) -> RunCheck:
-        """Check one run's arguments, input and weight paths and NIfTI headers; no inference.
+        """Check arguments, input and weight paths, NIfTI headers and required shared grids.
 
         run_ready true means every local check passed, null that something could
         not be checked, false that reason names a blocker. Paths resolve against
@@ -269,6 +283,66 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         check_paths(arguments)
         with _tool_errors():
             return api.start_model(_jobs(ctx), model_id, arguments)
+
+    def plan_studies(
+        ctx: Context[Jobs, object], model_id: str, directory: str, output_dir: str | None,
+    ) -> CohortPlan:
+        check_paths({"input_dir": directory, "output_dir": output_dir})
+        with _tool_errors():
+            if restrict_paths:
+                with _jobs(ctx).restricted_access() as restricted:
+                    return api.plan_dicom_cohort(
+                        model_id, directory, output_dir, root=root,
+                        restricted=restricted, supervised=True,
+                    )
+            return api.plan_dicom_cohort(
+                model_id, directory, output_dir, root=root, supervised=True,
+            )
+
+    async def discover_cohort(
+        ctx: Context[Jobs, object], model_id: str, directory: str,
+    ) -> CohortPlan:
+        """Inspect nested DICOM folders without writing files. Report missing inputs,
+        ambiguous series and incompatible grids per study. Ready means the input
+        headers match. Verify anatomy and registration before inference.
+        """
+        return await to_thread.run_sync(plan_studies, ctx, model_id, directory, None)
+
+    async def prepare_cohort(
+        ctx: Context[Jobs, object], model_id: str, directory: str, output_dir: str,
+    ) -> CohortPlan:
+        """Recheck studies and convert eligible series into a new output directory.
+
+        No inference. Check issues and failed studies. For execution=run_cohort, pass
+        cases to run_cohort. For execution=run_model each item is a separate request.
+        """
+        return await to_thread.run_sync(plan_studies, ctx, model_id, directory, output_dir)
+
+    async def qc_cohort(
+        ctx: Context[Jobs, object], cases: list[dict[str, JsonValue]], output_dir: str,
+        job_id: str | None = None, role: str = "mask", channel: str | None = None,
+        rules: list[_QCRule] | None = None, allow_empty: bool = False,
+    ) -> QCReport:
+        """Review 3D NIfTI masks and save qc.csv, qc.json and flagged PNGs in a new folder.
+
+        Supply a homogeneous list of image_path and mask_path pairs, or the original
+        cases and completed cohort job_id. Choose a channel for image_paths. Rules
+        set expectations by label value. Inspect failed cases and review flags.
+        """
+        check_paths({"cases": cast(list[JsonValue], cases), "output_dir": output_dir})
+        jobs = _jobs(ctx)
+
+        def review() -> QCReport:
+            job = jobs.get(job_id).to_payload() if job_id is not None else None
+            with jobs.restricted_access() if restrict_paths else nullcontext(None) as restricted:
+                return api.qc_cohort(
+                    cases, output_dir, job=job, role=role, channel=channel, root=root,
+                    rules=rules or [], allow_empty=allow_empty, restricted=restricted,
+                    supervised=True,
+                )
+
+        with _tool_errors(missing="unknown_job"):
+            return await to_thread.run_sync(review)
 
     def run_cohort(
         ctx: Context[Jobs, object],
@@ -483,6 +557,9 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         (memory_status, _READ_ONLY),
         (list_dicom_series, _READ_ONLY),
         (convert_dicom, _WRITES),
+        (discover_cohort, _READ_ONLY),
+        (prepare_cohort, _WRITES),
+        (qc_cohort, _WRITES),
         (setup_model, _PREPARES),
         (run_model, _RUNS),
         (run_cohort, _RUNS),

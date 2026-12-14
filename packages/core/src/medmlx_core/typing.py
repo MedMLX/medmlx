@@ -236,6 +236,10 @@ class MlxRuntime(Protocol):
     @property
     def array(self) -> ArrayConstructor: ...
 
+    def asarray(
+        self, a: ArrayInput, dtype: Dtype | None = None, *, copy: bool | None = None,
+    ) -> array: ...
+
     @property
     def float32(self) -> Dtype: ...
 

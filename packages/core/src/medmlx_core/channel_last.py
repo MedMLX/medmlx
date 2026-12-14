@@ -65,9 +65,15 @@ class ChannelLastGraph:
 
     def linear(self, x: Array, name: str) -> Array:
         """Apply a Torch ``Linear`` (weight ``[out, in]``) over the last axis."""
-        y = x @ self.w[f"{name}.weight"].T
+        weight = self.w[f"{name}.weight"].T
         bias = self.w.get(f"{name}.bias")
-        return y if bias is None else y + bias
+        if bias is None:
+            return x @ weight
+        # Add the bias before storing the FP32 projection. Lower precisions
+        # must round the product to their storage dtype before adding bias.
+        if x.ndim >= 2 and x.dtype == weight.dtype == bias.dtype == self.mx.float32:
+            return self.mx.addmm(bias, x, weight)
+        return x @ weight + bias
 
     def layer_norm(self, x: Array, name: str | None = None) -> Array:
         """Normalize the last axis with eps 1e-5; no affine terms when ``name`` is None."""

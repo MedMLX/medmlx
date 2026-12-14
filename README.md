@@ -30,7 +30,7 @@ terms. For a smaller install, replace `all` with one group:
 | `segment` | Segmentation runtimes, including SAM 3 video |
 | `generate` | Reason-CT, NV-Generate, LesionDiffusion and FDG PET synthesis |
 | `vision` | Lung nodule detection, RadImageNet features and radiomics |
-| `dicom` | SimpleITK and pydicom for DICOM series discovery and NIfTI conversion |
+| `dicom` | SimpleITK, pydicom and NiBabel for DICOM discovery, NIfTI conversion and grid checks |
 | `mcp` | The MCP server |
 
 `medmlx[all]` does not include `med-vlm-mlx` (`medgemma` and `medgemma-2`). Install `med-vlm-mlx` separately with `medmlx[mcp]` and local weights; see the [MedGemma guide](https://github.com/MedMLX/medmlx/blob/main/docs/medvlm-bridge.md).
@@ -148,6 +148,18 @@ medmlx models --dicom-dir scans --query renal
 In Python, use `medmlx.list_models(dicom_series=medmlx.list_dicom_series("scans"), query="renal")`.
 Review the proposed series, then use `medmlx describe` for the full requirements
 and `medmlx check` to check the arguments and converted files.
+
+For [a folder of studies](docs/mcp.md#prepare-a-dicom-cohort), check which
+studies have all three renal CT phases on the same grid. Review the report
+before converting eligible studies into a new directory.
+
+```sh
+medmlx discover-cohort segresnet-renal-cect studies
+medmlx prepare-cohort segresnet-renal-cect studies prepared
+```
+
+Python and MCP expose `discover_cohort` and `prepare_cohort`. Preparation writes
+NIfTI files and a list of run arguments. Inference is a separate step.
 
 | Model ID | Task | Input | Extra |
 | :--- | :--- | :--- | :--- |
@@ -338,6 +350,22 @@ time in seconds, errors, output paths and measurements the model reports.
 Nested results become columns such as `details.volume_ml`. Lists stay in JSON
 cells. A resumed run can update its own unchanged CSV. Choose another filename
 to keep an edited copy.
+
+### Review segmentation masks
+
+With the `all` extra, [check a cohort of 3D NIfTI masks](docs/mcp.md#review-segmentation-masks)
+against their source images. Save the completed cohort job and reuse the
+same case list.
+
+```sh
+medmlx cohort nnunet-liver --cases cases.json > job.json
+medmlx qc-cohort --cases cases.json --job job.json --output-dir review
+```
+
+Python and MCP expose `qc_cohort`. The new directory contains measurements
+in `qc.csv`, the full report in `qc.json` and PNGs for flagged cases with
+compatible grids. To review existing files directly, omit `--job` and give
+each case an `image_path` and a `mask_path`.
 
 ## More
 

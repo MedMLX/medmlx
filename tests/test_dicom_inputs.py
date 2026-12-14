@@ -8,53 +8,12 @@ from pathlib import Path
 import anyio
 import pytest
 from mcp import Client
-from pydicom.dataset import Dataset, FileMetaDataset
-from pydicom.uid import (
-    CTImageStorage,
-    ExplicitVRLittleEndian,
-    MRImageStorage,
-    PositronEmissionTomographyImageStorage,
-)
+from pydicom.dataset import Dataset
 
 import medmlx
 from medmlx import cli
 from medmlx.server import build_server
-
-
-def _series(
-    folder: Path, number: int, modality: str, description: str, *, study: int = 1,
-    **attributes: object,
-) -> None:
-    """Write two classic slices with deterministic identifiers and acquisition attributes."""
-    folder.mkdir(exist_ok=True)
-    for z in range(2):
-        image = Dataset()
-        image.file_meta = FileMetaDataset()
-        image.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
-        image.SOPClassUID = {
-            "CT": CTImageStorage,
-            "MR": MRImageStorage,
-            "PT": PositronEmissionTomographyImageStorage,
-        }[modality]
-        image.Modality = modality
-        image.ImageType = ["ORIGINAL", "PRIMARY", "AXIAL"]
-        image.StudyInstanceUID = f"1.2.{study}"
-        image.SeriesInstanceUID = f"1.2.{study}.{number}"
-        image.SOPInstanceUID = f"1.2.{study}.{number}.{z + 1}"
-        image.SeriesDescription = description
-        image.ImagePositionPatient = [0, 0, z]
-        image.ImageOrientationPatient = [1, 0, 0, 0, 1, 0]
-        image.InstanceNumber = z + 1
-        image.Rows = image.Columns = 2
-        image.SamplesPerPixel = 1
-        image.PhotometricInterpretation = "MONOCHROME2"
-        image.BitsAllocated = image.BitsStored = 16
-        image.HighBit = 15
-        image.PixelRepresentation = 0
-        image.PixelData = bytes(8)
-        for key, value in attributes.items():
-            setattr(image, key, value)
-        image.save_as(folder / f"{number}-{z}.dcm", enforce_file_format=True)
+from tests.dicom import write_series as _series
 
 
 def test_header_evidence_and_conflicts(tmp_path: Path) -> None:
@@ -123,7 +82,16 @@ THRESHOLD["input_requirements"] = [{"images": {
     _series(folder, 1, "MR", "Axial T1")
     _series(folder, 2, "MR", "Axial T2", study=2)
     split = medmlx.list_dicom_series(folder)
-    assert not medmlx.list_models(query="threshold", dicom_series=split)["models"]
+    unmatched = medmlx.list_models(query="threshold", dicom_series=split)
+    assert not unmatched["models"]
+    first, second = unmatched.get("unmatched_inputs", [])
+    assert first["study_uid"] == "1.2.1" and second["study_uid"] == "1.2.2"
+    assert first["missing"] == [{"image_paths.t2": {"modality": "MRI", "sequence": "t2"}}]
+    assert second["missing"] == [{"image_paths.t1": {"modality": "MRI", "sequence": "t1"}}]
+    manual = medmlx.list_models(
+        query="threshold", available_inputs=[{"modality": "MRI", "sequence": "t1"}],
+    )
+    assert manual.get("unmatched_inputs") == [{**first, "study_uid": None}]
     assert not medmlx.list_models(dicom_series=[])["models"]
     _series(folder, 3, "MR", "Axial T2")
     rows = medmlx.list_dicom_series(folder)

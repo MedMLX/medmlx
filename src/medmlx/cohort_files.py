@@ -222,9 +222,9 @@ def validate_destinations(
         raise ValueError("Checkpointed outputs must be separate from cohort inputs")
 
 
-def _cell(value: JsonValue) -> str:
+def csv_cell(value: JsonValue) -> str:
+    """Encode one cohort field, escaping formula-like text in spreadsheet readers."""
     if isinstance(value, str):
-        # Spreadsheet readers can execute untrusted case labels and error messages.
         return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value
     return "" if value is None else _json(value)
 
@@ -235,7 +235,7 @@ def _fields(row: dict[str, str], prefix: str, value: JsonValue) -> None:
             name = key.replace("~", "~0").replace(".", "~1")
             _fields(row, f"{prefix}.{name}", child)
     else:
-        row[prefix] = _cell(value)
+        row[prefix] = csv_cell(value)
 
 
 def check_table(path: Path, directory: Path | None, resume: bool) -> bool:
@@ -262,7 +262,8 @@ def export_csv(
     rows: list[dict[str, str]] = []
     for case_id, record in zip(ids, records, strict=True):
         entry = record.entry
-        row = {"case_id": _cell(case_id), "index": str(entry["index"]), "model": _cell(model),
+        row = {"case_id": csv_cell(case_id), "index": str(entry["index"]),
+               "model": csv_cell(model),
                "status": "succeeded" if entry["ok"] else "failed",
                "attempts": str(record.attempts), "seconds": str(record.seconds)}
         for key in ("error", "stage_seconds", "outputs_error"):

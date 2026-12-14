@@ -28,10 +28,13 @@ from medmlx_core.weights import cached_weights, weights_repo
 from packaging.utils import canonicalize_name
 
 from medmlx import catalog, families, inputs, memory, output_runner, outputs, registry
+from medmlx.cohort_qc import qc_cohort as qc_cohort
+from medmlx.dicom_cohort import plan as plan_dicom_cohort
 from medmlx.jobs import Jobs
 from medmlx.payloads import (
     MAX_COHORT_BATCH_SIZE,
     CheckpointListPayload,
+    CohortPlan,
     CohortProgress,
     DicomSeries,
     ImageCheck,
@@ -49,6 +52,7 @@ from medmlx.payloads import (
     PathCheck,
     ReadinessPayload,
     RunCheck,
+    UnmatchedInputs,
     WeightsCheck,
     WorkerError,
 )
@@ -180,7 +184,8 @@ def list_models(
         ``models`` contains one row per matching declaration. Text searches include
         ``matched_labels`` keyed by label value, empty for a metadata-only match.
         Input filters return only matching options. Models without declared image
-        requirements appear only when neither input filter is set.
+        requirements appear only when neither input filter is set. With a query
+        or output label, ``unmatched_inputs`` lists unmet alternatives by study.
         Discovery errors and warnings are always returned unfiltered.
     """
     terms = _search_terms("query", query)
@@ -196,6 +201,7 @@ def list_models(
     discovery = registry.discover()
     members = families.family_index(families.families())
     rows: list[ModelListItem] = []
+    unmatched: list[UnmatchedInputs] = []
     for spec in discovery.models.values():
         if task is not None and spec.task != task:
             continue
@@ -205,19 +211,35 @@ def list_models(
         if family is not None and member != family:
             continue
         row: ModelListItem = {**spec.to_payload(), "family": member}
+        if terms or label_terms:
+            labels = _matching_labels(spec, terms, label_terms)
+            if labels is None:
+                continue
+            row["matched_labels"] = labels
         if modality is not None or available is not None or groups is not None:
             options = [option for option in row.get("input_requirements", [])
-                       if inputs.matches(option, modality, available)]
+                       if inputs.matches(option, modality, None)]
+            if not options:
+                continue
+            explain = bool(terms or label_terms)
             if groups is not None:
-                options, row["dicom_matches"] = inputs.dicom_matches(options, groups)
+                accepted, plans = inputs.dicom_matches(options, groups)
+                if explain:
+                    matched = {plan["study_uid"] for plan in plans}
+                    for uid, entries in groups.items():
+                        if uid not in matched:
+                            unmatched.append(inputs.unmet(
+                                spec.id, options, uid, [facts for _, facts in entries],
+                            ))
+                options, row["dicom_matches"] = accepted, plans
+            elif available is not None:
+                accepted = [option for option in options if inputs.matches(option, None, available)]
+                if explain and not accepted:
+                    unmatched.append(inputs.unmet(spec.id, options, None, available))
+                options = accepted
             if not options:
                 continue
             row["input_requirements"] = options
-        if terms or label_terms:
-            matches = _matching_labels(spec, terms, label_terms)
-            if matches is None:
-                continue
-            row["matched_labels"] = matches
         rows.append(row)
     result: ModelListPayload = {
         "models": rows,
@@ -226,7 +248,27 @@ def list_models(
     }
     if dicom_series is not None:
         result["dicom_series"] = dicom_series
+    if unmatched:
+        result["unmatched_inputs"] = unmatched
     return result
+
+
+def discover_cohort(
+    model_id: str, directory: str | Path, *, root: str | Path | None = None,
+) -> CohortPlan:
+    """Group nested DICOM series by study and report eligibility without writing files."""
+    return plan_dicom_cohort(model_id, directory, None, root=root)
+
+
+def prepare_cohort(
+    model_id: str, directory: str | Path, output_dir: str | Path, *, root: str | Path | None = None,
+) -> CohortPlan:
+    """Convert unambiguous studies into a new directory and write the verified case list.
+
+    Models with a cohort adapter produce cases.json for start_cohort. Other models
+    produce runs.json with individual run_model requests. No inference runs here.
+    """
+    return plan_dicom_cohort(model_id, directory, output_dir, root=root)
 
 
 def list_checkpoints(model_id: str | None = None) -> CheckpointListPayload:
@@ -633,8 +675,8 @@ def check_run_arguments(
 
     Input/weight parameters ending in ``_path``, ``_paths``, ``_dir`` or ``_dirs``
     are checked for existence; output parameters are excluded. NIfTI inputs
-    (``.nii``, ``.nii.gz``) have their headers read; tensors, image geometry
-    semantics and checkpoint contents are not checked. A name the runner lacks,
+    (``.nii``, ``.nii.gz``) have their headers read. Named channels declared
+    on a shared grid must have matching shapes and affines. A name the runner lacks,
     ``root`` included, sets ``arguments_valid=False`` instead of raising.
 
     Args:
@@ -663,13 +705,27 @@ def check_run_arguments(
         bound = inspect.signature(runner).bind(**registry.bound_arguments(spec, runner, arguments))
         bound.apply_defaults()
         values = dict(bound.arguments)
+        same_grid = False
         if spec.input_requirements is not None and "image_paths" in values:
-            inputs.check_channels(json.loads(spec.input_requirements), values["image_paths"])
+            same_grid = inputs.check_channels(
+                json.loads(spec.input_requirements), values["image_paths"],
+            )
         if spec.validate_arguments is not None:
             registry.resolve(spec.validate_arguments)(**values)
         check["path_checks"] = _check_paths(values, directory)
         check["weights"] = _weights(spec, values, directory)
         check["image_checks"] = _check_images(check["path_checks"])
+        if same_grid:
+            from medmlx.grids import check_paths
+
+            channels = cast(dict[str, str | Path], values["image_paths"])
+            paths = {name: directory / Path(path).expanduser() for name, path in channels.items()}
+            if all(path.is_file() for path in paths.values()):
+                try:
+                    check_paths(paths)
+                except (ImportError, ValueError) as error:
+                    reasons.append(str(error))
+                    check["run_ready"] = False
         if spec.estimate_peak_bytes and install["runtime_ready"] and all(
             item["available"] for item in check["path_checks"]
         ) and all(image["valid"] for image in check["image_checks"]):

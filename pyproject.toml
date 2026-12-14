@@ -100,6 +100,7 @@ mcp = [
   "mcp>=2.2,<3",
 ]
 dicom = [
+  "nibabel>=5.4.2,<6",
   "SimpleITK>=2.5,<3",
   "pydicom>=3.0.2,<4",
 ]

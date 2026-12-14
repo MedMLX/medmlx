@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import cast
 
 from medmlx import outputs
-from medmlx.payloads import JsonValue, OutputNamesFrom
+from medmlx.payloads import DicomSeries, JsonValue, OutputNamesFrom
 
 _PROTOCOL = 1
 _CPU_SECONDS = 120
@@ -71,19 +71,28 @@ def _run(request: dict[str, JsonValue]) -> object:
         summary["names_from"] = cast(OutputNamesFrom, request.get("names_from"))
         return summary
     if action == "preview":
+        focus, boundary = request.get("focus_label"), request.get("boundary", False)
+        if (focus is not None and type(focus) is not int) or type(boundary) is not bool:
+            raise ValueError("Invalid QC preview selection")
         png, summary = outputs.preview_with_summary(
             _string(request, "path"), image_path=_optional_string(request, "image_path"),
             artifact_kind=_optional_string(request, "artifact_kind"),
             root=root, labels=_labels(request.get("labels")), frame=frame,
             names_from=cast(OutputNamesFrom, request.get("names_from")),
+            focus_label=focus, boundary=boundary,
         )
         return {"png": base64.b64encode(png).decode("ascii"), "summary": summary}
+    if action == "measure_mask":
+        return outputs.measure_mask(
+            Path(_string(request, "image_path")), Path(_string(request, "mask_path")),
+        )
     if action == "list_dicom":
         return {"series": outputs.list_dicom_series(_string(request, "directory"), root=root)}
     if action == "convert_dicom":
         return outputs.convert_dicom(
             _string(request, "directory"), _string(request, "output_path"),
             series_uid=_optional_string(request, "series_uid"), root=root,
+            expected_series=cast(DicomSeries | None, request.get("expected_series")),
         )
     raise ValueError(f"Unknown medical output action {action!r}")
 

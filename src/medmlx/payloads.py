@@ -191,6 +191,15 @@ class DiscoveryWarning(TypedDict):
     warning: str
 
 
+class UnmatchedInputs(TypedDict):
+    """One targeted model search that lacks a complete assignment of distinct scans."""
+
+    id: str
+    study_uid: str | None
+    missing: list[dict[str, ImageInput]]
+    reason: str
+
+
 class ModelListPayload(TypedDict):
     """Discovered models, errors and warnings; filtering hides neither."""
 
@@ -198,6 +207,7 @@ class ModelListPayload(TypedDict):
     discovery_errors: list[DiscoveryError]
     discovery_warnings: list[DiscoveryWarning]
     dicom_series: NotRequired[list[DicomSeries]]
+    unmatched_inputs: NotRequired[list[UnmatchedInputs]]
 
 
 class ParameterPayload(TypedDict):
@@ -268,6 +278,7 @@ class OutputSummary(TypedDict):
     path: str
     shape: list[int]
     frame: NotRequired[int]
+    axial_index: NotRequired[int]
     spacing_mm: list[float]
     dtype: str
     kind: str
@@ -315,6 +326,14 @@ class DicomHeader(TypedDict):
     files: int
 
 
+class ImageGrid(TypedDict):
+    """Stored voxel dimensions and voxel-to-world transform in millimeters."""
+
+    shape: list[int]
+    affine_mm: list[list[float]]
+    frame_uid: NotRequired[str]
+
+
 class DicomSeries(DicomHeader):
     """Study and acquisition facts checked across all instances of a series."""
 
@@ -322,6 +341,90 @@ class DicomSeries(DicomHeader):
     image_input: ImageInput | None
     review: list[str]
     suggested_path: str | None
+    grid: NotRequired[ImageGrid]
+    grid_error: NotRequired[str]
+
+
+class StudyPlan(TypedDict):
+    """A decision for one study, including unmet alternatives or selected series."""
+
+    case_id: str
+    study_uid: str
+    status: Literal["ready", "missing", "review", "prepared", "failed"]
+    candidates: dict[str, list[str]]
+    missing: list[dict[str, ImageInput]]
+    reasons: list[str]
+
+
+class CohortPlan(TypedDict):
+    """Read-only input eligibility or the result of preparing eligible studies."""
+
+    model_id: str
+    execution: Literal["run_cohort", "run_model"]
+    counts: dict[str, int]
+    studies: list[StudyPlan]
+    issues: list[str]
+    cases: list[dict[str, JsonValue]]
+    manifest_path: str | None
+
+
+class QCRule(TypedDict):
+    """Optional expectations for a foreground label, with volumes in mL."""
+
+    value: int
+    required: NotRequired[bool]
+    min_ml: NotRequired[float]
+    max_ml: NotRequired[float]
+    min_largest_fraction: NotRequired[float]
+
+
+class QCLabel(TypedDict):
+    """Measurements for one foreground value in the original voxel coordinates."""
+
+    value: int
+    name: str | None
+    voxels: int
+    volume_ml: float
+    components: int
+    largest_component_voxels: int
+    bbox_ijk: list[list[int]]
+    boundary_faces: list[str]
+    flags: list[str]
+
+
+class QCGeometry(ImageGrid):
+    """NIfTI transform provenance and axis directions before display reorientation."""
+
+    orientation: str
+    spacing_mm: list[float]
+    qform_code: int
+    sform_code: int
+
+
+class QCMetrics(TypedDict):
+    image_grid: QCGeometry
+    mask_grid: QCGeometry
+    labels: list[QCLabel]
+
+
+class QCDecision(TypedDict):
+    case_id: str
+    status: Literal["pass", "review", "failed"]
+    flags: list[str]
+    error: str | None
+    overlay_path: str | None
+    axial_index: int | None
+    focus_label: int | None
+
+
+class QCReport(TypedDict):
+    """Compact review queue. The local report includes measurements for every case."""
+
+    counts: dict[str, int]
+    flagged: list[QCDecision]
+    fences_ml: dict[str, list[float]]
+    csv_path: str
+    report_path: str
 
 
 class ConvertedSeries(TypedDict):

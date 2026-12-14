@@ -168,6 +168,25 @@ def _parser() -> argparse.ArgumentParser:
     train.add_argument("--arguments", required=True, type=Path, help="Trainer arguments as JSON.")
     train.add_argument("--root", type=Path, default=Path.cwd(), help="Base for relative paths.")
     train.add_argument("--resume", action="store_true", help="Resume the saved training run.")
+    for action, description in (
+        ("discover-cohort", "Check nested DICOM studies for model inputs without writing files."),
+        ("prepare-cohort", "Convert eligible studies and write a case list without inference."),
+    ):
+        plan = commands.add_parser(action, help=description)
+        plan.add_argument("model_id")
+        plan.add_argument("directory", type=Path, help="Root folder of the DICOM studies.")
+        if action == "prepare-cohort":
+            plan.add_argument("output_dir", type=Path, help="New directory for converted inputs.")
+        plan.add_argument("--root", type=Path, default=Path.cwd(), help="Base for relative paths.")
+    qc = commands.add_parser("qc-cohort", help="Check 3D masks and save flagged overlays.")
+    qc.add_argument("--cases", type=Path, required=True, help="JSON case list.")
+    qc.add_argument("--output-dir", type=Path, required=True, help="New QC report directory.")
+    qc.add_argument("--job", type=Path, help="Completed cohort job JSON for the original cases.")
+    qc.add_argument("--role", default="mask", help="Segmentation role in the job outputs.")
+    qc.add_argument("--channel", help="Reference channel in image_paths.")
+    qc.add_argument("--rules", type=Path, help="JSON array of per-label QC rules.")
+    qc.add_argument("--allow-empty", action="store_true", help="Allow background-only masks.")
+    qc.add_argument("--root", type=Path, default=Path.cwd(), help="Base for inputs and reports.")
     cohort = commands.add_parser(
         "cohort", help="Run all cases and exit 1 if any case fails.",
     )
@@ -351,6 +370,15 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
                               if options.dicom_dir is not None else None),
             )
             return payload, int(bool(payload["discovery_errors"]))
+        case "discover-cohort":
+            plan = api.discover_cohort(options.model_id, options.directory, root=options.root)
+            return plan, int(bool(plan["issues"]))
+        case "prepare-cohort":
+            plan = api.prepare_cohort(
+                options.model_id, options.directory, options.output_dir, root=options.root,
+            )
+            failed = plan["issues"] or not plan["cases"] or plan["counts"].get("failed")
+            return plan, int(bool(failed))
         case "checkpoints":
             return api.list_checkpoints(options.model_id), 0
         case "packages":
@@ -384,6 +412,14 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
                     training.request_stop()
                     print("Stop requested. Waiting for the trainer.", file=sys.stderr, flush=True)
                     return training.wait().job, 130
+        case "qc-cohort":
+            report = api.qc_cohort(
+                read_cases(options.cases), options.output_dir,
+                job=read_arguments(options.job) if options.job else None,
+                channel=options.channel, role=options.role, allow_empty=options.allow_empty,
+                rules=read_cases(options.rules) if options.rules else (), root=options.root,
+            )
+            return report, int(bool(report["counts"].get("failed")))
         case "cohort":
             preparation = (
                 {} if options.preparation is None else read_arguments(options.preparation)

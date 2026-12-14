@@ -372,8 +372,13 @@ def test_independent_nax_views_keep_single_sample_tap_order(
     [
         ((2, 24, 17, 31, 64), 24, False),
         ((2, 24, 17, 31, 64), 48, False),
+        ((2, 24, 20, 32, 64), 24, False),
+        ((2, 24, 18, 32, 64), 48, False),
+        ((2, 24, 19, 23, 80), 48, False),
+        ((2, 48, 19, 23, 80), 48, False),
         ((2, 4, 17, 21, 112), 32, False),
         ((2, 32, 17, 21, 112), 32, False),
+        ((1, 32, 128, 160, 112), 32, False),
         ((1, 4, 17, 31, 64), 32, False),
         ((2, 32, 17, 31, 64), 32, False),
         ((2, 64, 17, 31, 64), 64, False),
@@ -383,6 +388,8 @@ def test_independent_nax_views_keep_single_sample_tap_order(
         ((2, 128, 17, 31, 64), 64, False),
         ((2, 32, 33, 33, 32), 32, True),
         ((2, 48, 33, 33, 32), 48, True),
+        ((1, 32, 96, 96, 96), 32, True),
+        ((2, 48, 96, 96, 96), 48, True),
         ((1, 128, 32, 32, 32), 128, False),
         ((1, 256, 20, 36, 36), 256, False),
         ((1, 320, 4, 4, 4), 320, False),
@@ -398,7 +405,22 @@ def test_channels_last_convolution_matches_packed_layout(
         pytest.skip("M5 NAX required")
     rng = np.random.default_rng(572)
     channels = shape[1]
-    values = rng.standard_normal(shape, dtype=np.float32)
+    if shape[2:] == (96, 96, 96):
+        # Identical rows with different per-sample affines except at two
+        # stripe boundaries. The last channel must invalidate the whole halo.
+        row = rng.standard_normal((1, channels, 1, 1, 96), dtype=np.float32)
+        values = np.broadcast_to(row, shape).copy()
+        values[0, -1, 16, 15, 32] += 2
+        values[-1, -1, 79, 80, 63] -= 3
+    elif channels == 24 and shape[3:] == (32, 64):
+        # The partial depth block and each sample have distinct reference
+        # rows. A one-voxel change across a stripe must invalidate its halo.
+        rows = rng.standard_normal((shape[0], channels, 2, 1, 64), dtype=np.float32)
+        values = np.broadcast_to(rows.repeat(16, axis=2)[:, :, :shape[2]], shape).copy()
+        values[0, -1, 16, 15, 32] += 2
+        values[1, -1, 15, 16, 31] -= 3
+    else:
+        values = rng.standard_normal(shape, dtype=np.float32)
     weight = rng.standard_normal((outputs, channels, 3, 3, 3), dtype=np.float32)
     packed = pack_weight(mx.array(weight), mx)
     bias = mx.array(rng.standard_normal(outputs, dtype=np.float32))
@@ -463,7 +485,13 @@ def test_dual_decoder_preserves_separate_convolution_rounding(
 
 @pytest.mark.parametrize("paired", [False, True])
 @pytest.mark.parametrize(
-    "shape", [(1, 128, 128, 128, 32), (1, 16, 48, 96, 64), (1, 16, 48, 32, 32)],
+    "shape",
+    [
+        (1, 128, 128, 128, 32),
+        (1, 128, 160, 112, 32),
+        (1, 16, 48, 96, 64),
+        (1, 16, 48, 32, 32),
+    ],
 )
 def test_convolution_sums_preserve_bias_and_spatial_order(
     paired: bool, shape: tuple[int, ...],

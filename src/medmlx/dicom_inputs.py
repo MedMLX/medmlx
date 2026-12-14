@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, cast
 
 from medmlx_core.declarations import ImageInput
 
+from medmlx.grids import SliceStack
 from medmlx.payloads import DicomHeader, DicomSeries
 
 if TYPE_CHECKING:
@@ -18,6 +19,8 @@ _TAGS = [
     "SeriesDescription", "NumberOfFrames", "AcquisitionContrast", "ContrastBolusAgent",
     "ContrastBolusAgentPhase", "ContrastBolusUsageSequence", "RescaleType",
     "MultienergyCTAcquisition", "Units", "RadiopharmaceuticalInformationSequence",
+    "Rows", "Columns", "PixelSpacing", "ImagePositionPatient", "ImageOrientationPatient",
+    "FrameOfReferenceUID",
 ]
 _PHASES = {
     "arterial": r"\barterial\b",
@@ -170,6 +173,7 @@ def inspect_series(info: DicomHeader, files: tuple[str, ...], ordinal: int) -> D
         **info, "study_uid": None, "image_input": None, "review": [], "suggested_path": None,
     }
     first: ImageInput | None = None
+    stack = SliceStack()
     for path in files:
         try:
             header = dcmread(path, specific_tags=_TAGS, stop_before_pixels=True)
@@ -193,9 +197,19 @@ def inspect_series(info: DicomHeader, files: tuple[str, ...], ordinal: int) -> D
             row["review"].append("Acquisition metadata differs across instances")
             return row
         first = image
+        if "grid_error" not in row:
+            try:
+                stack.add(header)
+            except (TypeError, ValueError) as error:
+                row["grid_error"] = str(error)
     if first is None:
         raise ValueError("DICOM series contains no files")
     row["image_input"] = first
+    if "grid_error" not in row:
+        try:
+            row["grid"] = stack.grid()
+        except ValueError as error:
+            row["grid_error"] = str(error)
     row["suggested_path"] = f"series-{ordinal:03}.nii.gz"
     if first["modality"] == "CT":
         if "units" not in first:

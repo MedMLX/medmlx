@@ -8,7 +8,7 @@ from typing import cast
 from medmlx_core.declarations import ImageInput, InputOption
 from medmlx_core.files import check_channel_names
 
-from medmlx.payloads import DicomMatch, DicomSeries, JsonValue
+from medmlx.payloads import DicomMatch, DicomSeries, JsonValue, UnmatchedInputs
 
 
 def _object(value: object, field: str) -> dict[str, object]:
@@ -60,17 +60,12 @@ def requirements(value: object) -> str | None:
     return json.dumps(value, allow_nan=False)
 
 
-def check_channels(options: list[InputOption], image_paths: object) -> None:
-    """Require the exact channel names of one alternative when a model names its inputs."""
-    alternatives = [
-        [key.removeprefix("image_paths.") for key in option["images"]
-         if key.startswith("image_paths.")]
-        for option in options
-    ]
-    if not any(alternatives):
-        return
+def check_channels(options: list[InputOption], image_paths: object) -> bool:
+    """Validate named channels and return whether they must share one grid."""
     errors: list[str] = []
-    for channels in alternatives:
+    for option in options:
+        channels = [key.removeprefix("image_paths.") for key in option["images"]
+                    if key.startswith("image_paths.")]
         if not channels:
             continue
         try:
@@ -78,8 +73,10 @@ def check_channels(options: list[InputOption], image_paths: object) -> None:
         except ValueError as error:
             errors.append(str(error))
         else:
-            return
-    raise ValueError(" or ".join(errors))
+            return option.get("same_grid", False)
+    if errors:
+        raise ValueError(" or ".join(errors))
+    return False
 
 
 type Facts = frozenset[tuple[str, str]]
@@ -135,6 +132,22 @@ def _candidates(option: InputOption, available: list[Facts]) -> list[list[int]] 
 type Studies = dict[str, list[tuple[DicomSeries, Facts]]]
 
 
+def unmet(
+    model_id: str, options: list[InputOption], study_uid: str | None, scans: list[Facts],
+) -> UnmatchedInputs:
+    """List unmet channels by alternative, retaining the exact requested acquisition."""
+    missing = [
+        {key: image for key, image in option["images"].items()
+         if not any(_facts(image) <= scan for scan in scans)}
+        for option in options
+    ]
+    return {
+        "id": model_id, "study_uid": study_uid, "missing": missing,
+        "reason": ("Missing required acquisition metadata or scans" if all(missing)
+                   else "Each required channel needs a distinct series"),
+    }
+
+
 def studies(series: list[DicomSeries]) -> Studies:
     """Never pool different studies or count one series twice."""
     groups: Studies = {}
@@ -143,9 +156,25 @@ def studies(series: list[DicomSeries]) -> Studies:
         if row["series_uid"] in seen:
             raise ValueError("Duplicate DICOM series UID")
         seen.add(row["series_uid"])
-        if row["study_uid"] and row["image_input"] is not None:
-            groups.setdefault(row["study_uid"], []).append((row, _facts(row["image_input"])))
+        if row["study_uid"]:
+            entries = groups.setdefault(row["study_uid"], [])
+            if row["image_input"] is not None:
+                entries.append((row, _facts(row["image_input"])))
     return groups
+
+
+def image_arguments(option: InputOption, files: dict[str, str]) -> dict[str, JsonValue]:
+    """Translate declared channel names to the runner's nested keyword arguments."""
+    arguments: dict[str, JsonValue] = dict(option.get("arguments", {}))
+    paths: dict[str, JsonValue] = {}
+    for key, path in files.items():
+        if key.startswith("image_paths."):
+            paths[key.removeprefix("image_paths.")] = path
+        else:
+            arguments[key] = path
+    if paths:
+        arguments["image_paths"] = paths
+    return arguments
 
 
 def dicom_matches(
@@ -168,16 +197,10 @@ def dicom_matches(
             if any(len(indices) > 1 for indices in choices):
                 review.append("Choose among multiple candidate series before conversion")
             else:
-                arguments = dict(option.get("arguments", {}))
-                paths: dict[str, JsonValue] = {}
-                for key, indices in channels.items():
-                    path = entries[indices[0]][0]["suggested_path"]
-                    if key.startswith("image_paths."):
-                        paths[key.removeprefix("image_paths.")] = path
-                    else:
-                        arguments[key] = path
-                if paths:
-                    arguments["image_paths"] = paths
+                arguments = image_arguments(option, {
+                    key: cast(str, entries[indices[0]][0]["suggested_path"])
+                    for key, indices in channels.items()
+                })
             if option.get("same_grid"):
                 review.append("Verify alignment and a shared voxel grid before inference")
             plans.append({

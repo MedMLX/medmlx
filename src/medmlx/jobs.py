@@ -194,17 +194,25 @@ class Jobs:
         self._closed = False
 
     @contextmanager
+    def restricted_access(self) -> Generator[RestrictedRoot]:
+        """Hold the session's staging slot across one request or a series of flat snapshots."""
+        if self._restricted is None:
+            raise RuntimeError("This job session does not restrict paths")
+        if not self._staging_slot.acquire(blocking=False):
+            raise RuntimeError("A restricted medical output request is already running")
+        try:
+            yield self._restricted
+        finally:
+            self._staging_slot.release()
+
+    @contextmanager
     def restricted_request(
         self, arguments: dict[str, JsonValue], *, stage_outputs: bool = True,
     ) -> Generator[RestrictedRequest]:
         """Stage one synchronous operation when this is a restricted MCP session."""
-        if self._restricted is None:
-            raise RuntimeError("This job session does not restrict paths")
         workspace = Path(self._control.name) / f"request-{uuid4().hex}"
-        if not self._staging_slot.acquire(blocking=False):
-            raise RuntimeError("A restricted medical output request is already running")
-        try:
-            request = self._restricted.prepare(
+        with self.restricted_access() as root:
+            request = root.prepare(
                 arguments, workspace, stage_outputs=stage_outputs,
                 max_bytes=2 * 1024**3, max_entries=4098,
                 flat_inputs=stage_outputs and "input_dir" in arguments,
@@ -213,8 +221,6 @@ class Jobs:
                 yield request
             finally:
                 request.close()
-        finally:
-            self._staging_slot.release()
 
     def start(
         self, model_id: str, run: str, arguments: dict[str, JsonValue], *,

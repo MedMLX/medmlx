@@ -13,10 +13,11 @@ import json
 import os
 import shutil
 import stat
-from collections.abc import Callable, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Generator, Iterator, Sequence
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import cast
 from uuid import uuid4
 
@@ -154,6 +155,29 @@ class RestrictedRoot:
         if descriptor >= 0:
             self._descriptor = -1
             os.close(descriptor)
+
+    def file_folders(self, directory: Path) -> Iterator[Path]:
+        """Visit nonempty source folders under the pinned root without following nested links."""
+        pending = [self._relative(str(directory))]
+        while pending:
+            relative = pending.pop()
+            descriptor, resolved = self._open_relative(relative)
+            children: list[Path] = []
+            has_files = False
+            try:
+                with os.scandir(descriptor) as entries:
+                    for entry in entries:
+                        if entry.is_symlink():
+                            raise RestrictedPathError("DICOM cohorts cannot contain symlinks")
+                        if entry.is_dir(follow_symlinks=False):
+                            children.append(resolved / entry.name)
+                        else:
+                            has_files = True
+            finally:
+                os.close(descriptor)
+            pending.extend(sorted(children, reverse=True))
+            if has_files:
+                yield self.root / resolved
 
     def prepare(
         self, arguments: dict[str, JsonValue], workspace: Path, *, stage_outputs: bool = True,
@@ -670,3 +694,25 @@ class RestrictedRequest:
                 self._copy_output_directory(child, nested, original_files)
             finally:
                 os.close(nested)
+
+
+@contextmanager
+def new_output_directory(
+    path: Path, restricted: RestrictedRoot | None,
+) -> Generator[tuple[Path, Path]]:
+    """Only publish under a new output directory. Reported paths must survive staging."""
+    if restricted is None:
+        path.mkdir(mode=0o700, parents=True, exist_ok=False)
+        yield path, path
+        return
+    with TemporaryDirectory(prefix="medmlx-manifest-") as workspace, closing(restricted.prepare(
+        {"output_dir": str(path)}, Path(workspace) / "stage",
+        max_bytes=2 * 1024**3, max_entries=4098,
+    )) as request:
+        stage = Path(cast(str, request.arguments["output_dir"]))
+        target = Path(cast(str, request.canonical_arguments["output_dir"]))
+        if stage.exists():
+            raise FileExistsError(target)
+        stage.mkdir(mode=0o700)
+        yield stage, target
+        request.publish()

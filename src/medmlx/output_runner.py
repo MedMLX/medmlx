@@ -20,7 +20,14 @@ from typing import Never, cast
 import psutil
 
 from medmlx import outputs
-from medmlx.payloads import ConvertedSeries, DicomSeries, JsonValue, OutputNamesFrom, OutputSummary
+from medmlx.payloads import (
+    ConvertedSeries,
+    DicomSeries,
+    JsonValue,
+    OutputNamesFrom,
+    OutputSummary,
+    QCMetrics,
+)
 
 _PROTOCOL = 1
 _TIMEOUT_SECONDS = 120
@@ -172,14 +179,14 @@ def summarize_output(
 def preview_with_summary(
     path: str | Path, *, image_path: str | Path | None, labels: Mapping[int, str] | None,
     names_from: OutputNamesFrom, root: str | Path | None, artifact_kind: str | None = None,
-    frame: int = 0,
+    frame: int = 0, focus_label: int | None = None, boundary: bool = False,
 ) -> tuple[bytes, OutputSummary]:
     """Render a NIfTI or pixel-mask preview in the supervised parser process."""
     result = _object(_invoke({
         "action": "preview", "path": str(path),
         "image_path": None if image_path is None else str(image_path),
         "labels": _labels(labels), "names_from": names_from, "artifact_kind": artifact_kind,
-        "frame": frame,
+        "frame": frame, "focus_label": focus_label, "boundary": boundary,
         "root": None if root is None else str(root),
     }), "preview")
     encoded = result.get("png")
@@ -192,6 +199,14 @@ def preview_with_summary(
     if len(png) > outputs.MAX_PREVIEW_BYTES:
         raise RuntimeError("Medical output worker returned an oversized preview")
     return png, cast(OutputSummary, _object(result.get("summary"), "preview summary"))
+
+
+def measure_mask(image_path: Path, mask_path: Path) -> QCMetrics:
+    """Isolate one scan/mask pair in the same bounded parser used for previews."""
+    result = _invoke({
+        "action": "measure_mask", "image_path": str(image_path), "mask_path": str(mask_path),
+    })
+    return cast(QCMetrics, _object(result, "mask measurements"))
 
 
 def list_dicom_series(
@@ -210,7 +225,7 @@ def list_dicom_series(
 
 def convert_dicom(
     directory: str | Path, output_path: str | Path, *, series_uid: str | None,
-    root: str | Path | None = None,
+    root: str | Path | None = None, expected_series: DicomSeries | None = None,
 ) -> ConvertedSeries:
     """Convert bounded DICOM data in a supervised staging directory, then publish once."""
     folder = _resolve(directory, root)
@@ -228,6 +243,7 @@ def convert_dicom(
         result = _object(_invoke({
             "action": "convert_dicom", "directory": str(folder), "output_path": str(staged),
             "series_uid": series_uid, "root": None,
+            "expected_series": cast(JsonValue, expected_series),
         }), "DICOM conversion")
         if not staged.is_file():
             raise RuntimeError("Medical output worker did not create the converted NIfTI")

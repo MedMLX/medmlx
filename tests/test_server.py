@@ -35,7 +35,7 @@ _TOOLS = {
     "cancel_job", "check_run", "describe_model", "get_job", "list_jobs", "list_models",
     "list_checkpoints", "list_packages", "model_readiness", "setup_model", "run_model",
     "run_cohort", "runtime_info", "list_dicom_series", "convert_dicom", "summarize_output",
-    "preview_output", "memory_status",
+    "preview_output", "memory_status", "discover_cohort", "prepare_cohort", "qc_cohort",
 }
 _SERVED = ["crashing", "failing", "sleeper", "threshold"]
 # Real MedMLX packages may be installed alongside the fakes; assertions look only at the fakes.

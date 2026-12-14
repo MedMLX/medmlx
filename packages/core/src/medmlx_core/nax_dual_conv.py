@@ -31,7 +31,7 @@ const uint lane = thread_index_in_simdgroup;
 const uint group = threadgroup_position_in_grid.x * 4 + simdgroup_index_in_threadgroup;
 // The halo and its reference row are local to one sample.
 const uint bi = threadgroup_position_in_grid.z;
-const uint mark = bi * (D / 16) * (H / 16) * (W / 32) * 18 * 18 + group;
+const uint mark = bi * ((D + 15) / 16) * (H / 16) * (W / 32) * 18 * 18 + group;
 const uint stripe = group / (18 * 18);
 const uint x = stripe % (W / 32) * 32;
 const uint block = stripe / (W / 32);
@@ -42,7 +42,8 @@ if (z >= D || y >= H) {
     return;
 }
 const uint row = ((bi * D + z) * H + y) * W + x;
-const uint center = ((bi * D + z0 + 8) * H + y0 + 8) * W + x;
+// The last depth block of a slab can be shorter than the center offset.
+const uint center = ((bi * D + min(z0 + 8, uint(D - 1))) * H + y0 + 8) * W + x;
 const uint start = x == 0 ? 0 : 1;
 const uint length = 32 + start + uint(x + 32 < W);
 const device uint4* a = reinterpret_cast<const device uint4*>(src + (row - start) * C);
@@ -162,8 +163,9 @@ const uint output_row = (BRANCH ? piece / (O / 32) : threadgroup_position_in_gri
 constexpr uint tile_cols = O == 48 ? 48 : 32;
 const uint col0 = (BRANCH ? piece % (O / 32) : threadgroup_position_in_grid.x) * tile_cols;
 const uint batch = threadgroup_position_in_grid.z;
-const uint D = WIDTH ? WIDTH : left_shape[1], H = WIDTH ? WIDTH : left_shape[2];
-const uint W = WIDTH ? WIDTH : left_shape[3], S = D * H * W;
+const uint D = MRI ? 128 : WIDTH ? WIDTH : left_shape[1];
+const uint H = MRI ? 160 : WIDTH ? WIDTH : left_shape[2];
+const uint W = MRI ? 112 : WIDTH ? WIDTH : left_shape[3], S = D * H * W;
 // Only the packed filter rounds the input stride up to a 16-channel tile.
 constexpr uint packed_channels = (C + 15) / 16 * 16;
 const ulong wlo = ulong(27 * packed_channels) * O;
@@ -174,8 +176,9 @@ const uint rows = TABLE ? H / 16 : H;
 const uint z = output_row / (W * rows), y = output_row / W % rows, x0 = output_row % W;
 // The table repeats the center row across all nine depth-height taps.
 // The one-row border lets neighboring blocks use different center rows.
-const uint row0 = TABLE ? ((z * 16 + 8) * H + y * 16 + 8) * W + x0 : output_row;
-const uint index = (((batch * D + z) / 16) * (H / 16) + y / 16) * W + x0;
+const uint blocks = (D + 15) / 16;
+const uint row0 = TABLE ? (min(z * 16 + 8, D - 1) * H + y * 16 + 8) * W + x0 : output_row;
+const uint index = ((batch * blocks + z / 16) * (H / 16) + y / 16) * W + x0;
 bool hit = REUSE;
 if (hit) {
     const uint halo = (index / 32) * 18 * 18 + (z % 16) * 18 + y % 16;
@@ -197,12 +200,14 @@ for (short part = 0; part < PARTS; ++part) {
     // contribution has already accumulated in the original tap order.
     if (hit && part == PARTS - 1) {
         for (short i = 0; i < 4; ++i) {
-            for (short a = 0; a < 2; ++a) {
+            for (short a = 0; a < tile_cols / 16; ++a) {
                 uint at = (index + fm + i * 8) * O + col0 + 16 * a + fn;
+                // The last 16 channels of a 48-column tile occupy fragments 4 and 5.
+                short tile = a == 2 ? 4 + i / 2 : (i / 2) * 2 + a;
                 for (short j = 0; j < 4; ++j) {
                     float v = table[at + j];
-                    if (PARTS == 1) sums[(i / 2) * 2 + a][(i % 2) * 4 + j] = v;
-                    else sums[(i / 2) * 2 + a][(i % 2) * 4 + j] += v;
+                    if (PARTS == 1) sums[tile][(i % 2) * 4 + j] = v;
+                    else sums[tile][(i % 2) * 4 + j] += v;
                 }
             }
         }
@@ -217,7 +222,20 @@ for (short part = 0; part < PARTS; ++part) {
         int3 offset = int3(tap % 3, (tap / 3) % 3, tap / 9) - 1;
         ulong bases[4];
         bool valid[4];
-        if (ALIGNED) {
+        if (MRI) {
+            // A 32-voxel tile can cross rows, but its two 16-voxel halves
+            // never do. Every tile is full and valid addresses fit in uint.
+            const uint delta = offset.x + offset.y * W + offset.z * (H * W);
+            const uint start = (batch * S + row0 + fm + delta) * C + fn;
+            for (short i = 0; i < 4; i += 2) {
+                int3 p = coords[i] + offset;
+                bool inside = uint(p.y) < H && uint(p.z) < D;
+                valid[i] = inside && p.x >= 0;
+                valid[i + 1] = inside && uint(p.x + 8) < W;
+                bases[i] = start + i * 8 * C;
+                bases[i + 1] = start + (i + 1) * 8 * C;
+            }
+        } else if (ALIGNED) {
             int3 p = coords[0] + (TABLE ? int3(offset.x, 0, 0) : offset);
             bool inside = uint(p.y) < H && uint(p.z) < D;
             // All lanes see the same y and z. Preserve zero times nonfinite weights.
@@ -229,12 +247,14 @@ for (short part = 0; part < PARTS; ++part) {
             ulong base = ((ulong(batch) * D + p.z) * H + p.y) * W + p.x;
             for (short i = 0; i < 4; ++i) bases[i] = (base + i * 8) * C + fn;
         } else {
+            // A tap shifts every fragment by the same flat offset. Clamp
+            // inactive lanes just as for coords, including a partial last row.
+            long delta = offset.x + long(offset.y) * W + long(offset.z) * H * W;
+            ulong base = ulong(batch) * S + delta;
             for (short i = 0; i < 4; ++i) {
                 int3 p = coords[i] + offset;
                 valid[i] = all(p >= 0) && all(p < int3(W, H, D));
-                bases[i] = valid[i]
-                    ? (((ulong(batch) * D + uint(p.z)) * H + uint(p.y)) * W + uint(p.x)) * C + fn
-                    : 0;
+                bases[i] = (base + min(row0 + fm + i * 8, S - 1)) * C + fn;
             }
         }
         const device half* bw = weight + (ulong(tap * packed_channels + fm) * O + col0 + fn);
@@ -314,7 +334,7 @@ for (short i = 0; i < 4; ++i) {
     for (short half_tile = 0; half_tile < short(tile_cols / 16); ++half_tile) {
         if (OUT != O && col0 + 16 * half_tile + fn >= OUT) continue;
         // Reference tables store a single row per 16 by 16 block of rows.
-        const uint stride = TABLE ? S / 256 : S;
+        const uint stride = TABLE ? blocks * rows * W : S;
         ulong offset = (ulong(batch) * stride + v) * OUT + col0 + 16 * half_tile + fn;
         short tile_index = half_tile == 2 ? 4 + i / 2 : (i / 2) * 2 + half_tile;
         for (short j = 0; j < 4; ++j) {
@@ -527,6 +547,10 @@ def _direct(
     outputs = left_weight.shape[1]
     out_channels = outputs if bias is None else bias.shape[-1]
     aligned = width % 32 == 0
+    mri = (
+        (batch, depth, height, width) == (1, 128, 160, 112)
+        and channels == outputs == 32 and not compute_fp16
+    )
     simdgroups = 8 if shift is not None else (2 if aligned else 4)
     rows_per_group = 32 * simdgroups
     tiles = (depth * height * width + rows_per_group - 1) // rows_per_group
@@ -538,20 +562,28 @@ def _direct(
         and channels == outputs
         and (width, channels) in ((128, 32), (64, 64))
     )
-    # Only share a row within a sample, and only for complete 16x16 blocks.
+    # A 24-channel slab includes a depth halo. Its partial last block gets
+    # its own reference row, never one from the following sample.
     tiled = (
-        shift is not None and batch in (1, 2, 4) and aligned
-        and depth % 16 == height % 16 == 0
+        ((shift is not None and depth % 16 == 0) or (channels == 24 and depth >= 16))
+        and batch in (1, 2, 4) and aligned and height % 16 == 0
         and batch * depth * height * width * channels < 2**32
     )
-    reuse = (high_res or tiled) and reuse_rows and not add_skip
+    # On 96-cube CT windows the affine is constant across each sample.
+    # Match before applying it and use the same affine in the reference pass.
+    affine_window = (
+        affine is not None and batch <= 4 and depth == height == width == 96
+        and channels == outputs and channels in (32, 48)
+    )
+    reuse = (high_res or tiled or affine_window) and reuse_rows and not add_skip
     # Only single-filter cubes omit entire padding planes.
     cube = width if down_weight is not None or (high_res and (bias is not None or add_skip)) else 0
     finite = mx.reshape(mx.all(mx.isfinite(left_weight)), (1,)) if cube else right
     extra = list(activation or affine or ())
     marks = table = right
+    tile_cols = 48 if outputs == 48 else 32
     if reuse:
-        rows = depth // 16 * (height // 16)
+        rows = ((depth + 15) // 16) * (height // 16)
         # Keep the qualified cube geometry. Other reference tables need no
         # 256-voxel reduction and may have just 49 rows of 128 voxels.
         table_groups = simdgroups if high_res else (2 if rows * width % 64 == 0 else 1)
@@ -562,14 +594,15 @@ def _direct(
             grid=(nmarks * 32, 1, batch), threadgroup=(128, 1, 1),
             output_shapes=[(batch, nmarks)], output_dtypes=[mx.uint32],
         )[0]
-        table = _kernel(mx, normalized=activation is not None)(
+        table = _kernel(mx, normalized=activation is not None, affine=affine is not None)(
             inputs=[right, right, right_weight, right_weight, right, marks, right, right, *extra],
             template=[
                 ("C", channels), ("O", outputs), ("EXACT", True), ("SG", table_groups),
                 ("ALIGNED", True), ("PARTS", 1), ("TABLE", True), ("REUSE", False),
-                ("BRANCH", False), ("WIDTH", 0), ("ADD_SKIP", False), ("OUT", outputs),
+                ("MRI", False), ("BRANCH", False), ("WIDTH", 0),
+                ("ADD_SKIP", False), ("OUT", outputs),
             ],
-            grid=(outputs // 32 * table_threads, rows * width // table_threads, batch),
+            grid=(outputs // tile_cols * table_threads, rows * width // table_threads, batch),
             threadgroup=(table_threads, 1, 1),
             output_shapes=[(batch, rows, width, outputs)], output_dtypes=[mx.float32],
         )[0]
@@ -581,7 +614,6 @@ def _direct(
     if shift is not None:
         inputs.append(shift)
         shapes.append((batch, tiles, outputs, 1))
-    tile_cols = 48 if outputs == 48 else 32
     grid = (outputs // tile_cols * rows_per_group, tiles, batch)
     threads = rows_per_group
     if down_weight is not None:
@@ -600,6 +632,7 @@ def _direct(
             ("SG", simdgroups), ("ALIGNED", aligned),
             ("PARTS", 2 if bias is None and not add_skip else 1),
             ("TABLE", False), ("REUSE", reuse),
+            ("MRI", mri),
             ("BRANCH", down_weight is not None), ("WIDTH", cube),
             ("ADD_SKIP", add_skip), ("OUT", out_channels),
         ],

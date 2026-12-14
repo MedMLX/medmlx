@@ -50,6 +50,23 @@ def test_attention_windows_preserve_spatial_token_order() -> None:
     assert_stage(restored, volume, budget="exact")
 
 
+@pytest.mark.parametrize("dtype", [mlx.float32, mlx.float16])
+def test_linear_preserves_projection_rounding_before_bias(dtype: mlx.Dtype) -> None:
+    """A fused FP16 bias would skip the rounding of the projection itself."""
+    rng = np.random.default_rng(322)
+    x = make_array(rng.standard_normal((2, 3, 7, 48), dtype=np.float32), dtype)
+    weight = make_array(rng.standard_normal((144, 48), dtype=np.float32), dtype)
+    bias = make_array(rng.standard_normal(144, dtype=np.float32), dtype)
+    graph = ChannelLastGraph({"qkv.weight": weight, "qkv.bias": bias}, mx=mx)
+    product = x @ weight.T
+    mx.eval(product)
+    actual = graph.linear(x, "qkv")
+    assert actual.dtype == dtype
+    np.testing.assert_array_equal(
+        np.asarray(actual, dtype=np.float32), np.asarray(product + bias, dtype=np.float32),
+    )
+
+
 @pytest.mark.parametrize("case", ["2d", "3d"])
 def test_channel_last_seeded_graph_matches_upstream(
     graph_and_arrays: tuple[ChannelLastGraph, dict[str, HostArray]], case: str

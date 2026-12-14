@@ -278,6 +278,15 @@ def test_write_volume_reads_back_with_the_same_voxels_and_millimeter_grid(
     assert raw_datatype(file) == _DATATYPES[np.uint8][0]
 
 
+def test_write_large_mask_preserves_voxel_order_across_strips(tmp_path: Path) -> None:
+    """Exercise a partial final strip and multiple compression chunks on an asymmetric grid."""
+    labels = np.arange(257 * 256 * 65, dtype=np.float32).reshape(257, 256, 65)
+    labels %= 13
+    target = tmp_path / "labels.nii.gz"
+    write_volume(target, labels, np.eye(4), dtype=np.float32)
+    np.testing.assert_array_equal(np.asarray(_NIB.load(target).dataobj), labels)
+
+
 def test_write_like_keeps_the_reference_header_and_units(tmp_path: Path) -> None:
     reference_file = tmp_path / "reference.nii"
     write_nifti(
@@ -449,6 +458,16 @@ def test_fractional_scaling_across_slabs_matches_proxy(
         converted = read_volume(path, dtype=dtype).data
         assert converted.flags.c_contiguous and converted.flags.writeable
         np.testing.assert_array_equal(converted, decoded.astype(dtype), strict=True)
+
+
+def test_read_large_ct_preserves_scaled_voxels_across_strips(tmp_path: Path) -> None:
+    """Read multiple slabs with a partial final strip into a writable C-order volume."""
+    file = tmp_path / "ct.nii"
+    stored = np.arange(257 * 256 * 17, dtype=np.int16).reshape(257, 256, 17)
+    write_nifti(file, stored, slope=0.5, intercept=-1024.0)
+    data = read_volume(file).data
+    assert data.flags.c_contiguous and data.flags.writeable
+    np.testing.assert_array_equal(data, stored.astype(np.float32) * 0.5 - 1024.0, strict=True)
 
 
 def test_read_rejects_nonfinite_voxel_before_last_slab(tmp_path: Path) -> None:

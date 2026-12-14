@@ -34,6 +34,8 @@ from medmlx.payloads import (
     DicomSeries,
     OutputNamesFrom,
     OutputSummary,
+    QCGeometry,
+    QCMetrics,
 )
 
 if TYPE_CHECKING:
@@ -204,6 +206,54 @@ def _label_counts(data: NDArray[np.generic]) -> list[tuple[int, int]] | None:
     return sorted(totals.items())
 
 
+def _qc_image(path: Path) -> tuple[nibabel.Nifti1Image, QCGeometry]:
+    """Require an explicit physical transform for the original 3D source or mask."""
+    import numpy as np
+    from nibabel.orientations import aff2axcodes
+
+    from medmlx.grids import nifti_grid
+
+    if not path.name.lower().endswith((".nii", ".nii.gz")):
+        raise ValueError("Mask QC requires single-file 3D NIfTI inputs")
+    image = _nifti(path)
+    grid = nifti_grid(path)
+    affine = np.asarray(grid["affine_mm"], dtype=np.float64)
+    return image, {
+        **grid, "orientation": "".join(code or "?" for code in aff2axcodes(affine)),
+        "spacing_mm": np.linalg.norm(affine[:3, :3], axis=0).tolist(),
+        "qform_code": int(image.get_qform(coded=True)[1]),
+        "sform_code": int(image.get_sform(coded=True)[1]),
+    }
+
+
+def measure_mask(image_path: Path, mask_path: Path) -> QCMetrics:
+    """Measure only matched 3D label maps, without resampling or interpreting intensities."""
+    import numpy as np
+    from nibabel.spatialimages import HeaderDataError
+
+    from medmlx.grids import require_same
+    from medmlx.mask_qc import measure_labels
+
+    try:
+        _, source = _qc_image(image_path)
+        mask, grid = _qc_image(mask_path)
+        require_same({"image": source, "mask": grid})
+        data = np.asanyarray(mask.dataobj)
+    except (HeaderDataError, EOFError, KeyError) as error:
+        raise ValueError(f"Unreadable NIfTI input: {error}") from error
+    counts = _label_counts(data)
+    if counts is None or any(value < 0 for value, _ in counts):
+        raise ValueError(f"Mask requires at most {_MAX_LABELS} nonnegative integral values")
+    affine = np.asarray(grid["affine_mm"], dtype=np.float64)
+    voxel_ml = abs(float(np.linalg.det(affine[:3, :3]))) / 1000.0
+    if not math.isfinite(voxel_ml) or voxel_ml <= 0:
+        raise ValueError("Invalid mask voxel volume")
+    return {
+        "image_grid": source, "mask_grid": grid,
+        "labels": measure_labels(data, counts, voxel_ml),
+    }
+
+
 def summarize_output(
     path: str | Path, *, labels: Mapping[int, str] | None = None, root: str | Path | None = None,
     artifact_kind: str | None = None, frame: int = 0,
@@ -362,10 +412,78 @@ def preview_output(
     return png
 
 
+def _qc_slice(data: NDArray[np.generic], label: int, boundary: bool) -> int:
+    """Select a flagged structure in canonical space, showing an edge when requested."""
+    if label == 0:
+        return data.shape[2] // 2
+    selected = data == label
+    if boundary:
+        # Keep the six outer faces only. The original mask is never modified.
+        selected[1:-1, 1:-1, 1:-1] = False
+    if not selected.any():
+        raise ValueError("Flagged label or boundary changed after measurement")
+    return _most_foreground_slice(selected)
+
+
+def _qc_panel(
+    source: Image.Image, overlay: Image.Image, selected: NDArray[np.bool_],
+    size: tuple[int, int], summary: OutputSummary, focus: int, index: int,
+) -> Image.Image:
+    """Show a clean reference and the selected label with the same orientation and window."""
+    from medmlx_core.postprocess import binary_mask_slices
+    from PIL import Image, ImageDraw, ImageFont
+
+    side, heading, gap = _PREVIEW_SIZE, 36, 12
+    width, height = size
+    offset = ((side - width) // 2, heading + (side - height) // 2)
+    box = binary_mask_slices(selected)
+    canvas = Image.new("RGB", (2 * side + gap if box else side, heading + side))
+    canvas.paste(source.resize(size, Image.Resampling.BILINEAR), offset)
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default(size=16)
+    title = f"Source   /   Axial slice {index + 1} of {summary['shape'][2]}"
+    if box is None:
+        title += "   /   Empty mask"
+    draw.text((12, heading // 2), title, font=font, anchor="lm", fill="white")
+    if box is None:
+        return canvas
+
+    rows, cols = box
+    # Crop from native pixels, keeping the physical aspect and the entire label.
+    zoom = min(8, width, height, int(0.75 * min(
+        source.width / (cols.stop - cols.start), source.height / (rows.stop - rows.start),
+    )))
+    detail = ""
+    if zoom >= 2:
+        w, h = source.width / zoom, source.height / zoom
+        x = max(0.0, min(source.width - w, (cols.start + cols.stop - w) / 2))
+        y = max(0.0, min(source.height - h, (rows.start + rows.stop - h) / 2))
+        view = (x, y, x + w, y + h)
+        overlay = overlay.resize(size, Image.Resampling.BILINEAR, box=view)
+        sx, sy = width / source.width, height / source.height
+        left, top = offset[0] + x * sx, offset[1] + y * sy
+        draw.rectangle((left, top, left + w * sx - 1, top + h * sy - 1),
+                       outline="white", width=1)
+        detail = f"   /   {zoom}x detail"
+    else:
+        overlay = overlay.resize(size, Image.Resampling.BILINEAR)
+    canvas.paste(overlay, (side + gap + offset[0], offset[1]))
+    row = next(item for item in summary["labels"] if item["value"] == focus)
+    name = " ".join((row["name"] or "").split())
+    prefix = f"Label {focus}"
+    suffix = f"   /   {row['volume_ml']} mL{detail}"
+    caption = f"{prefix}   {name}{suffix}" if name else prefix + suffix
+    if len(caption) > 90 or draw.textlength(caption, font=font) > side - 24:
+        caption = prefix + suffix
+    draw.text((side + gap + 12, heading // 2), caption, font=font, anchor="lm", fill="white")
+    return canvas
+
+
 def preview_with_summary(
     path: str | Path, *, image_path: str | Path | None, root: str | Path | None,
     labels: Mapping[int, str] | None, names_from: OutputNamesFrom,
     artifact_kind: str | None = None, frame: int = 0,
+    focus_label: int | None = None, boundary: bool = False,
 ) -> tuple[bytes, OutputSummary]:
     """Render a PNG and return the summary used to choose its slice, colors and legend."""
     import numpy as np
@@ -384,7 +502,11 @@ def preview_with_summary(
     summary = _summarize(output, volume, data, labels, artifact_kind, axes, frame)
     summary["names_from"] = names_from
     mask = summary["kind"] == "labels"
-    index = _most_foreground_slice(data) if mask else data.shape[2] // 2
+    if focus_label is not None:
+        index = _qc_slice(data, focus_label, boundary)
+        summary["axial_index"] = index
+    else:
+        index = _most_foreground_slice(data) if mask else data.shape[2] // 2
     label_plane = _display(data[:, :, index]) if mask else None
     if image_path is not None:
         if artifact_kind is not None and not mask:
@@ -407,8 +529,9 @@ def preview_with_summary(
     gray *= 255
     rgb = np.empty((*gray.shape, 3), dtype=np.uint8)
     rgb[:] = gray[:, :, None]
+    selected = None
     if label_plane is not None:
-        selected = label_plane != 0
+        selected = label_plane == focus_label if focus_label else label_plane != 0
         # Reduce in the label's own dtype so even values above int64 match the legend.
         indices = np.remainder(label_plane[selected], len(_PALETTE)).astype(np.intp)
         colors = (0.55 * np.asarray(_PALETTE))[indices]
@@ -423,7 +546,12 @@ def preview_with_summary(
     scale = _PREVIEW_SIZE / max(width, height)
     size = (max(1, round(width * scale)), max(1, round(height * scale)))
     sharp = label_plane is not None and image_path is None
-    picture = picture.resize(size, Image.Resampling.NEAREST if sharp else Image.Resampling.BILINEAR)
+    if focus_label is not None and selected is not None:
+        picture = _qc_panel(Image.fromarray(gray.astype(np.uint8)), picture, selected, size,
+                            summary, focus_label, index)
+    else:
+        mode = Image.Resampling.NEAREST if sharp else Image.Resampling.BILINEAR
+        picture = picture.resize(size, mode)
     return _encode_preview(picture, summary), summary
 
 
@@ -443,7 +571,7 @@ def _encode_preview(picture: Image.Image, summary: OutputSummary) -> bytes:
     ]
     if len(legend) > _MAX_LEGEND_LINES:
         raise ValueError(f"Preview legends are limited to {_MAX_LEGEND_LINES} wrapped lines")
-    if legend:
+    if legend and "axial_index" not in summary:
         canvas = Image.new("RGB", (max(picture.width, 400), picture.height + 18 * len(legend) + 8))
         canvas.paste(picture, ((canvas.width - picture.width) // 2, 0))
         draw = ImageDraw.Draw(canvas)
@@ -749,7 +877,7 @@ def list_dicom_series(
 
 def convert_dicom(
     directory: str | Path, output_path: str | Path, *, series_uid: str | None = None,
-    root: str | Path | None = None,
+    root: str | Path | None = None, expected_series: DicomSeries | None = None,
 ) -> ConvertedSeries:
     """Write one DICOM series as NIfTI, keeping its geometry and rescaled values (HU for CT).
 
@@ -758,6 +886,8 @@ def convert_dicom(
     without replacing an existing file, including one created during conversion.
     For stacks, each source slice must have a patient position within 0.001 mm
     of its output grid point. Multiframe instances need per-frame positions.
+    Pass the discovery row as ``expected_series`` to recheck the selected
+    acquisition and grid against the exact file list sent to the decoder.
 
     Raises:
         NotADirectoryError: ``directory`` is not a folder.
@@ -794,6 +924,12 @@ def convert_dicom(
     files = reader.GetGDCMSeriesFileNames(str(folder), series_uid)
     _admit_dicom_files(files)
     info = _series_info(series_uid, files)
+    if expected_series is not None:
+        from medmlx.dicom_inputs import inspect_series
+
+        current = inspect_series(info, files, sorted(series).index(series_uid) + 1)
+        if current != expected_series:
+            raise ValueError(f"Series {series_uid} changed after discovery")
     modality = info["modality"]
     if modality in _NOT_IMAGES:
         raise ValueError(f"Series {series_uid} is a {modality} object, not an image; "

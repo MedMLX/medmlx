@@ -768,8 +768,8 @@ def nax_conv3d(
         and 32768 <= d * h * w < 2**32
         # A 32-voxel tile can straddle two rows of a 16-aligned MRI grid.
         and (w % 32 == 0 or (
-            w % 16 == 0 and affine is None and width == out_channels == 32
-            and in_channels in (4, 32)
+            w % 16 == 0 and affine is None and width == out_channels
+            and (in_channels, width) in ((4, 32), (32, 32), (24, 48), (48, 48))
         ))
     ):
         from medmlx_core.nax_dual_conv import direct_conv3d

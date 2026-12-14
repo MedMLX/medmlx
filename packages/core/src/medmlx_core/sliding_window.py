@@ -25,7 +25,7 @@ from numpy.typing import DTypeLike, NDArray
 
 from medmlx_core._mlx_slab import INVALID_LABEL, MlxSlabAccumulator, reduce_label_slab
 from medmlx_core.runtime import import_mlx
-from medmlx_core.typing import ArrayFactory, HostArray, MlxRuntime
+from medmlx_core.typing import HostArray, MlxRuntime
 from medmlx_core.volume_workspace import SlabAccumulator, SlabSink, VolumeWorkspace
 
 type FloatArray = NDArray[np.floating]
@@ -409,6 +409,7 @@ def sliding_window_inference(
             FP32 inputs and predictions and ``predictor_input='mlx'``. The
             default NumPy route retains float64 host blending support. MLX
             inputs stay on device except when circular padding is required.
+            NumPy input and weights may share storage with MLX during inference.
         check_finite: When ``True``, check on-device (or on host for NumPy
             predictors) that all predictor outputs are finite and raise
             ``ValueError`` if any non-finite value occurs.
@@ -785,13 +786,12 @@ def _mlx_sliding_window[T](
 ) -> T:
     """Use device patches and ordered FP32 slabs after shared argument validation."""
     padded, roi = grid.padded, grid.roi
-    make_array = cast(ArrayFactory, mx.array)
-    device_input = padded if isinstance(padded, mx.array) else make_array(padded)
+    runtime = cast(MlxRuntime, mx)
+    device_input = runtime.asarray(padded)
     # Reuse the standard NumPy importance map to preserve Gaussian exp rounding.
     weights = (
-        mx.array(1, dtype=mx.float32) if importance is None else make_array(importance[0, 0])
+        mx.array(1, dtype=mx.float32) if importance is None else runtime.asarray(importance[0, 0])
     )
-    runtime = cast(MlxRuntime, mx)
     output: T | None = None
     accumulator: MlxSlabAccumulator | None = None
     all_finite: mx.array | None = None

@@ -126,6 +126,23 @@ def test_single_window_views_preserve_input_strides_without_copying(
     np.testing.assert_array_equal(result, values)
 
 
+def test_mlx_windows_read_strided_input_and_weights_without_mutation() -> None:
+    image = real_image((1, 1, 8, 7, 6)).swapaxes(2, 4)
+    weights = np.broadcast_to(np.arange(1, 5, dtype=np.float32), (4, 4, 4))
+    expected = image.copy()
+    image.setflags(write=False)
+
+    def predict(patch: mx.array) -> mx.array:
+        return patch
+
+    result = sliding_window_inference(
+        image, (4, 4, 4), 1, predict, overlap=0.5, roi_weight_map=weights,
+        accumulation="mlx", preserve_window_strides=True, overlap_prediction=True,
+    )
+    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(image, expected)
+
+
 @given(image=st.lists(st.integers(1, 12), min_size=1, max_size=3), data=st.data())
 @settings(max_examples=60, deadline=None)
 def test_dense_patch_grid_matches_monai(image: list[int], data: st.DataObject) -> None:

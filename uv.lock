@@ -624,6 +624,7 @@ all = [
     { name = "unest-mlx" },
 ]
 dicom = [
+    { name = "nibabel" },
     { name = "pydicom" },
     { name = "simpleitk" },
 ]
@@ -710,6 +711,7 @@ requires-dist = [
     { name = "musclemap-mlx", marker = "extra == 'all'", specifier = ">=0.4.0,<0.5" },
     { name = "musclemap-mlx", marker = "extra == 'segment'", specifier = ">=0.4.0,<0.5" },
     { name = "nibabel", marker = "extra == 'all'", specifier = ">=5.4.2,<6" },
+    { name = "nibabel", marker = "extra == 'dicom'", specifier = ">=5.4.2,<6" },
     { name = "nibabel", marker = "extra == 'generate'", specifier = ">=5.4.2,<6" },
     { name = "nibabel", marker = "extra == 'reason-tools'", specifier = ">=5.4.2,<6" },
     { name = "nnunet-mlx", marker = "extra == 'all'", specifier = ">=0.11.0,<0.12" },
