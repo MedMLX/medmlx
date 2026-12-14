@@ -155,6 +155,9 @@ and `medmlx check` to check the arguments and converted files.
 | `totalsegmentator` | Whole-body CT segmentation | CT | segment |
 | `mlx-segment-ct`, `mlx-segment-ctmr` | Automatic and point-prompted segmentation (VISTA-3D) | CT, MRI | segment |
 | `nnunet-liver`, `nnunet-pancreas`, `nnunet-autopet`, `nnunet-brats2021` | Organ and tumor segmentation (nnU-Net v2) | CT, PET/CT, brain MRI | segment |
+| `nnunet-hepaticvessel` | Hepatic vessels and liver tumors | Portal venous CT | segment |
+| `nnunet-veela` | Liver, hepatic veins and portal veins | Portal venous CT | segment |
+| `nnunet-atlas2023-liver` | Liver and tumor in hepatocellular carcinoma | Contrast-enhanced T1 MRI | segment |
 | `mrsegmentator` | Multi-organ MRI segmentation | MRI | segment |
 | `siam` | Whole-head segmentation from any MRI contrast or CT | Head MRI, CT | segment |
 | `siam-v4` | Whole-head tissue cascade (1 mm → 0.5 mm) and sub-region parcellation (SIAM v0.4) | Head MRI, CT | segment |
@@ -208,6 +211,9 @@ either way, so a Mac with too little memory may swap or fail. Declared peaks:
 | `nnunet-autopet` | 4.8 GB |
 | `segresnet-renal-cect` | 4.1 GB |
 | `biomedparse-v2` | 3.9 GB |
+| `nnunet-veela` | 3.4 GB |
+| `nnunet-hepaticvessel` | 3.3 GB |
+| `nnunet-atlas2023-liver` | 3.2 GB |
 | `fdg-pet-ct` | 2.8 GB |
 | `musclemap` | 2.4 GB |
 | `medsam2` | 1.3 GB |

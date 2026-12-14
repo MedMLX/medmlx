@@ -55,6 +55,25 @@ CHECKPOINTS = (
         "a local model folder can override it. No checkpoint qualification is implied.",
     ),
     Checkpoint(
+        "msd-hepaticvessel", "MSD HepaticVessel", "nnunet-hepaticvessel",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_msd-hepaticvessel", "Dataset008_HepaticVessel",
+        ("Portal venous CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Hepatic vessels share one label. Weights use CC BY-SA 4.0.",
+    ),
+    Checkpoint(
+        "veela", "VEELA 2025", "nnunet-veela",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_veela", "Dataset164_VEELA2025",
+        ("Portal venous CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Separate hepatic and portal veins. "
+        "Weights use CC BY-NC-SA 4.0.",
+    ),
+    Checkpoint(
+        "atlas2023-liver", "ATLAS 2023 liver and tumor", "nnunet-atlas2023-liver",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_atlas2023-liver", "Dataset097_atlas_bourgogne",
+        ("Contrast-enhanced T1-weighted liver MRI",), "named_adapter",
+        "Automatic fold_all download. Weights use CC BY-NC-SA 4.0.",
+    ),
+    Checkpoint(
         "autopet-ii-zenodo-8362371", "AutoPET II PET/CT tumor", "nnunet-autopet",
         "https://zenodo.org/records/8362371", "Dataset221_AutoPETII_2023",
         ("CT (HU)", "FDG PET (SUV)"), "named_adapter",
