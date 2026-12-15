@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "medmlx"
-version = "0.13.1"
+version = "0.14.0"
 description = "MedMLX Python API, CLI, and MCP for independent medical imaging runtimes"
 readme = "README.md"
 classifiers = ["Operating System :: MacOS :: MacOS X"]
@@ -16,7 +16,7 @@ dependencies = ["medmlx-core>=0.3.8,<0.4", "packaging>=24", "psutil>=7,<8"]
 
 [project.urls]
 Homepage = "https://medmlx.org"
-Documentation = "https://github.com/MedMLX/medmlx/blob/v0.13.1/README.md"
+Documentation = "https://github.com/MedMLX/medmlx/blob/v0.14.0/README.md"
 Repository = "https://github.com/MedMLX/medmlx"
 Issues = "https://github.com/MedMLX/medmlx/issues"
 
