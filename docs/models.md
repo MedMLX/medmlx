@@ -29,6 +29,33 @@ marked [dev](#development-models) require the development version of nnU-Net.
 | `nnunet-imagecas` | Coronary arterial tree | Coronary CTA | segment (dev) |
 | `nnunet-isles2022` | Ischemic stroke lesions | ADC and DWI brain MRI | segment (dev) |
 | `nnunet-mama-mia` | Breast tumors | Three-phase breast DCE-MRI | segment (dev) |
+| `nnunet-lidc-idri` | 3D lung nodules (>= 3 mm) | Chest CT | segment (dev) |
+| `nnunet-msd-lung` | Non-small cell lung cancer tumors | Chest CT | segment (dev) |
+| `nnunet-atm2022` | Pulmonary airway tree | Chest CT | segment (dev) |
+| `nnunet-aeropath` | Lungs and airways | Chest CT | segment (dev) |
+| `nnunet-ribfrac` | Rib fractures | Chest CT | segment (dev) |
+| `nnunet-cirrmri600` | Cirrhotic and non-cirrhotic liver | T1 or T2 abdominal MRI | segment (dev) |
+| `nnunet-lld-mmri` | Focal liver lesions | Abdominal MRI | segment (dev) |
+| `nnunet-trials2025-task3` | Liver and liver lesions across phases | Abdominal CT | segment (dev) |
+| `nnunet-mre-bowel` | 10 gastrointestinal tract structures | MR enterography | segment (dev) |
+| `nnunet-msd-colon` | Primary colon cancer | Abdominal CT | segment (dev) |
+| `nnunet-nci-isbi2013` | Prostate peripheral zone and central gland | T2 prostate MRI | segment (dev) |
+| `nnunet-msd-prostate` | Prostate peripheral and transition zones | T2 and ADC MRI | segment (dev) |
+| `nnunet-fedbca` | Bladder tumors | Pelvic MRI | segment (dev) |
+| `nnunet-cc-tumor-heterogeneity` | Cervix and cervical tumors | Pelvic MRI | segment (dev) |
+| `nnunet-adrenal-acc-ki67` | Adrenocortical carcinoma | Abdominal CT | segment (dev) |
+| `nnunet-brain-mets-lung-mri` | Brain metastasis whole tumor and core | T1ce and FLAIR MRI | segment (dev) |
+| `nnunet-brats2024-men-rt` | Meningioma radiotherapy gross tumor volume | T1ce brain MRI | segment (dev) |
+| `nnunet-brats2024-gli` | Post-treatment glioma and resection cavity | Four-sequence brain MRI | segment (dev) |
+| `nnunet-brats2024-met` | Brain metastasis necrosis, edema and enhancing tumor | Four-sequence brain MRI | segment (dev) |
+| `nnunet-wmh2017` | White matter hyperintensities | T1 and FLAIR brain MRI | segment (dev) |
+| `nnunet-crossmoda2022-cet1` | Vestibular schwannoma and cochlea | Contrast-enhanced T1 MRI | segment (dev) |
+| `nnunet-tom500` | Nine orbital muscles, nerve, fat and eyeball | T2w orbital MRI | segment (dev) |
+| `nnunet-toothfairy2` | 42 jaw, sinus, canal, restoration and tooth structures | Dental CBCT | segment (dev) |
+| `nnunet-pddca` | Nine head and neck radiotherapy organs at risk | Head and neck CT | segment (dev) |
+| `nnunet-emidec` | Left ventricle, myocardium, infarction and no-reflow | Cardiac LGE MRI | segment (dev) |
+| `nnunet-soft-tissue-sarcoma` | Extremity sarcoma mass and peritumoral edema | Extremity MRI | segment (dev) |
+| `nnunet-msd-hippocampus` | Anterior and posterior hippocampus | Brain MRI | segment (dev) |
 | `mrsegmentator` | Multi-organ MRI segmentation | MRI | segment |
 | `siam` | Whole-head segmentation from any MRI contrast or CT | Head MRI, CT | segment |
 | `siam-v4` | Whole-head tissue cascade (1 mm → 0.5 mm) and sub-region parcellation (SIAM v0.4) | Head MRI, CT | segment (dev) |
@@ -111,19 +138,46 @@ reports these measurements for models added after `nnunet-mlx` 0.11.0.
 | :--- | :--- | ---: |
 | `siam-v4` | 192×192×160 T1 MRI with the 0.5 mm `Head` pass | 13.6 GB |
 | `nnunet-spider` | 200×200×32 lumbar MRI slab | 4.8 GB |
+| `nnunet-toothfairy2` | 40×40×18 jaw CT crop (82×82×54 mm) | 4.8 GB |
 | `nnunet-mama-mia` | 256×200×48 three-channel MRI | 4.7 GB |
 | `nnunet-aortaseg2024` | 512×512×99 abdominal CT | 4.4 GB |
+| `nnunet-lld-mmri` | 320×260×72 abdominal MRI | 4.4 GB |
+| `nnunet-msd-colon` | 512×512×99 abdominal CT | 4.3 GB |
+| `nnunet-crossmoda2022-cet1` | 240×240×155 brain T1ce MRI | 4.2 GB |
 | `nnunet-kits2023` | 512×512×99 abdominal CT | 4.1 GB |
 | `nnunet-imagecas` | 112×100×88 cardiac CT | 4.0 GB |
+| `nnunet-lidc-idri` | 240×200×170 chest CT | 3.7 GB |
+| `nnunet-cirrmri600` | 320×260×72 abdominal MRI | 3.7 GB |
+| `nnunet-adrenal-acc-ki67` | 512×512×99 abdominal CT | 3.7 GB |
+| `nnunet-brain-mets-lung-mri` | 240×240×155 two-channel brain MRI | 3.6 GB |
 | `nnunet-mnms` | 256×256×24 short-axis MRI | 3.5 GB |
+| `nnunet-fedbca` | 256×256×28 pelvic MRI | 3.5 GB |
+| `nnunet-brats2024-men-rt` | 240×240×155 brain T1ce MRI | 3.5 GB |
+| `nnunet-atm2022` | 240×200×170 chest CT | 3.5 GB |
+| `nnunet-nci-isbi2013` | 256×256×28 pelvic MRI | 3.4 GB |
 | `nnunet-veela` | 512×512×46 portal venous CT | 3.4 GB |
 | `nnunet-hepaticvessel` | 512×512×46 portal venous CT | 3.3 GB |
+| `nnunet-ribfrac` | 240×200×170 chest CT | 3.2 GB |
 | `nnunet-atlas2023-liver` | 320×260×72 contrast-enhanced T1 MRI | 3.2 GB |
 | `nnunet-topcow2024` | 112×112×72 brain ROI MRI | 3.2 GB |
 | `nnunet-kipa2022` | 256×180×50 renal CTA crop | 3.1 GB |
+| `nnunet-mre-bowel` | 320×260×72 abdominal MRI | 3.1 GB |
+| `nnunet-trials2025-task3` | 512×512×99 abdominal CT | 3.1 GB |
+| `nnunet-msd-prostate` | 256×256×28 two-channel pelvic MRI | 3.1 GB |
+| `nnunet-tom500` | 100×80×48 orbital MRI slab | 2.9 GB |
+| `nnunet-pddca` | 120×120×60 head and neck CT crop | 2.8 GB |
+| `nnunet-aeropath` | 240×200×170 chest CT | 2.8 GB |
+| `nnunet-wmh2017` | 240×240×155 two-channel brain MRI | 2.8 GB |
+| `nnunet-brats2024-gli` | 240×240×155 four-sequence brain MRI | 2.8 GB |
 | `nnunet-panorama` | 512×512×99 abdominal CT | 2.7 GB |
 | `nnunet-isles2022` | 240×240×155 two-channel brain MRI | 2.4 GB |
 | `nnunet-parse2022` | 240×200×170 chest CT | 2.2 GB |
+| `nnunet-emidec` | 256×256×16 cardiac MRI slab | 2.1 GB |
+| `nnunet-msd-lung` | 240×200×170 chest CT | 2.0 GB |
+| `nnunet-brats2024-met` | 240×240×155 four-sequence brain MRI | 2.0 GB |
+| `nnunet-cc-tumor-heterogeneity` | 256×256×28 pelvic MRI | 1.5 GB |
+| `nnunet-soft-tissue-sarcoma` | 192×160×48 MRI slab | 1.4 GB |
+| `nnunet-msd-hippocampus` | 64×64×48 hippocampus MRI crop | 0.8 GB |
 
 ## Find a model
 

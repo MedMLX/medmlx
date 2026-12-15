@@ -397,6 +397,116 @@ def test_ct_download_includes_separate_mask_bundle_for_offline_setup(
         "nnunet-mama-mia", "mama-mia", "Dataset094_MAMA_MIA",
         "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
     ),
+    (
+        "nnunet-adrenal-acc-ki67", "adrenal-acc-ki67", "Dataset138_Adrenal-ACC-Ki67-Seg",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-aeropath", "aeropath", "Dataset026_AeroPath",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-atm2022", "atm2022", "Dataset095_ATM2022",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-brain-mets-lung-mri", "brain-mets-lung-mri",
+        "Dataset326_Brain-Mets-Lung-MRI-Path-Segs",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-brats2024-gli", "brats2024-gli", "Dataset226_BraTS2024-BraTS-GLI",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-brats2024-men-rt", "brats2024-men-rt", "Dataset086_BraTS2024_Task03_Meningioma",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-brats2024-met", "brats2024-met", "Dataset087_BraTS2024_Task04_BrainMetastases",
+        "nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    (
+        "nnunet-cc-tumor-heterogeneity", "cc-tumor-heterogeneity",
+        "Dataset098_cc_tumor_heterogeneity",
+        "nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    (
+        "nnunet-cirrmri600", "cirrmri600", "Dataset197_LiverCirrMRI",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-crossmoda2022-cet1", "crossmoda2022-cet1", "Dataset206_crossmoda22_sourceseq",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-emidec", "emidec", "Dataset102_emidec",
+        "nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    (
+        "nnunet-fedbca", "fedbca", "Dataset277_BladderCancerMRI_semantic",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-lidc-idri", "lidc-idri", "Dataset237_LIDC",
+        "nnUNetTrainerDiceCELoss_noSmooth__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-lld-mmri", "lld-mmri", "Dataset167_LLD_MMRI",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-mre-bowel", "mre-bowel", "Dataset146_MRE_Bowel",
+        "nnUNetTrainer_onlyMirror01__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-msd-colon", "msd-colon", "Dataset010_Colon",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-msd-hippocampus", "msd-hippocampus", "Dataset004_Hippocampus",
+        "nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    (
+        "nnunet-msd-lung", "msd-lung", "Dataset006_Lung",
+        "nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    (
+        "nnunet-msd-prostate", "msd-prostate", "Dataset005_Prostate",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-nci-isbi2013", "nci-isbi2013", "Dataset083_NCI-ISBI_prostate",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-pddca", "pddca", "Dataset111_PDDCA",
+        "nnUNetTrainer_onlyMirror01__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-ribfrac", "ribfrac", "Dataset015_RibFrac",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-soft-tissue-sarcoma", "soft-tissue-sarcoma", "Dataset115_soft-tissue-sarcoma-mr",
+        "nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    (
+        "nnunet-tom500", "tom500", "Dataset152_TOM500",
+        "nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    (
+        "nnunet-toothfairy2", "toothfairy2", "Dataset119_ToothFairy2_All",
+        "nnUNetTrainer_onlyMirror01_DASegOrd0__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-trials2025-task3", "trials2025-task3", "Dataset372_TriALS_Task3_all_phases",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-wmh2017", "wmh2017", "Dataset080_WMHSegChallenge",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
 ])
 def test_nnunet_hub_selects_only_the_named_full_training_checkpoint(
     cache: Path, monkeypatch: pytest.MonkeyPatch,

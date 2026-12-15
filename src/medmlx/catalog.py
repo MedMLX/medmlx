@@ -150,6 +150,191 @@ CHECKPOINTS = (
         "Weights use CC BY-NC 4.0.",
     ),
     Checkpoint(
+        "lidc-idri", "LIDC-IDRI lung nodules", "nnunet-lidc-idri",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_lidc-idri", "Dataset237_LIDC",
+        ("Chest CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Lung nodules (>= 3 mm). Weights use CC BY 3.0.",
+    ),
+    Checkpoint(
+        "msd-lung", "MSD Lung NSCLC tumor", "nnunet-msd-lung",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_msd-lung", "Dataset006_Lung",
+        ("Chest CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Non-small cell lung cancer tumor. "
+        "Weights use CC BY-SA 4.0.",
+    ),
+    Checkpoint(
+        "atm2022", "ATM22 airway tree", "nnunet-atm2022",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_atm2022", "Dataset095_ATM2022",
+        ("Chest CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Pulmonary airway tree. Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "aeropath", "AeroPath lungs and airways", "nnunet-aeropath",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_aeropath", "Dataset026_AeroPath",
+        ("Chest CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Lungs and airways on chest CT. Weights use CC BY 4.0.",
+    ),
+    Checkpoint(
+        "ribfrac", "RibFrac rib fractures", "nnunet-ribfrac",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_ribfrac", "Dataset015_RibFrac",
+        ("Chest CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Rib fracture segmentation. Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "cirrmri600", "CirrMRI600+ cirrhotic liver MRI", "nnunet-cirrmri600",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_cirrmri600", "Dataset197_LiverCirrMRI",
+        ("T1 or T2 abdominal MRI",), "named_adapter",
+        "Automatic fold_all download. Liver segmentation including cirrhosis on T1 or T2 MRI. "
+        "Weights use CC BY 4.0.",
+    ),
+    Checkpoint(
+        "lld-mmri", "LLD-MMRI focal liver lesions", "nnunet-lld-mmri",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_lld-mmri", "Dataset167_LLD_MMRI",
+        ("Abdominal liver MRI",), "named_adapter",
+        "Automatic fold_all download. Focal liver lesion segmentation on single-phase MRI. "
+        "Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "trials2025-task3", "TriALS 2025 multi-phase CT liver lesions",
+        "nnunet-trials2025-task3",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_trials2025-task3",
+        "Dataset372_TriALS_Task3_all_phases", ("Abdominal CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Liver and liver lesion segmentation across CT phases. "
+        "Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "mre-bowel", "MRE Bowel GI tract MRI", "nnunet-mre-bowel",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_mre-bowel", "Dataset146_MRE_Bowel",
+        ("MR enterography",), "named_adapter",
+        "Automatic fold_all download. 10 gastrointestinal tract structures on MR enterography. "
+        "Weights use CC BY 4.0.",
+    ),
+    Checkpoint(
+        "msd-colon", "MSD Colon primary tumor", "nnunet-msd-colon",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_msd-colon", "Dataset010_Colon",
+        ("Abdominal CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Primary colon cancer segmentation. "
+        "Weights use CC BY-SA 4.0.",
+    ),
+    Checkpoint(
+        "nci-isbi2013", "NCI-ISBI 2013 prostate zones T2 MRI", "nnunet-nci-isbi2013",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_nci-isbi2013", "Dataset083_NCI-ISBI_prostate",
+        ("T2-weighted prostate MRI",), "named_adapter",
+        "Automatic fold_all download. Peripheral zone and central gland on T2 MRI. "
+        "Weights use CC BY 3.0.",
+    ),
+    Checkpoint(
+        "msd-prostate", "MSD Prostate zones T2+ADC MRI", "nnunet-msd-prostate",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_msd-prostate", "Dataset005_Prostate",
+        ("T2", "ADC"), "named_adapter",
+        "Automatic fold_all download. Peripheral and transition zones on co-registered T2 "
+        "and ADC MRI. Weights use CC BY-SA 4.0.",
+    ),
+    Checkpoint(
+        "fedbca", "FedBCa bladder tumor MRI", "nnunet-fedbca",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_fedbca",
+        "Dataset277_BladderCancerMRI_semantic", ("Pelvic MRI",), "named_adapter",
+        "Automatic fold_all download. Bladder tumor segmentation on MRI. Weights use CC BY 4.0.",
+    ),
+    Checkpoint(
+        "cc-tumor-heterogeneity", "Cervical cancer MRI", "nnunet-cc-tumor-heterogeneity",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_cc-tumor-heterogeneity",
+        "Dataset098_cc_tumor_heterogeneity", ("Pelvic MRI",), "named_adapter",
+        "Automatic fold_all download. Cervix and cervical tumor on MRI. Weights use CC BY 4.0.",
+    ),
+    Checkpoint(
+        "adrenal-acc-ki67", "Adrenal ACC-Ki67 carcinoma CT", "nnunet-adrenal-acc-ki67",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_adrenal-acc-ki67",
+        "Dataset138_Adrenal-ACC-Ki67-Seg", ("Abdominal CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Adrenocortical carcinoma on CT. Weights use CC BY 4.0.",
+    ),
+    Checkpoint(
+        "brain-mets-lung-mri", "Brain metastases lung MRI", "nnunet-brain-mets-lung-mri",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_brain-mets-lung-mri",
+        "Dataset326_Brain-Mets-Lung-MRI-Path-Segs", ("T1CE", "FLAIR"), "named_adapter",
+        "Automatic fold_all download. Brain metastasis whole tumor and core on co-registered "
+        "T1ce and FLAIR MRI. Weights use CC BY 4.0.",
+    ),
+    Checkpoint(
+        "brats2024-men-rt", "BraTS 2024 meningioma radiotherapy MRI",
+        "nnunet-brats2024-men-rt",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-men-rt",
+        "Dataset086_BraTS2024_Task03_Meningioma", ("T1ce brain MRI",), "named_adapter",
+        "Automatic fold_all download. Meningioma gross tumor volume on T1ce MRI. "
+        "Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "brats2024-gli", "BraTS 2024 post-treatment glioma MRI", "nnunet-brats2024-gli",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-gli",
+        "Dataset226_BraTS2024-BraTS-GLI", ("T1", "T1C", "T2W", "T2F"), "named_adapter",
+        "Automatic fold_all download. Post-treatment glioma NETC, SNFH, ET and resection "
+        "cavity on four co-registered MRI sequences. Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "brats2024-met", "BraTS 2024 brain metastases MRI", "nnunet-brats2024-met",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-met",
+        "Dataset087_BraTS2024_Task04_BrainMetastases",
+        ("T1", "T1ce", "T2", "FLAIR"), "named_adapter",
+        "Automatic fold_all download. Brain metastasis subregions on four co-registered MRI "
+        "sequences. Weights use CC BY-NC 4.0 (research/educational only; cite UCSF-BMSR).",
+    ),
+    Checkpoint(
+        "wmh2017", "WMH 2017 white matter hyperintensities MRI", "nnunet-wmh2017",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_wmh2017", "Dataset080_WMHSegChallenge",
+        ("T1", "FLAIR"), "named_adapter",
+        "Automatic fold_all download. White matter hyperintensities on co-registered T1 and "
+        "FLAIR brain MRI. Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "crossmoda2022-cet1", "crossMoDA 2022 vestibular schwannoma MRI",
+        "nnunet-crossmoda2022-cet1",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_crossmoda2022-cet1",
+        "Dataset206_crossmoda22_sourceseq", ("Contrast-enhanced T1 MRI",), "named_adapter",
+        "Automatic fold_all download. Vestibular schwannoma and cochlea on ceT1 MRI. "
+        "Weights use CC BY-NC-SA 4.0.",
+    ),
+    Checkpoint(
+        "tom500", "TOM500 orbital MRI", "nnunet-tom500",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_tom500", "Dataset152_TOM500",
+        ("T2-weighted orbital MRI",), "named_adapter",
+        "Automatic fold_all download. Nine orbital structures on T2w MRI. Weights use CC0 1.0.",
+    ),
+    Checkpoint(
+        "toothfairy2", "ToothFairy2 dental CBCT", "nnunet-toothfairy2",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_toothfairy2", "Dataset119_ToothFairy2_All",
+        ("Dental cone-beam CT (HU)",), "named_adapter",
+        "Automatic fold_all download. 42 dental and maxillofacial structures on CBCT. "
+        "Weights use CC BY-SA 4.0.",
+    ),
+    Checkpoint(
+        "pddca", "PDDCA head and neck OARs CT", "nnunet-pddca",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_pddca", "Dataset111_PDDCA",
+        ("Head and neck CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Nine head and neck radiotherapy organs at risk on CT. "
+        "Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "emidec", "EMIDEC myocardial infarction LGE MRI", "nnunet-emidec",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_emidec", "Dataset102_emidec",
+        ("Late gadolinium enhancement cardiac MRI",), "named_adapter",
+        "Automatic fold_all download. Region-based cavity (1), myocardium (2), myocardial "
+        "infarction (3) and no-reflow (4). Weights use CC BY-NC-SA 4.0.",
+    ),
+    Checkpoint(
+        "soft-tissue-sarcoma", "Soft-tissue sarcoma MRI", "nnunet-soft-tissue-sarcoma",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_soft-tissue-sarcoma",
+        "Dataset115_soft-tissue-sarcoma-mr", ("Extremity MRI",), "named_adapter",
+        "Automatic fold_all download. Extremity sarcoma peritumoral edema and tumor mass on "
+        "MRI. Weights use CC BY 3.0.",
+    ),
+    Checkpoint(
+        "msd-hippocampus", "MSD Hippocampus MRI", "nnunet-msd-hippocampus",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_msd-hippocampus", "Dataset004_Hippocampus",
+        ("Brain MRI",), "named_adapter",
+        "Automatic fold_all download. Anterior and posterior hippocampus on brain MRI. "
+        "Weights use CC BY-SA 4.0.",
+    ),
+    Checkpoint(
         "autopet-ii-zenodo-8362371", "AutoPET II PET/CT tumor", "nnunet-autopet",
         "https://zenodo.org/records/8362371", "Dataset221_AutoPETII_2023",
         ("CT (HU)", "FDG PET (SUV)"), "named_adapter",

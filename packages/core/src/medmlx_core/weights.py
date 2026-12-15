@@ -146,6 +146,14 @@ _SOURCES = {
     "mlx-segment-ctmr": _HubSource(
         "MedMLX/vista3d-ctmr-mlx", revision="f94d15a85b45c9fd4f179d21989a771f2b226d2d"
     ),
+    "nnunet-adrenal-acc-ki67": _nnunet_hub(
+        "adrenal-acc-ki67", "Dataset138_Adrenal-ACC-Ki67-Seg",
+        "04b83e3af6b5a7e3803e0d40ec0fa0be5d7307ca",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-aeropath": _nnunet_hub(
+        "aeropath", "Dataset026_AeroPath", "c17104b531ca2d07b6c4a9f1035518137e676f49",
+    ),
     "nnunet-aortaseg2024": _nnunet_hub(
         "aortaseg2024", "Dataset021_CTAAorta", "da6e5bf581f58bad6542421597c50d7000facb38",
         variant="nnUNetTrainerNoMirroring__nnUNetResEncUNetMPlans__3d_fullres",
@@ -153,11 +161,55 @@ _SOURCES = {
     "nnunet-atlas2023-liver": _nnunet_hub(
         "atlas2023-liver", "Dataset097_atlas_bourgogne", "7710a8f5ceeeabfe5025dfedc9ac6ae97a59996c",
     ),
+    "nnunet-atm2022": _nnunet_hub(
+        "atm2022", "Dataset095_ATM2022", "01db5062f1c7401195c41ef4da04a868a25c2a2e",
+    ),
     "nnunet-autopet": _HubSource(
         "MedMLX/nnunet-autopet-mlx", revision="64e9347665d1a5c17b3b0a3417569f3f23cbb17c"
     ),
+    "nnunet-brain-mets-lung-mri": _nnunet_hub(
+        "brain-mets-lung-mri", "Dataset326_Brain-Mets-Lung-MRI-Path-Segs",
+        "260155bdeece787e054b3cc882f50315e84d75b8",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
     "nnunet-brats2021": _HubSource(
         "MedMLX/nnunet-brats-mlx", revision="5c409d77a739d32d64fd06f15e51616fbc599212"
+    ),
+    "nnunet-brats2024-gli": _nnunet_hub(
+        "brats2024-gli", "Dataset226_BraTS2024-BraTS-GLI",
+        "cda8fd13175a76a756305dd133caa46c5355ede8",
+    ),
+    "nnunet-brats2024-men-rt": _nnunet_hub(
+        "brats2024-men-rt", "Dataset086_BraTS2024_Task03_Meningioma",
+        "d7d17aa6faec66dcc66246f99e7aa248b1296163",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-brats2024-met": _nnunet_hub(
+        "brats2024-met", "Dataset087_BraTS2024_Task04_BrainMetastases",
+        "9e94a8a2bf592f597f56e5fe450378081db78b18",
+        variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    "nnunet-cc-tumor-heterogeneity": _nnunet_hub(
+        "cc-tumor-heterogeneity", "Dataset098_cc_tumor_heterogeneity",
+        "5bec3e07d0c36fd9af061923977bcb1e0c68d2f3",
+        variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    "nnunet-cirrmri600": _nnunet_hub(
+        "cirrmri600", "Dataset197_LiverCirrMRI", "f76ca63ca85b63a783c8251e98f5b280a202dc83",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-crossmoda2022-cet1": _nnunet_hub(
+        "crossmoda2022-cet1", "Dataset206_crossmoda22_sourceseq",
+        "488e1840016a284c44cbaee521e477dbfb968d2a",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-emidec": _nnunet_hub(
+        "emidec", "Dataset102_emidec", "19dd9f0c1da05220d31bab454a9e85ba45a4c55d",
+        variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    "nnunet-fedbca": _nnunet_hub(
+        "fedbca", "Dataset277_BladderCancerMRI_semantic",
+        "aeb2b6743a636458372a0dc3e59cd167d6581ba3",
     ),
     "nnunet-hepaticvessel": _nnunet_hub(
         "msd-hepaticvessel", "Dataset008_HepaticVessel", "df887f3a3be3b7a3cc396cfc68556658573c2736",
@@ -177,8 +229,16 @@ _SOURCES = {
         "kits2023", "Dataset220_KiTS2023", "85ce6e4caf808257579ffcc7d0b1d28181b53eea",
         variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
     ),
+    "nnunet-lidc-idri": _nnunet_hub(
+        "lidc-idri", "Dataset237_LIDC", "5049c0a96718c3dd897a51a3df9bb03b74721ac7",
+        variant="nnUNetTrainerDiceCELoss_noSmooth__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
     "nnunet-liver": _HubSource(
         "MedMLX/nnunet-liver-mlx", revision="efdb43a4944f5e9deb7890b8a122218972685fee"
+    ),
+    "nnunet-lld-mmri": _nnunet_hub(
+        "lld-mmri", "Dataset167_LLD_MMRI", "b28eefddb6ab02bb0e2ed5eca894d52f8fc01c7b",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
     ),
     "nnunet-mama-mia": _nnunet_hub(
         "mama-mia", "Dataset094_MAMA_MIA", "aec34399857bd1d7961ebe840b95179ec9495d31",
@@ -186,6 +246,28 @@ _SOURCES = {
     ),
     "nnunet-mnms": _nnunet_hub(
         "mnms", "Dataset101_MnMs1_SA", "56982933db7409484fec52bbfc4acf7627f7b44e",
+    ),
+    "nnunet-mre-bowel": _nnunet_hub(
+        "mre-bowel", "Dataset146_MRE_Bowel", "2ecc2a528412d38db795d4a3007ed253305be1bf",
+        variant="nnUNetTrainer_onlyMirror01__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    "nnunet-msd-colon": _nnunet_hub(
+        "msd-colon", "Dataset010_Colon", "99587ff9d151b943062b6fa783aa494b0f1fdbbd",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-msd-hippocampus": _nnunet_hub(
+        "msd-hippocampus", "Dataset004_Hippocampus", "8ae0a40d04264b3f47acb769506a0a6d7ad4b79b",
+        variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    "nnunet-msd-lung": _nnunet_hub(
+        "msd-lung", "Dataset006_Lung", "583a9ce1f8ca59023671a367c09a83595a075b83",
+        variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    "nnunet-msd-prostate": _nnunet_hub(
+        "msd-prostate", "Dataset005_Prostate", "f7159ca1f3ee756fe75a05c07f4b7731d9ab233c",
+    ),
+    "nnunet-nci-isbi2013": _nnunet_hub(
+        "nci-isbi2013", "Dataset083_NCI-ISBI_prostate", "9bf5989c2c3dd9fa6f173dad3e8561bbc8c99ef1",
     ),
     "nnunet-pancreas": _HubSource(
         "MedMLX/nnunet-pancreas-mlx", revision="d343c069000c65e20bf74cb8cba3f4867cbcb557"
@@ -198,16 +280,44 @@ _SOURCES = {
         "parse2022", "Dataset110_Parse22", "1b30394595ec0d37d52631840e2839c4867c4c47",
         variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
     ),
+    "nnunet-pddca": _nnunet_hub(
+        "pddca", "Dataset111_PDDCA", "5ae9d7916a1557bfdec2c67cbbd306a44b28ecfe",
+        variant="nnUNetTrainer_onlyMirror01__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    "nnunet-ribfrac": _nnunet_hub(
+        "ribfrac", "Dataset015_RibFrac", "326bc0f7edd730b705014c50e1165ae05c5e54ef",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-soft-tissue-sarcoma": _nnunet_hub(
+        "soft-tissue-sarcoma", "Dataset115_soft-tissue-sarcoma-mr",
+        "8a80a69f4efa242eb8b54886695a589c127bca39",
+        variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
     "nnunet-spider": _nnunet_hub(
         "spider", "Dataset116_spider", "866f0d7f5374b6380e45bdbb04aee13126635989",
         variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-tom500": _nnunet_hub(
+        "tom500", "Dataset152_TOM500", "0fa6af86285442ac7a56bd25d6f0bc15236ef880",
+        variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    "nnunet-toothfairy2": _nnunet_hub(
+        "toothfairy2", "Dataset119_ToothFairy2_All", "78415961a2670ca3fd8e9942d50b084994dab6e0",
+        variant="nnUNetTrainer_onlyMirror01_DASegOrd0__nnUNetResEncUNetLPlans__3d_fullres",
     ),
     "nnunet-topcow2024": _nnunet_hub(
         "topcow2024", "Dataset244_TopCoW24", "081fab12cb7874103edf10826ecbf3ce318366e9",
         variant="nnUNetTrainer_onlyMirror01__nnUNetResEncUNetMPlans__3d_fullres",
     ),
+    "nnunet-trials2025-task3": _nnunet_hub(
+        "trials2025-task3", "Dataset372_TriALS_Task3_all_phases",
+        "a4f5af61ed889a1400e5dc7632a47433a06a2bbb",
+    ),
     "nnunet-veela": _nnunet_hub(
         "veela", "Dataset164_VEELA2025", "552934d9fb8b694d1716f46d062b475f30f3f4a0",
+    ),
+    "nnunet-wmh2017": _nnunet_hub(
+        "wmh2017", "Dataset080_WMHSegChallenge", "39304d450d63fb1269e177edb3ebe322e9f87e3d",
     ),
     "radimagenet-densenet121": _HubSource(
         "MedMLX/radimagenet-mlx", filename="RadImageNet-DenseNet121_notop.safetensors",
