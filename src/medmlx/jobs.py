@@ -104,6 +104,11 @@ def worker_environment(*, control_dir: Path, cwd: Path) -> dict[str, str]:
 
 _worker_environment = worker_environment
 
+# Workers that keep one model loaded across cases. libmalloc otherwise keeps freed
+# large host blocks dirty for reuse, so the footprint grows with each case and ends
+# above a one-shot run of the cohort's largest case.
+_RESIDENT_RUNS = frozenset({"medmlx.cohort:run", "medmlx.cohort:serve"})
+
 
 @dataclass
 class Job:
@@ -313,6 +318,9 @@ class Jobs:
             if is_cohort:
                 launch_arguments = {**launch_arguments, "restricted": True}
         request_path = control_dir / "request.json"
+        environment = _worker_environment(control_dir=control_dir, cwd=cwd)
+        if run in _RESIDENT_RUNS:
+            environment["MallocLargeCache"] = "0"
         try:
             request_path.write_text(
                 json.dumps({"run": run, "arguments": launch_arguments}, allow_nan=False),
@@ -334,7 +342,7 @@ class Jobs:
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     # A native crash in MLX or a model then leaves a traceback in worker.log.
-                    env=_worker_environment(control_dir=control_dir, cwd=cwd),
+                    env=environment,
                     start_new_session=os.name != "nt",
                     pass_fds=tuple(fd for fd in (lock, channel_fd) if fd is not None),
                 )

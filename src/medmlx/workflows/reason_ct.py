@@ -59,9 +59,10 @@ def readiness() -> dict[str, object]:
         }
     from mlx_reason_ct.medmlx import load_model
 
-    # The workflow reads parsed tool calls and opens its session with
-    # prefill_reuse, both added in mlx-reason-ct 0.8.
-    supported = "prefill_reuse" in signature(load_model).parameters
+    # The workflow opens its session with prefill_reuse (added in mlx-reason-ct 0.8)
+    # and names the CT in each session call; earlier releases take it in load_model.
+    parameters = signature(load_model).parameters
+    supported = "prefill_reuse" in parameters and "image_path" not in parameters
     return {
         "ready": supported,
         "reason": None if supported else "Reason-CT provider lacks the tool conversation API",

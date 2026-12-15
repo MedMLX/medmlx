@@ -296,7 +296,14 @@ def providers(monkeypatch: pytest.MonkeyPatch, responses: list[str]) -> list[Rea
     """
     sessions: list[ReasonSession] = []
 
-    def reason(*, output_dir: Path, response_choices: object = None, **arguments: object) -> object:
+    def reason(
+        *,
+        image_path: Path,
+        anatomy_region: str,
+        output_dir: Path,
+        response_choices: object = None,
+        **arguments: object,
+    ) -> object:
         output_dir.mkdir(parents=True)
         if response_choices is None:
             report = "Candidate-001 was segmented. <script>alert('unsafe')</script>"
@@ -325,7 +332,7 @@ def providers(monkeypatch: pytest.MonkeyPatch, responses: list[str]) -> list[Rea
     def spec(name: str) -> registry.ModelSpec:
         return registry.ModelSpec(name, name, "test", name, None, None, None, None, name)
 
-    def load_reason(**_arguments: object) -> ReasonSession:
+    def load_reason(*, weights_path: Path, prefill_reuse: str) -> ReasonSession:
         sessions.append(ReasonSession(reason))
         return sessions[-1]
 

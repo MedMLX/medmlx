@@ -62,7 +62,17 @@ def run(*, allowed, denied):
         "allowed": os.environ.get(allowed),
         "denied_present": denied in os.environ,
         "control_configured": bool(os.environ.get("MEDMLX_WORKER_CONTROL_DIR")),
+        "malloc_large_cache": os.environ.get("MallocLargeCache"),
     }
+
+class Prepared:
+    def run(self, **case):
+        return run(**case)
+    def close(self):
+        pass
+
+def prepare():
+    return Prepared()
 """
 
 _ZOMBIE_SUPERVISOR = """
@@ -157,8 +167,10 @@ def test_restricted_request_pins_its_input_and_output_directory(tmp_path: Path) 
         jobs.close()
 
 
+@pytest.mark.parametrize("cohort", [False, True])
 def test_worker_receives_runtime_configuration_without_unrelated_secrets(
     model_site: Path, tmp_path: Path, worker_site: Path, monkeypatch: pytest.MonkeyPatch,
+    cohort: bool,
 ) -> None:
     set_mlx(model_site, BROKEN_MLX)
     (worker_site / "environment_runner.py").write_text(_ENVIRONMENT_RUNNER)
@@ -166,13 +178,24 @@ def test_worker_receives_runtime_configuration_without_unrelated_secrets(
     monkeypatch.setenv("OPENAI_API_KEY", "must-not-reach-worker")
     jobs = Jobs(tmp_path)
     try:
-        job = jobs.start("environment-test", "environment_runner:run",
-                         {"allowed": "MEDMLX_TEST_SETTING", "denied": "OPENAI_API_KEY"})
+        case: dict[str, JsonValue] = {"allowed": "MEDMLX_TEST_SETTING", "denied": "OPENAI_API_KEY"}
+        job = (jobs.start("environment-test", "medmlx.cohort:run",
+                          {"prepare": "environment_runner:prepare", "operation": "run",
+                           "preparation": {}, "cases": [case]})
+               if cohort else jobs.start("environment-test", "environment_runner:run", case))
         job.process.wait(timeout=5)
         payload = jobs.get(job.job_id).to_payload()
         assert payload["state"] == "completed", payload["log_tail"]
-        assert payload.get("result") == {
+        result = payload.get("result")
+        if cohort:
+            assert isinstance(result, dict)
+            cases = result["cases"]
+            assert isinstance(cases, list) and isinstance(cases[0], dict)
+            result = cases[0]["result"]
+        # A model held across cases must not keep freed large host blocks dirty.
+        assert result == {
             "allowed": "enabled", "denied_present": False, "control_configured": True,
+            "malloc_large_cache": "0" if cohort else None,
         }
         assert "measured_peak_memory_gb" not in payload
     finally:

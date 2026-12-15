@@ -124,7 +124,7 @@ def _answer(result: object) -> tuple[str, Mapping[str, object]]:
 
 
 class _ReasonSession(Protocol):
-    """The Reason-CT ``load_model`` session: reports about one CT, then ``close``."""
+    """The Reason-CT ``load_model`` session: reports about the CT each call names."""
 
     def run(self, **arguments: object) -> object: ...
 
@@ -197,9 +197,7 @@ def execute(
     # own comparison. The wording of the free-text interpretation can differ from a
     # one-shot report at a near-tie token.
     session_options: dict[str, object] = {
-        "image_path": image_path,
         "weights_path": reason_weights_path,
-        "anatomy_region": "chest",
         "prefill_reuse": "fast",
     }
     inspect.signature(load_reason).bind(**session_options)
@@ -236,9 +234,8 @@ def execute(
         scan = prepare_scan(
             image_path, output_dir / "working_ct.nii.gz", assume_mm=limits.assume_mm
         )
-        reason = cast(
-            _ReasonSession, load_reason(**session_options | {"image_path": scan.working_path})
-        )
+        reason = cast(_ReasonSession, load_reason(**session_options))
+        ct: dict[str, object] = {"image_path": scan.working_path, "anatomy_region": "chest"}
         assert scan.original.affine is not None and scan.working.affine is not None
         record["geometry"] = {
             "source_shape": list(scan.original.shape),
@@ -285,6 +282,7 @@ def execute(
             _write_record(journal, record)
             response, details = _answer(
                 reason.run(
+                    **ct,
                     output_dir=step_dir,
                     prompt=request,
                     tools=TOOLS,
@@ -376,6 +374,7 @@ def execute(
                     "score_threshold": limits.score_threshold,
                 }
                 interpretation = reason.run(
+                    **ct,
                     output_dir=output_dir / "interpretation",
                     max_new_tokens=limits.max_new_tokens,
                     prompt=(
