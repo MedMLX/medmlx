@@ -3,18 +3,36 @@
 import sys
 from importlib import import_module
 from pathlib import Path
+from typing import Protocol, cast
 
 import torch
 
 from medmlx_convert import export_and_check, load_bundle_network, recipe_args
-from medmlx_convert.boundary import Module, as_tensor, attribute, module, module_class, tensor
+from medmlx_convert.boundary import as_int, as_module, as_tensor
 from medmlx_convert.check import check_source_outputs
 from medmlx_convert.image_inputs import ct_tensor
 from medmlx_convert.provenance import BuildSource
 from medmlx_convert.rewrites import COREAI_3D, COREML_3D, ModuleSwap
 
 
-class LowRankBlockAttention(Module):
+class _WeightedModule(Protocol):
+    """Linear projection exposing its weight tensor."""
+
+    weight: torch.Tensor
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor: ...
+
+
+class _BundleAttention(Protocol):
+    """Expected attributes of the bundle's ``Attention`` module."""
+
+    num_heads: int
+    scale: float
+    qkv: _WeightedModule
+    proj: torch.nn.Module
+
+
+class LowRankBlockAttention(torch.nn.Module):
     """NesT block attention with tensors of rank 4 or less; Core ML caps tensor rank at 5.
 
     Same math as the bundle's Attention, including its output channel order, which puts
@@ -24,11 +42,14 @@ class LowRankBlockAttention(Module):
     def __init__(self, attention: torch.nn.Module) -> None:
         """Keep the source head count, scale and the QKV and output projections."""
         super().__init__()
-        heads, scale = attribute(attention, "num_heads"), attribute(attention, "scale")
-        if not isinstance(heads, int) or not isinstance(scale, float):
+        source = cast(_BundleAttention, attention)
+        heads = as_int(source.num_heads, "num_heads")
+        scale = source.scale
+        if not isinstance(scale, float):
             raise TypeError("expected the bundle's Attention with int num_heads, float scale")
         self.heads, self.scale = heads, scale
-        self.qkv, self.proj = module(attention, "qkv"), module(attention, "proj")
+        self.qkv = as_module(source.qkv, "qkv")
+        self.proj = as_module(source.proj, "proj")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Run block attention in rank-4 tensors and restore block and channel order."""
@@ -51,7 +72,10 @@ model = bundle.model
 source = BuildSource.capture(Path(__file__), bundle.checkpoint,
                              origin=bundle.origin, configuration=bundle.configuration)
 # Importable once the bundle's scripts directory is on the path.
-Attention = module_class(import_module("scripts.networks.nest_transformer_3D"), "Attention")
+raw_attention = getattr(import_module("scripts.networks.nest_transformer_3D"), "Attention", None)
+if not isinstance(raw_attention, type) or not issubclass(raw_attention, torch.nn.Module):
+    raise TypeError("scripts.networks.nest_transformer_3D.Attention is not a torch.nn.Module class")
+Attention: type[torch.nn.Module] = raw_attention
 
 # Exercise the layout rewrite independently with every source attention's learned weights.
 attention_inputs: dict[str, torch.Tensor] = {}
@@ -62,7 +86,7 @@ with torch.no_grad():
         if type(attention) is not Attention:
             continue
         name = f"attention_{len(attention_inputs)}"
-        channels = tensor(module(attention, "qkv"), "weight").shape[1]
+        channels = as_tensor(cast(_BundleAttention, attention).qkv.weight, "qkv.weight").shape[1]
         features = torch.randn((1, 3, 5, channels), generator=torch.Generator().manual_seed(0))
         attention_inputs[name] = features
         source_outputs.append(as_tensor(attention(features)))

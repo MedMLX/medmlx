@@ -10,9 +10,8 @@ from numerical import assert_reference
 
 from medmlx_core.channel_last import ChannelLastGraph
 from medmlx_core.runtime import import_mlx
-from medmlx_core.typing import MlxRuntime
 
-mx = cast(MlxRuntime, import_mlx())
+mx = import_mlx()
 make_array = mx.array
 
 
@@ -31,6 +30,40 @@ def assert_stage(actual: mlx.array, expected: HostArray, *, budget: str = "graph
     mx.eval(actual)
     host = cast(HostArray, np.asarray(actual))
     assert_reference(host, expected, budget=budget)
+
+
+def test_attention_windows_preserve_spatial_token_order() -> None:
+    graph = ChannelLastGraph({}, mx=mx)
+    volume = np.arange(2 * 6 * 4 * 6 * 2, dtype=np.float32).reshape(2, 6, 4, 6, 2)
+    window = (3, 2, 2)
+    tokens = np.stack([
+        batch[z:z + 3, y:y + 2, x:x + 2].reshape(-1, 2)
+        for batch in volume
+        for z in range(0, 6, 3)
+        for y in range(0, 4, 2)
+        for x in range(0, 6, 2)
+    ])
+    partitioned = graph.partition(make_array(volume), window)
+    assert_stage(partitioned, tokens, budget="exact")
+    restored = graph.reverse(make_array(tokens), window, volume.shape)
+    assert_stage(restored, volume, budget="exact")
+
+
+@pytest.mark.parametrize("dtype", [mlx.float32, mlx.float16])
+def test_linear_preserves_projection_rounding_before_bias(dtype: mlx.Dtype) -> None:
+    """A fused FP16 bias would skip the rounding of the projection itself."""
+    rng = np.random.default_rng(322)
+    x = make_array(rng.standard_normal((2, 3, 7, 48), dtype=np.float32), dtype)
+    weight = make_array(rng.standard_normal((144, 48), dtype=np.float32), dtype)
+    bias = make_array(rng.standard_normal(144, dtype=np.float32), dtype)
+    graph = ChannelLastGraph({"qkv.weight": weight, "qkv.bias": bias}, mx=mx)
+    product = x @ weight.T
+    mx.eval(product)
+    actual = graph.linear(x, "qkv")
+    assert actual.dtype == dtype
+    np.testing.assert_array_equal(
+        np.asarray(actual, dtype=np.float32), np.asarray(product + bias, dtype=np.float32),
+    )
 
 
 @pytest.mark.parametrize("case", ["2d", "3d"])

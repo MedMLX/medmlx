@@ -74,8 +74,8 @@ def group_norm_ncdhw(
         eps: Variance epsilon.
 
     Raises:
-        ValueError: ``array`` is not rank 5 or ``C`` is not divisible by a nonzero ``num_groups``.
-        ZeroDivisionError: ``num_groups`` is zero.
+        ValueError: ``array`` is not rank 5, ``num_groups`` is not positive, or
+            ``C`` is not divisible by ``num_groups``.
     """
 
     require_ncdhw(array, name="group_norm input")
@@ -323,6 +323,10 @@ def _split_convolution_ncdhw(
         out_split *= 2
         out_overlap *= 2
     elif out_other > 0 and in_other // out_other == 2:
+        if out_split % 2 != 0 or out_overlap % 2 != 0:
+            raise ValueError(
+                f"Expected even split_size={out_split} and overlap={out_overlap} for 2x downsample"
+            )
         out_split //= 2
         out_overlap //= 2
     cropped: list[Array] = []

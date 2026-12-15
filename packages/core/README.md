@@ -1,16 +1,22 @@
+<div align="center">
+
 # medmlx-core
 
 Shared MLX building blocks for MedMLX medical imaging models on Apple Silicon.
 
-[Models and weights](https://huggingface.co/MedMLX)
-
+[![PyPI](https://img.shields.io/pypi/v/medmlx-core)](https://pypi.org/project/medmlx-core/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/medmlx-core.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
+[![MedMLX](https://img.shields.io/badge/MedMLX-core-A51C30)](https://github.com/MedMLX/medmlx)
 
-- 3D convolutions, resampling and sliding-window inference
-- Tensor layouts, precision helpers and checkpoint conversion
-- Saved-graph inference and registration geometry
+[MedMLX](https://github.com/MedMLX/medmlx) · [Browse models](https://medmlx.org/models/) · [Weights](https://huggingface.co/MedMLX)
 
 **Apple Silicon · Metal · Python 3.13 / 3.14** · [uv](https://docs.astral.sh/uv/)
+
+</div>
+
+- 3D convolutions, resampling and sliding-window inference
+- Tensor layouts, precision helpers and shared Metal primitives
+- Saved-graph inference and registration geometry
 
 ## Quick start
 
@@ -38,6 +44,11 @@ print(output.shape)  # (1, 1, 32, 32, 32)
 
 Arrays use batch, channel, depth, height and width axes. Replace the predictor with your model.
 
+For 3D float32 models that select classes on the input grid, `sliding_window_labels`
+blends overlapping scores on Metal and returns only the uint16 class indices.
+It uses the first channel in a tie. Use `sliding_window_inference` when probabilities
+or scores need resampling, thresholding or ensembling before class selection.
+
 Run a converted graph:
 
 ```python
@@ -49,8 +60,8 @@ session = Session.load(Path("my-model"))
 logits, = session(mx.zeros((1, 4, 64, 64, 64), dtype=mx.float32))
 ```
 
-Graph inference needs no PyTorch. The `conversion` extra supplies PyTorch for checkpoint conversion,
-and the `nifti` extra supplies nibabel for `medmlx_core.volumes`.
+Graph inference needs no PyTorch. The `nifti` extra supplies nibabel for `medmlx_core.volumes`,
+and the `postprocess` extra supplies SciPy for connected-component filtering.
 
 ## Automatic model folders
 

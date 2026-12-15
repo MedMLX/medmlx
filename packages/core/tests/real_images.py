@@ -9,6 +9,7 @@ from typing import cast
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
+import pytest
 from PIL import Image
 
 
@@ -19,6 +20,8 @@ def _ct() -> npt.NDArray[np.float32]:
             "MEDMLX_TEST_CT", str(Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz")
         )
     )
+    if not path.is_file():
+        pytest.skip(f"Missing external CT test fixture {path}")
     load = cast(Callable[[Path], object], vars(nib)["load"])
     image = load(path)
     if not isinstance(image, nib.Nifti1Image):
@@ -33,6 +36,8 @@ def _xray() -> npt.NDArray[np.float32]:
             "MEDMLX_TEST_XRAY", str(Path.home() / ".cache/medmlx/test-data/chest_xray.jpg")
         )
     )
+    if not path.is_file():
+        pytest.skip(f"Missing external X-ray test fixture {path}")
     with Image.open(path) as source:
         return np.asarray(source.convert("L"), dtype=np.float32)
 

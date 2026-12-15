@@ -340,6 +340,38 @@ def test_ct_download_includes_separate_mask_bundle_for_offline_setup(
     assert (ct.parent / "mask" / "model.safetensors").is_file()
 
 
+@pytest.mark.parametrize(("model_id", "task", "dataset"), [
+    ("nnunet-hepaticvessel", "msd-hepaticvessel", "Dataset008_HepaticVessel"),
+    ("nnunet-veela", "veela", "Dataset164_VEELA2025"),
+    ("nnunet-atlas2023-liver", "atlas2023-liver", "Dataset097_atlas_bourgogne"),
+])
+def test_nnunet_hub_selects_only_the_named_full_training_checkpoint(
+    cache: Path, monkeypatch: pytest.MonkeyPatch, model_id: str, task: str, dataset: str,
+) -> None:
+    pinned = pinned_revision(model_id)
+    assert pinned is not None
+    repo = f"MIC-DKFZ/nnUNet_{task}"
+    prefix = f"{dataset}/nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres"
+    checkpoint = "fold_all/checkpoint_final.safetensors"
+    required = ["plans.json", "dataset.json", checkpoint]
+    calls: list[bool] = []
+    hub(monkeypatch, files(
+        *(f"{prefix}/{item}" for item in required),
+        f"{prefix}/fold_0/checkpoint_final.safetensors",
+        f"{dataset}/nnUNetTrainer__nnUNetPlans__3d_fullres/{checkpoint}",
+        calls=calls, expected_revision=pinned,
+    ), repo, revision=pinned)
+    folder = weights_dir(model_id)
+    assert folder == cache / model_id / repo.replace("/", "--") / prefix
+    assert all((folder / item).is_file() for item in required)
+    assert list(cache.rglob("*.safetensors")) == [folder / checkpoint]
+    assert weights_revision(folder) == pinned
+    assert weights_dir(model_id) == folder
+    assert calls == [False]
+    (folder / checkpoint).unlink()
+    assert cached_weights(model_id) is None
+
+
 def test_siam_v4_selective_allow_patterns_and_offline_reuse(
     cache: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -917,6 +949,8 @@ def test_load_tensors_accepts_a_declared_non_float32_dtype(tmp_path: Path) -> No
         ({"a": ((2,), 1.0), "b": ((1,), 1.0), "c": ((1,), 1.0)}, "mismatched"),
         ({"a": ((3,), 1.0), "b": ((1,), 1.0)}, "mismatched"),
         ({"a": ((2,), float("nan")), "b": ((1,), 1.0)}, "mismatched"),
+        ({"a": ((2,), 1.0), "b": ((1,), float("inf"))}, "mismatched"),
+        ({"a": ((2,), 1.0), "b": ((1,), -float("inf"))}, "mismatched"),
     ],
 )
 def test_load_tensors_rejects_wrong_inventory_shape_or_values(

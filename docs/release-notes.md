@@ -2,13 +2,9 @@
 
 ## Unreleased
 
-Updates the segmentation extras to MuscleMap 0.4.
+## 0.13.1
 
-### Highlights
-- **MuscleMap runs about eight times faster.** The `segment` and `all` extras now install [`musclemap-mlx` 0.4](https://github.com/MedMLX/musclemap-mlx/releases/tag/v0.4.0). A 512×512×99 abdominal CT takes 10 s instead of 80 s on an M5 Max.
-
-### Upgrade notes
-- **`musclemap` now defaults to float16 inference.** Its masks differ from the upstream reference in under 0.1% of labeled voxels on the two example scans, and peak MLX memory on the abdominal CT rises from 0.6 to 2.2 GB. Pass `precision=source-fp32` for the float32 masks.
+The `segment` and `all` extras now install [MuscleMap 0.4.0](https://github.com/MedMLX/musclemap-mlx/releases/tag/v0.4.0). Its faster float16 default uses more memory and can change masks slightly. Pass `precision=source-fp32` for the previous precision.
 
 ## 0.13.0
 
@@ -176,7 +172,7 @@ Unifies every runtime around a top-level `run` entry point, standardized argumen
 
 ## 0.9.1
 
-Adds MuscleMap v1.4 (`musclemap`) to the `segment` and `all` extras to segment 113 muscle and bone structures in MRI and CT with automatic reviewed weight downloads and original image grids and anatomical IDs preserved. Set up and run it through the CLI, Python, or MCP:
+Adds MuscleMap v1.4 (`musclemap`) to the `segment` and `all` extras. It segments 113 muscle and bone structures in MRI and CT on the input grid and downloads its weights automatically.
 
 ```sh
 medmlx setup musclemap
@@ -196,13 +192,19 @@ Raises the default `max_new_tokens` for `medgemma` from 256 to 2000 to match Goo
 Adds `tf32` and `bf16` precision modes for `sam3`, speeds up Reason-CT reports with lower peak memory, and updates the Reason-CT and SAM 3 runtimes.
 
 ### Highlights
-- **Faster `sam3` precision modes and lower peak memory.** Adds `tf32` (M5 or later) and `bf16` alongside the `fp32` default, lowering declared peak memory from 12 GB to 5.4 GB. On an M5 Max, single-image runs take 0.48–0.53 of FP32 time in `tf32` and 0.74–0.76 in `bf16` with matching medical-image detections:
+- **`tf32` and `bf16` precision modes for `sam3`.** `tf32` needs an M5 or later, and `fp32` stays the default. On an M5 Max, a single-image run takes 0.48–0.53 of the `fp32` time in `tf32` and 0.74–0.76 in `bf16`, with matching detections on medical images:
 
 ```sh
 medmlx run sam3 --arg image_path=scan.png text_prompt=liver output_dir=out precision=tf32
 ```
 
-- **Faster Reason-CT reports with less memory.** On an M5 Max with a LUNA16 chest CT, a full report takes 12.4 s instead of 17.9 s, and readiness declares a 12.5 GB peak instead of 14.5 GB.
+### Performance
+
+| | 0.5.0 | 0.7.0 |
+| --- | ---: | ---: |
+| Reason-CT full report, LUNA16 chest CT, M5 Max | 17.9 s | 12.4 s |
+| Reason-CT declared peak memory | 14.5 GB | 12.5 GB |
+| `sam3` declared peak memory | 12 GB | 5.4 GB |
 
 ### Fixes
 - **Exact prompt formatting in `reason-ct-tools`.** Tool-use prompts now match NV-Reason-CT's processor token for token instead of sorting tool schema keys or escaping special characters, preventing unintended changes to model answers.
@@ -225,8 +227,14 @@ medmlx run mlx-segment-ct --arg image_path=ct.nii.gz output_dir=segment-ct
 ```
 
 - **Batch cohort execution via `medmlx.start_cohort`.** Runs up to 256 cases through one loaded model (supported by `nnunet-liver`), reporting per-case results or errors and closing the model when finished or canceled.
-- **Lower peak memory for CT and MR-Brain generation.** Through `mlx-generate-ctmr` 0.6.0 (M5 Max, MLX 0.32.4), peak MLX memory is 10.3 GiB for 256³ CT from a mask and 9.5 GiB for the default MR-Brain grid. Declared peaks drop from 30 GB and 26 GB to 11.1 GB and 10.2 GB.
 - **Detailed `memory_metrics` on successful runs.** Reports worker peak RSS alongside MLX active, peak, and cache counters in bytes, while `measured_peak_memory_gb` keeps its MLX-only value.
+
+### Performance
+
+| Declared peak memory | 0.4.8 | 0.5.0 |
+| --- | ---: | ---: |
+| `mlx-generate-ctmr-ct`, 256³ CT from a mask | 30 GB | 11.1 GB |
+| `mlx-generate-ctmr-mr-brain`, default grid | 26 GB | 10.2 GB |
 
 ### Fixes
 - **Accurate label volumes for sheared affines and non-millimeter headers.** Output summaries now compute volumes from the image affine and declared spatial units instead of multiplying header voxel sizes as millimeters, fixing errors on sheared affines and files in meters or microns.
@@ -249,11 +257,15 @@ Adds pre-run memory checks across most models, fixes MedGemma 4-bit checkpoint l
 - **Pre-run peak memory checks across models.** Most models now declare their peak memory (listed in the README) so `medmlx` refuses runs that will not fit before starting. Updated runtime releases also reduce memory use, speed up BioMedParse and MedSAM2, and harden output writing.
 
 ### Fixes
-- **4-bit MedGemma checkpoint loading.** Documented 4-bit MedGemma 1.5 4B and MedGemma 4B folders contain one `model.safetensors` beside a two-shard index, causing 0.4.6 to fail with "Missing checkpoint shard"; the bridge now rejects a folder only when indexed shards are partially missing.
-- **Accurate `mlx-reason-ct` memory estimate.** With [`mlx-reason-ct` 0.4.1](https://github.com/MedMLX/mlx-reason-ct/releases/tag/v0.4.1), declared peak memory drops from a stale 22.7 GB to 14.4 GB so chest and abdominal CT reports run on Macs with about 15 to 23 GB of free memory.
+- **4-bit MedGemma checkpoints load again.** 0.4.6 refused the documented 4-bit MedGemma 1.5 4B and MedGemma 4B folders with "Missing checkpoint shard".
+- **Accurate Reason-CT memory estimate.** [`mlx-reason-ct` 0.4.1](https://github.com/MedMLX/mlx-reason-ct/releases/tag/v0.4.1) declares a 14.5 GB peak in place of a stale 22.7 GB, so `medmlx` no longer refuses chest and abdominal CT reports on Macs with about 15 to 23 GB of free memory.
 
 ### Upgrade notes
-- **`medsam2` stops tracking after 8 consecutive empty slices.** With [`medsam2-mlx` 0.3.0](https://github.com/MedMLX/medsam2-mlx/releases/tag/v0.3.0), propagation stops after 8 empty slices in each direction. Pass `"stop_after_empty": null` in the run arguments to track through the full volume as before.
+- **`medsam2` stops after 8 empty slices.** With [`medsam2-mlx` 0.3.0](https://github.com/MedMLX/medsam2-mlx/releases/tag/v0.3.0), propagation stops after 8 consecutive empty slices in each direction. To track through the full volume as before, add this to the run arguments:
+
+  ```json
+  "stop_after_empty": null
+  ```
 
 ## 0.4.6
 
@@ -290,104 +302,22 @@ Fixes MedGemma's first run after 0.4.2 and 0.4.3 failed trying to install unavai
 
 ## 0.4.3
 
-Cuts LesionDiffusion peak MLX memory on its reference 160×160×128 crop from 14.49 GB to 3.46 GB in source mode and from 5.14 GB to 3.29 GB in conditioned mode with bitwise-identical outputs by pinning `lesiondiffusion-mlx` 0.2.7. Its declared peak drops from 18.74 GB to 3.46 GB so the memory guard admits it on Macs with less free memory.
+Cuts LesionDiffusion's peak memory with [`lesiondiffusion-mlx` 0.2.7](https://github.com/MedMLX/lesiondiffusion-mlx/releases/tag/v0.2.7), so `medmlx` runs it on Macs with less free memory. Outputs are bitwise identical.
+
+| 160×160×128 crop | 0.4.2 | 0.4.3 |
+| --- | ---: | ---: |
+| Peak MLX memory, source mode | 14.49 GB | 3.46 GB |
+| Peak MLX memory, conditioned mode | 5.14 GB | 3.29 GB |
+| Declared peak | 18.74 GB | 3.46 GB |
 
 ## 0.4.2
 
-Adds offline cache inspection, streaming byte-level download progress for setup, and multi-model automatic weight resolution for workflows.
+`medmlx` is one Python API, command line, and MCP server for medical imaging models on Apple Silicon Macs. It installs and runs TotalSegmentator, nnU-Net, MedSAM2, SynthSeg, and other models through their own MLX runtimes, and downloads model weights on first use.
 
-### Highlights
-- **Offline cache inspection in `medmlx setup`.** Setup plans (`--plan`) report `cached` and `revision` without downloading weights, using `null` for weight-free and manual models. `medmlx_core.weights.cached_weights(model_id)` checks completed downloads with no network access, locks, or cache writes.
-- **Byte-level download progress for CLI, Python, and MCP.** `medmlx setup --progress` streams downloaded bytes and totals on stderr as JSON lines alongside existing status lines. Python setup accepts `download_progress` for typed byte events, and MCP setup jobs include those events in their log tail.
-- **Automatic multi-model weights for workflows.** Workflows declare `weights_from` to map weight arguments to model downloads, so `medmlx setup reason-ct-tools` prepares `mlx-reason-ct`, `lung-nodule`, and `medsam2` together. Omitted weight paths resolve to those caches, while explicit folder or checkpoint paths remain supported for the detector and MedSAM2.
+### Install
 
-### Upgrade notes
-- Requires `medmlx-core` 0.2.6, along with the matching MedMLX runtime releases pinned by provider extras.
-## 0.4.1
+```sh
+uv tool install --python 3.13 "medmlx[all,mcp]"
+```
 
-- Refresh provider extras to the current MedMLX package releases.
-- Regenerate shared-runtime reference parameters from their seeds instead of
-  storing them in Git, while keeping the recorded comparison outputs.
-
-## 0.4.0
-
-- Runners with configured assets obtain weights automatically when `weights_path` is omitted.
-  They share `medmlx_core.weights.weights_dir(model_id)`, which downloads the
-  published Hub repository or selected model files as ordinary cached files.
-  Runners find their own files; explicit local weight folders remain supported.
-  MedGemma, MRSegmentator and workflows with separately configured assets still
-  require local paths.
-- Completed downloads work offline. Interrupted downloads resume, concurrent
-  callers share one download, and run details record the downloaded commit.
-- Variants become separate model IDs. The package's bundle table, setup IDs,
-  per-provider argument mappings and setup-time identity checks are removed.
-- `medmlx setup --all` is an optional pre-download for installed models; manual
-  asset requirements and partial completion exit nonzero. Individual supported
-  pre-downloads return `weights_path` only.
-- Weight-free models declare `requires_weights=False` and skip model downloads.
-- `medmlx-core==0.2.5` is the common runtime dependency. Family requirements use
-  the coordinated release versions, both in the source workspace and on PyPI.
-- nnU-Net named models and FDG PET registration now live in their independent
-  runtimes. MedMLX retains only its managed, isolated MedGemma bridge.
-- `medmlx setup MODEL_ID --refresh` repairs or updates a managed weight folder.
-- The managed MedGemma environment ignores caller project configuration, keeping
-  its dependency graph separate from application overrides.
-- Lung detection uses stable NumPy top-k by default. Custom selector libraries
-  remain optional for reproducing the original tied-score selection order.
-- The complete first-use workflow still requires compatible assets for models
-  without automatic downloads.
-
-## 0.3.2
-
-- Model-family pins use the published provider versions compatible with
-  `medmlx-core==0.2.4`. The `segment`, `generate`, `vision` and `all` extras
-  can be installed from PyPI; model weights retain their separate terms.
-
-- The provisional `medgemma` adapter can call an explicitly selected
-  isolated MedVLM environment. They require local assets and preserve dependency
-  pins, offline execution, overwrite protection and supervised cancellation.
-  CPU bridge tests are not real-checkpoint or numerical qualification; see the
-  [bridge contract](medvlm-bridge.md).
-- `ready` remains a boolean with its existing provider/import plus Metal meaning.
-  `runtime_ready` is an explicit alias. New clients should inspect `run_ready`:
-  `false` means a known runtime, argument or path blocker; `null` means input and
-  checkpoint contents remain unverified. No preflight result establishes a
-  validated run. An importable runner or existing path is insufficient evidence.
-- Readiness accepts one model's arguments for signature and local path checks.
-  Parameter descriptions now expose provider prose, including wrapped argument
-  groups and paragraphs naming arguments in backticks. Descriptions are not
-  machine-validated constraints or independent qualification evidence.
-- `segment`/`all` install SAM3 with video support; `generate`/`all` install
-  NV-Reason-CT and the standalone FDG PET adapter. FDG synthesis requires an
-  explicit tissue/scanner profile and matching CT/MAISI grids in mm. It has no
-  learned weights or built-in physiological profile.
-- `list_checkpoints` exposes five existing source references, including liver and
-  AutoPET II research sources for the general nnU-Net provider. It does not add
-  model IDs for those sources, download assets or claim checkpoint qualification.
-- Jobs retain their server-session lifetime and cancellation behavior. Client
-  registration and persistent filesystem access remain client configuration.
-
-### MedGemma compatibility
-
-The published `med-vlm-mlx` 0.2.2 package has no `medmlx.models` entry points.
-Its declared dependency set cannot join this locked `all` environment:
-
-| Dependency | MedVLM requirement | MedMLX all requirement |
-| --- | --- | --- |
-| MLX | `==0.32.3` | core `>=0.32.4,<0.33`; NV-Reason-CT `==0.32.4` |
-| Hugging Face Hub | Transformers 5.19.0 requires `>=1.31.0,<3.0` | NV-Reason-CT 0.3.3 requires `==1.23.0` |
-| Tokenizers | Transformers 5.19.0 requires `>=0.23.1,<0.24.0` | NV-Reason-CT 0.3.3 requires `==0.22.2` |
-
-These conflicts come from declared/installed distribution metadata, not a failed
-model inference. Changing the MedVLM MLX pin alone cannot resolve them. A shared
-environment requires provider-owned dependency changes, validation of
-MedGemma/Gemma3 on the selected versions, and NV-Reason-CT
-regression checks for any Hub/tokenizer update. Only then can provider-owned MCP
-entry points join the unified environment without dependency overrides. The
-provisional separate-environment adapters avoid combining these dependency sets.
-
-MedVLM's existing checkpoint smoke script uses real 4-bit checkpoints but a
-synthetic solid-color image and at most 24 generated tokens. Passing that check
-would establish loading and image-to-text execution only. Numerical parity and
-medical task accuracy are separate claims. This MCP change does not run those
-checkpoints, change the provider repositories or relax their version requirements.
+See the [README](https://github.com/MedMLX/medmlx/blob/v0.4.2/README.md), [weights and readiness](https://github.com/MedMLX/medmlx/blob/v0.4.2/docs/setup.md), and [MCP setup](https://github.com/MedMLX/medmlx/blob/v0.4.2/docs/mcp.md).

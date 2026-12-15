@@ -5,14 +5,14 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator, Sequence
 from functools import cache
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import numpy as np
 import numpy.typing as npt
 
 from medmlx_core.compensated import DOUBLE_FLOAT_METAL_HEADER
 from medmlx_core.geometry import linspace_from_neg_one
-from medmlx_core.runtime import require_mlx_runtime
+from medmlx_core.runtime import import_mlx
 from medmlx_core.transforms import (
     Coordinates,
     Float32Array,
@@ -34,10 +34,7 @@ if TYPE_CHECKING:
 
 @cache
 def _runtime() -> MlxRuntime:
-    require_mlx_runtime()
-    from mlx import core
-
-    return cast(MlxRuntime, core)
+    return import_mlx()
 
 
 _SAMPLE = """
@@ -85,6 +82,24 @@ if (NEAREST) {
     }
     out[i] = float(winner);
     return;
+}
+if (CONSENSUS) {
+    // Separable grids are border-clipped. At the final index the high
+    // corner has zero weight, so test the low corner again.
+    float label = -1;
+    bool agree = true;
+    for (int j = 0; j < 8; ++j) {
+        int z = min(low[0] + (j >> 2), src_shape[1] - 1);
+        int y = min(low[1] + ((j >> 1) & 1), src_shape[2] - 1);
+        int x = min(low[2] + (j & 1), src_shape[3] - 1);
+        float v = choices[z * plane + y * src_shape[3] + x];
+        if (j == 0) label = v;
+        agree &= v == label;
+    }
+    if (agree && label >= 0) {
+        out[i] = label;
+        return;
+    }
 }
 float2 weights[8];
 size_t offsets[8];
@@ -205,7 +220,7 @@ out[i] = uncertain ? NAN : float(winner);
 def _kernel() -> MetalKernel:
     return _runtime().fast.metal_kernel(
         name="medmlx_affine_sample",
-        input_names=["src", "coords", "dims"],
+        input_names=["src", "coords", "dims", "choices"],
         output_names=["out"],
         header=DOUBLE_FLOAT_METAL_HEADER,
         source=_SAMPLE,
@@ -367,7 +382,7 @@ class _ObliqueGrid:
 
 
 def _tiles(
-    plan: ResamplePlan, origin: Shape3, shape: Shape3, channels: int
+    plan: ResamplePlan, origin: Shape3, shape: Shape3, channels: int, source_limit: int
 ) -> Iterator[tuple[Shape3, Shape3, tuple[slice, ...]]]:
     """Bound source residency even when the output depth axis spans the input width."""
     ends = [np.array([a, a + n - 1]) for a, n in zip(origin, shape, strict=True)]
@@ -382,7 +397,7 @@ def _tiles(
     )
     source_values = channels * math.prod(s.stop - s.start for s in box)
     axis = int(np.argmax(shape))
-    if (source_values <= 1 << 24 and math.prod(shape) <= 1 << 19) or shape[axis] == 1:
+    if (source_values <= source_limit and math.prod(shape) <= 1 << 19) or shape[axis] == 1:
         yield origin, shape, box
         return
     n = shape[axis] // 2
@@ -391,7 +406,9 @@ def _tiles(
         size = list(shape)
         pos[axis] += offset
         size[axis] = length
-        yield from _tiles(plan, (pos[0], pos[1], pos[2]), (size[0], size[1], size[2]), channels)
+        yield from _tiles(
+            plan, (pos[0], pos[1], pos[2]), (size[0], size[1], size[2]), channels, source_limit
+        )
 
 
 def _pack(index: Float64Array, nearest: bool) -> Float32Array:
@@ -417,7 +434,8 @@ def sample_volume(
     """Return sampled CDHW values or first-maximum labels on the host.
 
     For fused restoration, supply the bundle's source softmax for ambiguous winners.
-    Only source planes enclosing the current output slab are resident on Metal.
+    Source planes are bounded by slab. For softmax labels, overlap two
+    half-sized source slabs so the next upload can proceed during sampling.
     """
     if (
         data.dtype != np.float32
@@ -433,13 +451,15 @@ def sample_volume(
     channels = 1 if argmax else data.shape[0]
     output = np.empty((channels, depth, height, width), dtype=np.float32)
     axes = plan.axis_indices() if plan.separable else None
+    consensus = axes is not None and softmax is not None and data.shape[0] <= 128
+    source_limit = (1 << 23) if consensus else (1 << 24)
     # Limit output work and the input range for typical monotone acquisition grids.
     step = max(
         1,
         min(
             depth,
             (1 << 21) // (channels * height * width),
-            (1 << 24) // (data.shape[0] * data.shape[2] * data.shape[3]),
+            source_limit // (data.shape[0] * data.shape[2] * data.shape[3]),
         ),
     )
     nearest = mode == "nearest"
@@ -447,7 +467,7 @@ def sample_volume(
 
     def blocks() -> Iterator[tuple[Shape3, Shape3, tuple[slice, ...]]]:
         if axes is None:
-            yield from _tiles(plan, (0, 0, 0), plan.out_shape, data.shape[0])
+            yield from _tiles(plan, (0, 0, 0), plan.out_shape, data.shape[0], source_limit)
             return
         for start in range(0, depth, step):
             length = min(step, depth - start)
@@ -458,11 +478,23 @@ def sample_volume(
                 slice(0, data.shape[3]),
             )
             shape = (length, height, width)
-            if (box[0].stop - box[0].start) * math.prod(data.shape[2:]) * data.shape[0] > 1 << 24:
-                yield from _tiles(plan, (start, 0, 0), shape, data.shape[0])
+            n_values = (box[0].stop - box[0].start) * math.prod(data.shape[2:]) * data.shape[0]
+            if n_values > source_limit:
+                yield from _tiles(plan, (start, 0, 0), shape, data.shape[0], source_limit)
             else:
                 yield (start, 0, 0), shape, box
 
+    def finish(
+        result: array, origin: Shape3, slices: tuple[slice, ...], coords: Coordinates | None,
+    ) -> None:
+        # The Metal view is read-only. Repair ambiguous lanes in the final writable slab.
+        slab = output[:, *slices]
+        slab[...] = np.asarray(result)
+        if not nearest or grid is not None:
+            with np.errstate(invalid="ignore", over="ignore"):
+                resolve_sample_rounding(slab, data, plan, coords, origin, mode, argmax, softmax)
+
+    pending: tuple[array, Shape3, tuple[slice, ...], Coordinates | None] | None = None
     for origin, size, box in blocks():
         slices = tuple(slice(a, a + n) for a, n in zip(origin, size, strict=True))
         coords: Coordinates | None = None
@@ -475,16 +507,20 @@ def sample_volume(
             coords = (axes[0][slices[0]], axes[1][slices[1]], axes[2][slices[2]])
             packed = mx.array(_pack(np.concatenate(coords), nearest))
             offsets = [0, coords[0].size, coords[0].size + coords[1].size]
-        source = mx.array(np.ascontiguousarray(data[:, *box]))
+        # Share the packed host slab on unified memory. Passing the strided
+        # view directly can map the full gap between successive channels.
+        source = mx.asarray(np.ascontiguousarray(data[:, *box]))
+        choices = _source_labels(source, corners=True) if consensus else source
         dims = [*size, *offsets, *(s.start for s in box)]
         shape = (channels, *size)
         result = _kernel()(
-            inputs=[source, packed, mx.array(dims, dtype=mx.uint32)],
+            inputs=[source, packed, mx.array(dims, dtype=mx.uint32), choices],
             template=[
                 ("SEPARABLE", axes is not None),
                 ("NEAREST", nearest),
                 ("LABELS", argmax),
                 ("SOFTMAX", softmax is not None),
+                ("CONSENSUS", consensus),
             ],
             grid=(math.prod(shape), 1, 1),
             threadgroup=(256, 1, 1),
@@ -492,11 +528,16 @@ def sample_volume(
             output_dtypes=[mx.float32],
             stream=mx.gpu,
         )[0]
-        slab = np.array(result, dtype=np.float32)
-        if not nearest or grid is not None:
-            with np.errstate(invalid="ignore", over="ignore"):
-                resolve_sample_rounding(slab, data, plan, coords, origin, mode, argmax, softmax)
-        output[:, *slices] = slab
+        if consensus:
+            mx.async_eval(result)
+            if pending is not None:
+                finish(*pending)
+            pending = (result, origin, slices, coords)
+        else:
+            finish(result, origin, slices, coords)
+        del result, source, packed, choices
+    if pending is not None:
+        finish(*pending)
     return output
 
 
@@ -524,9 +565,27 @@ def _identity_kernel() -> MetalKernel:
         }
         // Division by the shared denominator can create a rounded tie. Resolve
         // close logits with the bundle exponential and its original channel order.
-        out[i] = finite && best - runner > 0x1p-18f ? float(winner) : NAN;
+        // For at most 128 classes a logit lead above 1/8 guarantees a
+        // probability lead of at least (1 - exp(-1/8)) / 128. A convex
+        // combination preserves this lead if all corners have the same winner.
+        float margin = CORNERS ? 0.125f : 0x1p-18f;
+        out[i] = finite && best - runner > margin ? float(winner) : NAN;
         """,
     )
+
+
+def _source_labels(source: array, *, corners: bool) -> array:
+    mx = _runtime()
+    spatial = source.shape[1:]
+    return _identity_kernel()(
+        inputs=[source],
+        template=[("CORNERS", corners)],
+        grid=(math.prod(spatial), 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[spatial],
+        output_dtypes=[mx.float32],
+        stream=mx.gpu,
+    )[0]
 
 
 def _identity_labels(data: Float32Array, softmax: SourceSoftmax) -> Float32Array:
@@ -536,23 +595,17 @@ def _identity_labels(data: Float32Array, softmax: SourceSoftmax) -> Float32Array
     step = max(1, (1 << 24) // (channels * height * width))
     for start in range(0, depth, step):
         source = np.ascontiguousarray(data[:, start : start + step])
-        spatial = source.shape[1:]
-        labels = _identity_kernel()(
-            inputs=[mx.array(source)],
-            grid=(math.prod(spatial), 1, 1),
-            threadgroup=(256, 1, 1),
-            output_shapes=[spatial],
-            output_dtypes=[mx.float32],
-            stream=mx.gpu,
-        )[0]
-        slab = np.array(labels, dtype=np.float32).ravel()
+        labels = _source_labels(mx.asarray(source), corners=False)
+        slab = result[0, start : start + step]
+        slab[...] = np.asarray(labels)
+        del labels
         bad = np.flatnonzero(np.isnan(slab))
         chunk = max(1, (1 << 17) // channels)
         for first in range(0, bad.size, chunk):
             ids = bad[first : first + chunk]
             values = source.reshape(channels, -1)[:, ids]
-            slab[ids] = softmax(values, ids + start * height * width).argmax(axis=0)
-        result[0, start : start + step] = slab.reshape(spatial)
+            slab.reshape(-1)[ids] = softmax(values, ids + start * height * width).argmax(axis=0)
+        del source
     return result
 
 
@@ -705,6 +758,8 @@ class CoveredScorePair:
             or not lower.size
         ):
             raise ValueError("Score planes must be matching nonempty (classes, pixels) arrays")
+        if lower.dtype != np.float32 or upper.dtype != np.float32 or ids.dtype != np.float32:
+            raise ValueError("Score planes and class ids must have float32 dtype")
         mx = _runtime()
         self.lower = mx.array(lower)
         self.upper = mx.array(upper)
@@ -721,9 +776,14 @@ class CoveredScorePair:
             weights.ndim != 2
             or weights.shape[0] != 8
             or corners.shape != (4, weights.shape[1])
-            or corners.max(initial=0) >= self.lower.shape[1]
+            or weights.dtype != np.float32
+            or corners.dtype != np.uint32
+            or int(corners.min(initial=0)) < 0
+            or int(corners.max(initial=0)) >= self.lower.shape[1]
         ):
-            raise ValueError("Expected four in-plane indices and eight corner weights per voxel")
+            raise ValueError(
+                "Expected uint32 four-corner indices in range and float32 eight-corner weights"
+            )
         size = weights.shape[1]
         if not size:
             return np.empty(0, dtype=np.float32)

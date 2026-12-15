@@ -1,8 +1,13 @@
 """Runtime output descriptions share a checked JSON contract."""
 
+from pathlib import Path
+
+import numpy as np
 import pytest
 
 from medmlx_core.outputs import artifact, validate_outputs
+from medmlx_core.testing import MaskFixture, assert_provider_outputs
+from medmlx_core.volumes import write_volume
 
 
 def test_artifact_describes_a_mask_role_in_a_result() -> None:
@@ -100,3 +105,33 @@ def test_outputs_map_roles_to_paths_that_artifacts_describe(
 ) -> None:
     with pytest.raises(ValueError, match=reason):
         validate_outputs(result)
+
+
+def test_provider_contract_reads_labels_and_physical_grid(tmp_path: Path) -> None:
+    source = tmp_path / "input.nii"
+    target = tmp_path / "mask.nii"
+    affine = np.diag([1.0, 1.5, 3.0, 1.0])
+    data = np.ones((2, 3, 4), dtype=np.uint8)
+    write_volume(source, data, affine, dtype=np.uint8)
+    result = {
+        "outputs": {"mask": target.name},
+        "artifacts": {"mask": artifact(kind="label_map", coordinate_space="image_physical",
+                                       labels=[{"value": 1, "name": "organ"}], grid_of="image")},
+    }
+    masks = {"mask": MaskFixture(source, {1: "organ"}, "image")}
+
+    def check() -> None:
+        assert_provider_outputs(result, roles={"mask"}, masks=masks, root=tmp_path)
+
+    with pytest.raises(AssertionError, match="missing or empty"):
+        check()
+    write_volume(target, data * 3, affine, dtype=np.uint8)
+    with pytest.raises(AssertionError, match="unexpected mask values"):
+        check()
+    shifted = affine.copy()
+    shifted[0, 3] += 1
+    write_volume(target, data, shifted, dtype=np.uint8)
+    with pytest.raises(AssertionError, match="incorrect voxel grid"):
+        check()
+    write_volume(target, data, affine, dtype=np.uint8)
+    check()

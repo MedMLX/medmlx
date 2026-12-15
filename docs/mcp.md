@@ -36,8 +36,8 @@ Runners with automatic assets download their configured Hub files when
 `weights_path` is omitted. Optionally run `medmlx setup --all` before working
 offline, or pass your own local folder as `weights_path`. The setup command
 reports models and workflows that need manual assets. Readiness never downloads
-weights. MedGemma requires local weights and uses a
-[managed separate-environment bridge](medvlm-bridge.md).
+weights. MedGemma requires local weights and registers natively when
+[`med-vlm-mlx`](medvlm-bridge.md) is installed.
 
 Choose a working directory for inputs and results. The examples below create
 `~/medmlx-work`; replace it with your own folder. `--root` sets the workers'
@@ -118,12 +118,86 @@ codex mcp add medmlx -- "$PWD/.venv/bin/medmlx" serve --root "$HOME/medmlx-work"
 
 Keep the checkout and its environment at that path so the client can start it.
 
+## Match available scans
+
+Use `list_models` with `modality` to discover models that use a scan type. CT
+alone finds AutoPET even though it also needs PET. To check a study against the
+declared inputs, pass `available_inputs` with one object per scan.
+
+```json
+{
+  "query": "autopet",
+  "available_inputs": [
+    {"modality": "CT", "units": "HU"},
+    {"modality": "PET", "tracer": "FDG", "units": "SUV"}
+  ]
+}
+```
+
+Each returned `input_requirements` entry is a complete alternative. Each image
+in that entry needs a distinct scan with every declared attribute. Extra scans
+are fine. Use the values in `describe_model`, including phase and sequence
+names. Matching ignores case. Models without declarations appear only when
+all input filters are omitted.
+
+For AutoPET, `image_paths.ct` and `image_paths.pet` become
+`"image_paths": {"ct": "ct.nii.gz", "pet": "pet.nii.gz"}` in the run arguments.
+Include any `arguments` from the chosen option. `same_grid: true` means the
+images must share a voxel grid. `check_run` checks the channel names and
+compares the converted NIfTI grids for those channels.
+
+When you include a `query` or `output_label` with `available_inputs` or
+`dicom_dir`, check `unmatched_inputs` for models that lack a complete set
+of scans. Each `missing` entry lists the channels needed for one alternative.
+An empty entry with a distinct-series warning means one scan would have
+to fill more than one channel.
+
+### Match a DICOM folder
+
+Pass `dicom_dir` to `list_models` in place of `available_inputs`. For example,
+this request looks for the four MRI sequences that BraTS requires.
+
+```json
+{"dicom_dir":"scans","query":"brats"}
+```
+
+MedMLX reads one folder, excluding subfolders. It groups series by study and
+compares the headers of the slices in each series. Discovery creates no files.
+
+1. Inspect `dicom_series` even when no model matches. Each row gives the original
+   modality, normalized `image_input`, `review` notes and a proposed `suggested_path`.
+   An excluded series has a null `image_input`.
+2. Each model's `dicom_matches` lists candidate series UIDs by runner argument.
+   `option_index` selects a zero-based entry in that model's returned
+   `input_requirements`. If several candidates fit a channel, `input_arguments`
+   is null. Choose distinct series from the same study before proceeding.
+3. Verify the anatomy, acquisition and alignment. Call `convert_dicom` for each
+   selected UID with its `suggested_path` as `output_path`. Use the proposed
+   `input_arguments` with the remaining runner arguments, such as `output_dir`,
+   in `check_run`. Adjust paths if you chose different destinations.
+
+Automatic matching covers classic single-frame CT, MR and PET series. It skips
+localizers, derived images and multiframe objects. Phase and sequence names
+can come from the series description. Conflicts require review. A contrast
+agent name alone does not establish timing. Missing attributes cannot satisfy
+requirements for those attributes.
+
+The matcher uses the DICOM definitions for [CT units](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.8.2.html),
+[contrast phases](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.16.2.html),
+[MR acquisition contrast](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.8.13.3.html),
+[FDG](https://dicom.nema.org/medical/dicom/current/output/chtml/part16/sect_CID_3107.html)
+and [PET units](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.8.9.html).
+It recognizes FDG from the radiopharmaceutical name or code. PET activity
+concentration (`BQML`) needs a separate conversion to satisfy an SUV requirement.
+
 ## Run a model
 
 The client may expose these tools directly or let an agent call them on your
 behalf. A typical sequence is:
 
 1. Call `runtime_info` and `list_models` to inspect the host and available IDs.
+   For a liver CT cohort, pass `{"task":"segmentation","modality":"CT","output_label":"liver","cohort":true}`
+   to `list_models`. Inspect `matched_labels` for each model's label values.
 2. Call `describe_model` for the selected ID. Its `parameters` come from the
    runner signature, and `instructions` reproduce the provider's docstring.
    Follow the provider's requirements for inputs, weights, units, and output.
@@ -195,15 +269,17 @@ contains the provider's output paths and details when the run succeeds.
 DICOM is converted before a run: `list_dicom_series` shows the series in a
 folder, and `convert_dicom` writes one image series as NIfTI with its geometry and
 rescaled values (Hounsfield units for CT). Non-image objects such as SEG, RTSTRUCT
-and SR are refused. DICOM conversion needs SimpleITK, installed with `medmlx[all]`
+and SR are refused. Each slice in a stack needs a patient position within 0.001 mm of its output grid point.
+DICOM conversion uses SimpleITK and pydicom, installed with `medmlx[all]`
 or `medmlx[dicom]`.
 
-After a run, `summarize_output` reads a NIfTI output. It reports each mask label's
-voxel count and volume in mL from the header's voxel size. Pass `job_id` to name
-labels from that job's matching `outputs` entry. Paths are compared after resolving
-them against the server root. If no entry supplies labels, `model_id` supplies the
-model's declared names. Without either source, names stay `null`. `names_from`
-reports `"outputs"`, `"declaration"` or `null`.
+For multiframe NIfTIs, `frame` selects the zero-based frame to measure or preview.
+The summary includes the full canonical shape and the selected frame.
+After a run, `summarize_output` reports intensity ranges for NIfTI images, voxel
+counts and volumes in mL for NIfTI masks, and pixel counts for PNG masks. Pass
+`job_id` to use the matching artifact's type and label names. Paths resolve
+against the server root. For a file with no matching artifact, `model_id` supplies
+the model's declared names. `names_from` records `"outputs"`, `"declaration"` or `null`.
 
 `preview_output` accepts the same `job_id` and `model_id`. It returns a PNG and
 the same structured summary, including `labels` and `names_from`. Named labels
@@ -214,7 +290,7 @@ appear in a legend. The PNG also stores `labels` as JSON and `names_from` as tex
 
 Previews show the slice with the most labeled voxels in radiological orientation
 (patient right on the image left). Pass `image_path` to overlay the mask on its
-scan. Neither tool interprets findings.
+scan. PNG masks retain source pixel orientation and accept a same-size PNG or JPEG background.
 
 ## Memory
 
@@ -281,26 +357,159 @@ A failed job's `error` has the exception's `type` and `message`. It adds
 | --- | --- | --- |
 | `runtime_info` | None | Report server root, platform, package versions, and MLX/Metal status. |
 | `list_packages` | None | Show model families, runtime packages, installed versions, and discovery errors. |
-| `list_models` | Optional `task`, `family` | List discovered models; filters match declared task or `segment`, `generate`, or `vision` family. |
+| `list_models` | Optional `task`, `family`, `query`, `output_label`, `cohort`, `modality`, `available_inputs`, `dicom_dir` | Search metadata and labels with `query`. Require a full label name with `output_label`. [Filter by available scans](#match-available-scans) or [match a DICOM folder](#match-a-dicom-folder). |
 | `list_checkpoints` | Optional `model_id` | List cataloged source references and channel order; this neither downloads nor qualifies assets. |
-| `describe_model` | `model_id` | Show one runner's parameters, provider-authored instructions, declared `labels` and `example_arguments`, and declared, measured and effective peak memory. |
+| `describe_model` | `model_id` | Show the runner's parameters, instructions, all declared `input_requirements`, `labels`, `example_arguments` and peak memory. |
 | `model_readiness` | Optional `model_ids` | Check that models are installed and that Metal works. |
 | `check_run` | `model_id`, `arguments` | Check one run's argument binding, input and weight paths, weights and NIfTI headers without running it. |
 | `setup_model` | `model_id` | Download a model's pinned weights as a job; the result gives the `weights_path` folder. |
 | `run_model` | `model_id`, `arguments` | Start a supervised worker and return its job record. |
+| `run_cohort` | `model_id`, `cases`, optional `preparation`, `batch_size`, `checkpoint_dir`, `resume`, `retry_failed`, `csv_path` | Run ordered batches of 1 to 256 cases per model load and return the job record. |
 | `get_job` | `job_id`, optional `wait_seconds` | Get a job's state, log tail, and eventual result or error. |
 | `list_jobs` | None | List jobs in the current server session. |
 | `cancel_job` | `job_id` | Stop a running job and its child processes. |
 | `memory_status` | None | Report total and available memory and every MedMLX model run holding memory on this Mac, including the declared, measured and effective peaks used at admission. |
-| `list_dicom_series` | `directory` | List a folder's DICOM series with modality, description and file count. |
+| `list_dicom_series` | `directory` | List series with modality, description, file count, acquisition metadata and review notes. |
 | `convert_dicom` | `directory`, `output_path`, optional `series_uid` | Write one DICOM image series as NIfTI for model input; never replaces a file. |
-| `summarize_output` | `path`, optional `job_id`, `model_id` | Report geometry, label counts and volumes. Names come from matching run outputs, then the explicit model declaration. Report `names_from`. |
-| `preview_output` | `path`, optional `image_path`, `job_id`, `model_id` | Return a PNG with a label legend and the same structured summary as `summarize_output`. |
+| `discover_cohort` | `model_id`, `directory` | Check nested DICOM studies for missing scans, ambiguous series and grid mismatches. |
+| `prepare_cohort` | `model_id`, `directory`, `output_dir` | Convert eligible studies and write [run arguments](#prepare-a-dicom-cohort) in a new directory. |
+| `qc_cohort` | `cases`, `output_dir`, optional `job_id`, `role`, `channel`, `rules`, `allow_empty` | [Review 3D segmentations](#review-segmentation-masks) and export measurements and flagged overlays. |
+| `summarize_output` | `path`, optional `job_id`, `model_id`, `frame` | Report NIfTI geometry, intensities or label volumes, or PNG mask pixel counts. Names come from matching run outputs, then the explicit model declaration. Report `names_from`. |
+| `preview_output` | `path`, optional `image_path`, `job_id`, `model_id`, `frame` | Return a PNG with a label legend and the same structured summary as `summarize_output`. |
 
 If models are missing, check the installed family and `discovery_errors`. If a
 run is blocked, inspect `runtime_info`, the `check_run` reason and setup hint, and
 the job's error and log tail. `list_checkpoints` is a source catalog, not a list
 of installed or validated model weights.
+
+## Prepare a DICOM cohort
+
+Call `discover_cohort` with a model that declares `input_requirements`.
+The same arguments work in Python and MCP.
+
+```json
+{"model_id":"nnunet-brats2021","directory":"studies"}
+```
+
+MedMLX reads headers recursively and groups series by Study Instance UID.
+Two visits by the same patient stay separate. The series for one study can
+occupy different folders. Keep each series in one folder. The scan rejects
+nested symbolic links. Each folder can have up to 4,096 entries and 256 series.
+
+Check `issues` for folders or series that could not be inspected. Review
+`counts` and use `studies` to match each `case_id` to its study and series UIDs.
+
+| Status | Meaning |
+| --- | --- |
+| `ready` | One set of series supplies the required inputs and passes the header checks. |
+| `missing` | `missing` lists the sequences, phases or other attributes needed for each alternative. |
+| `review` | Check `candidates` and `reasons` for ambiguity, inconsistent geometry or additional runner arguments. |
+
+For example, a BraTS study with T1, postcontrast T1 and T2 still needs
+`image_paths.flair`. Two FLAIR series require a choice. MedMLX leaves both
+studies out of the case list.
+
+Each selected volume needs at least two consistently positioned slices.
+When `same_grid` is true, MedMLX compares dimensions, spacing, orientation,
+position and available frame-of-reference UIDs using the
+[DICOM image plane attributes](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.2.html).
+It compares the converted NIfTI grids in millimeters using the
+[coded sform or qform](https://nipy.org/nibabel/nifti_images.html).
+Matching grids alone cannot establish anatomical alignment. Verify coverage
+and registration before inference.
+
+Call `prepare_cohort` with the same inputs and a new output directory.
+
+```json
+{"model_id":"nnunet-brats2021","directory":"studies","output_dir":"prepared"}
+```
+
+Preparation repeats discovery and rechecks the selected headers before
+conversion. Only `prepared` cases enter the manifest. Inspect `reasons` for
+any `failed` conversions. If no case succeeds, `manifest_path` is null.
+Preparation neither downloads weights nor runs a model.
+
+* With `execution` set to `run_cohort`, pass `model_id` and `cases` to
+  `run_cohort`. The CLI accepts the same list with
+  `medmlx cohort nnunet-brats2021 --cases prepared/cases.json`.
+* With `execution` set to `run_model`, each entry in `runs.json` contains
+  `model_id` and `arguments` for one `check_run` and `run_model` request.
+  Renal SegResNet and UNesT use this format.
+
+## Cohort jobs
+
+Pass the full case list to `run_cohort`. Each case can include a unique string
+`case_id`. Use separate output paths for each case. The default batch size is 256.
+Poll `get_job` for `progress`, which reports counts, percent, batch number and
+`eta_seconds`. The estimate starts after the first new case finishes.
+
+Set `checkpoint_dir` to save outcomes and `csv_path` for a final table of
+successes, failures and model results. After an interruption, send the same
+request with `resume` set to `true`. To include failed cases, fix their
+inputs in place and set `retry_failed` to `true`. Check `result.failed` even
+when the job completed. With `--restrict-root`, the server copies saved cases
+back to the root when it finalizes the job, including after cancellation or
+a worker crash.
+
+## Review segmentation masks
+
+Pass `qc_cohort` the completed `job_id` and the original `cases` from
+`run_cohort`. Keep the order and case IDs. The tool reads mask paths and
+label names from the job. Use `role` for an output other than `mask` and
+`channel` to select the source scan for `image_paths`, such as `flair`.
+In Python, use `medmlx.qc_cohort(cases, "review", job=result.job)`.
+
+For existing masks, supply the source and mask paths directly. Compare
+cases with the same acquisition protocol and label definitions.
+
+```json
+{
+  "cases": [
+    {"case_id":"A","image_path":"A/ct.nii.gz","mask_path":"A/mask.nii.gz"},
+    {"case_id":"B","image_path":"B/ct.nii.gz","mask_path":"B/mask.nii.gz"}
+  ],
+  "output_dir":"review",
+  "rules":[{"value":1,"required":true},{"value":2,"min_largest_fraction":0}]
+}
+```
+
+Read `counts` and `flagged` first. The CLI exits with code 1 if a case
+failed. Cases marked `review` alone leave the exit code at 0.
+
+| Status | Meaning |
+| --- | --- |
+| `failed` | A case failed inference, has unreadable or incompatible inputs, has invalid labels, lacks a required label or failed to produce a preview. Empty masks fail unless `allow_empty` is true. |
+| `review` | At least one label touches an image face, is fragmented, falls outside a specified volume range or is a cohort outlier. |
+| `pass` | The configured checks found no issues. Anatomical accuracy still requires a separate assessment. |
+
+Use `required` for structures that must be present even when empty masks
+are allowed. By default, a label triggers review if its largest
+[26-connected component](https://docs.scipy.org/doc/scipy/reference/generated/scipy.ndimage.label.html)
+contains less than 99% of its voxels. Set `min_largest_fraction` between
+0 and 1 per label. The example disables this check for label 2, which
+can represent multiple separate regions.
+
+Set `min_ml` and `max_ml` per label when the study defines volume limits.
+MedMLX also compares each label with its cohort once at least eight
+nonfailed cases contain that label. It uses inclusive quartiles and
+[Tukey's inner fences](https://www.itl.nist.gov/div898/handbook/prc/section1/prc16.htm),
+1.5 interquartile ranges below Q1 and above Q3. The report records the
+limits in `fences_ml`. Missing labels contribute no volume to the distribution.
+
+The source and mask must be 3D NIfTI files with matching dimensions and
+[coded transforms](https://nipy.org/nibabel/nifti_images.html) within
+0.00001 mm per affine entry. MedMLX assumes millimeters for unspecified units.
+It never resamples a mask. A grid mismatch prevents measurement and overlay.
+
+* `qc.csv` has one row per foreground label and retains cases without a
+  measurement. `bbox_ijk` uses zero-based, half-open intervals in the stored
+  voxel axes. `i-` and `i+` denote the first and last planes of the first axis.
+* `qc.json` adds scan and mask geometry, source paths, rules, measurements
+  and failure reasons.
+* Each renderable flagged case gets one PNG. It shows the source and the
+  first flagged label, with a box marking any magnified detail. A boundary
+  flag selects an edge slice. `axial_index` is zero-based in canonical
+  orientation. Empty masks show the middle source slice.
 
 ## Files and permissions
 

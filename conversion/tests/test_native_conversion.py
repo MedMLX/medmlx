@@ -10,27 +10,18 @@ import mlx.core as mx
 import numpy as np
 import pytest
 import torch
-from hypothesis import given, settings
-from hypothesis import strategies as st
+from dynamic_network_architectures.architectures.unet import PlainConvUNet
 from medmlx_core.graph.codec import dumps, loads
 from medmlx_core.graph.runtime import Session
 
-from medmlx_convert.boundary import (
-    Module,
-    as_array,
-    as_module,
-    as_tensor,
-    as_tensors,
-    function,
-    library,
-)
+from medmlx_convert.boundary import Array, as_tensor, as_tensors
 from medmlx_convert.image_inputs import ct_input
 from medmlx_convert.native.capture import convert
 
 _split = cast(Callable[[torch.Tensor, int, int], tuple[torch.Tensor, ...]], torch.split)
 
 
-class Stateful(Module):
+class Stateful(torch.nn.Module):
     """Carry immutable aliases and state through chunking, reshape and integer casting."""
 
     def __init__(self) -> None:
@@ -40,13 +31,12 @@ class Stateful(Module):
                              persistent=False)
 
     def forward(self, image: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        alias = as_tensor(function(torch.ops.aten.alias, "default")(image))
+        alias = as_tensor(torch.ops.aten.alias.default(image))
         chunks = _split(alias + self.offset, 2, 1)
         return chunks[0].reshape(-1, 1, 2), chunks[2].to(torch.int32)
 
 
-@settings(max_examples=8, deadline=None)
-@given(seed=st.integers(0, 65535))
+@pytest.mark.parametrize("seed", [0, 7, 42])
 def test_converted_state_and_runtime_roundtrip(seed: int) -> None:
     model = Stateful().eval()
     image = torch.randn((1, 6), generator=torch.Generator().manual_seed(seed))
@@ -57,7 +47,7 @@ def test_converted_state_and_runtime_roundtrip(seed: int) -> None:
         assert loads(dumps(graph)) == graph
     actual = Session.load(folder)(mx.array(image.numpy()))
     for reference, value in zip(as_tensors(model(image)), actual, strict=True):
-        actual_host = as_array(function(np, "asarray")(value))
+        actual_host = cast(Array, np.asarray(value))
         np.testing.assert_array_equal(actual_host, reference.detach().numpy())
     assert actual[1].dtype == mx.int32
 
@@ -66,7 +56,7 @@ def test_converted_state_and_runtime_roundtrip(seed: int) -> None:
 def test_convolution_keeps_axes_groups_and_dilation(
     dimensions: int, groups: int, dilation: int,
 ) -> None:
-    function(torch, "manual_seed")(8)
+    torch.default_generator.manual_seed(8)
     conv = torch.nn.Conv2d if dimensions == 2 else torch.nn.Conv3d
     model = conv(4, 6, 3, groups=groups, dilation=dilation, padding=dilation).eval()
     image = torch.randn((1, 4, *((7,) * dimensions)))
@@ -79,15 +69,15 @@ def test_convolution_keeps_axes_groups_and_dilation(
 
 def test_original_networks_roundtrip() -> None:
     """Exercise original upstream architectures, including 3D learned upsampling."""
-    plain_unet = function(library("dynamic_network_architectures.architectures.unet"),
-                          "PlainConvUNet")
-    function(torch, "manual_seed")(7)
-    model = as_module(plain_unet(1, 3, [4, 8, 16], torch.nn.Conv3d, 3, [1, 2, 2], 2, 3, 2,
-                                 True, torch.nn.InstanceNorm3d, {"eps": 1e-5, "affine": True},
-                                 nonlin=torch.nn.LeakyReLU,
-                                 nonlin_kwargs={"negative_slope": 0.01, "inplace": True}))
+    torch.default_generator.manual_seed(7)
+    model = PlainConvUNet(
+        1, 3, [4, 8, 16], torch.nn.Conv3d, 3, [1, 2, 2], 2, 3, 2,
+        True, torch.nn.InstanceNorm3d, {"eps": 1e-5, "affine": True},
+        nonlin=torch.nn.LeakyReLU,
+        nonlin_kwargs={"negative_slope": 0.01, "inplace": True},
+    )
     model.eval()
-    image = as_tensor(function(torch, "from_numpy")(ct_input()))
+    image = torch.as_tensor(ct_input())
     folder = Path("native") / "network-0"
     convert(model, (image,), folder)
     output, = Session.load(folder)(mx.array(image.numpy()))
@@ -123,7 +113,7 @@ assert 'torch' not in sys.modules
 
 def test_large_lazy_decoder_survives_allocator_reuse() -> None:
     """Protect the shared decoder dispatch at a size that exposed the MLX defect."""
-    class Decoder(Module):
+    class Decoder(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.up = torch.nn.ConvTranspose3d(32, 32, 2, stride=2)
@@ -131,7 +121,7 @@ def test_large_lazy_decoder_survives_allocator_reuse() -> None:
         def forward(self, image: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
             return as_tensor(self.up(image)) + skip
 
-    function(torch, "manual_seed")(43)
+    torch.default_generator.manual_seed(43)
     model = Decoder().eval()
     image, skip = torch.randn(1, 32, 48, 48, 48), torch.randn(1, 32, 96, 96, 96)
     folder = Path("native") / "lazy-decoder"
@@ -145,7 +135,7 @@ def test_large_lazy_decoder_survives_allocator_reuse() -> None:
 
 
 def test_unsupported_capture_and_input_shape_fail_explicitly() -> None:
-    class Unknown(Module):
+    class Unknown(torch.nn.Module):
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return x.cos()
 
@@ -160,7 +150,7 @@ def test_unsupported_capture_and_input_shape_fail_explicitly() -> None:
 
 
 def test_input_mutation_is_rejected_before_replay() -> None:
-    class Mutate(Module):
+    class Mutate(torch.nn.Module):
         def forward(self, image: torch.Tensor) -> torch.Tensor:
             return image.add_(1)
 

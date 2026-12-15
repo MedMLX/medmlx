@@ -11,14 +11,15 @@ import mlx.core as mx
 import numpy as np
 from numpy.typing import NDArray
 
-from medmlx_core.typing import ArrayEvaluator, IndexedUpdates, MetalKernel
+from medmlx_core.typing import IndexedUpdates, MetalKernel, MlxRuntime
 from medmlx_core.volume_workspace import FloatArray, SlabSink
 
 INVALID_LABEL = 65535
 _FP32_COUNT_LIMIT = 1 << 24
 
-_eval = cast(ArrayEvaluator, vars(mx)["eval"])
-_async_eval = cast(ArrayEvaluator, vars(mx)["async_eval"])
+_RUNTIME = cast(MlxRuntime, mx)
+_eval = _RUNTIME.eval
+_async_eval = _RUNTIME.async_eval
 
 _REDUCE_LABEL_SOURCE = r"""
 uint voxel = thread_position_in_grid.x;
@@ -64,8 +65,7 @@ if (POSITIVE_ONLY && !(best_val > 0.0f)) {
 
 @lru_cache(maxsize=1)
 def _label_reduction_kernel() -> MetalKernel:
-    make_kernel = cast("Callable[..., MetalKernel]", vars(mx.fast)["metal_kernel"])
-    return make_kernel(
+    return _RUNTIME.fast.metal_kernel(
         name="medmlx_reduce_label_slab",
         input_names=["scores", "counts", "class_ids"],
         output_names=["labels"],
@@ -148,7 +148,8 @@ class MlxSlabAccumulator:
     supplied, separable coverage counts are computed analytically per drained slab
     without storing or shifting a full-depth count slab on Metal. When ``copier``
     is supplied, evaluated slabs are copied into ``sink`` on the single worker
-    thread while Metal advances to later windows.
+    thread while Metal advances to later windows. With ``label_ids``, the
+    ``mlx_sink`` receives reduced uint16 label planes from a 3D score grid.
     """
 
     def __init__(
@@ -161,15 +162,22 @@ class MlxSlabAccumulator:
         sink: SlabSink | None = None,
         *,
         mlx_sink: Callable[[int, int, mx.array], None] | None = None,
+        label_ids: mx.array | None = None,
         unit_axes: tuple[tuple[slice, ...], ...] | None = None,
         copier: ThreadPoolExecutor | None = None,
     ) -> None:
         if (sink is None) == (mlx_sink is None):
             raise ValueError("MlxSlabAccumulator requires exactly one of sink or mlx_sink")
+        if label_ids is not None and (
+            mlx_sink is None or len(image_shape) != 3
+            or label_ids.shape != (channels,) or label_ids.dtype != mx.uint16
+        ):
+            raise ValueError("3D labels require an mlx_sink and one uint16 ID per channel")
         self.shape, self.crop = tuple(image_shape), tuple(crop)
         self.depth = roi[0]
         self.importance, self.sink = importance, sink
         self._mlx_sink = mlx_sink
+        self._label_ids = label_ids
         self._copier = copier
         self._pending_copy: Future[None] | None = None
         self.scores = mx.zeros((channels, self.depth, *self.shape[1:]), dtype=mx.float32)
@@ -228,15 +236,21 @@ class MlxSlabAccumulator:
             start = end
 
     def _drain(self, stop: int) -> None:
+        if stop < self.start:
+            raise ValueError(f"Slab stop {stop} precedes current start {self.start}")
         if stop == self.start:
             return
         lower = max(self.start, self.crop[0].start)
         upper = min(stop, self.crop[0].stop)
         for logical, physical in self._spans(lower, upper):
             selected = (physical, *self.crop[1:])
-            values = self.scores[(slice(None), *selected)] / self._count_slice(
-                logical.start, logical.stop, selected
+            scores = self.scores[(slice(None), *selected)]
+            counts = self._count_slice(logical.start, logical.stop, selected)
+            values = (
+                scores / counts if self._label_ids is None
+                else reduce_label_slab(scores, counts, self._label_ids, channel_axis=0)
             )
+            del scores, counts
             first = logical.start - self.crop[0].start
             if self._mlx_sink is not None:
                 self._mlx_sink(self.image, first, values)
@@ -296,7 +310,15 @@ class MlxSlabAccumulator:
 
     def finish(self) -> None:
         """Export the final image's remaining planes and wait for pending host copies."""
+        primary_error: BaseException | None = None
         try:
             self._drain(self.shape[0])
+        except BaseException as exc:
+            primary_error = exc
+            raise
         finally:
-            self.drain_copies()
+            try:
+                self.drain_copies()
+            except Exception:
+                if primary_error is None:
+                    raise

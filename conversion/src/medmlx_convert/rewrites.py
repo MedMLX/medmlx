@@ -8,11 +8,37 @@ import copy
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, cast
 
 import torch
 
-from medmlx_convert.boundary import Module, as_int, function, interpolate_bilinear
+from medmlx_convert.boundary import as_int
+
+
+class _GroupNormCls(Protocol):
+    """Typed constructor protocol for ``torch.nn.GroupNorm`` (unannotated device/dtype)."""
+
+    def __init__(
+        self,
+        instance: torch.nn.GroupNorm,
+        num_groups: int,
+        num_channels: int,
+        eps: float = ...,
+        affine: bool = ...,
+    ) -> None: ...
+
+
+class _InstanceNorm3dCls(Protocol):
+    """Typed constructor protocol for ``torch.nn.InstanceNorm3d`` (unannotated device/dtype)."""
+
+    def __init__(
+        self,
+        instance: torch.nn.InstanceNorm3d,
+        num_features: int,
+        *,
+        eps: float = ...,
+        affine: bool = ...,
+    ) -> None: ...
 
 
 class Swap(Protocol):
@@ -37,7 +63,7 @@ class ModuleSwap[M: torch.nn.Module]:
         return None
 
 
-class SeparateBias2d(Module):
+class SeparateBias2d(torch.nn.Module):
     """Author a 2D convolution and bias add before choosing network precision.
 
     Core ML Tools 9 can promote input/weight without bias. Splitting bias only
@@ -61,7 +87,7 @@ class SeparateBias2d(Module):
         return output if self.bias is None else output + self.bias.reshape(1, -1, 1, 1)
 
 
-class StridedTransposedConv3d(Module):
+class StridedTransposedConv3d(torch.nn.Module):
     """ConvTranspose3d with kernel == stride and no padding, as a matmul and reshape.
 
     coreai-torch 0.4.3 rejects 5D transposed convolutions. In this non-overlapping case
@@ -96,7 +122,7 @@ class StridedTransposedConv3d(Module):
         return y if self.bias is None else y + self.bias.view(1, -1, 1, 1, 1)
 
 
-class ZeroInsertTransposedConv3d(Module):
+class ZeroInsertTransposedConv3d(torch.nn.Module):
     """Rewrite supported ConvTranspose3d as zero insertion and a stride-1 Conv3d.
 
     This is the textbook equivalence: insert stride - 1 zeros between input voxels, pad by
@@ -194,7 +220,7 @@ class TiledGroupNorm(torch.nn.GroupNorm):
 
     def __init__(self, source: torch.nn.GroupNorm) -> None:
         """Copy the source group count, channels, eps, affine flag and parameters."""
-        function(torch.nn.GroupNorm, "__init__")(
+        cast(_GroupNormCls, torch.nn.GroupNorm).__init__(
             self, source.num_groups, source.num_channels, source.eps, source.affine,
         )
         self.weight = copy.deepcopy(source.weight)
@@ -218,7 +244,7 @@ class TiledInstanceNorm3d(torch.nn.InstanceNorm3d):
         """Reject running statistics and copy eps, affine flag and parameters."""
         if source.track_running_stats:
             raise ValueError(f"running statistics are not supported: {source}")
-        function(torch.nn.InstanceNorm3d, "__init__")(
+        cast(_InstanceNorm3dCls, torch.nn.InstanceNorm3d).__init__(
             self, source.num_features, eps=source.eps, affine=source.affine,
         )
         self.weight = copy.deepcopy(source.weight)
@@ -243,7 +269,7 @@ def _pool_triple(value: int | tuple[int, ...]) -> tuple[int, int, int]:
     return value[0], value[1], value[2]
 
 
-class SeparableMaxPool3d(Module):
+class SeparableMaxPool3d(torch.nn.Module):
     """MaxPool3d as a 2D max pool over (H, W) and then one over D.
 
     A max over a box is the max of maxes along each axis, and both passes pad with -inf,
@@ -281,7 +307,7 @@ class SeparableMaxPool3d(Module):
         return y.reshape(n, c, -1, oh, ow)
 
 
-class SeparableAvgPool3d(Module):
+class SeparableAvgPool3d(torch.nn.Module):
     """Average NCDHW boxes through two supported 2D pooling passes.
 
     Torch MPS 2.8 lacks AvgPool3d. Rectangular valid/padded counts factor by
@@ -318,7 +344,7 @@ class SeparableAvgPool3d(Module):
         return y.reshape(n, c, -1, oh, ow)
 
 
-class SeparableTrilinearUpsample(Module):
+class SeparableTrilinearUpsample(torch.nn.Module):
     """Trilinear nn.Upsample as a bilinear pass over (H, W) and then one over D.
 
     Preserve scale factors, corner alignment and scale recomputation in both passes.
@@ -342,11 +368,15 @@ class SeparableTrilinearUpsample(Module):
         """Interpolate (H, W), then depth, preserving fractional scale coordinates."""
         n, c, d, h, w = x.shape
         sd, sh, sw = self.scale
-        y = interpolate_bilinear(x.reshape(n, c * d, h, w), (sh, sw),
-                                 self.align_corners, self.recompute_scale_factor)
+        y = torch.nn.functional.interpolate(
+            x.reshape(n, c * d, h, w), scale_factor=(sh, sw), mode="bilinear",
+            align_corners=self.align_corners, recompute_scale_factor=self.recompute_scale_factor,
+        )
         oh, ow = y.shape[-2:]
-        y = interpolate_bilinear(y.reshape(n, c, d, oh * ow), (sd, 1.0),
-                                 self.align_corners, self.recompute_scale_factor)
+        y = torch.nn.functional.interpolate(
+            y.reshape(n, c, d, oh * ow), scale_factor=(sd, 1.0), mode="bilinear",
+            align_corners=self.align_corners, recompute_scale_factor=self.recompute_scale_factor,
+        )
         return y.reshape(n, c, y.shape[2], oh, ow)
 
 

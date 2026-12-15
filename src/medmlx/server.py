@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator, Callable, Generator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from pathlib import Path
 from typing import Annotated, cast
 
@@ -14,12 +14,15 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.utilities.types import Image
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import Field
+from medmlx_core.declarations import ImageInput
+from pydantic import Field, with_config
 
 from medmlx import __version__, api, output_runner
 from medmlx.jobs import Jobs
 from medmlx.payloads import (
+    MAX_COHORT_BATCH_SIZE,
     CheckpointListPayload,
+    CohortPlan,
     ConvertedSeries,
     DicomSeries,
     JobListPayload,
@@ -30,6 +33,8 @@ from medmlx.payloads import (
     ModelListPayload,
     OutputSummary,
     PackageListPayload,
+    QCReport,
+    QCRule,
     ReadinessPayload,
     RunCheck,
     RuntimeToolPayload,
@@ -39,14 +44,31 @@ from medmlx.probe import runtime_info as probe_runtime
 _MAX_WAIT_SECONDS = 60.0
 _WAIT_SLICE_SECONDS = 0.25
 
+
+@with_config(extra="forbid")
+class _AvailableImage(ImageInput):
+    """Reject misspelled scan attributes before MCP can discard them."""
+
+
+@with_config(extra="forbid", strict=True)
+class _QCRule(QCRule):
+    """Accept only explicit, correctly typed label expectations."""
+
+
 _INSTRUCTIONS = """\
 MedMLX runs medical imaging models natively on this Mac with MLX and Metal. It is
 research software: outputs require human review and are not for clinical use.
 Workflow: list_models -> describe_model (parameters, example_arguments, labels and
 the provider's instructions) -> convert_dicom when the input is a DICOM folder
 (list_dicom_series first if it holds several series) -> setup_model when weights
-are not cached -> check_run with the intended arguments -> run_model -> get_job
+are not cached -> check_run with the intended arguments -> run_model (or run_cohort
+for batches of cases) -> get_job
 until the state is terminal -> summarize_output and preview_output on the outputs.
+For nested DICOM studies, start with discover_cohort and review missing inputs,
+candidate series and grid errors. prepare_cohort converts eligible studies into
+a new directory. Use its execution field to select run_model or run_cohort.
+After a segmentation cohort, pass the original cases and completed job_id to
+qc_cohort for measurements, a CSV and overlays of flagged cases.
 summarize_output reports label volumes in mL. Pass job_id for this run's label names,
 or model_id for declared names. preview_output returns a PNG and the same summary.
 Both report names_from. Neither interprets findings.
@@ -174,9 +196,40 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         """Show optional runtime families, installed versions and declared models."""
         return api.list_packages()
 
-    def list_models(task: str | None = None, family: str | None = None) -> ModelListPayload:
-        """List installed models, filtered by task or segment/generate/vision family."""
-        return api.list_models(task, family)
+    async def list_models(
+        ctx: Context[Jobs, object],
+        task: str | None = None, family: str | None = None, query: str | None = None,
+        output_label: str | None = None, cohort: bool | None = None,
+        modality: str | None = None, available_inputs: list[_AvailableImage] | None = None,
+        dicom_dir: str | None = None,
+    ) -> ModelListPayload:
+        """Find installed models by task, family (segment/generate/vision) and cohort support.
+
+        query matches all words across ID, title, task, package, summary and at most one
+        output label. Use output_label to require a complete declared label name, e.g.
+        "left kidney". Searches ignore case, separators and word order. matched_labels
+        maps values to names and is empty for a text-only match. Check input requirements
+        with describe_model. modality finds any option using that modality. Pass
+        available_inputs as one object per scan to require a complete input option.
+        Each entry in input_requirements is an alternative. Supply all its images
+        together and respect same_grid. Or pass dicom_dir to inspect one folder
+        and match within each study. Check dicom_series and dicom_matches review
+        notes. With query or output_label, unmatched_inputs explains missing
+        acquisitions by study. Convert selected UIDs to their suggested paths before using
+        input_arguments. Header matches do not verify anatomy or alignment.
+        """
+        series = None
+        if dicom_dir is not None:
+            if available_inputs is not None:
+                raise _failure("invalid_arguments", "Choose either dicom_dir or available_inputs")
+            series = (await list_dicom_series(ctx, dicom_dir))["series"]
+        with _tool_errors():
+            return api.list_models(
+                task, family, query=query, output_label=output_label, cohort=cohort,
+                modality=modality,
+                available_inputs=list(available_inputs) if available_inputs is not None else None,
+                dicom_series=series,
+            )
 
     def list_checkpoints(model_id: str | None = None) -> CheckpointListPayload:
         """List checkpoint source references and channel order; no downloads or qualification."""
@@ -200,7 +253,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
     def check_run(
         ctx: Context[Jobs, object], model_id: str, arguments: dict[str, JsonValue],
     ) -> RunCheck:
-        """Check one run's arguments, input and weight paths and NIfTI headers; no inference.
+        """Check arguments, input and weight paths, NIfTI headers and required shared grids.
 
         run_ready true means every local check passed, null that something could
         not be checked, false that reason names a blocker. Paths resolve against
@@ -231,6 +284,93 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         with _tool_errors():
             return api.start_model(_jobs(ctx), model_id, arguments)
 
+    def plan_studies(
+        ctx: Context[Jobs, object], model_id: str, directory: str, output_dir: str | None,
+    ) -> CohortPlan:
+        check_paths({"input_dir": directory, "output_dir": output_dir})
+        with _tool_errors():
+            if restrict_paths:
+                with _jobs(ctx).restricted_access() as restricted:
+                    return api.plan_dicom_cohort(
+                        model_id, directory, output_dir, root=root,
+                        restricted=restricted, supervised=True,
+                    )
+            return api.plan_dicom_cohort(
+                model_id, directory, output_dir, root=root, supervised=True,
+            )
+
+    async def discover_cohort(
+        ctx: Context[Jobs, object], model_id: str, directory: str,
+    ) -> CohortPlan:
+        """Inspect nested DICOM folders without writing files. Report missing inputs,
+        ambiguous series and incompatible grids per study. Ready means the input
+        headers match. Verify anatomy and registration before inference.
+        """
+        return await to_thread.run_sync(plan_studies, ctx, model_id, directory, None)
+
+    async def prepare_cohort(
+        ctx: Context[Jobs, object], model_id: str, directory: str, output_dir: str,
+    ) -> CohortPlan:
+        """Recheck studies and convert eligible series into a new output directory.
+
+        No inference. Check issues and failed studies. For execution=run_cohort, pass
+        cases to run_cohort. For execution=run_model each item is a separate request.
+        """
+        return await to_thread.run_sync(plan_studies, ctx, model_id, directory, output_dir)
+
+    async def qc_cohort(
+        ctx: Context[Jobs, object], cases: list[dict[str, JsonValue]], output_dir: str,
+        job_id: str | None = None, role: str = "mask", channel: str | None = None,
+        rules: list[_QCRule] | None = None, allow_empty: bool = False,
+    ) -> QCReport:
+        """Review 3D NIfTI masks and save qc.csv, qc.json and flagged PNGs in a new folder.
+
+        Supply a homogeneous list of image_path and mask_path pairs, or the original
+        cases and completed cohort job_id. Choose a channel for image_paths. Rules
+        set expectations by label value. Inspect failed cases and review flags.
+        """
+        check_paths({"cases": cast(list[JsonValue], cases), "output_dir": output_dir})
+        jobs = _jobs(ctx)
+
+        def review() -> QCReport:
+            job = jobs.get(job_id).to_payload() if job_id is not None else None
+            with jobs.restricted_access() if restrict_paths else nullcontext(None) as restricted:
+                return api.qc_cohort(
+                    cases, output_dir, job=job, role=role, channel=channel, root=root,
+                    rules=rules or [], allow_empty=allow_empty, restricted=restricted,
+                    supervised=True,
+                )
+
+        with _tool_errors(missing="unknown_job"):
+            return await to_thread.run_sync(review)
+
+    def run_cohort(
+        ctx: Context[Jobs, object],
+        model_id: str,
+        cases: list[dict[str, JsonValue]],
+        preparation: dict[str, JsonValue] | None = None,
+        batch_size: int = MAX_COHORT_BATCH_SIZE,
+        checkpoint_dir: str | None = None,
+        resume: bool = False,
+        retry_failed: bool = False,
+        csv_path: str | None = None,
+    ) -> JobPayload:
+        """Run ordered batches of up to 256 cases per load. Poll get_job for progress.
+
+        Supply checkpoint_dir to save each outcome. Resume runs unfinished cases.
+        retry_failed also retries saved errors. csv_path exports one row per case.
+        Cases can include a unique string case_id.
+        """
+        prep = preparation or {}
+        check_paths({"preparation": prep, "cases": cast(list[JsonValue], cases),
+                     "checkpoint_dir": checkpoint_dir, "csv_path": csv_path})
+        with _tool_errors():
+            return api.start_cohort_job(
+                _jobs(ctx), model_id, prep, cases, batch_size=batch_size,
+                checkpoint_dir=checkpoint_dir, resume=resume, retry_failed=retry_failed,
+                csv_path=csv_path,
+            )
+
     def setup_model(ctx: Context[Jobs, object], model_id: str) -> JobPayload:
         """Download a model's pinned weights as a job and return it; poll get_job.
 
@@ -247,10 +387,11 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
 
     def summarize_output(
         ctx: Context[Jobs, object], path: str, model_id: str | None = None,
-        job_id: str | None = None,
+        job_id: str | None = None, frame: int = 0,
     ) -> OutputSummary:
-        """Report a NIfTI output's geometry and, for a mask, each label's voxels and mL.
+        """Report NIfTI intensities or label volumes, or count each label in a PNG mask.
 
+        frame selects a zero-based NIfTI frame.
         job_id supplies names from the run's artifacts for that file. Otherwise model_id
         supplies declared names. names_from reports outputs, declaration or null.
         Images report their value range. Nothing is interpreted.
@@ -265,20 +406,24 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                 with jobs.restricted_request({"input_path": path}) as request:
                     read_path = cast(str, request.arguments["input_path"])
                     summary = api.summarize_job_output(
-                        jobs, path, job_id=job_id, model_id=model_id, _read_path=read_path,
+                        jobs, path, job_id=job_id, model_id=model_id, frame=frame,
+                        _read_path=read_path,
                     )
                     summary["path"] = cast(str, request.canonical_arguments["input_path"])
                     return summary
-            return api.summarize_job_output(jobs, path, job_id=job_id, model_id=model_id)
+            return api.summarize_job_output(
+                jobs, path, job_id=job_id, model_id=model_id, frame=frame,
+            )
 
     def preview_output(
         ctx: Context[Jobs, object], path: str, image_path: str | None = None,
-        model_id: str | None = None, job_id: str | None = None,
+        model_id: str | None = None, job_id: str | None = None, frame: int = 0,
     ) -> Annotated[CallToolResult, OutputSummary]:
-        """Return a PNG and summary of a NIfTI output, over its scan when given.
+        """Return a NIfTI slice or PNG mask preview, optionally over its source image.
 
         Masks show the slice with the most labeled voxels, colored by label,
         in radiological orientation (patient right on the image left).
+        frame selects a zero-based NIfTI frame.
         job_id supplies output names before model_id supplies declared names.
         names_from reports outputs, declaration or null.
         """
@@ -296,7 +441,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                         jobs,
                         path,
                         job_id=job_id,
-                        model_id=model_id,
+                        model_id=model_id, frame=frame,
                         image_path=image_path,
                         _read_path=cast(str, request.arguments["input_path"]),
                         _read_image_path=cast(str | None, request.arguments["image_path"]),
@@ -304,7 +449,8 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                     summary["path"] = cast(str, request.canonical_arguments["input_path"])
             else:
                 png, summary = api.preview_job_output_with_summary(
-                    jobs, path, job_id=job_id, model_id=model_id, image_path=image_path,
+                    jobs, path, job_id=job_id, model_id=model_id, frame=frame,
+                    image_path=image_path,
                 )
         return CallToolResult(
             content=[Image(data=png, format="png").to_image_content(),
@@ -315,15 +461,21 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
     async def list_dicom_series(
         ctx: Context[Jobs, object], directory: str,
     ) -> dict[str, list[DicomSeries]]:
-        """List the DICOM series in a folder with their modality and description."""
+        """Inspect one folder for modality, acquisition metadata and review notes.
+
+        image_input is null for excluded or conflicting series. suggested_path is a
+        proposed conversion destination only. Use list_models(dicom_dir=...) to
+        match model inputs by study.
+        """
         check_paths({"input_dir": directory})
         with _tool_errors():
             if restrict_paths:
-                with _jobs(ctx).restricted_request({"input_dir": directory}) as request:
-                    staged = cast(str, request.arguments["input_dir"])
-                    series = await to_thread.run_sync(
-                        lambda: output_runner.list_dicom_series(staged),
-                    )
+                def _run() -> list[DicomSeries]:
+                    with _jobs(ctx).restricted_request({"input_dir": directory}) as request:
+                        staged = cast(str, request.arguments["input_dir"])
+                        return output_runner.list_dicom_series(staged)
+
+                series = await to_thread.run_sync(_run)
             else:
                 series = await to_thread.run_sync(
                     lambda: output_runner.list_dicom_series(directory, root=root),
@@ -341,19 +493,23 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         check_paths({"input_dir": directory, "output_path": output_path})
         with _tool_errors():
             if restrict_paths:
-                with _jobs(ctx).restricted_request(
-                    {"input_dir": directory, "output_path": output_path},
-                ) as request:
-                    converted = await to_thread.run_sync(lambda: output_runner.convert_dicom(
-                        cast(str, request.arguments["input_dir"]),
-                        cast(str, request.arguments["output_path"]),
-                        series_uid=series_uid,
-                    ))
-                    request.publish()
-                    converted["output_path"] = cast(
-                        str, request.canonical_arguments["output_path"],
-                    )
-                    return converted
+                def _convert() -> ConvertedSeries:
+                    with _jobs(ctx).restricted_request(
+                        {"input_dir": directory, "output_path": output_path},
+                        exclusive_outputs=True,
+                    ) as request:
+                        converted = output_runner.convert_dicom(
+                            cast(str, request.arguments["input_dir"]),
+                            cast(str, request.arguments["output_path"]),
+                            series_uid=series_uid,
+                        )
+                        request.publish()
+                        converted["output_path"] = cast(
+                            str, request.canonical_arguments["output_path"],
+                        )
+                        return converted
+
+                return await to_thread.run_sync(_convert)
             return await to_thread.run_sync(lambda: output_runner.convert_dicom(
                 directory, output_path, series_uid=series_uid, root=root))
 
@@ -406,8 +562,12 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         (memory_status, _READ_ONLY),
         (list_dicom_series, _READ_ONLY),
         (convert_dicom, _WRITES),
+        (discover_cohort, _READ_ONLY),
+        (prepare_cohort, _WRITES),
+        (qc_cohort, _WRITES),
         (setup_model, _PREPARES),
         (run_model, _RUNS),
+        (run_cohort, _RUNS),
         (get_job, _READ_ONLY),
         (list_jobs, _READ_ONLY),
         (cancel_job, _CANCELS),

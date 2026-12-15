@@ -4,17 +4,15 @@ import sys
 from pathlib import Path
 
 import torch
-from monai.networks.nets.vista3d import vista3d132
+from monai.networks.nets.vista3d import VISTA3D, vista3d132
 
 from medmlx_convert import export_and_check, recipe_args
 from medmlx_convert.boundary import (
-    Module,
     as_sequence,
     as_tensor,
     as_tensors,
     hf_download,
     load_safetensors,
-    module,
 )
 from medmlx_convert.check import check_source_outputs
 from medmlx_convert.image_inputs import ct_tensor
@@ -27,24 +25,24 @@ REVISION = "afb51518689f71e6abb367ee6301b2cd0225c66a"
 NUM_CLASSES = 117
 
 
-class AutomaticSegmentation(Module):
+class AutomaticSegmentation(torch.nn.Module):
     """VISTA3D's class-prompted path: image encoder, then the class head.
 
     This is the branch VISTA3D.forward takes with ``class_vector`` and no point prompts.
     Point correction is a separate model.
     """
 
-    def __init__(self, vista: torch.nn.Module) -> None:
+    def __init__(self, vista: VISTA3D) -> None:
         """Keep the loaded VISTA-3D network."""
         super().__init__()
         self.vista = vista
 
     def forward(self, image: torch.Tensor, class_vector: torch.Tensor) -> torch.Tensor:
         """Encode the image with the class branch and return transposed class logits."""
-        encoded = module(self.vista, "image_encoder")(image, with_point=False, with_label=True)
+        encoded = self.vista.image_encoder(image, with_point=False, with_label=True)
         # (point-branch features, class-branch features); only the class branch is used.
         features = as_tensor(as_sequence(encoded, "image encoder outputs")[1], "class features")
-        logits = as_tensors(module(self.vista, "class_head")(features, class_vector))[0]
+        logits = as_tensors(self.vista.class_head(features, class_vector))[0]
         return logits.transpose(1, 0)
 
 

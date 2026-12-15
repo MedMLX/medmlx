@@ -20,7 +20,7 @@ import numpy as np
 import numpy.typing as npt
 from coreai.runtime import AIModel, NDArray, SpecializationOptions
 
-from medmlx_convert.boundary import Array, as_array, attribute, function, item, library
+from medmlx_convert.boundary import Array, as_array
 
 
 @dataclass(frozen=True)
@@ -66,16 +66,17 @@ async def reproduce(
                 raise TypeError("Expected a Core AI tensor output")
             return as_array(result.numpy()).copy()
     elif backend == "coreml":
-        ct = library("coremltools")
-        mlmodel = function(attribute(ct, "models"), "MLModel")(
+        import coremltools as ct
+
+        mlmodel = ct.models.MLModel(
             str(stem.with_suffix(".mlpackage")),
-            compute_units=attribute(attribute(ct, "ComputeUnit"), "ALL"),
+            compute_units=ct.ComputeUnit.ALL,
         )
 
         async def invoke() -> Array:
             # predict is synchronous; use separate threads so gather really overlaps calls.
-            outputs = await asyncio.to_thread(function(mlmodel, "predict"), {"image": image})
-            return as_array(item(outputs, "logits")).copy()
+            outputs = await asyncio.to_thread(mlmodel.predict, {"image": image})
+            return as_array(outputs["logits"]).copy()
     else:
         raise ValueError(f"Unknown backend: {backend}")
 

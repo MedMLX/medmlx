@@ -222,6 +222,12 @@ class ReadinessMemory:
         self._runs = active_runs()
         self._peaks = _read_peaks(_peaks_path())
 
+    def apply_estimate(self, row: MemoryCheck, peak_bytes: int) -> None:
+        """Compare predicted MLX allocations with this request's original memory snapshot."""
+        row["effective_peak_memory_gb"] = peak_bytes / _GB
+        row["peak_memory_source"] = "input_estimate"
+        row["fits"] = None if self._available is None else peak_bytes <= self._available
+
     def check(self, model_id: str, version: str | None, declared: float | None) -> MemoryCheck:
         """Compare one model with the same available bytes shown in its report."""
         peak = _peak_info(self._peaks, model_id, version, declared)
@@ -267,29 +273,42 @@ def admit(
                 "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
             }
             _write_record(folder / f"{job_id}.json", record)
-            yield descriptor
         except BaseException:
             os.close(descriptor)
             lock.unlink(missing_ok=True)
             (folder / f"{job_id}.json").unlink(missing_ok=True)
             raise
+    try:
+        yield descriptor
+    except BaseException:
         os.close(descriptor)
+        release(job_id)
+        raise
+    os.close(descriptor)
 
 
 def record_pid(job_id: str, pid: int) -> None:
     """Add the worker's process ID to its run record."""
-    path = registry() / f"{job_id}.json"
-    with suppress(OSError, ValueError):
-        record = json.loads(path.read_text(encoding="utf-8"))
-        record["pid"] = pid
-        _write_record(path, record)
+    folder = registry()
+    path = folder / f"{job_id}.json"
+    lock_path = folder / f"{job_id}.lock"
+    with (folder / ".admission").open("a+b") as admission:
+        fcntl.flock(admission.fileno(), fcntl.LOCK_EX)
+        if not path.is_file() or not lock_path.is_file():
+            return
+        with suppress(OSError, ValueError):
+            record = json.loads(path.read_text(encoding="utf-8"))
+            record["pid"] = pid
+            _write_record(path, record)
 
 
 def release(job_id: str) -> None:
     """Remove a finished run's record; its lock was released when the worker exited."""
     folder = registry()
-    (folder / f"{job_id}.json").unlink(missing_ok=True)
-    (folder / f"{job_id}.lock").unlink(missing_ok=True)
+    with (folder / ".admission").open("a+b") as admission:
+        fcntl.flock(admission.fileno(), fcntl.LOCK_EX)
+        (folder / f"{job_id}.json").unlink(missing_ok=True)
+        (folder / f"{job_id}.lock").unlink(missing_ok=True)
 
 
 __all__ = [

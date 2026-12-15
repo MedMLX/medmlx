@@ -75,6 +75,12 @@ def test_output_targets_refuses_existing_outputs_and_input_aliases(tmp_path: Pat
     }
 
 
+@pytest.mark.parametrize("name", ["", ".", "../mask.nii.gz", "/mask.nii.gz"])
+def test_output_targets_requires_files_inside_output_dir(tmp_path: Path, name: str) -> None:
+    with pytest.raises(InvalidInputError, match="inside output_dir"):
+        output_targets(tmp_path / "run", {"mask": name}, overwrite=True)
+
+
 def test_input_channels_requires_the_model_channels_by_name(tmp_path: Path) -> None:
     ct, pet = tmp_path / "ct.nii.gz", tmp_path / "pet.nii.gz"
     ct.write_text("ct")

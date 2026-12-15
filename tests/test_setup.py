@@ -2,7 +2,7 @@
 
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from importlib.metadata import EntryPoint
 from pathlib import Path
@@ -145,6 +145,15 @@ def test_weight_free_model_never_downloads(monkeypatch: pytest.MonkeyPatch) -> N
     assert medmlx.setup_model("features")["arguments"] == {}
 
 
+@pytest.fixture
+def isolated_discovery_cache() -> Iterator[None]:
+    """Clear registry discovery cache around tests that monkeypatch entry_points."""
+    registry.clear_cache()
+    yield
+    registry.clear_cache()
+
+
+@pytest.mark.usefixtures("isolated_discovery_cache")
 def test_workflow_prepares_each_model_it_uses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -204,6 +213,7 @@ def test_workflow_prepares_each_model_it_uses(
         {"weights_from": {"weights_path": "lung-nodule"}, "requires_weights": False},
     ],
 )
+@pytest.mark.usefixtures("isolated_discovery_cache")
 def test_invalid_weights_from_is_a_discovery_error(
     monkeypatch: pytest.MonkeyPatch, fields: dict[str, object],
 ) -> None:

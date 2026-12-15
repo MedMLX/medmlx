@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "medmlx-core"
-version = "0.3.6"
+version = "0.3.7"
 description = "Shared MLX runtime for MedMLX model packages"
 readme = "README.md"
 requires-python = ">=3.13,<3.15"
@@ -21,14 +21,11 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://medmlx.org"
-Documentation = "https://github.com/MedMLX/medmlx/blob/core-v0.3.6/packages/core/README.md"
+Documentation = "https://github.com/MedMLX/medmlx/blob/core-v0.3.7/packages/core/README.md"
 Repository = "https://github.com/MedMLX/medmlx"
 Issues = "https://github.com/MedMLX/medmlx/issues"
 
 [project.optional-dependencies]
-conversion = [
-  "torch>=2.6,<3",
-]
 nifti = [
   "nibabel>=5.4.2,<6",
 ]
@@ -47,9 +44,6 @@ dev = [
   "scipy>=1.14,<2",
   "torch==2.14.1",
 ]
-
-[tool.hatch.metadata]
-allow-direct-references = true
 
 [tool.hatch.build]
 exclude = ["**/.*"]

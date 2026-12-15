@@ -20,7 +20,7 @@ from uuid import uuid4
 from medmlx_core.outputs import validate_outputs
 
 from medmlx import memory
-from medmlx.payloads import JobPayload, JobState, JsonValue, WorkerResponse
+from medmlx.payloads import CohortProgress, JobPayload, JobState, JsonValue, WorkerResponse
 from medmlx.restricted import RestrictedRequest, RestrictedRoot
 
 _TERMINATE_GRACE_SECONDS = 5.0
@@ -86,7 +86,7 @@ _WORKER_ENVIRONMENT_PREFIXES = (
 )
 
 
-def _worker_environment(*, control_dir: Path, cwd: Path) -> dict[str, str]:
+def worker_environment(*, control_dir: Path, cwd: Path) -> dict[str, str]:
     """Build the supported environment boundary for a model subprocess."""
     environment = {
         name: value
@@ -100,6 +100,9 @@ def _worker_environment(*, control_dir: Path, cwd: Path) -> dict[str, str]:
         "PYTHONFAULTHANDLER": "1",
     })
     return environment
+
+
+_worker_environment = worker_environment
 
 
 @dataclass
@@ -118,6 +121,7 @@ class Job:
     cancel_requested: bool = False
     version: str | None = None
     outputs_error: str | None = None
+    is_cohort: bool = False
     restricted_request: RestrictedRequest | None = field(default=None, repr=False, compare=False)
     watcher_done: threading.Event = field(default_factory=threading.Event, init=False,
                                           repr=False, compare=False)
@@ -149,11 +153,26 @@ class Job:
             "exit_code": self.exit_code if state != "running" else None,
             "log_tail": _tail(self.control_dir / "worker.log"),
         }
+        # Cohort events are bounded numeric records. Ignore incomplete or corrupted lines.
+        if self.is_cohort:
+            tail = _tail(self.control_dir / "cohort.jsonl", limit=65536)
+            for line in reversed(tail.split("\n")[:-1]):
+                if not line.strip():
+                    continue
+                try:
+                    progress = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(progress, dict):
+                    payload["progress"] = cast(CohortProgress, progress)
+                    break
         if state != "running" and self.response is not None:
             if self.response.get("ok"):
                 payload["result"] = self.response.get("result")
                 if "measured_peak_memory_gb" in self.response:
                     payload["measured_peak_memory_gb"] = self.response["measured_peak_memory_gb"]
+                if "stage_seconds" in self.response:
+                    payload["stage_seconds"] = self.response["stage_seconds"]
                 if "memory_metrics" in self.response:
                     payload["memory_metrics"] = self.response["memory_metrics"]
                 if self.outputs_error is not None:
@@ -186,18 +205,31 @@ class Jobs:
         self._closed = False
 
     @contextmanager
-    def restricted_request(
-        self, arguments: dict[str, JsonValue], *, stage_outputs: bool = True,
-    ) -> Generator[RestrictedRequest]:
-        """Stage one synchronous operation when this is a restricted MCP session."""
+    def restricted_access(self) -> Generator[RestrictedRoot]:
+        """Hold the session's staging slot across one request or a series of flat snapshots."""
         if self._restricted is None:
             raise RuntimeError("This job session does not restrict paths")
-        workspace = Path(self._control.name) / f"request-{uuid4().hex}"
         if not self._staging_slot.acquire(blocking=False):
             raise RuntimeError("A restricted medical output request is already running")
         try:
-            request = self._restricted.prepare(
+            yield self._restricted
+        finally:
+            self._staging_slot.release()
+
+    @contextmanager
+    def restricted_request(
+        self,
+        arguments: dict[str, JsonValue],
+        *,
+        stage_outputs: bool = True,
+        exclusive_outputs: bool = False,
+    ) -> Generator[RestrictedRequest]:
+        """Stage one synchronous operation when this is a restricted MCP session."""
+        workspace = Path(self._control.name) / f"request-{uuid4().hex}"
+        with self.restricted_access() as root:
+            request = root.prepare(
                 arguments, workspace, stage_outputs=stage_outputs,
+                exclusive_outputs=exclusive_outputs,
                 max_bytes=2 * 1024**3, max_entries=4098,
                 flat_inputs=stage_outputs and "input_dir" in arguments,
             )
@@ -205,13 +237,11 @@ class Jobs:
                 yield request
             finally:
                 request.close()
-        finally:
-            self._staging_slot.release()
 
     def start(
         self, model_id: str, run: str, arguments: dict[str, JsonValue], *,
         holds_memory: bool = True, peak_memory_gb: float | None = None,
-        version: str | None = None,
+        version: str | None = None, channel_fd: int | None = None,
     ) -> Job:
         """Start a worker for one run call and return without waiting.
 
@@ -237,25 +267,34 @@ class Jobs:
                     f"MedMLX already has an active model run ({active.job_id}); "
                     "wait for it to finish or cancel it before starting another."
                 )
-            return self._start(model_id, run, arguments, holds_memory, peak_memory_gb, version)
+            return self._start(model_id, run, arguments, holds_memory, peak_memory_gb,
+                               version, channel_fd)
 
     def _start(
         self, model_id: str, run: str, arguments: dict[str, JsonValue], holds_memory: bool,
-        peak_memory_gb: float | None, version: str | None,
+        peak_memory_gb: float | None, version: str | None, channel_fd: int | None,
     ) -> Job:
         """Launch and register a worker while the session lock is held."""
 
         job_id = uuid4().hex[:12]
         if not holds_memory:
-            return self._launch(job_id, model_id, run, arguments, None, None)
+            job = self._launch(
+                job_id, model_id, run, arguments, None, None, channel_fd, start_watcher=False
+            )
+            threading.Thread(target=self._wait, args=(job,), daemon=True).start()
+            return job
         with memory.admit(job_id, model_id, peak_memory_gb, version=version) as lock:
-            job = self._launch(job_id, model_id, run, arguments, lock, version)
-        memory.record_pid(job_id, job.process.pid)
+            job = self._launch(
+                job_id, model_id, run, arguments, lock, version, channel_fd, start_watcher=False
+            )
+            memory.record_pid(job_id, job.process.pid)
+        threading.Thread(target=self._wait, args=(job,), daemon=True).start()
         return job
 
     def _launch(
         self, job_id: str, model_id: str, run: str, arguments: dict[str, JsonValue],
-        lock: int | None, version: str | None,
+        lock: int | None, version: str | None, channel_fd: int | None,
+        *, start_watcher: bool = True,
     ) -> Job:
         """Start the worker; it inherits ``lock`` so the run's memory claim ends with it."""
 
@@ -264,10 +303,15 @@ class Jobs:
         restricted_request: RestrictedRequest | None = None
         launch_arguments = arguments
         cwd = self.root
+        is_cohort = run == "medmlx.cohort:run"
         if self._restricted is not None:
-            restricted_request = self._restricted.prepare(arguments, control_dir / "paths")
+            restricted_request = self._restricted.prepare(
+                arguments, control_dir.resolve() / "paths",
+            )
             launch_arguments = restricted_request.arguments
             cwd = restricted_request.workspace_root
+            if is_cohort:
+                launch_arguments = {**launch_arguments, "restricted": True}
         request_path = control_dir / "request.json"
         try:
             request_path.write_text(
@@ -292,7 +336,7 @@ class Jobs:
                     # A native crash in MLX or a model then leaves a traceback in worker.log.
                     env=_worker_environment(control_dir=control_dir, cwd=cwd),
                     start_new_session=os.name != "nt",
-                    pass_fds=() if lock is None else (lock,),
+                    pass_fds=tuple(fd for fd in (lock, channel_fd) if fd is not None),
                 )
         except BaseException:
             if restricted_request is not None:
@@ -305,10 +349,12 @@ class Jobs:
             process=process,
             started_at=_now(),
             version=version,
+            is_cohort=is_cohort,
             restricted_request=restricted_request,
         )
         self._jobs[job_id] = job
-        threading.Thread(target=self._wait, args=(job,), daemon=True).start()
+        if start_watcher:
+            threading.Thread(target=self._wait, args=(job,), daemon=True).start()
         return job
 
     def _wait(self, job: Job) -> None:
@@ -349,13 +395,13 @@ class Jobs:
             if job.state != "running":
                 return job
             job.cancel_requested = True
-            _stop(job.process, kill=False)
+            stop_worker_group(job.process, kill=False)
         try:
             code = job.process.wait(timeout=_TERMINATE_GRACE_SECONDS)
         except subprocess.TimeoutExpired:
             with self._lock:
                 if job.state == "running":
-                    _stop(job.process, kill=True)
+                    stop_worker_group(job.process, kill=True)
             code = job.process.wait()
         self._finalize(job, code)
         return job
@@ -378,7 +424,7 @@ class Jobs:
             # The leader can exit while its descendants still own resources or
             # output files. No subprocess may outlive this session's job, even
             # when it ignored SIGTERM or the worker crashed before reporting.
-            _stop(job.process, kill=True)
+            stop_worker_group(job.process, kill=True)
             memory.release(job.job_id)
             response_path = job.control_dir / "response.json"
             if response_path.is_file():
@@ -392,6 +438,16 @@ class Jobs:
                     job.response = cast(WorkerResponse, loaded)
             job.exit_code = code
             job.finished_at = _now()
+            if job.is_cohort and job.restricted_request is not None and (
+                job.cancel_requested or code != 0 or not (job.response and job.response.get("ok"))
+            ):
+                try:
+                    job.restricted_request.publish_completed(job.control_dir / "cohort.jsonl")
+                except (OSError, ValueError) as error:
+                    job.response = {
+                        "ok": False,
+                        "error": {"type": type(error).__name__, "message": str(error)},
+                    }
             if job.cancel_requested:
                 job.state = "cancelled"
             elif code == 0 and job.response is not None and job.response.get("ok"):
@@ -426,7 +482,6 @@ class Jobs:
                             memory.record_peak(job.model_id, job.version, measured)
                     job.state = "completed"
             else:
-                job.state = "failed"
                 if job.response is None:
                     job.response = {
                         "ok": False,
@@ -435,11 +490,12 @@ class Jobs:
                             "message": f"Worker exited with code {code} before reporting",
                         },
                     }
+                job.state = "failed"
             if job.restricted_request is not None:
                 job.restricted_request.close()
 
 
-def _stop(process: subprocess.Popen[bytes], *, kill: bool) -> None:
+def stop_worker_group(process: subprocess.Popen[bytes], *, kill: bool) -> None:
     """Signal the worker's process group so subprocesses it started stop with it."""
 
     try:
@@ -474,12 +530,12 @@ def _group_stopped(group: int) -> bool:
     return result.returncode == 0 and all(state.startswith("Z") for state in states)
 
 
-def _tail(path: Path) -> str:
-    """Return the last ``_LOG_TAIL_BYTES`` of a log (invalid UTF-8 replaced); empty if absent."""
+def _tail(path: Path, *, limit: int = _LOG_TAIL_BYTES) -> str:
+    """Return the last ``limit`` bytes of a log (invalid UTF-8 replaced); empty if absent."""
     try:
         with path.open("rb") as log:
             log.seek(0, os.SEEK_END)
-            log.seek(max(0, log.tell() - _LOG_TAIL_BYTES))
+            log.seek(max(0, log.tell() - limit))
             return log.read().decode("utf-8", errors="replace")
     except FileNotFoundError:
         return ""

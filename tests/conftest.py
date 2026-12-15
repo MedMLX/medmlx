@@ -103,6 +103,10 @@ def default_device():
     return "Device(gpu, 0)"
 
 
+def device_info():
+    return {"device_name": "Apple test GPU"}
+
+
 class metal:
     @staticmethod
     def is_available():
@@ -110,7 +114,7 @@ class metal:
 
     @staticmethod
     def device_info():
-        return {"device_name": "Apple test GPU"}
+        return device_info()
 """
 BROKEN_MLX = 'raise ImportError("simulated broken MLX installation")\n'
 NO_METAL_MLX = USABLE_MLX.replace("return True", "return False")

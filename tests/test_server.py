@@ -14,7 +14,7 @@ import anyio
 import pytest
 from mcp import Client, StdioServerParameters
 
-from medmlx import api
+from medmlx import api, cli
 from medmlx.payloads import (
     CheckpointListPayload,
     DiscoveryError,
@@ -34,8 +34,8 @@ from tests.conftest import BROKEN_MLX, NO_METAL_MLX, add_distribution, set_mlx
 _TOOLS = {
     "cancel_job", "check_run", "describe_model", "get_job", "list_jobs", "list_models",
     "list_checkpoints", "list_packages", "model_readiness", "setup_model", "run_model",
-    "runtime_info", "list_dicom_series", "convert_dicom", "summarize_output", "preview_output",
-    "memory_status",
+    "run_cohort", "runtime_info", "list_dicom_series", "convert_dicom", "summarize_output",
+    "preview_output", "memory_status", "discover_cohort", "prepare_cohort", "qc_cohort",
 }
 _SERVED = ["crashing", "failing", "sleeper", "threshold"]
 # Real MedMLX packages may be installed alongside the fakes; assertions look only at the fakes.
@@ -125,6 +125,109 @@ def test_run_model_executes_in_the_root_and_returns_the_result(
 
     _with_client(tmp_path, body, restricted=restricted)
     assert json.loads((tmp_path / "mask.json").read_text()) == [False, True, True]
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+def test_run_cohort_tool_executes_multiple_cases_and_enforces_root(
+    model_site: Path, tmp_path: Path, restricted: bool,
+) -> None:
+    provider = model_site / "fakemlx" / "__init__.py"
+    provider.write_text(
+        provider.read_text()
+        + '\nTHRESHOLD["cohort"] = "fakemlx:load_model"\n'
+        + "class _CohortModel:\n"
+        + "    def __init__(self, level=0.5):\n"
+        + "        self.level = level\n"
+        + "    def run(self, *, image_path, output_path):\n"
+        + "        if Path(image_path).read_text() == 'crash':\n"
+        + "            Path(output_path).write_text('partial')\n"
+        + "            os._exit(3)\n"
+        + "        return run(image_path, output_path, level=self.level)\n"
+        + "    def close(self):\n"
+        + "        pass\n"
+        + "def load_model(*, level=0.5):\n"
+        + "    return _CohortModel(level=level)\n"
+    )
+    (tmp_path / "a.json").write_text("[0.2, 0.8]")
+    (tmp_path / "b.json").write_text("[0.9, 0.9]")
+
+    async def body(client: Client) -> None:
+        started = await _call(
+            client,
+            "run_cohort",
+            {
+                "model_id": "threshold",
+                "preparation": {"level": 0.5},
+                "cases": [
+                    {"image_path": "a.json", "output_path": "out_a.json"},
+                    {"image_path": "b.json", "output_path": "out_b.json"},
+                ],
+            },
+            JobPayload,
+        )
+        job = await _call(
+            client, "get_job", {"job_id": started["job_id"], "wait_seconds": 60}, JobPayload,
+        )
+        assert job["state"] == "completed", job["log_tail"]
+        assert job.get("result") == {
+            "succeeded": 2, "failed": 0,
+            "cases": [
+                {"index": 0, "ok": True, "result": {"output_path": "out_a.json", "foreground": 1}},
+                {"index": 1, "ok": True, "result": {"output_path": "out_b.json", "foreground": 2}},
+            ]
+        }
+        arguments: dict[str, object] = {
+            "model_id": "threshold", "batch_size": 1,
+            "checkpoint_dir": "checkpoints", "csv_path": "study.csv",
+            "cases": [
+                {"case_id": "CT1", "image_path": "a.json", "output_path": "saved_a.json"},
+                {"case_id": "CT2", "image_path": "b.json", "output_path": "saved_b.json"},
+            ],
+        }
+
+        async def cohort(**options: object) -> JobPayload:
+            started = await _call(client, "run_cohort", {**arguments, **options}, JobPayload)
+            return await _call(
+                client, "get_job", {"job_id": started["job_id"], "wait_seconds": 60}, JobPayload,
+            )
+
+        if restricted:
+            (tmp_path / "b.json").write_text("crash")
+            failed = await cohort()
+            assert failed["state"] == "failed" and failed["exit_code"] == 3, failed
+            assert "progress" in failed and failed["progress"]["completed"] == 1
+            assert (tmp_path / "saved_a.json").is_file()
+            assert (tmp_path / "checkpoints" / "case-000000.json").is_file()
+            assert not (tmp_path / "saved_b.json").exists()
+            assert not (tmp_path / "study.csv").exists()
+            (tmp_path / "b.json").write_text("[0.9, 0.9]")
+
+        completed = await cohort(resume=restricted)
+        assert completed["state"] == "completed", completed
+        assert "progress" in completed and completed["progress"]["skipped"] == int(restricted)
+        assert json.loads((tmp_path / "saved_b.json").read_text()) == [True, True]
+        table = (tmp_path / "study.csv").read_text()
+        assert "CT1" in table and "saved_a.json" in table and "/paths/root/" not in table
+        again = await cohort(resume=True)
+        assert again["state"] == "completed", again
+        assert "progress" in again and again["progress"]["skipped"] == 2
+        assert (tmp_path / "study.csv").read_text() == table
+        if restricted:
+            for key, value in (("checkpoint_dir", "../outside"), ("csv_path", "../table.csv")):
+                rejected = await client.call_tool("run_cohort", {**arguments, key: value})
+                assert rejected.is_error
+            blocked = await client.call_tool(
+                "run_cohort",
+                {
+                    "model_id": "threshold",
+                    "cases": [{"image_path": "/etc/hosts", "output_path": "out_c.json"}],
+                },
+            )
+            assert blocked.is_error
+
+    _with_client(tmp_path, body, restricted=restricted)
+    assert json.loads((tmp_path / "out_a.json").read_text()) == [False, True]
+    assert json.loads((tmp_path / "out_b.json").read_text()) == [True, True]
 
 
 def test_worker_failures_are_reported_and_the_server_keeps_serving(
@@ -360,6 +463,100 @@ def test_package_import_loads_no_mlx_or_reference_stack() -> None:
         "assert not loaded & {'mlx', 'torch', 'monai'}, loaded\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+
+
+def test_find_cohort_by_declared_label_across_python_cli_and_mcp(
+    model_site: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    provider = model_site / "fakemlx" / "__init__.py"
+    with provider.open("a") as stream:
+        stream.write("""
+THRESHOLD.update(summary="Abdominal CT", labels={2: "kidney_right", 3: "kidney_left",
+                 4: "left adrenal gland", 23: "kidney_cyst_left"}, cohort="fakemlx:load_model")
+SLEEPER.update(summary="Abdominal CT", labels={7: "left kidney"})
+""")
+    search = api.list_models("segmentation", "segment", query="CT left kidney")
+    assert search["models"][0].get("matched_labels") == {
+        "3": "kidney_left", "23": "kidney_cyst_left",
+    }
+    found = api.list_models("segmentation", "segment", query="CT", output_label="left kidney")
+    assert [row["id"] for row in found["models"]] == ["threshold"]
+    assert found["models"][0].get("matched_labels") == {"3": "kidney_left"}
+    assert _fake_errors(found["discovery_errors"])
+
+    # Invalid providers still make the CLI exit nonzero, even with valid matches.
+    assert cli.main(["models", "--query", "ct", "--output-label", "LEFT kidney",
+                     "--cohort", "--family", "segment"]) == 1
+    assert json.loads(capsys.readouterr().out) == found
+
+    async def body(client: Client) -> None:
+        request: dict[str, object] = {
+            "family": "segment", "query": "CT", "output_label": "left kidney", "cohort": True,
+        }
+        assert await _call(client, "list_models", request, ModelListPayload) == found
+        request["cohort"] = False
+        other = await _call(client, "list_models", request, ModelListPayload)
+        assert [row["id"] for row in other["models"]] == ["sleeper"]
+        assert other["models"][0].get("matched_labels") == {"7": "left kidney"}
+
+    _with_client(tmp_path, body)
+
+
+def test_discovery_preserves_input_alternatives_and_runner_options(
+    model_site: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+THRESHOLD["input_requirements"] = [
+    {"images": {"image_path": {"modality": "MRI", "sequence": "t1"}}},
+    {"images": {"image_path": {"modality": "CT", "units": "HU"}}, "arguments": {"ct": True}},
+]
+""")
+    filtered = api.list_models(family="segment", modality="ct")
+    assert [row["id"] for row in filtered["models"]] == ["threshold"]
+    assert filtered["models"][0].get("input_requirements") == [
+        {"images": {"image_path": {"modality": "CT", "units": "HU"}}, "arguments": {"ct": True}},
+    ]
+    scans = '[{"modality":"MRI","sequence":"T2"},{"modality":"CT","units":"hu"}]'
+    assert cli.main(["models", "--family", "segment", "--available-inputs", scans]) == 1
+    assert json.loads(capsys.readouterr().out) == filtered
+    with pytest.raises(SystemExit) as invalid:
+        cli.main(["models", "--available-inputs", "null"])
+    assert invalid.value.code == 2
+
+    async def body(client: Client) -> None:
+        result = await _call(client, "list_models", {
+            "family": "segment", "available_inputs": json.loads(scans),
+        }, ModelListPayload)
+        assert result == filtered
+        typo = await client.call_tool("list_models", {
+            "available_inputs": [{"modality": "MRI", "seq": "T2"}],
+        })
+        assert typo.is_error
+        info = await _call(client, "describe_model", {"model_id": "threshold"}, ModelDescription)
+        assert len(info.get("input_requirements", [])) == 2
+
+    _with_client(tmp_path, body)
+    filtered["models"][0].get("input_requirements", []).clear()
+    assert len(api.describe_model("threshold").get("input_requirements", [])) == 2
+
+
+def test_model_search_distinguishes_mentions_from_declared_outputs(model_site: Path) -> None:
+    provider = model_site / "fakemlx" / "__init__.py"
+    with provider.open("a") as stream:
+        stream.write("""
+THRESHOLD.update(summary="Liver tumor MRI reconstruction",
+                 labels={1: "left kidney", 2: "right adrenal gland", 3: "liver"})
+""")
+    found = api.list_models(family="segment", query="MRI liver tumor")
+    assert _fake_ids(found["models"]) == ["threshold"]
+    assert found["models"][0].get("matched_labels") == {}
+    assert not api.list_models(family="segment", output_label="liver tumor")["models"]
+    assert not api.list_models(family="segment", query="right kidney")["models"]
+    assert not api.list_models(family="segment", output_label="right kidney")["models"]
+    assert not api.list_models(family="segment", query="CT")["models"]
+    with pytest.raises(ValueError, match="query"):
+        api.list_models(query="  --  ")
 
 
 def test_list_packages_shows_families_sub_packages_and_their_models(

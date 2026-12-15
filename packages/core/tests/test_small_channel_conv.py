@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -12,7 +12,6 @@ from medmlx_core.small_channel_conv import small_channel_conv3d, small_channel_c
 
 if TYPE_CHECKING:
     from medmlx_core.small_channel_conv import ConvLayout
-    from medmlx_core.typing import MlxRuntime
 
 
 @pytest.mark.parametrize("layout", ["ndhwc", "ncdhw"])
@@ -20,7 +19,7 @@ if TYPE_CHECKING:
 def test_single_channel_conv3d_matches_mlx_bitwise(
     layout: ConvLayout, out_channels: int
 ) -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     rng = np.random.default_rng(100 + out_channels)
     x_nc = rng.standard_normal((2, 1, 9, 11, 13)).astype(np.float32)
     w_nc = rng.standard_normal((out_channels, 1, 3, 3, 3)).astype(np.float32)
@@ -48,7 +47,7 @@ def test_single_channel_conv3d_matches_mlx_bitwise(
 def test_small_channel_conv3d_matches_float64(
     layout: ConvLayout, in_channels: int, with_bias: bool
 ) -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     rng = np.random.default_rng(200 + in_channels)
     out_channels = 24
     x_nc = rng.standard_normal((2, in_channels, 7, 9, 11)).astype(np.float32)
@@ -88,7 +87,7 @@ def test_small_channel_conv3d_matches_float64(
 @pytest.mark.parametrize("layout", ["ndhwc", "ncdhw"])
 @pytest.mark.parametrize("in_channels", [1, 3])
 def test_small_channel_conv3d_batch_invariant(layout: ConvLayout, in_channels: int) -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     rng = np.random.default_rng(300 + in_channels)
     x_nc = rng.standard_normal((4, in_channels, 5, 6, 7)).astype(np.float32)
     w_nc = rng.standard_normal((16, in_channels, 3, 3, 3)).astype(np.float32)

@@ -8,7 +8,6 @@ import argparse
 import ast
 import json
 import os
-from collections.abc import Callable
 from dataclasses import asdict
 from importlib import import_module
 from importlib.metadata import version
@@ -107,10 +106,9 @@ def require_model(value: object) -> OracleModel:
 
 def load_model(path: Path) -> OracleModel:
     """Load an uncompiled Keras model using its verified public loader."""
-    loader: object = getattr(getattr(import_module("keras"), "models", None), "load_model", None)
-    if not callable(loader):
-        raise TypeError("keras.models.load_model must be callable")
-    return require_model(loader(path, compile=False))
+    import keras
+
+    return require_model(keras.models.load_model(path, compile=False))
 
 
 def configure_cpu() -> None:
@@ -199,8 +197,7 @@ def record_synthseg(checkpoint: Path, source: Path, output: Path, ct: Path) -> N
         Model=getattr(getattr(tf_keras, "models", None), "Model", None),
     )
     exec(compile(tree, source_label, "exec"), namespace)
-    loader = cast(Callable[[str], object], import_module("nibabel").load)
-    volume = loader(str(ct))
+    volume = nib.load(str(ct))
     if not isinstance(volume, nib.Nifti1Image):
         raise ValueError("Expected the HCC-TACE CT in NIfTI format")
     crop = np.asarray(volume.dataobj, dtype=np.float32)[100:116, 220:236, 30:46]

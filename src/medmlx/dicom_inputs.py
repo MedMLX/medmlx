@@ -1,0 +1,226 @@
+"""Extract conservative discovery inputs from classic DICOM instance headers."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, cast
+
+from medmlx_core.declarations import ImageInput
+
+from medmlx.grids import SliceStack
+from medmlx.payloads import DicomHeader, DicomSeries
+
+if TYPE_CHECKING:
+    from pydicom.dataset import Dataset
+
+_TAGS = [
+    "StudyInstanceUID", "SeriesInstanceUID", "Modality", "SOPClassUID", "ImageType",
+    "SeriesDescription", "NumberOfFrames", "AcquisitionContrast", "ContrastBolusAgent",
+    "ContrastBolusAgentPhase", "ContrastBolusUsageSequence", "RescaleType",
+    "MultienergyCTAcquisition", "Units", "RadiopharmaceuticalInformationSequence",
+    "Rows", "Columns", "PixelSpacing", "ImagePositionPatient", "ImageOrientationPatient",
+    "FrameOfReferenceUID",
+]
+_PHASES = {
+    "arterial": r"\barterial\b",
+    "portal_venous": r"\bportal venous\b",
+    "venous": r"(?<!portal )\bvenous\b",
+    "excretory": r"\bexcretory\b",
+    "delayed": r"\bdelayed\b",
+}
+_SEQUENCES = {
+    "t1": r"\bt1(?:w|wi|weighted|ce|c|post|pre|gd)?\b",
+    "t2": r"\bt2(?:w|wi|weighted)?\b",
+    "flair": r"\b(?:t2)?flair\b",
+    "diffusion": r"\b(?:diffusion|dwi)\b",
+}
+
+
+def _text(header: Dataset, key: str) -> str:
+    return str(header.get(key, "") or "").strip().upper()
+
+
+def _items(header: Dataset, key: str) -> Sequence[Dataset]:
+    return cast("Sequence[Dataset]", header.get(key, ()))
+
+
+def _contrast(header: Dataset, text: str, image: ImageInput) -> None:
+    phases = {name for name, pattern in _PHASES.items() if re.search(pattern, text)}
+    pre = bool(re.search(r"\b(?:non ?contrast|unenhanced|(?:without|no|wo) (?:iv )?contrast|"
+                         r"pre(?:contrast)?|ncct|t1pre)\b", text))
+    post = bool(re.search(r"\b(?:post(?:contrast)?|enhanced|with (?:iv )?contrast|cect|"
+                          r"t1(?:ce|c|gd|post)|t1 (?:ce|gd|c))\b", text))
+    for item in (header, *_items(header, "ContrastBolusUsageSequence")):
+        phase = _text(item, "ContrastBolusAgentPhase").lower()
+        if phase == "pre_contrast":
+            pre = True
+        elif phase == "post_contrast":
+            post = True
+        elif phase in _PHASES:
+            phases.add(phase)
+        elif phase:
+            raise ValueError("Unrecognized contrast phase")
+    if len(phases) > 1:
+        raise ValueError("Multiple contrast phases")
+    if phases:
+        image["phase"] = phases.pop()
+    if "phase" in image or post:
+        if pre:
+            raise ValueError("Conflicting pre- and postcontrast information")
+        image["contrast"] = "enhanced"
+    elif pre:
+        image["contrast"] = "noncontrast"
+
+
+def _mr(header: Dataset, text: str, image: ImageInput) -> None:
+    sequences = {key for key, pattern in _SEQUENCES.items() if re.search(pattern, text)}
+    acquisition = _text(header, "AcquisitionContrast")
+    if acquisition:
+        values = {"T1": "t1", "T2": "t2", "FLUID_ATTENUATED": "flair", "DIFFUSION": "diffusion"}
+        if acquisition not in values:
+            raise ValueError("Unsupported MR acquisition contrast")
+        sequences.add(values[acquisition])
+    if sequences == {"t2", "flair"}:
+        sequences = {"flair"}
+    if len(sequences) > 1:
+        raise ValueError("Multiple MRI sequences")
+    if sequences:
+        sequence = sequences.pop()
+        if sequence == "t1" and image.get("contrast") == "enhanced":
+            sequence = "t1ce"
+        elif sequence == "t1" and "contrast" not in image and _text(header, "ContrastBolusAgent"):
+            raise ValueError("T1 contrast timing is unclear")
+        image["sequence"] = sequence
+
+
+def _pet(header: Dataset, image: ImageInput) -> None:
+    # GML represents SUV. Activity concentration (BQML) still needs conversion.
+    units = _text(header, "Units")
+    if units in {"GML", "BQML", "CNTS"}:
+        image["units"] = "SUV" if units == "GML" else units
+    agents = _items(header, "RadiopharmaceuticalInformationSequence")
+    if not agents:
+        return
+    if len(agents) != 1:
+        raise ValueError("Multiple PET tracers")
+    agent = agents[0]
+    codes = _items(agent, "RadiopharmaceuticalCodeSequence")
+    name = _text(agent, "Radiopharmaceutical")
+    fdg = bool(re.fullmatch(r"(?:F[ -]?18|18F)?[ -]?(?:FDG|FLUORODEOXYGLUCOSE)(?: F18)?", name))
+    if codes:
+        if len(codes) != 1:
+            raise ValueError("Multiple PET tracer codes")
+        code = (_text(codes[0], "CodingSchemeDesignator"), _text(codes[0], "CodeValue"))
+        coded_fdg = code in {("SCT", "35321007"), ("SRT", "C-B1031")}
+        if name and coded_fdg != fdg:
+            raise ValueError("Inconsistent PET tracer name and code")
+        fdg = coded_fdg
+    if fdg:
+        image["tracer"] = "FDG"
+
+
+def _image(header: Dataset) -> ImageInput:
+    from pydicom.uid import CTImageStorage, MRImageStorage, PositronEmissionTomographyImageStorage
+
+    modality = _text(header, "Modality")
+    classes = {
+        "CT": CTImageStorage, "MR": MRImageStorage, "PT": PositronEmissionTomographyImageStorage,
+    }
+    if (modality not in classes or _text(header, "SOPClassUID") != classes[modality]
+            or _text(header, "NumberOfFrames") not in {"", "1"}):
+        raise ValueError("Automatic matching supports classic single-frame CT, MR and PT images")
+    kind = _text(header, "ImageType")
+    raw = _text(header, "SeriesDescription").lower()
+    text = re.sub(r"[^a-z0-9]+", " ", raw).strip()
+    text = re.sub(r"\bnon enhanced\b", "unenhanced", text)
+    excluded = r"\b(?:locali[sz]er|scout|topogram|survey|mip|mpr|adc|subtraction)\b"
+    if ("DERIVED" in kind or "SECONDARY" in kind or "LOCALIZER" in kind
+            or re.search(excluded, text)):
+        raise ValueError("Localizer or derived image")
+    image: ImageInput = {"modality": {"CT": "CT", "MR": "MRI", "PT": "PET"}[modality]}
+    if modality == "PT":
+        _pet(header, image)
+        return image
+    mixed = r"\bw\s*/?\s*(?:and\s+)?w/?o\b|\bwith (?:and )?without\b|\bmulti[ -]?phase\b"
+    if re.search(mixed, raw):
+        raise ValueError("Mixed contrast description")
+    if re.search(r"\b(?:t1\s*)?c\s*-(?:\s|$)|\bpost (?:op|operative|surgical|surgery)\b", raw):
+        raise ValueError("Ambiguous contrast description")
+    _contrast(header, text, image)
+    if modality == "MR":
+        if re.search(r"\bt2\s*\*|\bt2star\b", raw):
+            raise ValueError("T2* requires separate review")
+        _mr(header, text, image)
+    else:
+        units = _text(header, "RescaleType")
+        # PS3.3 C.8.2 specifies HU for original non-localizer, single-energy CT.
+        types = cast(Sequence[str], header.get("ImageType", ()))
+        if _text(header, "MultienergyCTAcquisition") not in {"", "NO"}:
+            raise ValueError("Check multi-energy CT reconstruction and units")
+        if units == "HU" or (not units and len(types) >= 3 and types[0] == "ORIGINAL"
+                             and types[2] == "AXIAL"):
+            image["units"] = "HU"
+    return image
+
+
+def inspect_series(info: DicomHeader, files: tuple[str, ...], ordinal: int) -> DicomSeries:
+    """Compare acquisition facts across instances without returning patient tags."""
+    from pydicom.errors import InvalidDicomError
+    from pydicom.filereader import dcmread
+
+    row: DicomSeries = {
+        **info, "study_uid": None, "image_input": None, "review": [], "suggested_path": None,
+    }
+    first: ImageInput | None = None
+    stack = SliceStack()
+    for path in files:
+        try:
+            header = dcmread(path, specific_tags=_TAGS, stop_before_pixels=True)
+        except InvalidDicomError:
+            row["review"].append("Cannot verify DICOM file metadata")
+            return row
+        study = _text(header, "StudyInstanceUID")
+        if (not study or _text(header, "SeriesInstanceUID") != info["series_uid"]
+                or _text(header, "Modality") != info["modality"]
+                or row["study_uid"] not in {None, study}):
+            row["study_uid"] = None
+            row["review"].append("Missing or inconsistent study, series or modality")
+            return row
+        row["study_uid"] = study
+        try:
+            image = _image(header)
+        except ValueError as error:
+            row["review"].append(str(error))
+            return row
+        if first is not None and first != image:
+            row["review"].append("Acquisition metadata differs across instances")
+            return row
+        first = image
+        if "grid_error" not in row:
+            try:
+                stack.add(header)
+            except (TypeError, ValueError) as error:
+                row["grid_error"] = str(error)
+    if first is None:
+        raise ValueError("DICOM series contains no files")
+    row["image_input"] = first
+    if "grid_error" not in row:
+        try:
+            row["grid"] = stack.grid()
+        except ValueError as error:
+            row["grid_error"] = str(error)
+    row["suggested_path"] = f"series-{ordinal:03}.nii.gz"
+    if first["modality"] == "CT":
+        if "units" not in first:
+            row["review"].append("CT units unconfirmed")
+        if "phase" not in first and first.get("contrast") != "noncontrast":
+            row["review"].append("CT phase unspecified")
+    if first["modality"] == "MRI" and "sequence" not in first:
+        row["review"].append("MRI sequence unspecified")
+    if first["modality"] == "PET":
+        if "tracer" not in first:
+            row["review"].append("PET tracer unconfirmed")
+        if first.get("units") != "SUV":
+            row["review"].append("PET values are not confirmed as SUV")
+    return row

@@ -24,9 +24,14 @@ MODEL: ModelDeclaration = {
     "label": "Reason-CT nodule tools",
     "task": "workflow",
     "run": "medmlx.workflows.reason_ct:run",
+    "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     "readiness": "medmlx.workflows.reason_ct:readiness",
     "weights_from": WEIGHTS,
     "summary": "Reason-CT calls nodule detection and MedSAM2; source-grid masks and review HTML.",
+    "example_arguments": {
+        "image_path": "chest_ct.nii.gz",
+        "output_dir": "reason-ct-tools",
+    },
 }
 
 
@@ -50,7 +55,7 @@ def readiness() -> dict[str, object]:
         return {
             "ready": False,
             "reason": f"Missing {', '.join(missing)}",
-            "setup_hint": "Install this source checkout with its reason-tools extra.",
+            "setup_hint": "Install medmlx with its reason-tools extra (e.g. medmlx[reason-tools]).",
         }
     from mlx_reason_ct.medmlx import load_model
 
@@ -61,7 +66,9 @@ def readiness() -> dict[str, object]:
         "ready": supported,
         "reason": None if supported else "Reason-CT provider lacks the tool conversation API",
         "setup_hint": (
-            None if supported else "Install this source checkout with its reason-tools extra."
+            None
+            if supported
+            else "Install medmlx with its reason-tools extra (e.g. medmlx[reason-tools])."
         ),
     }
 
@@ -104,12 +111,16 @@ def run(
             Omit to use the ``lung-nodule`` automatic download.
         medsam_weights_path: MedSAM2 model folder.
             Omit to use the ``medsam2`` automatic download.
-        score_threshold: Candidate score cutoff, not a calibrated probability.
-        max_candidates: Highest-scoring candidates offered to Reason-CT.
-        max_segments: Maximum number of distinct candidates the model may segment.
-        padding_mm: Extend the detector box's z interval for bidirectional tracking.
+        prompt: Task for Reason-CT, from 1 to 8192 characters.
+        score_threshold: Minimum detector score from 0 to 1. Scores are uncalibrated.
+        max_candidates: Number of top-scoring candidates to offer, from 1 to 20.
+        max_segments: Limit on distinct candidates to segment, from 1 to 20.
+        max_steps: Maximum number of model decisions, from 3 to 32. Invalid
+            requests also consume a step.
+        max_new_tokens: Token limit per model response, from 64 to 8192.
+        padding_mm: Extend the detector box's z interval by 0 to 30 mm for tracking.
         hu_window: Explicit lower/upper HU bounds shared by MedSAM2 and the viewer.
-        assume_mm: Explicitly interpret unknown NIfTI spatial units as millimetres.
+        assume_mm: Explicitly interpret unknown NIfTI spatial units as millimeters.
 
     Returns:
         Output paths for ``review.html``, ``report.txt`` and ``run.json``. The run

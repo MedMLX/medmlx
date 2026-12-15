@@ -1,6 +1,7 @@
 """Independent MONAI 1.6.1 references for placement, padding, and FP32 blending."""
 
 from collections.abc import Callable, Sequence
+from itertools import permutations
 from typing import Literal, Never, TypedDict, cast
 
 import mlx.core as mx
@@ -12,7 +13,16 @@ from hypothesis import strategies as st
 from numpy.typing import DTypeLike
 from real_images import real_image
 
-from medmlx_core.sliding_window import FloatArray
+from medmlx_core import sliding_window_labels
+from medmlx_core.sliding_window import (
+    INVALID_LABEL,
+    FloatArray,
+    MlxSlabAccumulator,
+    compute_importance_map,
+    dense_patch_slices,
+    reduce_label_slab,
+    sliding_window_inference,
+)
 from medmlx_core.typing import ArrayEvaluator, IndexedUpdates
 from medmlx_core.volume_workspace import VolumeWorkspace
 
@@ -27,14 +37,6 @@ from monai.inferers import utils as monai_utils
 monai_inference = cast(
     Callable[..., torch.Tensor | Sequence[torch.Tensor] | dict[str, torch.Tensor]],
     vars(monai_utils)["sliding_window_inference"],
-)
-from medmlx_core.sliding_window import (  # noqa: E402
-    INVALID_LABEL,
-    MlxSlabAccumulator,
-    compute_importance_map,
-    dense_patch_slices,
-    reduce_label_slab,
-    sliding_window_inference,
 )
 
 eval_arrays = cast(ArrayEvaluator, vars(mx)["eval"])
@@ -98,10 +100,10 @@ def test_float64_host_windows_preserve_sub_float32_values_against_monai() -> Non
         np.testing.assert_array_equal(streamed, actual)
 
 
-@given(axes=st.permutations((2, 3, 4)), reverse=st.booleans())
-@settings(deadline=None)
+@pytest.mark.parametrize("axes", list(permutations((2, 3, 4))))
+@pytest.mark.parametrize("reverse", [False, True])
 def test_single_window_views_preserve_input_strides_without_copying(
-    axes: list[int], reverse: bool,
+    axes: tuple[int, ...], reverse: bool,
 ) -> None:
     values = real_image((2, 2, 6, 7, 8)).transpose((0, 1, *axes))
     if reverse:
@@ -123,6 +125,23 @@ def test_single_window_views_preserve_input_strides_without_copying(
     )
     assert calls > 1
     np.testing.assert_array_equal(result, values)
+
+
+def test_mlx_windows_read_strided_input_and_weights_without_mutation() -> None:
+    image = real_image((1, 1, 8, 7, 6)).swapaxes(2, 4)
+    weights = np.broadcast_to(np.arange(1, 5, dtype=np.float32), (4, 4, 4))
+    expected = image.copy()
+    image.setflags(write=False)
+
+    def predict(patch: mx.array) -> mx.array:
+        return patch
+
+    result = sliding_window_inference(
+        image, (4, 4, 4), 1, predict, overlap=0.5, roi_weight_map=weights,
+        accumulation="mlx", preserve_window_strides=True, overlap_prediction=True,
+    )
+    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(image, expected)
 
 
 @given(image=st.lists(st.integers(1, 12), min_size=1, max_size=3), data=st.data())
@@ -231,6 +250,12 @@ def test_padding_modes_match_monai(
     actual = sliding_window_inference(inputs / 64, roi, 1, mlx_predict,
                                       padding_mode=mode, cval=cval)
     assert_parity(actual, expected.numpy(), exact=True)
+    resident = mx.swapaxes(mx.array(inputs.swapaxes(2, 3)), 2, 3) / 64
+    device_result = sliding_window_inference(
+        resident, roi, 1, mlx_predict, accumulation="mlx", padding_mode=mode, cval=cval,
+        preserve_window_strides=True,
+    )
+    assert_parity(device_result, expected.numpy(), exact=True)
 
 
 @pytest.mark.parametrize(
@@ -396,6 +421,37 @@ def test_recorded_monai_scores_coordinates_and_labels(
     # Background thresholds and external class-id remaps belong to model packages.
     labels = np.argmax(actual, axis=1)[:, None].astype(np.uint8)
     np.testing.assert_array_equal(labels, reference["labels"])
+    reduced = sliding_window_labels(
+        inputs, roi, 1, lambda patch: predict(patch, []), mode=mode, padding_mode="replicate",
+    )
+    assert reduced.dtype == np.uint16
+    np.testing.assert_array_equal(reduced[:, None], reference["labels"])
+
+
+@pytest.mark.parametrize("mode", ["constant", "gaussian"])
+def test_label_slabs_preserve_ties_across_images_and_ring_wraps(mode: Mode) -> None:
+    inputs = mx.swapaxes(mx.array(real_image((2, 1, 13, 3, 8))), 3, 4)
+    roi = (5, 6, 6)
+
+    def predict(patch: mx.array) -> mx.array:
+        scores = mlx_predict(patch)
+        return mx.concatenate([scores, scores], axis=1)
+
+    logits = sliding_window_inference(
+        inputs, roi, 5, predict, mode=mode, overlap=0.5, accumulation="mlx",
+    )
+    labels = sliding_window_labels(inputs, roi, 5, predict, mode=mode, overlap=0.5)
+    np.testing.assert_array_equal(labels, np.argmax(logits, axis=1))
+
+
+def test_label_inference_rejects_nonfinite_values_even_outside_the_crop() -> None:
+    inputs = real_image((1, 1, 3, 4, 4))
+
+    def invalid_padding(patch: mx.array) -> mx.array:
+        return cast(IndexedUpdates, patch.at)[:, :, :1].add(float("nan"))
+
+    with pytest.raises(ValueError, match="non-finite"):
+        sliding_window_labels(inputs, 6, 1, invalid_padding)
 
 
 @pytest.mark.parametrize("sw_device", [None, "gpu", mx.Device(mx.gpu)])

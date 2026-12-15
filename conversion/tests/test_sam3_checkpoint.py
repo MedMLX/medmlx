@@ -1,15 +1,14 @@
 """The SAM 3 image export must use a completely loaded video checkpoint."""
+
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 import torch
 
 from medmlx_convert import sam3
-from medmlx_convert.boundary import Module
 
 
-class Video(Module):
+class Video(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.detector_model = torch.nn.Linear(1, 1)
@@ -19,22 +18,14 @@ def install_loader(
     monkeypatch: pytest.MonkeyPatch, video: Video, report: dict[str, set[str] | list[str]],
     snapshot: Path,
 ) -> None:
-    class VideoFactory:
-        @staticmethod
-        def from_pretrained(
-            path: str, *, local_files_only: bool, output_loading_info: bool,
-        ) -> tuple[Video, object]:
-            assert path == str(snapshot) and local_files_only and output_loading_info
-            return video, report
+    def from_pretrained(
+        path: str, *, local_files_only: bool, output_loading_info: bool,
+    ) -> tuple[Video, object]:
+        assert path == str(snapshot) and local_files_only and output_loading_info
+        return video, report
 
-    transformers = ModuleType("transformers")
-    monkeypatch.setattr(transformers, "Sam3VideoModel", VideoFactory, raising=False)
-
-    def fake_library(name: str) -> ModuleType:
-        assert name == "transformers"
-        return transformers
-
-    monkeypatch.setattr(sam3, "library", fake_library)
+    monkeypatch.setattr(sam3, "Sam3VideoModel", Video)
+    monkeypatch.setattr(Video, "from_pretrained", staticmethod(from_pretrained), raising=False)
 
 
 def test_returns_detector_from_fully_loaded_video(

@@ -2,29 +2,21 @@
 
 import argparse
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, Protocol, cast
 
 import coreai_torch
 import numpy as np
 import torch
+import torch._decomp
+import torch.nn.attention
 from coreai.runtime import AIModel, NDArray, SpecializationOptions
 from torch._ops import OperatorBase
 
-from medmlx_convert.boundary import (
-    Array,
-    as_array,
-    as_tensor,
-    as_tensors,
-    attribute,
-    class_,
-    function,
-    item,
-    library,
-)
+from medmlx_convert.boundary import Array, as_array, as_tensor, as_tensors
 from medmlx_convert.evidence import (
     LabelRequirement,
     OutputComparison,
@@ -51,29 +43,44 @@ DecompositionTable = dict[OperatorBase, Callable[..., object]]
 CoreMLProfile = Literal[Profile.COREML_ALL, Profile.COREML_GPU]
 
 
-def _decomposition_table(value: object) -> DecompositionTable:
-    if not isinstance(value, dict):
-        raise TypeError(f"expected a decomposition table, got {type(value).__name__}")
-    return cast(DecompositionTable, value)
+class _DecomposableProgram(Protocol):
+    """Typed protocol for ``ExportedProgram.run_decompositions`` (partially untyped upstream)."""
+
+    def run_decompositions(
+        self, decomp_table: DecompositionTable | None = None,
+    ) -> torch.export.ExportedProgram: ...
+
+
+class _TorchDecomp(Protocol):
+    """Typed protocol for ``torch._decomp.get_decompositions`` (partially untyped upstream)."""
+
+    def get_decompositions(
+        self, aten_ops: Sequence[object],
+    ) -> DecompositionTable: ...
+
+
+class _TorchAttention(Protocol):
+    """Typed protocol for ``torch.nn.attention.sdpa_kernel`` (unannotated return type)."""
+
+    def sdpa_kernel(
+        self, backends: torch.nn.attention.SDPBackend,
+    ) -> AbstractContextManager[object]: ...
 
 
 def _decompose(
     program: torch.export.ExportedProgram, table: DecompositionTable
 ) -> torch.export.ExportedProgram:
-    """``program.run_decompositions(table)``; its signature is partially untyped."""
-    result = function(program, "run_decompositions")(table)
-    if not isinstance(result, torch.export.ExportedProgram):
-        raise TypeError(f"run_decompositions returned {type(result).__name__}")
-    return result
+    """``program.run_decompositions(table)`` via its typed protocol."""
+    return cast(_DecomposableProgram, program).run_decompositions(table)
 
 
 def _numpy(t: torch.Tensor) -> Array:
-    return as_array(function(t.detach().cpu().contiguous(), "numpy")(), "tensor")
+    return as_array(t.detach().cpu().contiguous().numpy(), "tensor")
 
 
 def _decompositions(ops: list[object]) -> DecompositionTable:
-    """PyTorch's own decompositions for ``ops`` (torch._decomp is untyped)."""
-    return _decomposition_table(function(library("torch._decomp"), "get_decompositions")(ops))
+    """PyTorch's own decompositions for ``ops``."""
+    return cast(_TorchDecomp, torch._decomp).get_decompositions(ops)
 
 
 # Ops coreai-torch 0.4.3 lacks, replaced with PyTorch's own decompositions before conversion.
@@ -131,7 +138,7 @@ def _conv2d_separate_bias(
     rejecting mixed graphs such as MedSAM2. A separate add avoids that mismatch.
     FP16 fusion/rounding can change; transformed-graph parity still must pass.
     """
-    value = as_tensor(function(torch.ops.aten.convolution, "default")(
+    value = as_tensor(torch.ops.aten.convolution.default(
         x, weight, None, stride, padding, dilation, False, (0, 0), groups,
     ))
     return value if bias is None else value + bias.view(1, -1, 1, 1)
@@ -149,7 +156,7 @@ def _conv_transpose2d_separate_bias(
     omits bias. A separate addition preserves the declared output contract;
     graph replay still rejects excessive changes in FP16 accumulation/rounding.
     """
-    value = as_tensor(function(torch.ops.aten.convolution, "default")(
+    value = as_tensor(torch.ops.aten.convolution.default(
         x, weight, None, stride, padding, dilation, True, output_padding, groups,
     ))
     return value if bias is None else value + bias.view(1, -1, 1, 1)
@@ -313,40 +320,39 @@ def _export_coreml(
     path: Path,
     profile: CoreMLProfile,
 ) -> None:
-    ct = library("coremltools")
-    tensor_type = function(ct, "TensorType")
-    mlmodel = function(ct, "convert")(
+    import coremltools as ct
+
+    mlmodel = ct.convert(
         exported,
         inputs=[
-            tensor_type(
+            ct.TensorType(
                 name=name,
                 shape=t.shape,
                 dtype=np.int32 if not t.is_floating_point() else np.float32,
             )
             for name, t in inputs.items()
         ],
-        outputs=[tensor_type(name=name, dtype=np.float32) for name in output_names],
+        outputs=[ct.TensorType(name=name, dtype=np.float32) for name in output_names],
         convert_to="mlprogram",
-        compute_precision=attribute(attribute(ct, "precision"), "FLOAT32"),
-        minimum_deployment_target=attribute(attribute(ct, "target"), "macOS15"),
-        compute_units=attribute(attribute(ct, "ComputeUnit"), profile.coreml_compute_unit),
+        compute_precision=ct.precision.FLOAT32,
+        minimum_deployment_target=ct.target.macOS15,
+        compute_units=ct.ComputeUnit[profile.coreml_compute_unit],
         skip_model_load=True,
     )
-    if not isinstance(mlmodel, class_(attribute(ct, "models"), "MLModel")):
-        raise TypeError(f"coremltools returned {type(mlmodel).__name__}, not an MLModel")
-    function(mlmodel, "save")(str(path))
+    mlmodel.save(str(path))
 
 
 def _run_coreml(path: Path, inputs: dict[str, Array], names: list[str],
                 profile: CoreMLProfile) -> list[Array]:
     """Load the saved package under the explicit policy and return named outputs."""
-    ct = library("coremltools")
-    model = function(attribute(ct, "models"), "MLModel")(
+    import coremltools as ct
+
+    model = ct.models.MLModel(
         str(path),
-        compute_units=attribute(attribute(ct, "ComputeUnit"), profile.coreml_compute_unit),
+        compute_units=ct.ComputeUnit[profile.coreml_compute_unit],
     )
-    prediction = function(model, "predict")(inputs)
-    return [as_array(item(prediction, name), name) for name in names]
+    prediction = model.predict(inputs)
+    return [as_array(prediction[name], name) for name in names]
 
 
 def check_source_outputs(
@@ -401,7 +407,7 @@ def _capture_model(
                 table[torch.ops.aten.conv2d.default] = _conv2d_separate_bias
                 table[torch.ops.aten.conv_transpose2d.input] = _conv_transpose2d_separate_bias
             if framework == "coreai":
-                table = _decomposition_table(function(coreai_torch, "get_decomp_table")())
+                table = coreai_torch.get_decomp_table()
                 table.update(COREAI_DECOMPOSITIONS)
                 if profile == BuildProfile.FP16:
                     # Remove backend-specific unused BatchNorm auxiliary tensors;
@@ -485,13 +491,9 @@ def _source_attention(profile: BuildProfile, device: str) -> AbstractContextMana
     """
     if profile != BuildProfile.FP16 or device != "cpu":
         return nullcontext()
-    attention = library("torch.nn.attention")
-    context = function(attention, "sdpa_kernel")(
-        attribute(attribute(attention, "SDPBackend"), "MATH"),
+    return cast(_TorchAttention, torch.nn.attention).sdpa_kernel(
+        torch.nn.attention.SDPBackend.MATH,
     )
-    if not isinstance(context, AbstractContextManager):
-        raise TypeError("Torch sdpa_kernel did not return a context manager")
-    return cast(AbstractContextManager[object], context)
 
 
 def _precision_model(

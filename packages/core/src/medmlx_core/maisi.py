@@ -215,6 +215,8 @@ def maisi_label(value: int | str) -> MaisiLabel:
         ValueError: If the id or name is not a known MAISI label.
     """
 
+    if isinstance(value, bool):
+        raise ValueError(f"Unknown MAISI label value: {value!r}")
     if isinstance(value, int):
         label = _LABELS_BY_VALUE.get(value)
         if label is None:

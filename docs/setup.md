@@ -6,7 +6,7 @@ This page describes the published release. See the
 [PyPI documentation](https://pypi.org/project/medmlx/) for the published package
 and the [release notes](release-notes.md) for source-only features.
 
-Install the latest published CLI and MCP server with all model families:
+Install the latest published CLI and MCP server with the bundled model families:
 
 ```sh
 uv tool install --python 3.13 "medmlx[all,mcp]"
@@ -14,14 +14,15 @@ uv tool install --python 3.13 "medmlx[all,mcp]"
 
 For a Python project, use `uv add "medmlx[all,mcp]"`. Choose `segment`,
 `generate` or `vision` instead of `all` for a smaller installation.
-No runtime repositories need to be cloned.
+`medgemma` and `medgemma-2` are not included in `all` and install separately
+with [`med-vlm-mlx`](medvlm-bridge.md). No runtime repositories need to be cloned.
 
 Most models download their weights on first use to
 `~/.cache/medmlx/<model_id>`. To use a local copy, pass its folder as
 `weights_path`. Multi-model workflows may need a separate path per model.
 
-Automatic assets are not currently configured for MedGemma or MRSegmentator;
-those runners require a compatible local `weights_path` folder.
+Automatic assets are not currently configured for `medgemma`, `medgemma-2` or
+`mrsegmentator`; those runners require a compatible local `weights_path` folder.
 
 Downloads resume after interruptions and are cached for offline use. Concurrent
 requests share the download. Set `MEDMLX_ASSET_CACHE` to move the cache.
@@ -70,6 +71,13 @@ inputs have readable headers, without running inference or creating outputs. Its
 the run would download first. `true` does not prove that the weights and images
 are compatible. Python has the same checks as `model_readiness(model_ids)` and
 `check_run(model_id, **arguments)`.
+
+On an M5 Max, check memory for a liver CT at a specific cubic patch size with
+`medmlx check nnunet-liver image_path=ct.nii.gz output_dir=liver patch_size=96 precision=fast-fp32`.
+Under `memory`, `effective_peak_memory_gb` with `peak_memory_source="input_estimate"` predicts
+peak MLX allocations from the CT header and inference settings. `fits` compares that estimate
+with current available memory. CPU preprocessing and other processes consume additional memory.
+Providers and settings without an estimate use the existing declared or measured peak.
 
 `checkpoints` lists known source references for the named nnU-Net models,
 including liver and AutoPET. It does not download assets or validate a checkpoint.

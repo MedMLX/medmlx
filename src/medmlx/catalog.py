@@ -1,7 +1,7 @@
 """Checkpoint source references, separate from installed runners and qualification.
 
-Named entries follow nnunet_mlx.named_models. Liver and AutoPET source records match
-RadNN's nnunet_liver and gc_autopet_fpr catalogs at revision
+Named entries follow nnunet_mlx.named_models. Liver and AutoPET source records follow
+the upstream nnunet_liver and gc_autopet_fpr catalogs at revision
 55db0359be8295ca6b88a5031568e669eba0b9dd. These are source references only:
 this module neither downloads weights nor asserts that a checkpoint was qualified.
 """
@@ -53,6 +53,25 @@ CHECKPOINTS = (
         "https://zenodo.org/records/18807203", "Dataset003_Liver", ("CT (HU)",), "named_adapter",
         "Omit weights_path to download the named liver model automatically; "
         "a local model folder can override it. No checkpoint qualification is implied.",
+    ),
+    Checkpoint(
+        "msd-hepaticvessel", "MSD HepaticVessel", "nnunet-hepaticvessel",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_msd-hepaticvessel", "Dataset008_HepaticVessel",
+        ("Portal venous CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Hepatic vessels share one label. Weights use CC BY-SA 4.0.",
+    ),
+    Checkpoint(
+        "veela", "VEELA 2025", "nnunet-veela",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_veela", "Dataset164_VEELA2025",
+        ("Portal venous CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Separate hepatic and portal veins. "
+        "Weights use CC BY-NC-SA 4.0.",
+    ),
+    Checkpoint(
+        "atlas2023-liver", "ATLAS 2023 liver and tumor", "nnunet-atlas2023-liver",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_atlas2023-liver", "Dataset097_atlas_bourgogne",
+        ("Contrast-enhanced T1-weighted liver MRI",), "named_adapter",
+        "Automatic fold_all download. Weights use CC BY-NC-SA 4.0.",
     ),
     Checkpoint(
         "autopet-ii-zenodo-8362371", "AutoPET II PET/CT tumor", "nnunet-autopet",

@@ -6,6 +6,33 @@ from collections.abc import Mapping
 from typing import NotRequired, TypedDict
 
 
+class EstimateImage(TypedDict):
+    """Header-only input supplied to a provider's MLX allocation estimator."""
+
+    parameter: str
+    shape: list[int]
+    spacing_mm: list[float] | None
+
+
+class ImageInput(TypedDict):
+    """Acquisition facts for one image, independent of its filename."""
+
+    modality: str
+    phase: NotRequired[str]
+    sequence: NotRequired[str]
+    contrast: NotRequired[str]
+    units: NotRequired[str]
+    tracer: NotRequired[str]
+
+
+class InputOption(TypedDict):
+    """One complete set of images, keyed by runner argument or image_paths channel."""
+
+    images: dict[str, ImageInput]
+    same_grid: NotRequired[bool]
+    arguments: NotRequired[dict[str, str | bool]]
+
+
 class ModelDeclaration(TypedDict):
     """One model declaration, with exactly the fields MedMLX discovery accepts.
 
@@ -22,17 +49,22 @@ class ModelDeclaration(TypedDict):
     id: str
     label: str
     task: str
+    # Each option stands alone. All images within the chosen option are required.
+    input_requirements: NotRequired[list[InputOption] | None]
     run: NotRequired[str | None]
     readiness: NotRequired[str | None]
     summary: NotRequired[str | None]
     cohort: NotRequired[str | None]
     train: NotRequired[str | None]
+    # Pure keyword validator on bound runner arguments, including defaults.
+    validate_arguments: NotRequired[str | None]
     requires_weights: NotRequired[bool]
     setup_supported: NotRequired[bool]
     labels: NotRequired[Mapping[int, str] | Mapping[str, str] | None]
     example_arguments: NotRequired[Mapping[str, object] | None]
     peak_memory_gb: NotRequired[float | None]
+    estimate_peak_bytes: NotRequired[str | None]
     weights_from: NotRequired[Mapping[str, str] | None]
 
 
-__all__ = ["ModelDeclaration"]
+__all__ = ["EstimateImage", "ImageInput", "InputOption", "ModelDeclaration"]

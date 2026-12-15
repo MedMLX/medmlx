@@ -340,10 +340,24 @@ for (short i = 0; i < 2; i++) {
 
 
 def flash_eligible(
-    q: Array, k: Array, heads: int, mx: MlxRuntime, *, disable_env: str | None = None
+    q: Array,
+    k: Array,
+    heads: int,
+    mx: MlxRuntime,
+    *,
+    disable_env: str | None = None,
+    v: Array | None = None,
 ) -> bool:
     """Whether projections ``(B, L, heads * 32)`` fit the 32-wide flash-attention kernels."""
     if q.ndim != 3 or k.ndim != 3 or heads <= 0:
+        return False
+    if int(q.shape[0]) <= 0 or int(q.shape[0]) != int(k.shape[0]):
+        return False
+    if v is not None and (
+        v.ndim != 3
+        or v.dtype != q.dtype
+        or tuple(int(size) for size in v.shape) != tuple(int(size) for size in k.shape)
+    ):
         return False
     return (
         q.dtype == k.dtype
@@ -406,8 +420,49 @@ def flash_attention(
     disable_env: str | None = None,
 ) -> Array:
     """Multi-head attention for 32-wide heads in projection layout ``(B, L, heads * 32)``."""
+    if heads <= 0:
+        raise ValueError(f"flash_attention requires positive heads, got {heads}")
+    if not math.isfinite(scale):
+        raise ValueError(f"flash_attention requires finite scale, got {scale}")
+    if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
+        raise ValueError(
+            f"flash_attention requires 3D q/k/v, got shapes {q.shape}, {k.shape}, {v.shape}"
+        )
+    if q.dtype != k.dtype or q.dtype != v.dtype or q.dtype not in (mx.float16, mx.float32):
+        raise ValueError(
+            f"flash_attention requires matching float16/float32 dtypes, "
+            f"got {q.dtype}, {k.dtype}, {v.dtype}"
+        )
     batch, length = int(q.shape[0]), int(q.shape[1])
     key_length = int(k.shape[1])
+    if batch <= 0 or int(k.shape[0]) != batch or int(v.shape[0]) != batch:
+        raise ValueError(
+            f"flash_attention batch mismatch across q={q.shape}, k={k.shape}, v={v.shape}"
+        )
+    if int(v.shape[1]) != key_length or length <= 0 or key_length <= 0:
+        raise ValueError(
+            f"flash_attention requires positive sequence lengths with L_k == L_v, "
+            f"got q={q.shape}, k={k.shape}, v={v.shape}"
+        )
+    if length % _BLOCK != 0 or key_length % _BLOCK != 0:
+        raise ValueError(
+            f"flash_attention requires sequence lengths divisible by {_BLOCK}, "
+            f"got {length} and {key_length}"
+        )
+    width = heads * 32
+    if int(q.shape[-1]) != width or int(k.shape[-1]) != width or int(v.shape[-1]) != width:
+        raise ValueError(
+            f"flash_attention requires trailing width heads*32={width}, "
+            f"got {q.shape[-1]}, {k.shape[-1]}, {v.shape[-1]}"
+        )
+    if q.dtype == mx.float16:
+        if length != key_length:
+            raise ValueError(
+                f"float16 flash_attention requires self-attention (L_q == L_k), "
+                f"got {length} and {key_length}"
+            )
+        if not nax_available(mx, disable_env=disable_env):
+            raise RuntimeError("float16 flash_attention requires NAX Metal hardware support")
     dims = mx.array([length, key_length], dtype=mx.uint32)
     simd_kernel, nax_split_kernel, nax_half_kernel = _kernels(mx)
 

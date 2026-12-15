@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import NamedTuple, NotRequired, TypedDict, cast
 
-# RadNN's OutputKind and CoordinateSpace vocabulary.
+# OutputKind and CoordinateSpace vocabulary.
 _OUTPUT_KINDS = frozenset({
     "binary_mask", "label_map", "point_set", "centerline", "detection_set",
     "transform", "correspondence_set", "feature_tensor", "measurement", "report",

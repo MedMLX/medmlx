@@ -57,7 +57,7 @@ decision. This uses the checkpoint's chat template and LLGuidance.
 
 Use a finite, scalar 3D chest CT in Hounsfield units, saved as NIfTI with
 consistent coded geometry. Set `assume_mm=true` only if its spatial units are
-unknown and you know they are millimetres.
+unknown and you know they are millimeters.
 
 All three models use the same CT in RAS orientation. Orthogonal images are
 reoriented by flips and axis permutations. Oblique or sheared images are
@@ -71,9 +71,9 @@ are nonempty, binary, on the working grid, within the interval and intersect
 the seed prompt.
 
 Masks return to the original storage grid by inverse orientation, or
-nearest-neighbour resampling for oblique CT. Outputs keep the source affine
+nearest-neighbor resampling for oblique CT. Outputs keep the source affine
 and spatial units. Volume and centroid are measured from source voxels using
-the affine in millimetres, including anisotropy and shear.
+the affine in millimeters, including anisotropy and shear.
 
 ## Results
 

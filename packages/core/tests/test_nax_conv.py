@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+import weakref
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -18,16 +19,34 @@ from medmlx_core.nax_conv import (
     pack_upsample_weight,
     pack_weight,
 )
-from medmlx_core.nax_dual_conv import nax_dual_conv3d
-from medmlx_core.runtime import import_mlx
+from medmlx_core.nax_dual_conv import (
+    NaxActivation,
+    nax_add_projected_skip,
+    nax_conv3d_with_sums,
+    nax_dual_conv3d,
+    nax_skip_and_downsample,
+)
+from medmlx_core.runtime import import_mlx, tf32_active
 
 if TYPE_CHECKING:
+    from mlx.core import array
+
     from medmlx_core.nax_conv import ConvLayout, PackActivation
-    from medmlx_core.typing import MlxRuntime
 
 type Float64Array = NDArray[np.float64]
 
 _RELATIVE_FP32 = 2e-6
+
+
+def test_discarding_cache_releases_packed_weight_while_source_is_live() -> None:
+    mx = import_mlx()
+    source = mx.ones((32, 32, 3, 3, 3), dtype=mx.float32)
+    cache = PackedWeightCache()
+    packed = cache.get(source, mx=mx)
+    mx.eval(packed)
+    reference = weakref.ref(packed)
+    del packed, cache
+    assert reference() is None
 
 
 def _conv_reference(x: Float64Array, w: Float64Array, stride: tuple[int, int, int]) -> Float64Array:
@@ -91,7 +110,7 @@ def test_nax_conv3d_fp32_matches_float64(
     out_channels: int,
     stride: tuple[int, int, int],
 ) -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("NAX convolution requires an M5-class GPU on macOS 26.2+")
     rng = np.random.default_rng(13 + out_channels)
@@ -120,7 +139,7 @@ def test_nax_conv3d_fp32_matches_float64(
 
 @pytest.mark.parametrize("layout", ["ncdhw", "ndhwc"])
 def test_nax_conv3d_fp16_matches_float64(layout: ConvLayout) -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("NAX convolution requires an M5-class GPU on macOS 26.2+")
     rng = np.random.default_rng(29)
@@ -148,7 +167,7 @@ def test_nax_conv3d_fp16_matches_float64(layout: ConvLayout) -> None:
 def test_nax_conv3d_fused_norm_activation_and_residual(
     layout: ConvLayout, activation: PackActivation
 ) -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("NAX convolution requires an M5-class GPU on macOS 26.2+")
     rng = np.random.default_rng(7)
@@ -206,7 +225,7 @@ def test_nax_conv3d_fused_norm_activation_and_residual(
 def test_nax_conv3d_upsample_and_depth_slabs(
     layout: ConvLayout, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("NAX convolution requires an M5-class GPU on macOS 26.2+")
     import medmlx_core.nax_conv as nax_mod
@@ -253,7 +272,7 @@ def test_nax_conv3d_upsample_and_depth_slabs(
 
 
 def test_nax_helpers_and_disable_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     monkeypatch.setenv("MEDMLX_NAX_CONV", "0")
     assert not nax_available(mx)
     monkeypatch.delenv("MEDMLX_NAX_CONV", raising=False)
@@ -270,7 +289,7 @@ def test_nax_helpers_and_disable_env(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize("layout", ["ncdhw", "ndhwc"])
 @pytest.mark.parametrize("dtype_name", ["float32", "float16"])
 def test_nax_conv3d_batch_invariant_and_fp16_cache(layout: ConvLayout, dtype_name: str) -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("NAX convolution requires an M5-class GPU on macOS 26.2+")
 
@@ -325,15 +344,123 @@ def test_nax_conv3d_batch_invariant_and_fp16_cache(layout: ConvLayout, dtype_nam
         assert outputs[-1].shape[0] == 1
 
 
+@pytest.mark.parametrize(("batch", "width", "channels"), [(4, 8, 320), (2, 24, 256)])
+def test_independent_nax_views_keep_single_sample_tap_order(
+    batch: int, width: int, channels: int,
+) -> None:
+    """Cross the reduction split thresholds of the liver and pancreas bottlenecks."""
+    mx = import_mlx()
+    if not nax_available(mx):
+        pytest.skip("M5 NAX required")
+    rng = np.random.default_rng(37)
+    x = mx.array(rng.standard_normal((batch, width, width, width, channels), dtype=np.float32))
+    weight = mx.array(rng.standard_normal((channels, 3, 3, 3, channels), dtype=np.float32))
+    packed = pack_weight(weight, mx, layout="ndhwc")
+    bias = mx.array(rng.standard_normal(channels, dtype=np.float32))
+    actual = nax_conv3d(x, packed, bias, layout="ndhwc", match_single=True, mx=mx)
+    for i in range(batch):
+        expected = nax_conv3d(x[i:i + 1], packed, bias, layout="ndhwc", mx=mx)
+        np.testing.assert_array_equal(
+            np.asarray(actual[i:i + 1], dtype=np.float32).view(np.uint32),
+            np.asarray(expected, dtype=np.float32).view(np.uint32),
+        )
+
+
+@pytest.mark.parametrize(
+    ("shape", "outputs", "activate"),
+    [
+        ((2, 24, 17, 31, 64), 24, False),
+        ((2, 24, 17, 31, 64), 48, False),
+        ((2, 24, 20, 32, 64), 24, False),
+        ((2, 24, 18, 32, 64), 48, False),
+        ((2, 24, 19, 23, 80), 48, False),
+        ((2, 48, 19, 23, 80), 48, False),
+        ((2, 4, 17, 21, 112), 32, False),
+        ((2, 32, 17, 21, 112), 32, False),
+        ((1, 32, 128, 160, 112), 32, False),
+        ((1, 4, 17, 31, 64), 32, False),
+        ((2, 32, 17, 31, 64), 32, False),
+        ((2, 64, 17, 31, 64), 64, False),
+        ((2, 48, 17, 31, 64), 48, False),
+        ((2, 64, 17, 31, 64), 32, False),
+        ((2, 96, 17, 31, 64), 48, False),
+        ((2, 128, 17, 31, 64), 64, False),
+        ((2, 32, 33, 33, 32), 32, True),
+        ((2, 48, 33, 33, 32), 48, True),
+        ((1, 32, 96, 96, 96), 32, True),
+        ((2, 48, 96, 96, 96), 48, True),
+        ((1, 128, 32, 32, 32), 128, False),
+        ((1, 256, 20, 36, 36), 256, False),
+        ((1, 320, 4, 4, 4), 320, False),
+    ],
+)
+def test_channels_last_convolution_matches_packed_layout(
+    shape: tuple[int, int, int, int, int], outputs: int, activate: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check decoder tiles, per-sample affine, partial rows and nonzero bias."""
+    mx = import_mlx()
+    if not nax_available(mx):
+        pytest.skip("M5 NAX required")
+    rng = np.random.default_rng(572)
+    channels = shape[1]
+    if shape[2:] == (96, 96, 96):
+        # Identical rows with different per-sample affines except at two
+        # stripe boundaries. The last channel must invalidate the whole halo.
+        row = rng.standard_normal((1, channels, 1, 1, 96), dtype=np.float32)
+        values = np.broadcast_to(row, shape).copy()
+        values[0, -1, 16, 15, 32] += 2
+        values[-1, -1, 79, 80, 63] -= 3
+    elif channels == 24 and shape[3:] == (32, 64):
+        # The partial depth block and each sample have distinct reference
+        # rows. A one-voxel change across a stripe must invalidate its halo.
+        rows = rng.standard_normal((shape[0], channels, 2, 1, 64), dtype=np.float32)
+        values = np.broadcast_to(rows.repeat(16, axis=2)[:, :, :shape[2]], shape).copy()
+        values[0, -1, 16, 15, 32] += 2
+        values[1, -1, 15, 16, 31] -= 3
+    else:
+        values = rng.standard_normal(shape, dtype=np.float32)
+    weight = rng.standard_normal((outputs, channels, 3, 3, 3), dtype=np.float32)
+    packed = pack_weight(mx.array(weight), mx)
+    bias = mx.array(rng.standard_normal(outputs, dtype=np.float32))
+    affine = (
+        mx.array(rng.standard_normal(shape[0] * channels * 2, dtype=np.float32))
+        if activate else None
+    )
+    activation: PackActivation = "leaky_relu" if activate else "none"
+    expected = nax_conv3d(
+        mx.array(values), packed, bias, affine=affine, activation=activation,
+        leaky_slope=0.13, mx=mx,
+    )
+    if channels == 256:
+        # Exercise the head's four-plane tail and its halo against a single slab.
+        import medmlx_core.nax_conv as nax_mod
+
+        monkeypatch.setattr(nax_mod, "_SLAB_PACK_BYTES", 28 * 1024**2)
+    actual = nax_conv3d(
+        mx.array(np.moveaxis(values, 1, -1)), packed, bias, layout="ndhwc",
+        affine=affine, activation=activation, leaky_slope=0.13, mx=mx,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(actual, dtype=np.float32).view(np.uint32),
+        np.moveaxis(np.asarray(expected, dtype=np.float32), 1, -1).view(np.uint32),
+    )
+
+
 @pytest.mark.parametrize("compute_fp16", [False, True])
-def test_dual_decoder_preserves_separate_convolution_rounding(compute_fp16: bool) -> None:
+@pytest.mark.parametrize("width", [5, 32, 64])
+def test_dual_decoder_preserves_separate_convolution_rounding(
+    compute_fp16: bool, width: int,
+) -> None:
     """Cover independent rounded contributions, borders, partial tiles and batch offsets."""
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("M5 NAX required")
     rng = np.random.default_rng(920)
     dtype = mx.float16 if compute_fp16 else mx.float32
-    inputs = [mx.array(rng.standard_normal((2, 9, 7, 5, 32), dtype=np.float32)) for _ in range(2)]
+    inputs = [
+        mx.array(rng.standard_normal((2, 9, 7, width, 32), dtype=np.float32)) for _ in range(2)
+    ]
     filters = [
         pack_weight(
             mx.array(rng.standard_normal((64, 3, 3, 3, 32), dtype=np.float32)).astype(dtype),
@@ -352,4 +479,269 @@ def test_dual_decoder_preserves_separate_convolution_rounding(compute_fp16: bool
     np.testing.assert_array_equal(
         np.asarray(actual, dtype=np.float32),
         np.asarray(expected[0] + expected[1], dtype=np.float32),
+    )
+
+
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (1, 128, 128, 128, 32),
+        (1, 128, 160, 112, 32),
+        (1, 16, 48, 96, 64),
+        (1, 16, 48, 32, 32),
+    ],
+)
+def test_convolution_sums_preserve_bias_and_spatial_order(
+    paired: bool, shape: tuple[int, ...],
+) -> None:
+    """Check all 256 additions in every block, including repeated skip rows."""
+    mx = import_mlx()
+    if not nax_available(mx):
+        pytest.skip("M5 NAX required")
+    rng = np.random.default_rng(317)
+    channels = shape[-1]
+    filters = (channels, channels, 3, 3, 3)
+    x = mx.array(rng.standard_normal(shape, dtype=np.float32))
+    w = pack_weight(mx.array(rng.standard_normal(filters, dtype=np.float32)), mx)
+    bias = rng.standard_normal(channels, dtype=np.float32)
+    if paired:
+        row = rng.standard_normal(shape[-2:], dtype=np.float32)
+        data = np.broadcast_to(row, shape).copy()
+        data[0, 15, 16, 31, -1] += 1
+        skip = mx.array(data)
+        sw = pack_weight(mx.array(rng.standard_normal(filters, dtype=np.float32)), mx)
+        expected = nax_dual_conv3d(x, skip, w, sw, compute_fp16=False, mx=mx)
+        actual, sums = nax_conv3d_with_sums(x, w, mx.array(bias), skip=(skip, sw), mx=mx)
+    else:
+        zero = mx.zeros((channels,), dtype=mx.float32)
+        expected = nax_conv3d(x, w, zero, layout="ndhwc", mx=mx)
+        actual, sums = nax_conv3d_with_sums(x, w, mx.array(bias), mx=mx)
+    values = np.asarray(expected, dtype=np.float32)
+    np.testing.assert_array_equal(
+        np.asarray(actual, dtype=np.float32).view(np.uint32), values.view(np.uint32),
+    )
+    blocks = values.reshape(-1, 256, channels)
+    ordered = np.zeros((len(blocks), channels), dtype=np.float32)
+    for i in range(256):
+        ordered += blocks[:, i, :] + bias
+    np.testing.assert_array_equal(
+        np.asarray(sums, dtype=np.float32).view(np.uint32),
+        ordered[None, ..., None].view(np.uint32),
+    )
+
+
+@pytest.mark.parametrize(
+    ("batch", "spatial", "channels"),
+    [(2, (4, 8, 24), 32), (2, (4, 8, 24), 64), (4, (16, 48, 32), 32)],
+)
+def test_normalized_convolution_keeps_samples_independent(
+    batch: int, spatial: tuple[int, int, int], channels: int,
+) -> None:
+    """Compare batched statistics and sums with separate materialized inputs."""
+    mx = import_mlx()
+    if not nax_available(mx):
+        pytest.skip("M5 NAX required")
+    rng = np.random.default_rng(973)
+    # Dyadic values isolate partition indexing from the rounding of a separate affine.
+    data = rng.integers(-12, 13, size=(batch, *spatial, channels)).astype(np.float32) / 8
+    if batch == 4:
+        # Distinct repeating rows hit the per-sample tables. One altered halo must miss.
+        data[:] = data[:, :1, :1].copy()
+        data[2, 7, 15, 31, -1] += 1
+    data[1, 0, 0, 0, 0] = np.nan
+    data[1, -1, -1, -1, -1] = np.inf
+    mean = rng.integers(-4, 5, size=(batch, channels)).astype(np.float32) / 4
+    scale = rng.integers(1, 9, size=(batch, channels)).astype(np.float32) / 4
+    offsets = rng.integers(-8, 9, size=channels).astype(np.float32) / 8
+    bias = rng.integers(-8, 9, size=channels).astype(np.float32) / 4
+    activation = NaxActivation(
+        mx.array(mean), mx.array(scale), mx.array(bias), mx.array(offsets),
+        mx.array([0.125], dtype=mx.float32),
+    )
+    filters = rng.standard_normal((channels, channels, 3, 3, 3), dtype=np.float32)
+    packed = pack_weight(mx.array(filters), mx)
+    shift = mx.array(rng.standard_normal(channels, dtype=np.float32))
+    values, sums = nax_conv3d_with_sums(
+        mx.array(data), packed, shift, activation=activation, mx=mx,
+    )
+    for b in range(batch):
+        raw = (data[b:b + 1] + offsets - mean[b]) * scale[b] + bias
+        materialized = mx.array(np.maximum(raw, raw * 0.125))
+        expected = nax_conv3d_with_sums(materialized, packed, shift, reuse_rows=False, mx=mx)
+        for actual, reference in zip((values, sums), expected, strict=True):
+            np.testing.assert_array_equal(
+                np.asarray(actual[b:b + 1], dtype=np.float32).view(np.uint32),
+                np.asarray(reference, dtype=np.float32).view(np.uint32),
+            )
+    with pytest.raises(ValueError, match="per-sample"):
+        nax_conv3d_with_sums(mx.array(data[:1]), packed, shift, activation=activation, mx=mx)
+    with pytest.raises(ValueError, match="partitions"):
+        nax_conv3d_with_sums(mx.array(data[:, :1, :1, :-1]), packed, shift, mx=mx)
+
+
+def test_repeated_conv_rows_preserve_halos_and_skip_rounding() -> None:
+    """Check x-varying rows, one-channel halo changes and the block boundaries."""
+    mx = import_mlx()
+    if not nax_available(mx):
+        pytest.skip("M5 NAX required")
+    rng = np.random.default_rng(1024)
+    shape = (1, 64, 64, 64, 64)
+    row = rng.standard_normal((64, 64), dtype=np.float32)
+    repeated = np.broadcast_to(row, shape).copy()
+    for z, y, x in (
+        (4, 7, 31), (6, 20, 32), (15, 16, 31), (16, 15, 32),
+        (32, 32, 31), (48, 48, 0), (63, 62, 63),
+    ):
+        repeated[0, z, y, x, -1] += 3
+    inputs = [mx.array(rng.standard_normal(shape, dtype=np.float32)), mx.array(repeated)]
+    filters = [
+        pack_weight(mx.array(rng.standard_normal((64, 64, 3, 3, 3), dtype=np.float32)), mx)
+        for _ in inputs
+    ]
+    bias = mx.array(rng.standard_normal(64, dtype=np.float32))
+    zero = mx.zeros((64,), dtype=mx.float32)
+
+    def reference(index: int, offset: array) -> array:
+        """Use the independently packed channels-first path."""
+        values = mx.transpose(inputs[index], (0, 4, 1, 2, 3))
+        result = nax_conv3d(values, filters[index], offset, mx=mx)
+        return mx.transpose(result, (0, 2, 3, 4, 1))
+
+    single = nax_conv3d(inputs[1], filters[1], bias, layout="ndhwc", mx=mx)
+    dual = nax_dual_conv3d(
+        inputs[0], inputs[1], filters[0], filters[1], compute_fp16=False, mx=mx,
+    )
+    for actual, expected in (
+        (single, reference(1, bias)), (dual, reference(0, zero) + reference(1, zero)),
+    ):
+        np.testing.assert_array_equal(
+            np.asarray(actual, dtype=np.float32).view(np.uint32),
+            np.asarray(expected, dtype=np.float32).view(np.uint32),
+        )
+
+
+def test_padded_plane_preserves_nonfinite_filter_product() -> None:
+    """A NaN weight still contributes when its entire input plane is padding."""
+    mx = import_mlx()
+    if not nax_available(mx):
+        pytest.skip("M5 NAX required")
+    weights = np.zeros((64, 64, 3, 3, 3), dtype=np.float32)
+    weights[0, -1, 0, 1, 1] = np.nan
+    packed = pack_weight(mx.array(weights), mx)
+    x = mx.ones((1, 64, 64, 64, 64), dtype=mx.float32)
+    y = nax_conv3d(x, packed, mx.zeros((64,), dtype=mx.float32), layout="ndhwc", mx=mx)
+    plane = np.asarray(y[0, 0], dtype=np.float32)
+    assert np.isnan(plane[..., 0]).all()
+    assert (plane[..., 1:] == 0).all()
+
+
+@pytest.mark.parametrize(
+    ("batch", "width", "channels"),
+    [(1, 128, 32), (1, 64, 64), (1, 32, 128), (2, 64, 64), (4, 32, 128)],
+)
+def test_concurrent_skip_matches_independent_convolutions(
+    batch: int, width: int, channels: int,
+) -> None:
+    """Check both returned tensors and decoder arithmetic, including repeated background."""
+    mx = import_mlx()
+    if not nax_available(mx) or tf32_active():
+        pytest.skip("M5 FP32 matrix products required")
+    rng = np.random.default_rng(752)
+    shape = (batch, width, width, width, channels)
+    data = rng.standard_normal(shape, dtype=np.float32)
+    data[:, :width // 2] = data[:, :1, :1].copy()
+    # Change only the last channel in the fifth row of a stride-two footprint
+    # and in the x halo shared by two segments.
+    data[0, 9, 15, 31, -1] += 2
+    data[0, 15, 19, 0, -1] -= 1
+    x = mx.array(data)
+    down = mx.array(rng.standard_normal((2 * channels, 3, 3, 3, channels), dtype=np.float32))
+    w = mx.array(rng.standard_normal((channels, 3, 3, 3, channels), dtype=np.float32))
+    packed = pack_weight(w, mx, layout="ndhwc")
+    skip, result = nax_skip_and_downsample(x, packed, down, mx=mx)
+    zero = mx.zeros((channels,), dtype=mx.float32)
+    expected = nax_conv3d(x, packed, zero, layout="ndhwc", mx=mx)
+    for a, b in ((result, mx.conv3d(x, down, stride=2, padding=1)), (skip, expected)):
+        np.testing.assert_array_equal(
+            np.asarray(a, dtype=np.float32).view(np.uint32),
+            np.asarray(b, dtype=np.float32).view(np.uint32),
+        )
+    if channels != 128:
+        left = mx.array(rng.standard_normal(shape, dtype=np.float32))
+        actual, _ = nax_add_projected_skip(left, packed, skip, mx=mx)
+        combined = nax_dual_conv3d(left, x, packed, packed, compute_fp16=False, mx=mx)
+        np.testing.assert_array_equal(
+            np.asarray(actual, dtype=np.float32).view(np.uint32),
+            np.asarray(combined, dtype=np.float32).view(np.uint32),
+        )
+
+
+def test_input_activation_preserves_zero_padding_and_repeated_rows() -> None:
+    """Use dyadic values so the separate affine expression has no intermediate rounding."""
+    mx = import_mlx()
+    if not nax_available(mx):
+        pytest.skip("M5 NAX required")
+    rng = np.random.default_rng(235)
+    shape = (1, 128, 128, 128, 32)
+    row = rng.integers(-16, 17, size=(128, 32)).astype(np.float32) / 8
+    data = np.broadcast_to(row, shape).copy()
+    data[0, 15, 32, 31, -1] += 1
+    data[0, -1, -1, -1, 0] -= 1
+    channels = np.arange(32, dtype=np.float32)
+    mean = channels / 16
+    scale = (channels - 8) / 8
+    offsets = (channels - 12) / 4
+    bias = (channels - 10) / 8
+    active = NaxActivation(
+        mx.array(mean[None]), mx.array(scale[None]), mx.array(bias),
+        mx.array(offsets), mx.array([0.125], dtype=mx.float32),
+    )
+    packed = pack_weight(mx.array(rng.standard_normal((32, 32, 3, 3, 3), dtype=np.float32)), mx)
+    shift = mx.array(rng.standard_normal(32, dtype=np.float32))
+    raw = (data + offsets - mean) * scale + bias
+    x = mx.array(np.maximum(raw, raw * 0.125))
+    expected = nax_conv3d_with_sums(x, packed, shift, mx=mx)
+    actual = nax_conv3d_with_sums(mx.array(data), packed, shift, activation=active, mx=mx)
+    for a, b in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(
+            np.asarray(a, dtype=np.float32).view(np.uint32),
+            np.asarray(b, dtype=np.float32).view(np.uint32),
+        )
+
+
+@pytest.mark.parametrize("layout", ["ncdhw", "ndhwc"])
+def test_nax_group_norm_conv3d_matches_explicit_sequence(layout: ConvLayout) -> None:
+    from medmlx_core.group_norm import group_norm_affine
+    from medmlx_core.instance_norm import group_norm_affine_ndhwc
+    from medmlx_core.nax_conv import nax_group_norm_conv3d
+
+    mx = import_mlx()
+    if not nax_available(mx):
+        pytest.skip("M5 NAX required")
+    rng = np.random.default_rng(19)
+    shape = (1, 16, 4, 8, 8) if layout == "ncdhw" else (1, 4, 8, 8, 16)
+    x = mx.array(rng.standard_normal(shape, dtype=np.float32) * 0.5)
+    gn_w = mx.array(rng.standard_normal((16,), dtype=np.float32))
+    gn_b = mx.array(rng.standard_normal((16,), dtype=np.float32))
+    conv_w = mx.array(rng.standard_normal((16, 16, 3, 3, 3), dtype=np.float32) * 0.1)
+    conv_b = mx.array(rng.standard_normal((16,), dtype=np.float32))
+    packed = pack_weight(conv_w, mx)
+    affine = (
+        group_norm_affine(x, gn_w, gn_b, groups=4, eps=1e-5, mx=mx)
+        if layout == "ncdhw"
+        else group_norm_affine_ndhwc(x, gn_w, gn_b, groups=4, eps=1e-5, mx=mx)
+    )
+    expected = nax_conv3d(
+        x, packed, conv_b, layout=layout, affine=affine, activation="silu", mx=mx
+    )
+    actual = nax_group_norm_conv3d(
+        x, gn_w, gn_b, packed, conv_b, groups=4, eps=1e-5, layout=layout, activation="silu", mx=mx
+    )
+    mx.eval(expected, actual)
+    np.testing.assert_allclose(
+        np.asarray(actual, dtype=np.float32),
+        np.asarray(expected, dtype=np.float32),
+        rtol=0,
+        atol=0,
     )

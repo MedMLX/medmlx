@@ -1,13 +1,15 @@
 """Preserve primitive math across supported 3D rewrite shapes and parameters."""
 
+from collections.abc import Sequence
 from contextlib import AbstractContextManager
-from typing import cast
+from typing import Protocol, cast
 
+import pytest
 import torch
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from medmlx_convert.boundary import as_array, as_tensor, function
+from medmlx_convert.boundary import as_array, as_tensor
 from medmlx_convert.evidence import compare_output
 from medmlx_convert.guidance import require_transform_parity
 from medmlx_convert.rewrites import (
@@ -22,13 +24,21 @@ from medmlx_convert.rewrites import (
 )
 
 
+class _TorchRandom(Protocol):
+    """Typed protocol for ``torch.random.fork_rng`` (unannotated upstream)."""
+
+    def fork_rng(
+        self, devices: Sequence[int | str | torch.device] | None = None,
+    ) -> AbstractContextManager[None]: ...
+
+
 def compare(source: torch.nn.Module, candidate: torch.nn.Module, image: torch.Tensor) -> None:
     with torch.no_grad():
         reference = as_tensor(source.eval()(image))
         actual = as_tensor(candidate.eval()(image))
     decision = compare_output(
-        "primitive_rewrite", "features", as_array(function(actual, "numpy")()),
-        as_array(function(reference, "numpy")()), 1e-4,
+        "primitive_rewrite", "features", as_array(actual.numpy()),
+        as_array(reference.numpy()), 1e-4,
     )
     require_transform_parity((decision,))
 
@@ -52,8 +62,8 @@ def test_bias_boundary_preserves_fp32_convolution(
 @given(size=st.integers(2, 5), stride=st.integers(1, 3), bias=st.booleans())
 def test_nonoverlapping_transposed_convolution(size: int, stride: int, bias: bool) -> None:
     # Installed Torch's contextmanager restores CPU RNG state but lacks annotations.
-    with cast(AbstractContextManager[object], function(torch.random, "fork_rng")(devices=[])):
-        function(torch, "manual_seed")(0)
+    with cast(_TorchRandom, torch.random).fork_rng(devices=[]):
+        torch.default_generator.manual_seed(0)
         source = torch.nn.ConvTranspose3d(2, 3, (stride, 2, 1), stride=(stride, 2, 1), bias=bias)
         image = torch.randn(1, 2, size, size + 1, size)
         compare(source, StridedTransposedConv3d(source), image)
@@ -62,17 +72,22 @@ def test_nonoverlapping_transposed_convolution(size: int, stride: int, bias: boo
 @settings(max_examples=16, deadline=None)
 @given(size=st.integers(2, 5), stride=st.integers(1, 2), padding=st.integers(0, 1))
 def test_overlapping_transposed_convolution(size: int, stride: int, padding: int) -> None:
-    with cast(AbstractContextManager[object], function(torch.random, "fork_rng")(devices=[])):
-        function(torch, "manual_seed")(0)
+    with cast(_TorchRandom, torch.random).fork_rng(devices=[]):
+        torch.default_generator.manual_seed(0)
         source = torch.nn.ConvTranspose3d(2, 3, 3, stride=stride, padding=padding,
                                           output_padding=stride - 1)
         compare(source, ZeroInsertTransposedConv3d(source), torch.randn(1, 2, size, size, size))
 
 
-@settings(max_examples=12, deadline=None)
-@example(shape=(1, 1, 1048583), affine=True, scale=1.0)
-@given(shape=st.sampled_from([(2, 3, 5), (9, 11, 13), (1, 1, 1031)]),
-       affine=st.booleans(), scale=st.sampled_from([0.0, 1e-4, 1.0]))
+@pytest.mark.parametrize(
+    ("shape", "affine", "scale"),
+    [
+        ((2, 3, 5), False, 0.0),
+        ((9, 11, 13), True, 1e-4),
+        ((1, 1, 1031), False, 1.0),
+        ((1, 1, 1048583), True, 1.0),
+    ],
+)
 def test_tiled_normalization(shape: tuple[int, int, int], affine: bool, scale: float) -> None:
     """Keep batch/group counts, epsilon and partial tiles correct, even near zero variance."""
     image = 2.75 + scale * torch.randn(

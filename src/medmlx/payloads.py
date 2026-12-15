@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from typing import Literal, NotRequired, TypedDict
 
+from medmlx_core.declarations import ImageInput, InputOption
+
+MAX_COHORT_BATCH_SIZE = 256
+
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 type JobState = Literal["running", "completed", "failed", "cancelled"]
 type OutputNamesFrom = Literal["outputs", "declaration"] | None
@@ -60,6 +64,24 @@ class WorkerResponse(TypedDict):
     error: NotRequired[WorkerError]
     measured_peak_memory_gb: NotRequired[float]
     memory_metrics: NotRequired[RunMemory]
+    stage_seconds: NotRequired[dict[str, float]]
+
+
+class CohortProgress(TypedDict):
+    """Counts include saved outcomes. An initial update has no case index or outcome."""
+
+    index: int | None
+    ok: bool | None
+    total: int
+    completed: int
+    succeeded: int
+    failed: int
+    skipped: int
+    percent: float
+    batch: int
+    batches: int
+    elapsed_seconds: float
+    eta_seconds: float | None
 
 
 class JobPayload(TypedDict):
@@ -73,10 +95,12 @@ class JobPayload(TypedDict):
     finished_at: str | None
     exit_code: int | None
     log_tail: str
+    progress: NotRequired[CohortProgress]
     result: NotRequired[JsonValue]
     error: NotRequired[WorkerError | None]
     measured_peak_memory_gb: NotRequired[float]
     memory_metrics: NotRequired[RunMemory]
+    stage_seconds: NotRequired[dict[str, float]]
     outputs_error: NotRequired[str]
 
 
@@ -129,14 +153,28 @@ class ModelPayload(TypedDict):
     readiness: str | None
     entry_point: str
     requires_weights: bool
+    input_requirements: NotRequired[list[InputOption]]
     cohort: NotRequired[str]
     train: NotRequired[str]
+
+
+class DicomMatch(TypedDict):
+    """Candidate series per runner input for one study and one returned option."""
+
+    study_uid: str
+    option_index: int
+    candidates: dict[str, list[str]]
+    input_arguments: dict[str, JsonValue] | None
+    review: list[str]
 
 
 class ModelListItem(ModelPayload):
     """A model declaration with its optional runtime family, or ``None``."""
 
     family: str | None
+    #: Searches return the original numeric label values and names that matched.
+    matched_labels: NotRequired[dict[str, str]]
+    dicom_matches: NotRequired[list[DicomMatch]]
 
 
 class DiscoveryError(TypedDict):
@@ -153,12 +191,23 @@ class DiscoveryWarning(TypedDict):
     warning: str
 
 
+class UnmatchedInputs(TypedDict):
+    """One targeted model search that lacks a complete assignment of distinct scans."""
+
+    id: str
+    study_uid: str | None
+    missing: list[dict[str, ImageInput]]
+    reason: str
+
+
 class ModelListPayload(TypedDict):
     """Discovered models, errors and warnings; filtering hides neither."""
 
     models: list[ModelListItem]
     discovery_errors: list[DiscoveryError]
     discovery_warnings: list[DiscoveryWarning]
+    dicom_series: NotRequired[list[DicomSeries]]
+    unmatched_inputs: NotRequired[list[UnmatchedInputs]]
 
 
 class ParameterPayload(TypedDict):
@@ -179,14 +228,15 @@ class ParameterPayload(TypedDict):
 class MemoryPeak(TypedDict):
     """Declared peak and the current version's highest measured MLX allocation peak.
 
-    ``effective_peak_memory_gb`` is the larger of the two, the figure compared with free memory;
-    ``peak_memory_source`` names which one, or is ``None`` when neither exists.
+    ``effective_peak_memory_gb`` is the figure compared with available memory. A run check
+    uses the provider's input estimate when available, otherwise the larger of the two
+    model-wide peaks. ``peak_memory_source`` identifies the value used.
     """
 
     peak_memory_gb: float | None
     measured_peak_memory_gb: float | None
     effective_peak_memory_gb: float | None
-    peak_memory_source: Literal["declared", "measured"] | None
+    peak_memory_source: Literal["declared", "measured", "input_estimate"] | None
 
 
 class ModelDescription(ModelListItem, MemoryPeak):
@@ -208,12 +258,18 @@ class LabelSummary(TypedDict):
 
     value: int
     name: str | None
-    voxels: int
-    volume_ml: float
+    voxels: int | None
+    volume_ml: float | None
+    pixels: NotRequired[int]
 
 
 class OutputSummary(TypedDict):
-    """A NIfTI output: geometry, then label sizes for masks or value range for images.
+    """Geometry, mask label sizes or image intensity range.
+
+    NIfTI shape includes canonical spatial and original nonspatial axes. For a
+    multiframe volume, frame identifies the zero-based frame measured.
+    PNG mask shapes are [height, width] and spacing_mm is empty. Each label
+    reports pixels, with voxels and volume_ml set to None.
 
     ``kind`` is ``"labels"`` for integer-valued masks (background 0 excluded from
     ``labels``) and ``"image"`` otherwise.
@@ -221,6 +277,8 @@ class OutputSummary(TypedDict):
 
     path: str
     shape: list[int]
+    frame: NotRequired[int]
+    axial_index: NotRequired[int]
     spacing_mm: list[float]
     dtype: str
     kind: str
@@ -259,13 +317,114 @@ class MemoryCheck(MemoryPeak):
     other_runs: list[ActiveRun]
 
 
-class DicomSeries(TypedDict):
+class DicomHeader(TypedDict):
     """One DICOM series in a folder, as SimpleITK groups it."""
 
     series_uid: str
     modality: str | None
     description: str | None
     files: int
+
+
+class ImageGrid(TypedDict):
+    """Stored voxel dimensions and voxel-to-world transform in millimeters."""
+
+    shape: list[int]
+    affine_mm: list[list[float]]
+    frame_uid: NotRequired[str]
+
+
+class DicomSeries(DicomHeader):
+    """Study and acquisition facts checked across all instances of a series."""
+
+    study_uid: str | None
+    image_input: ImageInput | None
+    review: list[str]
+    suggested_path: str | None
+    grid: NotRequired[ImageGrid]
+    grid_error: NotRequired[str]
+
+
+class StudyPlan(TypedDict):
+    """A decision for one study, including unmet alternatives or selected series."""
+
+    case_id: str
+    study_uid: str
+    status: Literal["ready", "missing", "review", "prepared", "failed"]
+    candidates: dict[str, list[str]]
+    missing: list[dict[str, ImageInput]]
+    reasons: list[str]
+
+
+class CohortPlan(TypedDict):
+    """Read-only input eligibility or the result of preparing eligible studies."""
+
+    model_id: str
+    execution: Literal["run_cohort", "run_model"]
+    counts: dict[str, int]
+    studies: list[StudyPlan]
+    issues: list[str]
+    cases: list[dict[str, JsonValue]]
+    manifest_path: str | None
+
+
+class QCRule(TypedDict):
+    """Optional expectations for a foreground label, with volumes in mL."""
+
+    value: int
+    required: NotRequired[bool]
+    min_ml: NotRequired[float]
+    max_ml: NotRequired[float]
+    min_largest_fraction: NotRequired[float]
+
+
+class QCLabel(TypedDict):
+    """Measurements for one foreground value in the original voxel coordinates."""
+
+    value: int
+    name: str | None
+    voxels: int
+    volume_ml: float
+    components: int
+    largest_component_voxels: int
+    bbox_ijk: list[list[int]]
+    boundary_faces: list[str]
+    flags: list[str]
+
+
+class QCGeometry(ImageGrid):
+    """NIfTI transform provenance and axis directions before display reorientation."""
+
+    orientation: str
+    spacing_mm: list[float]
+    qform_code: int
+    sform_code: int
+
+
+class QCMetrics(TypedDict):
+    image_grid: QCGeometry
+    mask_grid: QCGeometry
+    labels: list[QCLabel]
+
+
+class QCDecision(TypedDict):
+    case_id: str
+    status: Literal["pass", "review", "failed"]
+    flags: list[str]
+    error: str | None
+    overlay_path: str | None
+    axial_index: int | None
+    focus_label: int | None
+
+
+class QCReport(TypedDict):
+    """Compact review queue. The local report includes measurements for every case."""
+
+    counts: dict[str, int]
+    flagged: list[QCDecision]
+    fences_ml: dict[str, list[float]]
+    csv_path: str
+    report_path: str
 
 
 class ConvertedSeries(TypedDict):
@@ -315,6 +474,7 @@ class ImageCheck(TypedDict):
     parameter: str
     path: str
     shape: list[int] | None
+    spacing_mm: NotRequired[list[float] | None]
     valid: bool
     reason: str | None
 

@@ -19,6 +19,7 @@ from medmlx_core.graph.operators import Result, execute
 from medmlx_core.graph.schema import DType, Graph, Ref, Role, Tensor, Value, references
 
 DEFAULT_MAX_TENSOR_BYTES = 1 << 30
+_MLX_TO_DTYPE = {mx.float32: DType.FLOAT32, mx.int32: DType.INT32, mx.bool_: DType.BOOL}
 _DTYPE_BYTES = {DType.FLOAT32: 4, DType.INT32: 4, DType.BOOL: 1}
 
 
@@ -31,7 +32,8 @@ def _resolve(value: Value, values: dict[str, Result]) -> Result:
 
 
 def _check(value: mx.array, spec: Tensor) -> None:
-    if tuple(value.shape) != spec.shape or str(value.dtype).removeprefix("mlx.core.") != spec.dtype:
+    dtype = _MLX_TO_DTYPE.get(value.dtype)
+    if tuple(value.shape) != spec.shape or dtype != spec.dtype:
         raise ValueError(f"{spec.source_name}: expected {spec.shape}/{spec.dtype}, "
                          f"got {value.shape}/{value.dtype}")
 
@@ -59,7 +61,9 @@ def _check_graph_tensors(graph: Graph, max_tensor_bytes: int) -> None:
 
 def _check_result_size(name: str, value: Result, max_tensor_bytes: int) -> int:
     if isinstance(value, mx.array):
-        dtype = DType(str(value.dtype).removeprefix("mlx.core."))
+        dtype = _MLX_TO_DTYPE.get(value.dtype)
+        if dtype is None:
+            raise ValueError(f"{name}: unsupported tensor dtype {value.dtype}")
         return _shape_bytes(name, tuple(value.shape), dtype, max_tensor_bytes)
     if isinstance(value, tuple):
         size = sum(_check_result_size(f"{name}[{index}]", child, max_tensor_bytes)

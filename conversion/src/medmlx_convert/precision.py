@@ -9,21 +9,20 @@ import copy
 import os
 from collections.abc import Iterator
 from enum import StrEnum
-from typing import cast
+from typing import Protocol, cast
 
 import torch
 
-from medmlx_convert.boundary import (
-    Module,
-    as_sequence,
-    as_tensor,
-    as_tensors,
-    attribute,
-    function,
-    library,
-    module_class,
-)
+from medmlx_convert.boundary import as_sequence, as_tensor, as_tensors
 from medmlx_convert.rewrites import TiledGroupNorm, TiledInstanceNorm3d
+
+
+class _NamedModules(Protocol):
+    """Typed protocol for ``torch.nn.Module.named_modules`` (missing return annotation)."""
+
+    def named_modules(
+        self, *, remove_duplicate: bool = True,
+    ) -> Iterator[tuple[str, torch.nn.Module]]: ...
 
 
 class SourceDevice(StrEnum):
@@ -33,7 +32,7 @@ class SourceDevice(StrEnum):
     MPS = "mps"
 
 
-class Float32Norm(Module):
+class Float32Norm(torch.nn.Module):
     """Compute a copied normalization in FP32 and restore the incoming dtype."""
 
     def __init__(self, norm: torch.nn.Module) -> None:
@@ -46,7 +45,7 @@ class Float32Norm(Module):
         return as_tensor(self.norm(value.float())).to(value.dtype)
 
 
-class StableLogSoftmax(Module):
+class StableLogSoftmax(torch.nn.Module):
     """Avoid FP16 log(softmax) underflow by evaluating x-logsumexp(x) in FP32."""
 
     def __init__(self, source: torch.nn.LogSoftmax) -> None:
@@ -62,7 +61,7 @@ class StableLogSoftmax(Module):
         return value - torch.logsumexp(value, dim=self.dim, keepdim=True)
 
 
-class Float16Network(Module):
+class Float16Network(torch.nn.Module):
     """Cast floating public inputs to FP16 and floating outputs back to FP32."""
 
     def __init__(self, model: torch.nn.Module) -> None:
@@ -90,18 +89,20 @@ def _configure_keras_fp16(model: torch.nn.Module) -> None:
     if not any(base.__module__ == "keras.src.layers.layer" and base.__name__ == "Layer"
                for child in model.modules() for base in type(child).__mro__):
         return
-    layer_type = module_class(attribute(library("keras"), "layers"), "Layer")
+    import keras
+
     for child in model.modules():
-        if isinstance(child, layer_type):
+        if isinstance(child, keras.layers.Layer):
             # Keras Torch tracks variables in a ParameterDict; Module.modules()
             # does not expose graph layers. Use the installed Keras traversal.
-            layers = as_sequence(function(child, "_flatten_layers")(
-                include_self=True, recursive=True,
-            ))
+            flatten = getattr(child, "_flatten_layers", None)
+            if not callable(flatten):
+                raise TypeError("Keras Layer does not expose _flatten_layers")
+            layers = as_sequence(flatten(include_self=True, recursive=True))
             for layer in layers:
-                if not isinstance(layer, layer_type):
+                if not isinstance(layer, keras.layers.Layer):
                     raise TypeError("Keras traversal returned a non-Layer object")
-                function(layer, "__setattr__")("dtype_policy", "float16")
+                layer.dtype_policy = "float16"
 
 
 def prepare_fp16(
@@ -124,9 +125,7 @@ def prepare_fp16(
              torch.nn.GroupNorm, torch.nn.LayerNorm, TiledGroupNorm, TiledInstanceNorm3d,
              *fp32_norm_types)
     replacements: dict[str, torch.nn.Module] = {}
-    modules = cast(Iterator[tuple[str, torch.nn.Module]],
-                   function(model, "named_modules")(remove_duplicate=False))
-    for name, module in modules:
+    for name, module in cast(_NamedModules, model).named_modules(remove_duplicate=False):
         if type(module) in norms:
             replacements[name] = Float32Norm(module)
         elif type(module) is torch.nn.LogSoftmax:

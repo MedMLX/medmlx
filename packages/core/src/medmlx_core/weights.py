@@ -29,8 +29,6 @@ from medmlx_core.files import write_atomic
 if TYPE_CHECKING:
     import mlx.core as mx
 
-    from medmlx_core.typing import MlxRuntime
-
 _MODEL_ID = re.compile(r"[a-z0-9][a-z0-9._-]*\Z")
 _REVISION = re.compile(r"[0-9a-f]{40}\Z")
 _REVISION_FILE = ".medmlx-revision"
@@ -92,6 +90,16 @@ class _HubSource:
     allow_patterns: tuple[str, ...] = ()
 
 
+def _nnunet_hub(task: str, dataset: str, revision: str) -> _HubSource:
+    """Select the full-training-set checkpoint without downloading the CV folds."""
+    folder = f"{dataset}/nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres"
+    checkpoint = "fold_all/checkpoint_final.safetensors"
+    return _HubSource(
+        f"MIC-DKFZ/nnUNet_{task}", subfolder=folder, filename=checkpoint, revision=revision,
+        allow_patterns=(f"{folder}/dataset.json", f"{folder}/plans.json", f"{folder}/{checkpoint}"),
+    )
+
+
 _SOURCES = {
     "musclemap": _HubSource(
         "MedMLX/musclemap-mlx", revision="52bb2c3c4c5c0a9eb1e130cfa36b51d103ef0ab4"
@@ -135,17 +143,26 @@ _SOURCES = {
     "mlx-segment-ctmr": _HubSource(
         "MedMLX/vista3d-ctmr-mlx", revision="f94d15a85b45c9fd4f179d21989a771f2b226d2d"
     ),
+    "nnunet-atlas2023-liver": _nnunet_hub(
+        "atlas2023-liver", "Dataset097_atlas_bourgogne", "7710a8f5ceeeabfe5025dfedc9ac6ae97a59996c",
+    ),
     "nnunet-autopet": _HubSource(
         "MedMLX/nnunet-autopet-mlx", revision="64e9347665d1a5c17b3b0a3417569f3f23cbb17c"
     ),
     "nnunet-brats2021": _HubSource(
         "MedMLX/nnunet-brats-mlx", revision="5c409d77a739d32d64fd06f15e51616fbc599212"
     ),
+    "nnunet-hepaticvessel": _nnunet_hub(
+        "msd-hepaticvessel", "Dataset008_HepaticVessel", "df887f3a3be3b7a3cc396cfc68556658573c2736",
+    ),
     "nnunet-liver": _HubSource(
         "MedMLX/nnunet-liver-mlx", revision="efdb43a4944f5e9deb7890b8a122218972685fee"
     ),
     "nnunet-pancreas": _HubSource(
         "MedMLX/nnunet-pancreas-mlx", revision="d343c069000c65e20bf74cb8cba3f4867cbcb557"
+    ),
+    "nnunet-veela": _nnunet_hub(
+        "veela", "Dataset164_VEELA2025", "552934d9fb8b694d1716f46d062b475f30f3f4a0",
     ),
     "radimagenet-densenet121": _HubSource(
         "MedMLX/radimagenet-mlx", filename="RadImageNet-DenseNet121_notop.safetensors",
@@ -187,7 +204,7 @@ _SOURCES = {
         "MedMLX/unest-renal-ct-mlx", revision="356ff220f6802d88f2ed549532077a11a45e18f4"
     ),
 }
-_NO_AUTOMATIC_WEIGHTS = frozenset({"medgemma", "mrsegmentator"})
+_NO_AUTOMATIC_WEIGHTS = frozenset({"medgemma", "medgemma-2", "mrsegmentator"})
 
 
 def _source(model_id: str) -> _HubSource | None:
@@ -771,7 +788,7 @@ def load_tensors(
     """
     from medmlx_core.runtime import import_mlx
 
-    runtime = cast("MlxRuntime", import_mlx())
+    runtime = import_mlx()
     import mlx.core as mx
 
     hint = _weights_hint(model_id, path.name)
@@ -808,7 +825,10 @@ def load_tensors(
             raise fail("mismatched", f"tensor {name} has dtype {value.dtype}, expected {expected}")
     floating = [name for name, value in tensors.items() if mx.issubdtype(value.dtype, mx.floating)]
     if floating:
-        checks = [mx.all(mx.isfinite(tensors[name])) for name in floating]
+        # One rank lets all checkpoint shapes share the fused NaN and infinity
+        # checks. Keep separate reductions so errors still identify the tensor.
+        finite = mx.compile(mx.isfinite, shapeless=True)
+        checks = [mx.all(finite(mx.reshape(tensors[name], (-1,)))) for name in floating]
         runtime.eval(checks)
         for name, check in zip(floating, checks, strict=True):
             if not bool(check.item()):

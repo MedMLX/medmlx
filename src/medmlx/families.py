@@ -9,6 +9,7 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 FAMILIES = ("segment", "generate", "vision")
+_UTILITY_DISTRIBUTIONS = frozenset({"nibabel", "numpy", "pillow", "pydantic", "scipy"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +42,7 @@ def families() -> list[Family]:
             if requirement.marker is not None
             and "extra" in str(requirement.marker)
             and requirement.marker.evaluate({"extra": name})
+            and canonicalize_name(requirement.name) not in _UTILITY_DISTRIBUTIONS
         ]
         tree.append(
             Family(

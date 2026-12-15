@@ -150,3 +150,45 @@ def test_request_and_require_tf32(monkeypatch: pytest.MonkeyPatch) -> None:
         runtime.require_tf32()
     with patch.object(runtime, "_reduced_float32_matmul", return_value=True):
         runtime.require_tf32()
+
+
+def test_evaluate_and_apple_gpu_generation_helpers() -> None:
+    from typing import TYPE_CHECKING, cast
+
+    from medmlx_core.typing import MlxRuntime
+
+    if TYPE_CHECKING:
+        from mlx.core import array
+
+    evaluated: list[tuple[object, ...]] = []
+    tensor = cast("array", object())
+
+    def _record_eval(*values: object) -> None:
+        evaluated.append(values)
+
+    backend = SimpleNamespace(
+        metal=SimpleNamespace(is_available=lambda: True),
+        device_info=lambda: {"architecture": "applegpu_g17s"},
+        eval=_record_eval,
+    )
+    typed_backend = cast(MlxRuntime, backend)
+    with patch.object(runtime, "import_mlx", return_value=typed_backend):
+        runtime.evaluate(tensor)
+        assert evaluated == [(tensor,)]
+        assert runtime.apple_gpu_generation() == 17
+
+    with patch.object(runtime, "_macos_release", return_value=(26, 2)):
+        assert runtime.supports_nax(typed_backend) is True
+        assert runtime.supports_pre_nax_simdgroup_conv(typed_backend) is False
+
+    m3 = cast(
+        MlxRuntime,
+        SimpleNamespace(
+            metal=SimpleNamespace(is_available=lambda: True),
+            device_info=lambda: {"architecture": "applegpu_g15g"},
+        ),
+    )
+    with patch.object(runtime, "_macos_release", return_value=(26, 2)):
+        assert runtime.apple_gpu_generation(m3) == 15
+        assert runtime.supports_nax(m3) is False
+        assert runtime.supports_pre_nax_simdgroup_conv(m3) is True

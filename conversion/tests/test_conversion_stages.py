@@ -2,16 +2,22 @@
 
 import json
 from pathlib import Path
+from typing import Protocol, cast
 
 import pytest
 import torch
 
 from medmlx_convert import export_and_check
-from medmlx_convert.boundary import Module, function
 from medmlx_convert.provenance import BuildSource
 
 
-class Difference(Module):
+class _ExportedProgramCls(Protocol):
+    def run_decompositions(
+        self, program: torch.export.ExportedProgram, table: object,
+    ) -> torch.export.ExportedProgram: ...
+
+
+class Difference(torch.nn.Module):
     def forward(self, image: torch.Tensor, offset: torch.Tensor) -> torch.Tensor:
         return image - offset
 
@@ -20,12 +26,11 @@ def test_bad_decomposition_is_rejected_before_graph_edits_or_conversion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Inject an upstream decomposition error through the real public export path."""
-    original = function(torch.export.ExportedProgram, "run_decompositions")
+    original = cast(_ExportedProgramCls, torch.export.ExportedProgram).run_decompositions
 
     def broken_decomposition(program: torch.export.ExportedProgram,
                              table: object) -> torch.export.ExportedProgram:
         result = original(program, table)
-        assert isinstance(result, torch.export.ExportedProgram)
         for node in result.graph.nodes:
             if node.op == "call_function" and node.target == torch.ops.aten.sub.Tensor:
                 node.target = torch.ops.aten.add.Tensor

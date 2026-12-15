@@ -224,6 +224,15 @@ def test_channel_argmax_matches_monai_on_strided_score_planes(monai: _Monai) -> 
     _assert_identical(transforms.channel_argmax(scores), cast(Float32Array, expected.numpy()))
 
 
+def test_large_orientation_preserves_reversed_planes_and_channel_order() -> None:
+    data = np.arange(2 * 129 * 123 * 135, dtype=np.int32).reshape(2, 129, 123, 135)
+    affine = np.diag([0.8, 0.9, 1.5, 1.0])
+    oriented, world = transforms.orient(data, affine, "IPL")
+    _assert_identical(oriented, data[:, ::-1, ::-1, ::-1].transpose(0, 3, 2, 1))
+    assert oriented.flags.c_contiguous
+    np.testing.assert_allclose(world @ [9, 7, 5, 1], affine @ [123, 115, 125, 1])
+
+
 @pytest.mark.parametrize("axcodes", ["RAS", "LPS", "PIR", "SAL"])
 def test_orientation_and_inverse_match_monai(monai: _Monai, axcodes: str) -> None:
     affine = _affine((0.7, 0.8, 2.5), angles=(0.1, 0.4, -0.3), flips=(-1, 1, -1))
@@ -243,11 +252,12 @@ def test_orientation_and_inverse_match_monai(monai: _Monai, axcodes: str) -> Non
     "bounds", [(-175.0, 250.0, 0.0, 1.0), (-963.8247715525971, 1053.678477684517, 0.0, 1.0),
                (-1000.0, 1000.0, -1.0, 2.0), (40.0, 40.0, 0.5, 1.0)]
 )
+@pytest.mark.parametrize("shape", [(6, 7, 8), (193, 173, 65)])
 def test_scale_intensity_range_matches_monai(
-    monai: _Monai, bounds: tuple[float, float, float, float]
+    monai: _Monai, bounds: tuple[float, float, float, float], shape: tuple[int, int, int]
 ) -> None:
     a_min, a_max, b_min, b_max = bounds
-    data = _image((6, 7, 8), channels=1)
+    data = _image(shape, channels=1)
     expected = monai.transform(
         "ScaleIntensityRange", a_min=a_min, a_max=a_max, b_min=b_min, b_max=b_max, clip=True
     )(monai.tensor(data, np.eye(4)))
@@ -372,6 +382,35 @@ def test_unsupported_inputs_raise() -> None:
         transforms.orient(data, np.eye(4), "RAR")
 
 
+def _probabilities(values: Float32Array, _: npt.NDArray[np.int64]) -> Float32Array:
+    exponent = np.exp(values - values.max(axis=0))
+    return exponent / exponent.sum(axis=0, dtype=np.float32)
+
+
+def test_softmax_labels_preserve_mixed_corners_and_ties_across_slabs() -> None:
+    """A strong minority corner can outweigh the nearest class after softmax."""
+    from medmlx_core.metal_resample import bundle_resample
+
+    logits = np.zeros((128, 34), dtype=np.float32)
+    logits[-1] = 0.25
+    logits[1, 8:16] = 8.0
+    logits[3, [2, 12, 20]] = np.nan, np.inf, -np.inf
+    logits[:, 24:27] = 0.0
+    logits[1, 24:27] = 1e-9  # Rounded softmax ties go to class zero.
+    shape = (34, 51, 49)
+    source = np.broadcast_to(logits[:, :, None, None], (128, *shape))
+    target = np.eye(4)
+    target[0, 3] = 0.25
+    labels, _ = bundle_resample(
+        source, np.eye(4), target, shape, arithmetic="paired", argmax=True, softmax=_probabilities,
+    )
+    with np.errstate(invalid="ignore"):
+        low = _probabilities(logits, np.arange(34, dtype=np.int64))
+    high = np.concatenate((low[:, 1:], low[:, -1:]), axis=1)
+    expected = (0.75 * low + 0.25 * high).argmax(axis=0).astype(np.float32)
+    np.testing.assert_array_equal(labels, np.broadcast_to(expected[:, None, None], (1, *shape)))
+
+
 def test_rounded_source_softmax_tie_restores_first_class() -> None:
     from medmlx_core.metal_resample import bundle_resample
 
@@ -379,16 +418,12 @@ def test_rounded_source_softmax_tie_restores_first_class() -> None:
     logits = np.zeros((4, 5, 7, 9), dtype=np.float32)
     logits[1] = 1e-9
 
-    def probabilities(values: Float32Array, _: npt.NDArray[np.int64]) -> Float32Array:
-        exponent = np.exp(values - values.max(axis=0))
-        return exponent / exponent.sum(axis=0, dtype=np.float32)
-
     target = np.eye(4)
     for shear in (0.0, 0.17):
         target[1, 0] = shear
         labels, _ = bundle_resample(
             logits, np.eye(4), target, (5, 7, 9), arithmetic="paired",
-            softmax=probabilities, argmax=True,
+            softmax=_probabilities, argmax=True,
         )
         np.testing.assert_array_equal(labels, np.zeros((1, 5, 7, 9), dtype=np.float32))
 
@@ -409,7 +444,9 @@ def test_paired_fused_matches_cpu_round_and_fused_midpoint_ties(
     )
     _assert_identical(metal_affine, plan.affine)
 
-    expected = np.full(metal_values.shape, np.nan, dtype=np.float32)
+    # A multi-channel output tile can be a noncontiguous view of the final grid.
+    backing = np.full((*metal_values.shape, 2), np.nan, dtype=np.float32)
+    expected = backing[..., 0]
     coords = plan.axis_indices() if plan.separable else None
     transforms.resolve_sample_rounding(
         expected, data, plan, coords, (0, 0, 0), "bilinear", False, None

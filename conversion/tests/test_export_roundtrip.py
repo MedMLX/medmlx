@@ -15,22 +15,22 @@ from hypothesis.extra.numpy import arrays
 
 from medmlx_convert import export_and_check
 from medmlx_convert import runtime_benchmark as benchmark
-from medmlx_convert.boundary import Array, Module, as_tensor, function
+from medmlx_convert.boundary import Array, as_tensor
 from medmlx_convert.evidence import Verdict
 from medmlx_convert.provenance import BuildSource
 from medmlx_convert.rewrites import COREAI_3D, COREML_3D
 from medmlx_convert.runtime_benchmark import CallPhase, Profile, Workload, inspect_coreai, measure
 
 
-class Subtract(Module):
+class Subtract(torch.nn.Module):
     """Exercise subtraction aliases introduced by Torch 2.13 graph capture."""
 
     def forward(self, x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        difference = as_tensor(function(torch.ops.aten.alias, "default")(torch.subtract(x, y)))
+        difference = as_tensor(torch.ops.aten.alias.default(torch.subtract(x, y)))
         return difference, torch.nn.functional.elu(difference)
 
 
-class SpatialNorms(Module):
+class SpatialNorms(torch.nn.Module):
     """Exercise both group and per-instance statistics on the same fixed input."""
 
     def __init__(self) -> None:
@@ -64,7 +64,7 @@ def test_tiled_normalization_native_roundtrip() -> None:
 def test_export_roundtrip(x: Array, y: Array) -> None:
     out = Path("build/roundtrip")
     out.mkdir(parents=True, exist_ok=True)
-    inputs = {name: as_tensor(function(torch, "from_numpy")(a)) for name, a in (("x", x), ("y", y))}
+    inputs = {name: torch.as_tensor(a) for name, a in (("x", x), ("y", y))}
     assert export_and_check(
         Subtract(), inputs, ["difference", "activation"], out / "keras_ops", tolerance=1e-5,
         source=BuildSource.capture(Path(__file__), synthetic=True),
@@ -127,7 +127,7 @@ def test_failed_profiling_call_invalidates_the_persisted_run(
     assert json.loads(out.with_suffix(".inspection.json").read_text())["call"]["verdict"] == "fail"
 
 
-class FractionalUpsample(Module):
+class FractionalUpsample(torch.nn.Module):
     def __init__(self, recompute: bool | None, align: bool) -> None:
         super().__init__()
         self.upsample = torch.nn.Upsample(scale_factor=1.5, mode="trilinear",
@@ -137,7 +137,7 @@ class FractionalUpsample(Module):
         return as_tensor(self.upsample(image))
 
 
-class ScalarAndSqueeze(Module):
+class ScalarAndSqueeze(torch.nn.Module):
     """Exercise scalar where branches, boolean logic and no-op squeezing."""
 
     def forward(self, image: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -189,7 +189,7 @@ def test_fractional_trilinear_native_export_contract(recompute: bool | None, ali
         Workload.load(stem, stem.with_suffix(".runtime.npz"), backend)
 
 
-class ScalarBitwise(Module):
+class ScalarBitwise(torch.nn.Module):
     def forward(self, image: torch.Tensor) -> torch.Tensor:
         return ((image.to(torch.int32) & 3) | 1).to(torch.float32)
 
@@ -205,7 +205,7 @@ def test_unsupported_scalar_bitwise_cannot_receive_passing_evidence() -> None:
         )
 
 
-class TensorBitwise(Module):
+class TensorBitwise(torch.nn.Module):
     def forward(self, image: torch.Tensor) -> torch.Tensor:
         integers = image.to(torch.int32)
         return ((integers & integers.new_full((), 3)) | integers.new_full((), 1)).to(torch.float32)

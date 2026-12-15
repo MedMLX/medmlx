@@ -9,13 +9,15 @@ for the request's lifetime.
 from __future__ import annotations
 
 import errno
+import json
 import os
 import shutil
 import stat
-from collections.abc import Callable, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Generator, Iterator, Sequence
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import cast
 from uuid import uuid4
 
@@ -82,6 +84,19 @@ def _map_paths(
     return value
 
 
+def path_arguments(arguments: dict[str, JsonValue], *, outputs: bool) -> list[Path]:
+    """Collect the same nested input or output paths used for staging."""
+    paths: list[Path] = []
+
+    def collect(text: str, output: bool) -> str:
+        if output == outputs:
+            paths.append(Path(text).expanduser().resolve())
+        return text
+
+    _map_paths(arguments, collect)
+    return paths
+
+
 def _copy_json(value: JsonValue, replace: Callable[[str], str]) -> JsonValue:
     if isinstance(value, str):
         return replace(value)
@@ -90,6 +105,19 @@ def _copy_json(value: JsonValue, replace: Callable[[str], str]) -> JsonValue:
     if isinstance(value, dict):
         return {key: _copy_json(item, replace) for key, item in value.items()}
     return value
+
+
+def relative_values(value: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Make staged cohort paths portable across successive worker directories."""
+    prefix = str(Path.cwd()) + os.sep
+
+    def portable(text: str) -> str:
+        # A literal ~ beneath the mirror must remain a relative name on replay.
+        if text.startswith(prefix + "~"):
+            return "./" + text[len(prefix):]
+        return text.replace(prefix, "")
+
+    return cast(dict[str, JsonValue], _copy_json(value, portable))
 
 
 @dataclass(slots=True)
@@ -128,8 +156,32 @@ class RestrictedRoot:
             self._descriptor = -1
             os.close(descriptor)
 
+    def file_folders(self, directory: Path) -> Iterator[Path]:
+        """Visit nonempty source folders under the pinned root without following nested links."""
+        pending = [self._relative(str(directory))]
+        while pending:
+            relative = pending.pop()
+            descriptor, resolved = self._open_relative(relative)
+            children: list[Path] = []
+            has_files = False
+            try:
+                with os.scandir(descriptor) as entries:
+                    for entry in entries:
+                        if entry.is_symlink():
+                            raise RestrictedPathError("DICOM cohorts cannot contain symlinks")
+                        if entry.is_dir(follow_symlinks=False):
+                            children.append(resolved / entry.name)
+                        else:
+                            has_files = True
+            finally:
+                os.close(descriptor)
+            pending.extend(sorted(children, reverse=True))
+            if has_files:
+                yield self.root / resolved
+
     def prepare(
         self, arguments: dict[str, JsonValue], workspace: Path, *, stage_outputs: bool = True,
+        exclusive_outputs: bool = False,
         max_bytes: int = 32 * 1024**3, max_entries: int = 65536, flat_inputs: bool = False,
     ) -> RestrictedRequest:
         """Stage one request and retain every selected output parent until publication."""
@@ -152,8 +204,12 @@ class RestrictedRoot:
         requested_targets: dict[Path, _OutputTarget] = {}
         targets: dict[Path, _OutputTarget] = {}
         try:
-            # Inputs are staged before outputs so an input/output alias retains its contents.
-            order = sorted(enumerate(occurrences), key=lambda item: item[1].output)
+            # With exclusive_outputs, fail on existing destinations before copying large inputs.
+            # Otherwise stage inputs first so an input/output alias retains its contents.
+            order = sorted(
+                enumerate(occurrences),
+                key=lambda item: not item[1].output if exclusive_outputs else item[1].output,
+            )
             for index, occurrence in order:
                 relative = self._relative(occurrence.text)
                 if occurrence.output and not stage_outputs:
@@ -162,7 +218,9 @@ class RestrictedRoot:
                 elif occurrence.output:
                     target = requested_targets.get(relative)
                     if target is None:
-                        candidate = self._output_target(relative, mirror, budget)
+                        candidate = self._output_target(
+                            relative, mirror, budget, exclusive=exclusive_outputs
+                        )
                         target = targets.get(candidate.relative)
                         if target is None:
                             target = candidate
@@ -374,7 +432,9 @@ class RestrictedRoot:
             os.close(descriptor)
             raise
 
-    def _output_target(self, relative: Path, mirror: Path, budget: _CopyBudget) -> _OutputTarget:
+    def _output_target(
+        self, relative: Path, mirror: Path, budget: _CopyBudget, *, exclusive: bool = False
+    ) -> _OutputTarget:
         if not relative.parts:
             raise RestrictedPathError("The restricted root itself cannot be an output target")
         parent, resolved_parent = self._open_parent(relative.parent)
@@ -409,6 +469,9 @@ class RestrictedRoot:
             except FileNotFoundError:
                 pass
             else:
+                if exclusive:
+                    os.close(source)
+                    raise FileExistsError(self.root / resolved)
                 existed = True
                 try:
                     self._copy_descriptor(source, stage, resolved, set(), budget)
@@ -438,6 +501,8 @@ class RestrictedRoot:
         if stat.S_ISREG(info.st_mode):
             destination.parent.mkdir(parents=True, exist_ok=True)
             budget.copy(descriptor, destination, info.st_size)
+            # Resumed cohorts compare size and mtime across private worker mirrors.
+            os.utime(destination, ns=(info.st_atime_ns, info.st_mtime_ns))
             return
         if not stat.S_ISDIR(info.st_mode):
             raise RestrictedPathError(
@@ -488,10 +553,31 @@ class RestrictedRequest:
     targets: list[_OutputTarget]
     _closed: bool = False
 
-    def publish(self) -> None:
+    def publish_completed(self, progress: Path) -> None:
+        """On interruption publish only checkpointed cases, never the active case."""
+        directory = self.arguments.get("output_checkpoint_dir")
+        cases = self.arguments.get("cases")
+        if not isinstance(directory, str) or not isinstance(cases, list) or not progress.is_file():
+            return
+        targets = {Path(directory)}
+        with progress.open("rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                event = json.loads(line)
+                index = event.get("index")
+                if event.get("ok") and isinstance(index, int) and 0 <= index < len(cases):
+                    case = cases[index]
+                    if isinstance(case, dict):
+                        targets.update(path_arguments(case, outputs=True))
+        self.publish(only=targets)
+
+    def publish(self, *, only: set[Path] | None = None) -> None:
         """Publish completed staged outputs without following a replaced target."""
         published_directories: list[Path] = []
         for target in sorted(self.targets, key=lambda item: len(item.relative.parts)):
+            if only is not None and target.stage not in only:
+                continue
             if any(target.stage.is_relative_to(path) for path in published_directories):
                 continue
             try:
@@ -517,12 +603,11 @@ class RestrictedRequest:
         def restore(text: str) -> str:
             if text in self.exact:
                 return self.exact[text]
-            for staged, original in sorted(
-                self.exact.items(), key=lambda item: len(item[0]), reverse=True,
-            ):
-                if text.startswith(staged + os.sep):
-                    return str(Path(original) / text[len(staged) + 1:])
             if text.startswith(mirror + os.sep):
+                for parent in Path(text).parents:
+                    staged = str(parent)
+                    if staged in self.exact:
+                        return str(Path(self.exact[staged]) / text[len(staged) + 1:])
                 return root + text[len(mirror):]
             return text
 
@@ -549,7 +634,8 @@ class RestrictedRequest:
     @staticmethod
     def _publish_file(source: Path, parent: int, name: str, existed: bool) -> None:
         temporary = f".medmlx-{uuid4().hex}.tmp"
-        mode = stat.S_IMODE(source.stat().st_mode) & 0o777
+        info = source.stat()
+        mode = stat.S_IMODE(info.st_mode) & 0o777
         descriptor = os.open(
             temporary,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
@@ -559,6 +645,7 @@ class RestrictedRequest:
         try:
             with source.open("rb") as reader, os.fdopen(os.dup(descriptor), "wb") as writer:
                 shutil.copyfileobj(reader, writer)
+            os.utime(descriptor, ns=(info.st_atime_ns, info.st_mtime_ns))
             if existed:
                 os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
             else:
@@ -619,3 +706,30 @@ class RestrictedRequest:
                 self._copy_output_directory(child, nested, original_files)
             finally:
                 os.close(nested)
+
+
+@contextmanager
+def new_output_directory(
+    path: Path, restricted: RestrictedRoot | None,
+) -> Generator[tuple[Path, Path]]:
+    """Only publish under a new output directory. Reported paths must survive staging."""
+    if restricted is None:
+        path.mkdir(mode=0o700, parents=True, exist_ok=False)
+        try:
+            yield path, path
+        except BaseException:
+            with suppress(OSError):
+                path.rmdir()
+            raise
+        return
+    with TemporaryDirectory(prefix="medmlx-manifest-") as workspace, closing(restricted.prepare(
+        {"output_dir": str(path)}, Path(workspace) / "stage",
+        exclusive_outputs=True, max_bytes=2 * 1024**3, max_entries=4098,
+    )) as request:
+        stage = Path(cast(str, request.arguments["output_dir"]))
+        target = Path(cast(str, request.canonical_arguments["output_dir"]))
+        if stage.exists():
+            raise FileExistsError(target)
+        stage.mkdir(mode=0o700)
+        yield stage, target
+        request.publish()

@@ -239,8 +239,11 @@ def small_channel_conv3d(
     voxels = batch * depth * height * width
     if voxels * out_channels >= 2**32:
         raise ValueError("small_channel_conv3d output exceeds uint32 kernel index range")
-    if bias is not None and tuple(int(n) for n in bias.shape) != (out_channels,):
-        raise ValueError(f"bias shape {tuple(bias.shape)} != ({out_channels},)")
+    if bias is not None:
+        if bias.dtype != mx.float32:
+            raise ValueError(f"small_channel_conv3d requires float32 bias, got {bias.dtype}")
+        if tuple(int(n) for n in bias.shape) != (out_channels,):
+            raise ValueError(f"bias shape {tuple(bias.shape)} != ({out_channels},)")
 
     kernel_1ch, kernel_multi = _kernels(mx)
     bias_arr = bias if bias is not None else _zero_bias(mx)

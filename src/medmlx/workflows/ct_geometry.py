@@ -15,6 +15,7 @@ from pathlib import Path
 
 import nibabel as nib
 import numpy as np
+from medmlx_core.geometry import same_grid
 from medmlx_core.volumes import save_nifti
 from mlx_reason_ct.nifti import load_ct
 from nibabel.affines import apply_affine, voxel_sizes
@@ -254,11 +255,8 @@ def restore_mask(scan: Scan, candidate: Candidate, mask_path: Path, output: Path
     assert mask.affine is not None and scan.working.affine is not None
     if mask.header.get_xyzt_units()[0] != "mm":
         raise ValueError("MedSAM2 mask must retain its CT input's millimetre units")
-    if mask.shape != scan.working.shape or not np.allclose(
-        mask.affine,
-        scan.working.affine,
-        atol=1e-5,
-        rtol=0,
+    if not same_grid(
+        mask.shape, mask.affine, scan.working.shape, scan.working.affine, atol_mm=1e-5,
     ):
         raise ValueError("MedSAM2 mask grid differs from its CT input")
     values = np.asarray(mask.dataobj)

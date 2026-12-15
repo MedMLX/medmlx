@@ -38,10 +38,14 @@ is returned as `instructions`.
 | --- | --- |
 | `run` | `module:function` of the runner, always named `run`. Defaults to the entry point module's `run`; `workflow` declarations must give it. |
 | `readiness` | No-argument function returning `ready`, `reason` and `setup_hint`. Keep it cheap; MedMLX adds the Metal check. Without it, only runner imports are checked. |
+| `validate_arguments` | Optional `module:function` called by `medmlx check` with the runner's bound keyword arguments, including defaults. Check argument combinations without file I/O or model loading. Raise `ValueError` for invalid input. |
+| `train` | Trainer entry point for `medmlx train`. The supervisor supplies `progress(**fields)` and `stop_requested()`. The trainer owns checkpointing and resume behavior. |
 | `requires_weights` | Defaults to `True`; set to `False` for weight-free runtimes. |
 | `setup_supported` | Defaults to `True`; set to `False` when assets must be supplied manually. |
 | `labels` | Integer label names, such as `{"1": "spleen"}`, for output summaries. |
+| `input_requirements` | [Image combinations](#image-combinations) accepted by the runner. |
 | `example_arguments` | One runnable argument object. |
+| `estimate_peak_bytes` | Optional `module:function` for `check`. Receives keyword arguments `arguments` (bound runner arguments), `images` (ordered `EstimateImage` header records), and `device` (MLX device info). Return estimated peak MLX allocation bytes as a positive integer, or `None` outside the supported domain. Use metadata only. |
 | `peak_memory_gb` | Measured peak memory in GB; readiness reports fit without blocking runs. |
 | `cohort` | The package's `load_model`, for prepared cohorts; see [Reusing a loaded model](#reusing-a-loaded-model). |
 | `weights_from` | Map workflow weight arguments to model IDs, such as `{"detector_weights_path": "lung-nodule"}`. Setup prepares each model; resolve omitted paths with `medmlx_core.weights.weights_dir(model_id)`. |
@@ -53,6 +57,29 @@ Invalid declarations and import failures appear in `discovery_errors`.
 Duplicate IDs disable both declarations. Unknown fields appear in
 `discovery_warnings`; MedMLX 0.4.1 and earlier reject them, so new fields need
 a compatible MedMLX version.
+
+## Image combinations
+
+Declare one option per alternative. Each option lists every image required
+together, keyed by runner argument. For named channels, use `image_paths.<key>`.
+For example, AutoPET takes two images on a shared voxel grid.
+
+```python
+MODEL["input_requirements"] = [{
+    "images": {
+        "image_paths.ct": {"modality": "CT", "units": "HU"},
+        "image_paths.pet": {"modality": "PET", "tracer": "FDG", "units": "SUV"},
+    },
+    "same_grid": True,
+}]
+```
+
+Every image needs a `modality`. Add `phase`, `sequence`, `contrast`, `tracer`
+and `units` only when required. Use separate options for a single arterial
+or portal venous CT. Put all four BraTS sequences (`t1`, `t1ce`, `t2`, `flair`)
+in one option. Include fixed runner settings in `arguments`, such as
+`{"ct": True}` for SynthSeg CT. Callers pass these settings explicitly.
+Omit the declaration when the model's image requirements are unknown.
 
 ## Reporting outputs
 
@@ -73,7 +100,7 @@ return {
 }
 ```
 
-Use RadNN's output kinds and coordinate spaces. Name every nonzero label this
+Use the standard MedMLX output kinds and coordinate spaces. Name every nonzero label this
 call can write. Mask kinds require `labels`. For prompted runs, use the names
 from that call's prompts. `grid_of` names the input argument whose grid the
 output shares. It and `units` default to `null`. Paths may be absolute or relative
@@ -183,8 +210,10 @@ with load_model() as model:
 
 Arguments that change the loaded weights or compiled graph belong to `load_model`;
 per-case arguments belong to the method. Declare it as `cohort` so
-`medmlx.start_cohort` reuses one loaded model for a list of cases. The one-shot
-`run` releases its memory before returning; don't keep hidden global caches.
+`medmlx.start_cohort` reuses one loaded model per batch of up to 256 cases.
+The worker reserves `case_id` for tracking and removes it before calling the
+provider. The one-shot `run` releases its memory before returning. Avoid hidden
+global caches.
 
 ### Platform
 
@@ -211,3 +240,48 @@ channel order. `runner_installed` reports whether a runner was discovered;
 Liver (Zenodo 18807203) and AutoPET II (Zenodo 8362371) correspond to
 `nnunet-liver` and `nnunet-autopet`. AutoPET takes `image_paths={"ct": ..., "pet": ...}`.
 Use `setup` to download supported assets.
+
+### Warm sessions and stage timings
+
+A provider that declares a cohort loader also supports incremental submissions in Python.
+Opening the session calls the loader once. Each submission returns a `CaseResult`.
+Leaving the block closes the model, exits its worker and releases the memory reservation.
+
+```python
+from medmlx import open_session
+
+with open_session("flexible-unet") as model:
+    print(model.load_seconds)
+    for frame, destination in incoming_frames:
+        case = model.submit(image_path=frame, output_dir=destination)
+        if case.ok:
+            print(case.outputs["mask"], case.stage_seconds)
+        else:
+            print(case.error)
+```
+
+`load_seconds` measures the loader call. Providers that load individual networks
+on first use report that work under `loading` for the case. One-shot
+`RunResult` and prepared `CaseResult` objects expose `stage_seconds`. Wrap
+provider work in `medmlx_core.timing.measure_stage("loading")`, `"preprocessing"`,
+`"inference"` or `"writing"` and finish lazy inference within its measured block.
+Only measured stages appear. Repeated work accumulates. Stages on different
+threads can overlap.
+
+### Testing provider outputs
+
+Run the provider on a small fixture and pass its result to the shared assertion.
+List the roles expected for the case. For a mask, supply the original image,
+expected label names and the expected `grid_of` input name.
+
+```python
+from medmlx_core.testing import MaskFixture, assert_provider_outputs
+
+assert_provider_outputs(result, roles={"mask"}, masks={
+    "mask": MaskFixture(frame_path, {0: "background", 255: "tools"}, "image_path"),
+})
+```
+
+The assertion opens each mask, checks its values and compares its pixel dimensions
+or NIfTI dimensions and voxel-to-world affine with the reference. Providers with
+non-image outputs can pass just the expected roles to check the files.

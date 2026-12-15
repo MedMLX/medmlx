@@ -32,6 +32,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from itertools import product
@@ -43,7 +44,6 @@ import numpy.typing as npt
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.geometry import (
     AFFINE_TOL,
-    _bmm,
     affine_to_spacing,
     compute_shape_offset,
     fma,
@@ -51,8 +51,10 @@ from medmlx_core.geometry import (
     to_affine_nd,
     torch_bmm,
     torch_mm,
+    unfused_bmm,
     zoom_affine,
 )
+from medmlx_core.postprocess import binary_mask_slices
 
 type Float32Array = npt.NDArray[np.float32]
 type Float64Array = npt.NDArray[np.float64]
@@ -295,9 +297,10 @@ def orientation_transform(affine: npt.ArrayLike, axcodes: str) -> IntArray:
     source = _io_orientation(to_affine_nd(3, affine))
     if np.isnan(source).any():
         raise InvalidInputError(f"Affine has a degenerate voxel axis: {affine}")
-    codes = axcodes[:3]
+    if len(axcodes) != 3:
+        raise InvalidInputError(f"Axis codes must have length 3, got {axcodes!r}")
     target: list[tuple[int, int]] = []
-    for code in codes:
+    for code in axcodes:
         matches = [
             (axis, -1 if code == pair[0] else 1)
             for axis, pair in enumerate(_LABELS)
@@ -344,7 +347,31 @@ def orient[S: np.generic](
     order = [0, *(int(axis) + 1 for axis in np.argsort(ornt[:, 0]))]
     if order != [0, 1, 2, 3]:
         result = result.transpose(order)
-    return np.ascontiguousarray(result), torch_mm(affine_np, to_affine_nd(3, xform))
+    return _contiguous_orientation(result), torch_mm(affine_np, to_affine_nd(3, xform))
+
+
+def _contiguous_orientation[S: np.generic](view: npt.NDArray[S]) -> npt.NDArray[S]:
+    """Tile large plane-to-column transposes without a second volume-sized buffer."""
+    if (
+        view.nbytes < 16 << 20
+        or abs(view.strides[-1]) < 4096
+        or view.shape[-1] <= 32
+        or view.dtype.hasobject
+    ):
+        return np.ascontiguousarray(view)
+
+    # Walking an entire output row can touch hundreds of distant input planes.
+    # Each worker owns disjoint columns and reuses the same planes across rows.
+    output = np.empty(view.shape, dtype=view.dtype)
+
+    def copy_columns(start: int) -> None:
+        columns = slice(start, start + 32)
+        for first in range(0, view.shape[2], 8):
+            rows = slice(first, first + 8)
+            output[:, :, rows, columns] = view[:, :, rows, columns]
+
+    list(_thread_pool(os.getpid()).map(copy_columns, range(0, view.shape[3], 32)))
+    return output
 
 
 # --- Spacing and SpatialResample ------------------------------------------------------
@@ -515,10 +542,10 @@ def resample_plan(
     ):
         return None
     full = np.array(src_affine, dtype=np.float64, copy=True)
-    affine_product = _bmm if arithmetic == "unfused-paired" else torch_mm
+    affine_product = unfused_bmm if arithmetic == "unfused-paired" else torch_mm
     affine = affine_product(full, to_affine_nd(len(full) - 1, xform))
     # ``to_norm_affine``: Torch batched products of the normalizing transforms.
-    multiply = torch_bmm if arithmetic == "aten" else _bmm
+    multiply = torch_bmm if arithmetic == "aten" else unfused_bmm
     theta = multiply(
         multiply(_normalize_transform(source_shape), xform),
         np.asarray(np.linalg.inv(_normalize_transform(target_shape)), dtype=np.float64),
@@ -948,7 +975,7 @@ def resolve_sample_rounding(
     argmax: bool,
     softmax: SourceSoftmax | None,
 ) -> None:
-    """Recompute ambiguous lanes in the bundle's original order, including special values."""
+    """Repair ambiguous lanes in place, including strided views of the final grid."""
     bad = np.flatnonzero(np.isnan(slab))
     # Bound the sparse path even for all ties or non-finite input.
     chunk = max(1, (1 << 16) // (data.shape[0] if argmax else 1))
@@ -961,7 +988,7 @@ def resolve_sample_rounding(
             idx = (coords[0][d], coords[1][h], coords[2][w])
         if mode == "nearest":
             indices = tuple(np.rint(a).astype(np.int64) for a in idx)
-            slab.ravel()[selection] = (
+            slab[c, d, h, w] = (
                 data[:, *indices].argmax(axis=0) if argmax else data[c, *indices]
             )
             continue
@@ -972,7 +999,7 @@ def resolve_sample_rounding(
                 _fused_lanes(data, np.broadcast_to(ch, c.shape), (axes[0], axes[1], axes[2]))
                 for ch in channels
             ]
-            slab.ravel()[selection] = np.argmax(scores, axis=0) if argmax else scores[0]
+            slab[c, d, h, w] = np.argmax(scores, axis=0) if argmax else scores[0]
             continue
         total = np.zeros((data.shape[0] if argmax else 1, c.size), dtype=np.float64)
         for z, y, x in product((0, 1), repeat=3):
@@ -997,7 +1024,7 @@ def resolve_sample_rounding(
             else:
                 total += term
         rounded = total.astype(np.float32)
-        slab.ravel()[selection] = rounded.argmax(axis=0) if argmax else rounded[0]
+        slab[c, d, h, w] = rounded.argmax(axis=0) if argmax else rounded[0]
 
 
 def _fused_lanes(
@@ -1081,14 +1108,31 @@ def scale_intensity_range(
     """
     values = np.asarray(data)
     scalar = np.float64 if values.dtype == np.float64 else np.float32
-    result = np.subtract(values, scalar(a_min), dtype=scalar)
-    if a_max - a_min == 0.0:
-        result += scalar(b_min)
+    result = np.empty_like(values, dtype=scalar)
+
+    def scale(
+        source: npt.NDArray[np.generic], target: npt.NDArray[np.float32 | np.float64]
+    ) -> None:
+        np.subtract(source, scalar(a_min), dtype=scalar, out=target)
+        if a_max - a_min == 0.0:
+            target += scalar(b_min)
+        else:
+            target /= scalar(a_max - a_min)
+            target *= scalar(b_max - b_min)
+            target += scalar(b_min)
+            np.clip(target, scalar(b_min), scalar(b_max), out=target)
+
+    if values.dtype == np.float32 and values.flags.c_contiguous and values.size >= 1 << 21:
+        # Finish each block while it is hot. Both flattened arrays must be views.
+        src, dst = values.reshape(-1), result.reshape(-1)
+        pool = _thread_pool(os.getpid())
+        blocks = (slice(i, i + _BLOCK_VALUES) for i in range(0, src.size, _BLOCK_VALUES))
+        # NumPy's floating-point error policy belongs to the caller's context.
+        jobs = [pool.submit(copy_context().run, scale, src[b], dst[b]) for b in blocks]
+        for job in jobs:
+            job.result()
     else:
-        result /= scalar(a_max - a_min)
-        result *= scalar(b_max - b_min)
-        result += scalar(b_min)
-        np.clip(result, scalar(b_min), scalar(b_max), out=result)
+        scale(values, result)
     return result.astype(np.float32, copy=False)
 
 
@@ -1106,6 +1150,21 @@ def foreground_box(
     margins = (margin,) * 3 if isinstance(margin, int) else tuple(margin)
     if len(margins) != 3 or any(value < 0 for value in margins):
         raise InvalidInputError(f"Foreground margin must be three nonnegative values: {margin}")
+    if data.shape[0] == 1 and data.dtype == np.bool_:
+        box = binary_mask_slices(cast(BoolArray, data[0]))
+    else:
+        box = _positive_foreground_slices(data)
+    if box is None:
+        return (0, 0, 0), (0, 0, 0)
+    start = [max(s.start - m, 0) for s, m in zip(box, margins, strict=True)]
+    end = [min(s.stop + m, n) for s, m, n in zip(box, margins, data.shape[1:], strict=True)]
+    return (start[0], start[1], start[2]), (end[0], end[1], end[2])
+
+
+def _positive_foreground_slices(
+    data: npt.NDArray[np.number] | BoolArray,
+) -> tuple[slice, ...] | None:
+    """Bound the union of positive channels without materializing a volume-sized mask."""
     depth, height, width = data.shape[1:]
     # Only the three axis projections are needed. Limit the working mask to
     # about one MiB, or one plane if a plane is larger.
@@ -1122,15 +1181,13 @@ def foreground_box(
         planes[slab] = occupied_rows.any(axis=1)
         rows |= occupied_rows.any(axis=0)
         columns |= mask.any(axis=(0, 1))
-    start: list[int] = []
-    end: list[int] = []
-    for axis, profile in enumerate((planes, rows, columns)):
+    box: list[slice] = []
+    for profile in (planes, rows, columns):
         hits = np.flatnonzero(profile)
         if hits.size == 0:
-            return (0, 0, 0), (0, 0, 0)
-        start.append(max(int(hits[0]) - margins[axis], 0))
-        end.append(min(int(hits[-1]) + margins[axis] + 1, profile.size))
-    return (start[0], start[1], start[2]), (end[0], end[1], end[2])
+            return None
+        box.append(slice(int(hits[0]), int(hits[-1]) + 1))
+    return tuple(box)
 
 
 def channel_argmax(data: npt.NDArray[np.generic]) -> Float32Array:

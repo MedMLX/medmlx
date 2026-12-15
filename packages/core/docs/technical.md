@@ -1,6 +1,6 @@
 # Technical reference
 
-## Runtime and checkpoint conversion
+## Runtime
 
 Only macOS arm64 with MLX on Metal is supported. `import_mlx()` admits the host
 and selects the Metal GPU. Unsupported hosts are rejected before importing MLX;
@@ -17,11 +17,6 @@ explicit value, including `1`, is kept. `import_mlx()`
 checks one exact float32 product and raises `MissingDependencyError` when it was
 reduced without an explicit opt-in, which happens when the process ran MLX
 before importing `medmlx_core`.
-
-The `conversion` extra supplies Torch for `load_torch_checkpoint()`. Safe
-`weights_only=True` loading is the default. Explicit `weights_only=False` remains
-available for trusted legacy payloads. Missing Torch reports `extra="conversion"`
-and the corresponding install hint.
 
 ## Public API and references
 
@@ -45,7 +40,7 @@ version or source revision. Reference frameworks are absent from runtime imports
 | `transforms.py` | NumPy ports of the MONAI 1.6.1 transforms the model bundles share: header correction, Orientation, Spacing and SpatialResample (bilinear and nearest, forward and inverse), ScaleIntensityRange, the CropForeground box and channel argmax; compared bit for bit with MONAI 1.6.1 when it is installed |
 | `cli.py` | Command generated from a runner's signature and docstring; direct contract tests |
 | `typing.py` | MLX protocols for an injected runtime; `tests/typing_contract.py` checks them against the installed MLX stubs |
-| `checkpoints.py`, `conversion.py` | Duplicate-safe host mappings and optional Torch deserialization; original seeded arrays and Torch save/load round trips |
+| `checkpoints.py` | Duplicate-safe host mappings; original seeded arrays |
 | `layout.py` | NCDHW/NDHWC, convolution-weight and token permutations; plain NumPy float64 reference |
 | `ops.py` | SiLU, linear, conv3d, conv_transpose3d, GroupNorm, pooling, interpolation, padding and concatenation; PyTorch functional operations |
 | `ops.py` split convolutions | Actual MONAI `MaisiConvolution`, including its overlap, integer size-ratio checks and crop semantics |

@@ -62,7 +62,9 @@ def test_checkpoint_conversion_reads_the_archived_inference_files(
     for name in ("first", "second"):
         workspace = tmp_path / name
         workspace.mkdir()
-        result = checkpoint_archive("unused", "fixture", workspace, archive_bytes=size)
+        result = checkpoint_archive(
+            "https://example.invalid/unused.zip", "fixture", workspace, archive_bytes=size,
+        )
         assert [item.name for item in (result / "model").iterdir()] == ["plans.json"]
         assert (result / "model/plans.json").read_text() == "{}"
         (result / "model/plans.json").write_text("edited")

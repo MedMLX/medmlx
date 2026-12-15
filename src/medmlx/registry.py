@@ -69,6 +69,7 @@ from typing import cast
 
 from medmlx_core.cli import argument_descriptions
 
+from medmlx import inputs
 from medmlx.payloads import (
     DiscoveryError,
     DiscoveryWarning,
@@ -95,7 +96,9 @@ RUNNER = "run"
 WORKFLOW_TASK = "workflow"
 #: A runner keyword MedMLX fills with the declaration's model ID.
 MODEL_ARGUMENT = "model"
-_OPTIONAL = ("run", "readiness", "summary", "cohort", "train")
+_OPTIONAL = (
+    "run", "readiness", "summary", "cohort", "train", "validate_arguments", "estimate_peak_bytes",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +125,9 @@ class ModelSpec:
     cohort: str | None = None
     #: Optional module:attribute trainer entry point for trainable models.
     train: str | None = None
+    validate_arguments: str | None = None
+    estimate_peak_bytes: str | None = None
+    input_requirements: str | None = None
 
     def label_names(self) -> dict[int, str]:
         """Return the declared output label names by integer value."""
@@ -151,6 +157,8 @@ class ModelSpec:
             payload["cohort"] = self.cohort
         if self.train is not None:
             payload["train"] = self.train
+        if self.input_requirements is not None:
+            payload["input_requirements"] = json.loads(self.input_requirements)
         return payload
 
 
@@ -175,7 +183,6 @@ class Discovery:
         return self.models[model_id]
 
 
-_ORIG_ENTRY_POINTS = entry_points
 type _DiscoveryKey = tuple[tuple[str, tuple[int, int, int] | None], ...]
 _DISCOVERY_CACHE: dict[_DiscoveryKey, Discovery] = {}
 _DISCOVERY_CACHE_LIMIT = 16
@@ -217,12 +224,10 @@ def discover() -> Discovery:
     point name.
     """
 
-    cache_key: _DiscoveryKey | None = None
-    if entry_points is _ORIG_ENTRY_POINTS:
-        cache_key = tuple((path, _path_stamp(path)) for path in sys.path)
-        cached = _DISCOVERY_CACHE.get(cache_key)
-        if cached is not None:
-            return cached.copy()
+    cache_key = tuple((path, _path_stamp(path)) for path in sys.path)
+    cached = _DISCOVERY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached.copy()
 
     models: dict[str, ModelSpec] = {}
     errors: list[DiscoveryError] = []
@@ -257,10 +262,9 @@ def discover() -> Discovery:
                 }
             )
     discovery = Discovery(models=models, errors=errors, warnings=warnings)
-    if cache_key is not None:
-        if len(_DISCOVERY_CACHE) >= _DISCOVERY_CACHE_LIMIT:
-            _DISCOVERY_CACHE.pop(next(iter(_DISCOVERY_CACHE)))
-        _DISCOVERY_CACHE[cache_key] = discovery.copy()
+    if len(_DISCOVERY_CACHE) >= _DISCOVERY_CACHE_LIMIT:
+        _DISCOVERY_CACHE.pop(next(iter(_DISCOVERY_CACHE)))
+    _DISCOVERY_CACHE[cache_key] = discovery.copy()
     return discovery
 
 
@@ -360,7 +364,7 @@ def _spec(entry_point: EntryPoint) -> tuple[ModelSpec, list[str]]:
         set(raw) - set(_REQUIRED) - set(_OPTIONAL)
         - {
             "requires_weights", "setup_supported", "labels", "example_arguments",
-            "peak_memory_gb", "weights_from",
+            "peak_memory_gb", "weights_from", "input_requirements",
         }
     )
     fields: dict[str, str | None] = {}
@@ -380,7 +384,7 @@ def _spec(entry_point: EntryPoint) -> tuple[ModelSpec, list[str]]:
     model_id = cast(str, fields["id"])
     if not _ID.match(model_id):
         raise ValueError(f"id {model_id!r} must be lowercase letters, digits, '.', '_', or '-'")
-    for key in ("run", "readiness", "cohort", "train"):
+    for key in ("run", "readiness", "cohort", "train", "validate_arguments", "estimate_peak_bytes"):
         reference = fields[key]
         if reference is not None and not _REFERENCE.match(reference):
             raise ValueError(f"field {key!r} must be a 'module:attribute' reference")
@@ -396,6 +400,7 @@ def _spec(entry_point: EntryPoint) -> tuple[ModelSpec, list[str]]:
     if weights_from and not requires_weights:
         raise ValueError("field 'weights_from' requires weights; remove requires_weights=False")
     spec = ModelSpec(
+        input_requirements=inputs.requirements(raw.get("input_requirements")),
         labels=_labels(raw.get("labels")),
         example_arguments=_example(raw.get("example_arguments")),
         peak_memory_gb=_peak(raw.get("peak_memory_gb")),
@@ -413,6 +418,8 @@ def _spec(entry_point: EntryPoint) -> tuple[ModelSpec, list[str]]:
         weights_from=weights_from,
         cohort=fields["cohort"],
         train=fields["train"],
+        validate_arguments=fields["validate_arguments"],
+        estimate_peak_bytes=fields["estimate_peak_bytes"],
     )
     return spec, unknown
 

@@ -9,28 +9,104 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from importlib import import_module
 from pathlib import Path
 from time import perf_counter
-from types import ModuleType
-from typing import cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
+from medmlx_core.typing import ArrayTree, MlxRuntime
 
-from medmlx_convert.boundary import (
-    Array,
-    as_array,
-    as_ints,
-    as_str_dict,
-    attribute,
-    function,
-    library,
-)
+from medmlx_convert.boundary import Array, as_ints, as_str, as_str_dict
 from medmlx_convert.guidance import BuildProfile
 from medmlx_convert.provenance import SourceRevision
-from medmlx_convert.runtime_benchmark import Call, Timing, Workload, text
+from medmlx_convert.runtime_benchmark import Call, Timing, Workload
+
+if TYPE_CHECKING:
+    import mlx.core as mx
+
+
+class _FlexibleWeightsModule(Protocol):
+    def load_model(self, weights_path: Path) -> Callable[[mx.array], mx.array]: ...
+
+
+class _SegResNetBundle(Protocol):
+    spec: object
+
+
+class _SegResNetMedmlxModule(Protocol):
+    BUNDLES: Mapping[str, _SegResNetBundle]
+
+
+class _SegResNetWeightsModule(Protocol):
+    def load_model(
+        self, weights_path: Path, *, spec: object,
+    ) -> Callable[[mx.array], mx.array]: ...
+
+
+class _NnUNetModel(Protocol):
+    def load_weights(self, file_or_weights: str, *, strict: bool = True) -> object: ...
+    def eval(self) -> object: ...
+    def parameters(self) -> ArrayTree: ...
+    def __call__(self, x: mx.array) -> mx.array: ...
+
+
+class _NnUNetFactoryModule(Protocol):
+    def build_model_from_plans(
+        self,
+        plans: Mapping[str, object],
+        *,
+        configuration: str,
+        input_channels: int,
+        output_channels: int,
+    ) -> _NnUNetModel: ...
+
+
+class _NnUNetRuntimeModule(Protocol):
+    def default_inference_compilation(self, model: object) -> bool: ...
+    def compile_inference_model(
+        self, model: Callable[[mx.array], mx.array],
+    ) -> Callable[[mx.array], mx.array]: ...
+
+
+class _SynthSegUNet(Protocol):
+    def load_weights(self, file_or_weights: str, *, strict: bool = True) -> object: ...
+    def eval(self) -> object: ...
+    def parameters(self) -> ArrayTree: ...
+    def logits(self, x: mx.array) -> mx.array: ...
+
+
+class _SynthSegModule(Protocol):
+    def UNet(self, channels: int, labels: int, prefix: str) -> _SynthSegUNet: ...
+
+
+class _VistaAutomaticModel(Protocol):
+    def __call__(
+        self, image: mx.array, class_ids: Sequence[int] | None = None,
+    ) -> mx.array: ...
+
+
+class _VistaNetworkModule(Protocol):
+    def required_shapes(self) -> dict[str, tuple[int, ...]]: ...
+    def AutomaticModel(
+        self,
+        weights: Mapping[str, mx.array],
+        class_ids: Sequence[int],
+        *,
+        mx: MlxRuntime,
+    ) -> _VistaAutomaticModel: ...
+
+
+class _VistaMedmlxModule(Protocol):
+    def load_weights(
+        self,
+        mx: MlxRuntime,
+        path: Path,
+        shapes: dict[str, tuple[int, ...]],
+    ) -> dict[str, mx.array]: ...
 
 
 class Model(StrEnum):
@@ -68,84 +144,98 @@ def _checkpoint(workload: Workload) -> tuple[Path, str]:
     """Read the checkpoint path and release recorded by the native source loader."""
     raw = as_str_dict(json.loads(workload.stem.with_suffix(".verification.json").read_text()))
     source = as_str_dict(raw["source"])
-    return Path(text(source["checkpoint"])), text(source["origin"])
+    return Path(as_str(source["checkpoint"])), as_str(source["origin"])
 
 
-def _bundle(model: Model, origin: str, mx: ModuleType, weights_path: Path | None
-            ) -> tuple[object, Callable[[dict[str, Array]], object]]:
+def _bundle(
+    model: Model, origin: str, mx: MlxRuntime, weights_path: Path,
+) -> tuple[object, Callable[[dict[str, Array]], mx.array]]:
     repo, _ = origin.rsplit("@", 1)
-    if weights_path is None:
-        raise ValueError(f"{model.value} comparison requires --mlx-weights")
     if model == Model.FLEXIBLE:
-        native = function(library("flexible_unet_mlx.weights"), "load_model")(weights_path)
+        flexible_weights = cast(
+            _FlexibleWeightsModule, import_module("flexible_unet_mlx.weights"),
+        )
+        native = flexible_weights.load_model(weights_path)
     else:
-        declarations = attribute(library("segresnet_mlx.medmlx"), "BUNDLES")
-        spec = attribute(function(declarations, "__getitem__")(repo.split("/")[-1]), "spec")
-        native = function(library("segresnet_mlx.weights"), "load_model")(weights_path, spec=spec)
+        segresnet_medmlx = cast(
+            _SegResNetMedmlxModule, import_module("segresnet_mlx.medmlx"),
+        )
+        segresnet_weights = cast(
+            _SegResNetWeightsModule, import_module("segresnet_mlx.weights"),
+        )
+        spec = segresnet_medmlx.BUNDLES[repo.split("/")[-1]].spec
+        native = segresnet_weights.load_model(weights_path, spec=spec)
 
-    def infer(arrays: dict[str, Array]) -> object:
-        return function(native, "__call__")(function(mx, "array")(arrays["image"]))
+    def infer(arrays: dict[str, Array]) -> mx.array:
+        return native(mx.array(arrays["image"]))
+
     return native, infer
 
 
-def _liver(checkpoint: Path, mx: ModuleType, weights_path: Path
-            ) -> tuple[object, Callable[[dict[str, Array]], object]]:
+def _liver(
+    checkpoint: Path, mx: MlxRuntime, weights_path: Path,
+) -> tuple[object, Callable[[dict[str, Array]], mx.array]]:
     from medmlx_convert.nnunet import load_nnunet_network
 
+    factory = cast(_NnUNetFactoryModule, import_module("nnunet_mlx.model.factory"))
+    runtime = cast(_NnUNetRuntimeModule, import_module("nnunet_mlx.runtime"))
     root = checkpoint.parent.parent
     source = load_nnunet_network(root)
     plans = as_str_dict(json.loads((root / "plans.json").read_text()))
     dataset = as_str_dict(json.loads((root / "dataset.json").read_text()))
-    native = function(library("nnunet_mlx.model.factory"), "build_model_from_plans")(
+    network = factory.build_model_from_plans(
         plans, configuration=source.configuration,
         input_channels=len(as_str_dict(dataset["channel_names"])),
         output_channels=len(as_str_dict(dataset["labels"])),
     )
-    function(native, "load_weights")(str(weights_path), strict=True)
-    function(native, "eval")()
-    function(mx, "eval")(function(native, "parameters")())
-    runtime = library("nnunet_mlx.runtime")
-    compilation = function(runtime, "default_inference_compilation")(native)
-    if not isinstance(compilation, bool):
-        raise TypeError("nnU-Net compilation policy must return a boolean")
-    if compilation:
-        # Match ModelFolderPredictor's qualified native-arithmetic default.
-        native = function(runtime, "compile_inference_model")(native)
+    network.load_weights(str(weights_path), strict=True)
+    network.eval()
+    mx.eval(network.parameters())
+    compilation = runtime.default_inference_compilation(network)
+    # Match ModelFolderPredictor's qualified native-arithmetic default.
+    native: Callable[[mx.array], mx.array] = (
+        runtime.compile_inference_model(network) if compilation else network
+    )
 
-    def infer(arrays: dict[str, Array]) -> object:
-        value = function(mx, "transpose")(function(mx, "array")(arrays["image"]),
-                                           (0, 2, 3, 4, 1))
-        return function(mx, "transpose")(function(native, "__call__")(value), (0, 4, 1, 2, 3))
+    def infer(arrays: dict[str, Array]) -> mx.array:
+        value = mx.transpose(mx.array(arrays["image"]), (0, 2, 3, 4, 1))
+        return mx.transpose(native(value), (0, 4, 1, 2, 3))
+
     return native, infer
 
 
-def _synthseg(workload: Workload, checkpoint: Path, mx: ModuleType
-               ) -> tuple[object, Callable[[dict[str, Array]], object]]:
-    native = function(library("synthseg_mlx.mlx_model"), "UNet")(
-        1, workload.references["logits"].shape[1], "unet")
-    function(native, "load_weights")(str(checkpoint), strict=True)
-    function(native, "eval")()
-    function(mx, "eval")(function(native, "parameters")())
+def _synthseg(
+    workload: Workload, checkpoint: Path, mx: MlxRuntime,
+) -> tuple[object, Callable[[dict[str, Array]], mx.array]]:
+    synthseg = cast(_SynthSegModule, import_module("synthseg_mlx.mlx_model"))
+    native = synthseg.UNet(1, workload.references["logits"].shape[1], "unet")
+    native.load_weights(str(checkpoint), strict=True)
+    native.eval()
+    mx.eval(native.parameters())
 
-    def infer(arrays: dict[str, Array]) -> object:
-        logits = function(native, "logits")(function(mx, "array")(arrays["image"]))
-        return function(mx, "transpose")(logits, (0, 4, 1, 2, 3))
+    def infer(arrays: dict[str, Array]) -> mx.array:
+        logits = native.logits(mx.array(arrays["image"]))
+        return mx.transpose(logits, (0, 4, 1, 2, 3))
+
     return native, infer
 
 
-def _vista(workload: Workload, checkpoint: Path, mx: ModuleType
-            ) -> tuple[object, Callable[[dict[str, Array]], object]]:
-    shapes = function(library("mlx_segment_ct.mlx_network"), "required_shapes")()
-    weights = function(library("mlx_segment_ct.medmlx"), "load_weights")(mx, checkpoint, shapes)
+def _vista(
+    workload: Workload, checkpoint: Path, mx: MlxRuntime,
+) -> tuple[object, Callable[[dict[str, Array]], mx.array]]:
+    network = cast(_VistaNetworkModule, import_module("mlx_segment_ct.mlx_network"))
+    medmlx_mod = cast(_VistaMedmlxModule, import_module("mlx_segment_ct.medmlx"))
+    shapes = network.required_shapes()
+    weights = medmlx_mod.load_weights(mx, checkpoint, shapes)
     classes = as_ints(workload.arrays["class_vector"].reshape(-1).tolist())
-    native = function(library("mlx_segment_ct.mlx_network"), "AutomaticModel")(
-        weights, classes, mx=mx)
-    function(mx, "eval")(weights)
+    native = network.AutomaticModel(weights, classes, mx=mx)
+    mx.eval(weights)
 
-    def infer(arrays: dict[str, Array]) -> object:
+    def infer(arrays: dict[str, Array]) -> mx.array:
         # Supplying IDs includes the learned prompt path on every invocation.
         classes = as_ints(arrays["class_vector"].reshape(-1).tolist())
-        return function(native, "__call__")(function(mx, "array")(arrays["image"]), classes)
+        return native(mx.array(arrays["image"]), classes)
+
     return native, infer
 
 
@@ -155,20 +245,19 @@ class MLXSession:
 
     model: object
     workload: Workload
-    invoke: Callable[[dict[str, Array]], object]
-    mx: ModuleType
+    invoke: Callable[[dict[str, Array]], mx.array]
+    mx: MlxRuntime
     implementation: tuple[SourceRevision, ...]
 
     async def infer(self) -> Call:
         """Measure host input to evaluated, synchronized, completed host output."""
-        function(self.mx, "synchronize")()
+        self.mx.synchronize()
         started = perf_counter()
         output = self.invoke(self.workload.arrays)
-        if not isinstance(output, np.ndarray):
-            function(self.mx, "eval")(output)
+        self.mx.eval(output)
         executed = perf_counter()
-        host = as_array(function(np, "asarray")(output))
-        function(self.mx, "synchronize")()
+        host = cast(Array, np.asarray(output))
+        self.mx.synchronize()
         finished = perf_counter()
         return Call(Timing(0, executed - started, finished - executed, finished - started),
                     {"logits": host})
@@ -179,26 +268,27 @@ def load_mlx(workload: Workload, root: Path, weights_path: Path | None = None) -
     if workload.build_profile != BuildProfile.FP32:
         raise ValueError("These MLX ports are FP32; an FP16 comparison is not precision-matched")
     model = Model(workload.stem.name)
-    if model in (Model.FLEXIBLE, Model.RENAL, Model.LIVER, Model.SYNTHSEG, Model.VISTA):
-        if weights_path is None or weights_path.suffix != ".safetensors":
-            raise ValueError(f"{model.value} requires a native --mlx-weights safetensors file")
-        if not weights_path.is_file():
-            raise FileNotFoundError(weights_path)
+    if weights_path is None or weights_path.suffix != ".safetensors":
+        raise ValueError(f"{model.value} requires a native --mlx-weights safetensors file")
+    if not weights_path.is_file():
+        raise FileNotFoundError(weights_path)
     sources = _source_revisions(root, model)
-    mx = library("mlx.core")
-    if function(attribute(mx, "metal"), "is_available")() is not True:
+    import mlx.core as mx_module
+
+    mx = cast(MlxRuntime, mx_module)
+    if not mx.metal.is_available():
         raise RuntimeError("MLX Metal is required; no CPU fallback")
-    function(mx, "set_default_device")(attribute(mx, "gpu"))
+    mx.set_default_device(mx.gpu)
     checkpoint, origin = _checkpoint(workload)
     # Record the active adapter revision separately from the earlier export.
     sources = (*sources, SourceRevision.capture(Path(__file__).resolve().parents[2]))
     if model in (Model.FLEXIBLE, Model.RENAL):
         native, invoke = _bundle(model, origin, mx, weights_path)
     elif model == Model.LIVER:
-        native, invoke = _liver(checkpoint, mx, cast(Path, weights_path))
+        native, invoke = _liver(checkpoint, mx, weights_path)
     elif model == Model.SYNTHSEG:
-        native, invoke = _synthseg(workload, cast(Path, weights_path), mx)
+        native, invoke = _synthseg(workload, weights_path, mx)
     else:
-        native, invoke = _vista(workload, cast(Path, weights_path), mx)
-    function(mx, "synchronize")()
+        native, invoke = _vista(workload, weights_path, mx)
+    mx.synchronize()
     return MLXSession(native, workload, invoke, mx, sources)

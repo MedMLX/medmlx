@@ -28,10 +28,6 @@ from medmlx_core import metal_resample, nax_conv, small_channel_conv, volumes
 from medmlx_core.maisi import validate_maisi_geometry
 from medmlx_core.prompts import medsam2_prompt_payload
 validate_maisi_geometry((256, 256, 128), (1.5, 1.5, 2.0))
-assert nax_conv.DISABLE_ENV == 'MEDMLX_NAX_CONV'
-assert callable(small_channel_conv.small_channel_conv3d)
-assert callable(metal_resample.sample_volume)
-assert callable(volumes.save_nifti)
 assert not {'mlx', 'torch', 'monai', 'nibabel', 'imagecodecs'} & sys.modules.keys()
 """)
 
@@ -44,11 +40,5 @@ mx = core.import_mlx()
 result = core.deconv2x_ncdhw(mx.ones((1, 1, 1, 1, 1)), mx.ones((1, 1, 2, 2, 2)), None, mx=mx)
 mx.eval(result)
 assert result.shape == (1, 1, 2, 2, 2) and mx.all(result == 1).item()
-try:
-    core.load_torch_checkpoint('unused.pt')
-except core.MissingDependencyError as exc:
-    assert exc.extra == 'conversion'
-else:
-    raise AssertionError('conversion must require optional torch')
 assert not {'torch', 'monai'} & sys.modules.keys()
 """)

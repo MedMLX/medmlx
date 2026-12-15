@@ -7,23 +7,15 @@ chest radiograph with the fixed prompt ``liver``.
 """
 
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import MethodType
 
 import torch
+from transformers import Sam3Processor, Sam3Tokenizer
 
 from medmlx_convert import export_and_check, recipe_args
-from medmlx_convert.boundary import (
-    as_sequence,
-    as_tensor,
-    attribute,
-    class_,
-    function,
-    hf_snapshot,
-    item,
-    library,
-    module,
-)
+from medmlx_convert.boundary import as_sequence, as_tensor, hf_snapshot
 from medmlx_convert.check import check_source_outputs
 from medmlx_convert.image_inputs import chest_tensor
 from medmlx_convert.provenance import BuildSource
@@ -39,32 +31,30 @@ PROMPT = "liver"
 OUTPUTS: list[str] = list(OUTPUT_NAMES)
 
 
-def tokenize(tokenizer: object, padding: bool | str) -> tuple[torch.Tensor, torch.Tensor]:
+def tokenize(tokenizer: Sam3Tokenizer, padding: bool | str) -> tuple[torch.Tensor, torch.Tensor]:
     """Encode the fixed prompt into int32 token IDs and an attention mask."""
-    encoded = function(tokenizer, "__call__")(
-        [PROMPT], return_tensors="pt", padding=padding, max_length=TEXT_TOKENS, truncation=True
+    encoded = tokenizer(
+        [PROMPT], return_tensors="pt", padding=padding, max_length=TEXT_TOKENS, truncation=True,
     )
-    input_ids = as_tensor(item(encoded, "input_ids"), "input_ids").to(torch.int32)
-    return input_ids, as_tensor(item(encoded, "attention_mask"), "attention_mask").to(torch.int32)
-
+    return encoded["input_ids"].to(torch.int32), encoded["attention_mask"].to(torch.int32)
 
 
 options = recipe_args("sam3")
 out_dir = options.out
-transformers = library("transformers")
 snapshot = hf_snapshot(REPO, REVISION, ["model.safetensors", "*.json", "*.txt"])
 model = load_detector(snapshot)
-processor = function(class_(transformers, "Sam3Processor"), "from_pretrained")(
-    str(snapshot), local_files_only=True
-)
-tokenizer = attribute(processor, "tokenizer")
+processor = Sam3Processor.from_pretrained(str(snapshot), local_files_only=True)
+tokenizer = processor.tokenizer
 wrapped = Sam3TextWithGeometry(model).eval()
 
 # The DETR decoder reads the feature grid size out of a tensor, which torch.export treats as
 # data-dependent. For a fixed image size the grid is constant: record it on an eager pass,
 # then hand the decoder's position-bias function plain integers.
-decoder = module(model, "detr_decoder")
-rpb_matrix = function(decoder, "_get_rpb_matrix")
+decoder = model.detr_decoder
+raw_rpb = getattr(decoder, "_get_rpb_matrix", None)
+if not callable(raw_rpb):
+    raise TypeError("SAM 3 DETR decoder does not expose _get_rpb_matrix")
+rpb_matrix: Callable[..., object] = raw_rpb
 grids: set[tuple[int, int]] = set()
 
 
@@ -92,10 +82,16 @@ with torch.no_grad():
     padded = wrapped(pixel_values, input_ids, attention_mask)
     unpadded = wrapped(pixel_values, short_ids, short_mask)
 inputs = {"pixel_values": pixel_values, "input_ids": input_ids, "attention_mask": attention_mask}
+masked_outputs = (
+    masked_box.pred_masks,
+    masked_box.pred_boxes,
+    masked_box.pred_logits,
+    masked_box.presence_logits,
+    masked_box.semantic_seg,
+)
 # These are source-transform checks, distinct from either native converter's error.
 check_source_outputs(out_dir / "sam3_empty_geometry_source", inputs, original,
-                     tuple(as_tensor(attribute(masked_box, name), name) for name in OUTPUTS),
-                     OUTPUTS, dict.fromkeys(OUTPUTS, 1e-2), "source_empty_geometry")
+                     masked_outputs, OUTPUTS, dict.fromkeys(OUTPUTS, 1e-2), "source_empty_geometry")
 check_source_outputs(out_dir / "sam3_prompt_padding_source", inputs, padded, unpadded,
                      OUTPUTS, dict.fromkeys(OUTPUTS, 1e-2), "source_prompt_padding")
 (feature_grid,) = grids
@@ -104,7 +100,9 @@ check_source_outputs(out_dir / "sam3_prompt_padding_source", inputs, padded, unp
 def static_rpb(owner: torch.nn.Module, boxes: torch.Tensor,
                spatial_shape: object) -> torch.Tensor:
     """Use the fixed grid with the copied decoder's own weights and device."""
-    original_method = function(type(owner), "_get_rpb_matrix")
+    original_method = getattr(type(owner), "_get_rpb_matrix", None)
+    if not callable(original_method):
+        raise TypeError("SAM 3 DETR decoder class does not expose _get_rpb_matrix")
     return as_tensor(original_method(owner, boxes, feature_grid), "position bias")
 
 

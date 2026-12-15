@@ -57,7 +57,7 @@ def deconv2x_ncdhw(values: Array, weight: Array, bias: Array | None, *, mx: MlxR
         raise TypeError("SegResNet decoder deconvolution requires float32 inputs")
     if len(weight.shape) != 5:
         raise ValueError("SegResNet decoder deconvolution weight must be rank 5")
-    n, channels, depth, height, width = (int(size) for size in values.shape)
+    channels = int(values.shape[1])
     out_channels = int(weight.shape[1])
     expected_weight_shape = (channels, out_channels, 2, 2, 2)
     if tuple(int(size) for size in weight.shape) != expected_weight_shape:
@@ -80,15 +80,9 @@ def deconv2x_ncdhw(values: Array, weight: Array, bias: Array | None, *, mx: MlxR
     projection = mx.reshape(
         mx.transpose(weight, (2, 3, 4, 1, 0)), (8 * out_channels, channels, 1, 1, 1)
     )
-    projected = _deconv_projection(mx).conv(values, projection, None, padding=0, stride=1)
-    packed = mx.reshape(
-        mx.transpose(projected, (0, 2, 3, 4, 1)),
-        (n, depth, height, width, 2, 2, 2, out_channels),
-    )
-    # Keep storage channel-last: channel-last consumers can recover it with a view.
-    output = mx.reshape(
-        mx.transpose(packed, (0, 1, 4, 2, 5, 3, 6, 7)),
-        (n, 2 * depth, 2 * height, 2 * width, out_channels),
+    # Store each phase in place of a separate full-resolution layout conversion.
+    output = _deconv_projection(mx).conv(
+        values, projection, None, padding=0, stride=1, interleave_2x=True,
     )
     if bias is not None:
         output = output + mx.reshape(bias, (1, 1, 1, 1, out_channels))
