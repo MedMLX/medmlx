@@ -23,6 +23,22 @@ marked [dev](#development-models) require the development version of nnU-Net or 
 | `totalsegmentator-vertebrae-mr` | 25 individual vertebrae (C1–L5) and sacrum | Spine or whole-body MRI | segment (dev) |
 | `totalsegmentator-kidney-cysts` | Left and right kidney cysts | Abdominal CT | segment (dev) |
 | `totalsegmentator-trunk-cavities` | Abdominal and thoracic cavities, pericardium and mediastinum | CT | segment (dev) |
+| `totalsegmentator-body` | Body trunk and extremities | CT | segment (dev) |
+| `totalsegmentator-body-mr` | Body trunk and extremities | MRI | segment (dev) |
+| `totalsegmentator-lung-vessels` | Pulmonary airways, airway walls, arteries and veins | Chest CT | segment (dev) |
+| `totalsegmentator-lung-nodules` | Lungs and pulmonary nodules | Chest CT | segment (dev) |
+| `totalsegmentator-head-glands-cavities` | 19 head glands, eyes, lenses, optic nerves, pharynx and palate | Head CT | segment (dev) |
+| `totalsegmentator-head-muscles` | 11 masticatory, tongue and digastric muscles | Head CT | segment (dev) |
+| `totalsegmentator-headneck-bones-vessels` | 12 laryngeal cartilages, hyoid, carotid arteries and jugular veins | Head and neck CT | segment (dev) |
+| `totalsegmentator-headneck-muscles` | 23 neck, scalene, pharyngeal constrictor and prevertebral muscles | Head and neck CT | segment (dev) |
+| `totalsegmentator-oculomotor-muscles` | 19 orbital extraocular muscles, eyeballs, optic nerves and skull | Head CT | segment (dev) |
+| `totalsegmentator-craniofacial-structures` | Mandible, skull, sinuses and dental arches | Head CT | segment (dev) |
+| `totalsegmentator-abdominal-muscles` | 22 abdominal, paraspinal and thoracic wall muscles | Trunk CT | segment (dev) |
+| `totalsegmentator-ventricle-parts` | 12 lateral, third and fourth cerebral ventricle subparts | Head CT | segment (dev) |
+| `totalsegmentator-hip-implant` | Hip implant | Pelvic CT | segment (dev) |
+| `totalsegmentator-breasts` | Breast tissue | Chest CT | segment (dev) |
+| `totalsegmentator-vertebrae-body` | Vertebral bodies and intervertebral discs | Spine CT | segment (dev) |
+| `totalsegmentator-teeth` | 77 maxillofacial, individual FDI tooth and dental pulp structures | Head CT or CBCT | segment (dev) |
 | `mlx-segment-ct`, `mlx-segment-ctmr` | Automatic and point-prompted segmentation (VISTA-3D) | CT, MRI | segment |
 | `nnunet-liver`, `nnunet-pancreas`, `nnunet-autopet`, `nnunet-brats2021` | Organ and tumor segmentation (nnU-Net v2) | CT, PET/CT, brain MRI | segment |
 | `nnunet-hepaticvessel` | Hepatic vessels and liver tumors | Portal venous CT | segment (dev) |
@@ -223,29 +239,42 @@ and `totalsegmentator-mlx` 0.4.2.
 | `nnunet-nci-isbi2013` | 256×256×28 pelvic MRI | 3.4 GB |
 | `nnunet-veela` | 512×512×46 portal venous CT | 3.4 GB |
 | `nnunet-hepaticvessel` | 512×512×46 portal venous CT | 3.3 GB |
+| `totalsegmentator-hip-implant` | 180×160×110 pelvic CT crop | 3.3 GB |
+| `totalsegmentator-lung-nodules` | 160×140×120 chest CT crop | 3.3 GB |
+| `totalsegmentator-ventricle-parts` | 144×144×96 head/neck CT crop | 3.3 GB |
 | `nnunet-atlas2023-liver` | 320×260×72 contrast-enhanced T1 MRI | 3.2 GB |
 | `nnunet-atriaseg2018` | 128×128×20 cardiac MRI crop | 3.2 GB |
 | `nnunet-brats2024-goat` | 192×192×128 four-sequence brain MRI | 3.2 GB |
 | `nnunet-ribfrac` | 240×200×170 chest CT | 3.2 GB |
 | `nnunet-topcow2024` | 112×112×72 brain ROI MRI | 3.2 GB |
+| `totalsegmentator-body-mr` | 256×256×72 abdominal MRI | 3.2 GB |
 | `nnunet-btcv` | 256×256×99 abdominal CT crop | 3.1 GB |
 | `nnunet-covid-19-20` | 160×140×120 chest CT crop | 3.1 GB |
 | `nnunet-kipa2022` | 256×180×50 renal CTA crop | 3.1 GB |
 | `nnunet-mre-bowel` | 320×260×72 abdominal MRI | 3.1 GB |
 | `nnunet-msd-prostate` | 256×256×28 two-channel pelvic MRI | 3.1 GB |
 | `nnunet-trials2025-task3` | 512×512×99 abdominal CT | 3.1 GB |
+| `totalsegmentator-abdominal-muscles` | 256×256×99 abdominal CT crop | 3.1 GB |
 | `nnunet-atlas2022-stroke` | 192×192×128 brain T1 MRI | 3.0 GB |
 | `nnunet-brats2024-ped` | 192×192×128 four-sequence brain MRI | 3.0 GB |
 | `nnunet-care2025-whs` | 112×100×88 cardiac CT | 3.0 GB |
 | `nnunet-segthor` | 160×140×120 chest CT crop | 3.0 GB |
+| `totalsegmentator-headneck-bones-vessels` | 144×144×96 head/neck CT crop | 3.0 GB |
+| `totalsegmentator-headneck-muscles` | 144×144×96 head/neck CT crop | 3.0 GB |
 | `nnunet-tom500` | 100×80×48 orbital MRI slab | 2.9 GB |
 | `totalsegmentator-cerebral-bleed` | 140×140×84 head CT crop | 2.9 GB |
+| `totalsegmentator-craniofacial-structures` | 144×144×96 head/neck CT crop | 2.9 GB |
+| `totalsegmentator-oculomotor-muscles` | 144×144×96 head/neck CT crop | 2.9 GB |
 | `nnunet-aeropath` | 240×200×170 chest CT | 2.8 GB |
 | `nnunet-brats2024-gli` | 240×240×155 four-sequence brain MRI | 2.8 GB |
 | `nnunet-pddca` | 120×120×60 head and neck CT crop | 2.8 GB |
 | `nnunet-wmh2017` | 240×240×155 two-channel brain MRI | 2.8 GB |
+| `totalsegmentator-head-muscles` | 144×144×96 head/neck CT crop | 2.8 GB |
+| `totalsegmentator-lung-vessels` | 160×140×120 chest CT crop | 2.8 GB |
+| `totalsegmentator-teeth` | 144×144×96 head/neck CT crop | 2.8 GB |
 | `nnunet-panorama` | 512×512×99 abdominal CT | 2.7 GB |
 | `nnunet-msd-braintumour` | 192×192×128 four-sequence brain MRI | 2.6 GB |
+| `totalsegmentator-head-glands-cavities` | 144×144×96 head/neck CT crop | 2.5 GB |
 | `totalsegmentator-liver-lesions` | 512×512×99 abdominal CT | 2.5 GB |
 | `totalsegmentator-liver-segments` | 512×512×99 abdominal CT | 2.5 GB |
 | `totalsegmentator-mr` | 320×260×72 abdominal MRI | 2.5 GB |
@@ -254,7 +283,10 @@ and `totalsegmentator-mlx` 0.4.2.
 | `totalsegmentator-liver-lesions-mr` | 320×260×72 abdominal MRI | 2.4 GB |
 | `totalsegmentator-vertebrae-mr` | 320×260×72 abdominal MRI | 2.4 GB |
 | `nnunet-hanseg-ct` | 120×120×60 head and neck CT crop | 2.3 GB |
+| `totalsegmentator-body` | 256×256×99 abdominal CT crop | 2.3 GB |
+| `totalsegmentator-breasts` | 160×140×120 chest CT crop | 2.3 GB |
 | `totalsegmentator-trunk-cavities` | 512×512×99 abdominal CT | 2.3 GB |
+| `totalsegmentator-vertebrae-body` | 256×256×99 abdominal CT crop | 2.3 GB |
 | `nnunet-parse2022` | 240×200×170 chest CT | 2.2 GB |
 | `totalsegmentator-pleural-effusion` | 240×200×170 chest CT | 2.2 GB |
 | `nnunet-chaos-mri` | 256×256×72 abdominal MRI | 2.1 GB |
