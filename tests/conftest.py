@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import importlib
+import json
 import subprocess
 import sys
 import sysconfig
 from collections.abc import Iterator
 from importlib.metadata import distribution
 from pathlib import Path
+from typing import cast
 
 import pytest
+from mcp.types import CallToolResult, TextContent
+
+
+def tool_json[T](result: CallToolResult, kind: type[T]) -> T:
+    """Assert a tool call succeeded and decode its JSON TextContent payload."""
+    assert not result.is_error, result.content
+    assert result.structured_content is None
+    text = next(item.text for item in result.content if isinstance(item, TextContent))
+    return cast(T, json.loads(text))
 
 _MODULE = '''
 from __future__ import annotations

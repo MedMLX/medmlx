@@ -11,10 +11,10 @@ import numpy as np
 import pytest
 import torch
 from dynamic_network_architectures.architectures.unet import PlainConvUNet
-from medmlx_core.graph.codec import dumps, loads
-from medmlx_core.graph.runtime import Session
 
 from medmlx_convert.boundary import Array, as_tensor, as_tensors
+from medmlx_convert.graph.codec import dumps, loads
+from medmlx_convert.graph.runtime import Session
 from medmlx_convert.image_inputs import ct_input
 from medmlx_convert.native.capture import convert
 
@@ -96,12 +96,15 @@ def test_inference_process_has_no_torch_import() -> None:
 import sys
 class RejectTorch:
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in {'torch', 'coreai', 'coremltools', 'medmlx_convert'}:
+        if (
+            fullname.split('.')[0] in {'torch', 'coreai', 'coremltools'}
+            or fullname.startswith('medmlx_convert.native')
+        ):
             raise ImportError('Forbidden inference dependency: ' + fullname)
 sys.meta_path.insert(0, RejectTorch())
 from pathlib import Path
 import mlx.core as mx
-from medmlx_core.graph.runtime import Session
+from medmlx_convert.graph.runtime import Session
 output = Session.load(Path(sys.argv[1]))(mx.ones((1, 6)))
 assert output[0].shape == (1, 1, 2)
 volume, = Session.load(Path(sys.argv[2]))(mx.ones((1, 2, 2, 2, 2)))

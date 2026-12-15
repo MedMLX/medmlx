@@ -12,7 +12,9 @@ from pydicom.dataset import Dataset
 
 import medmlx
 from medmlx import cli
+from medmlx.payloads import ModelListPagePayload
 from medmlx.server import build_server
+from tests.conftest import tool_json
 from tests.dicom import write_series as _series
 
 
@@ -108,9 +110,11 @@ THRESHOLD["input_requirements"] = [{"images": {
     async def check_server() -> None:
         async with Client(build_server(tmp_path, restrict_paths=True)) as client:
             found = await client.call_tool("list_models", {
-                "query": "threshold", "dicom_dir": folder.name,
+                "query": "threshold", "dicom_dir": folder.name, "verbose": True,
             })
-            assert not found.is_error and found.structured_content == result
+            payload = tool_json(found, ModelListPagePayload)
+            assert payload["models"] == result["models"]
+            assert payload.get("dicom_series") == result.get("dicom_series")
             refused = await client.call_tool("list_models", {"dicom_dir": ".."})
             assert refused.is_error and "path_outside_root" in str(refused.content)
 
@@ -121,3 +125,44 @@ THRESHOLD["input_requirements"] = [{"images": {
     ambiguous, = multiple["models"][0].get("dicom_matches", [])
     assert ambiguous["input_arguments"] is None
     assert ambiguous["candidates"]["image_paths.t2"] == ["1.2.1.3", "1.2.1.4"]
+
+
+def test_clinical_derived_axial_and_adc_admission_rules(tmp_path: Path) -> None:
+    # Clinical DERIVED\PRIMARY\AXIAL CT with explicit RescaleType=HU gets HU units.
+    _series(
+        tmp_path, 1, "CT", "Abdomen iterative recon",
+        ImageType=["DERIVED", "PRIMARY", "AXIAL"], RescaleType="HU",
+    )
+    # DERIVED\PRIMARY\AXIAL CT without RescaleType stays admitted but keeps conservative HU review.
+    _series(
+        tmp_path, 2, "CT", "Abdomen iterative recon unconfirmed",
+        ImageType=["DERIVED", "PRIMARY", "AXIAL"],
+    )
+    # Clinical MRI ADC maps (both DERIVED\PRIMARY\AXIAL and DERIVED\PRIMARY\DIFFUSION\ADC).
+    _series(
+        tmp_path, 3, "MR", "DWI ADC",
+        ImageType=["DERIVED", "PRIMARY", "DIFFUSION", "ADC"],
+        AcquisitionContrast="DIFFUSION",
+    )
+    _series(
+        tmp_path, 4, "MR", "Apparent Diffusion Coefficient",
+        ImageType=["DERIVED", "PRIMARY", "AXIAL"],
+    )
+    # Rejected localizer, secondary, non-axial derived, MIP, MPR, subtraction.
+    _series(tmp_path, 5, "CT", "Abdomen", ImageType=["DERIVED", "SECONDARY", "AXIAL"])
+    _series(tmp_path, 6, "CT", "Abdomen", ImageType=["ORIGINAL", "PRIMARY", "LOCALIZER"])
+    _series(tmp_path, 7, "CT", "Abdomen", ImageType=["DERIVED", "PRIMARY", "OTHER"])
+    _series(tmp_path, 8, "CT", "Chest MIP", ImageType=["DERIVED", "PRIMARY", "AXIAL"])
+    _series(tmp_path, 9, "MR", "Coronal MPR", ImageType=["DERIVED", "PRIMARY", "AXIAL"])
+    _series(tmp_path, 10, "MR", "T1 Subtraction", ImageType=["DERIVED", "PRIMARY", "AXIAL"])
+
+    rows = {row["series_uid"]: row for row in medmlx.list_dicom_series(tmp_path)}
+    assert rows["1.2.1.1"]["image_input"] == {"modality": "CT", "units": "HU"}
+    assert "CT units unconfirmed" not in rows["1.2.1.1"]["review"]
+    assert rows["1.2.1.2"]["image_input"] == {"modality": "CT"}
+    assert "CT units unconfirmed" in rows["1.2.1.2"]["review"]
+    assert rows["1.2.1.3"]["image_input"] == {"modality": "MRI", "sequence": "adc"}
+    assert rows["1.2.1.4"]["image_input"] == {"modality": "MRI", "sequence": "adc"}
+    for idx in range(5, 11):
+        row = rows[f"1.2.1.{idx}"]
+        assert row["image_input"] is None and row["review"] and row["suggested_path"] is None

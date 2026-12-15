@@ -18,24 +18,30 @@ from medmlx import api, cli
 from medmlx.payloads import (
     CheckpointListPayload,
     DiscoveryError,
-    JobListPayload,
     JobPayload,
+    JobSummaryListPayload,
+    JobSummaryPayload,
     ModelDescription,
-    ModelListPayload,
+    ModelListPagePayload,
     ModelPayload,
     PackageListPayload,
     ReadinessPayload,
+    RecommendationPayload,
     RunCheck,
     RuntimeToolPayload,
+    SessionClosePayload,
+    SessionPayload,
+    SessionStepPayload,
 )
 from medmlx.server import build_server
-from tests.conftest import BROKEN_MLX, NO_METAL_MLX, add_distribution, set_mlx
+from tests.conftest import BROKEN_MLX, NO_METAL_MLX, add_distribution, set_mlx, tool_json
 
 _TOOLS = {
-    "cancel_job", "check_run", "describe_model", "get_job", "list_jobs", "list_models",
-    "list_checkpoints", "list_packages", "model_readiness", "setup_model", "run_model",
-    "run_cohort", "runtime_info", "list_dicom_series", "convert_dicom", "summarize_output",
-    "preview_output", "memory_status", "discover_cohort", "prepare_cohort", "qc_cohort",
+    "cancel_job", "check_run", "close_session", "describe_model", "get_job", "list_jobs",
+    "list_models", "list_checkpoints", "list_packages", "model_readiness", "open_session",
+    "recommend_models", "setup_model", "session_step", "run_model", "run_cohort", "runtime_info",
+    "list_dicom_series", "convert_dicom", "summarize_output", "preview_output", "memory_status",
+    "discover_cohort", "prepare_cohort", "qc_cohort",
 }
 _SERVED = ["crashing", "failing", "sleeper", "threshold"]
 # Real MedMLX packages may be installed alongside the fakes; assertions look only at the fakes.
@@ -63,15 +69,13 @@ def _with_client(
 
 
 async def _call[T](client: Client, tool: str, arguments: dict[str, object], kind: type[T]) -> T:
-    """Call a tool that must succeed and return its structured payload as ``kind``."""
+    """Call a tool that must succeed and decode its JSON text content as ``kind``."""
     result = await client.call_tool(tool, arguments)
-    assert not result.is_error, result.content
-    assert result.structured_content is not None
-    return cast(T, result.structured_content)
+    return tool_json(result, kind)
 
 
-async def _jobs(client: Client) -> list[JobPayload]:
-    return (await _call(client, "list_jobs", {}, JobListPayload))["jobs"]
+async def _jobs(client: Client) -> list[JobSummaryPayload]:
+    return (await _call(client, "list_jobs", {}, JobSummaryListPayload))["jobs"]
 
 
 async def _start(client: Client, model_id: str, arguments: dict[str, object]) -> JobPayload:
@@ -97,9 +101,13 @@ def test_stdio_server_discovers_models_and_reports_the_runtime(
 
     async def run() -> None:
         async with Client(server) as client:
-            assert {tool.name for tool in (await client.list_tools()).tools} == _TOOLS
-            listed = await _call(client, "list_models", {}, ModelListPayload)
-            assert _fake_ids(listed["models"]) == _SERVED
+            listed_tools = (await client.list_tools()).tools
+            assert {tool.name for tool in listed_tools} == _TOOLS
+            assert all(tool.output_schema is None for tool in listed_tools)
+            listed = await _call(
+                client, "list_models", {"verbose": True, "limit": 200}, ModelListPagePayload,
+            )
+            assert _fake_ids(cast(Sequence[ModelPayload], listed["models"])) == _SERVED
             runtime = await _call(client, "runtime_info", {}, RuntimeToolPayload)
             assert runtime["root"] == root.resolve().as_posix()
             assert runtime["mlx"] == {
@@ -244,8 +252,10 @@ def test_worker_failures_are_reported_and_the_server_keeps_serving(
         assert crashed["state"] == "failed" and crashed["exit_code"] == 3
         error = crashed.get("error")
         assert error is not None and error["type"] == "WorkerExited"
-        listed = await _call(client, "list_models", {}, ModelListPayload)
-        assert _fake_ids(listed["models"]) == _SERVED
+        listed = await _call(
+            client, "list_models", {"verbose": True, "limit": 200}, ModelListPagePayload,
+        )
+        assert _fake_ids(cast(Sequence[ModelPayload], listed["models"])) == _SERVED
 
     _with_client(tmp_path, body)
 
@@ -327,8 +337,12 @@ def test_discovery_reports_bad_entry_points_and_drops_duplicate_ids(
     add_distribution(model_site, "otherpkg", "[medmlx.models]\nsleeper2 = fakemlx:SLEEPER\n")
 
     async def body(client: Client) -> None:
-        listed = await _call(client, "list_models", {}, ModelListPayload)
-        assert _fake_ids(listed["models"]) == ["crashing", "failing", "threshold"]
+        listed = await _call(
+            client, "list_models", {"verbose": True, "limit": 200}, ModelListPagePayload,
+        )
+        assert _fake_ids(cast(Sequence[ModelPayload], listed["models"])) == [
+            "crashing", "failing", "threshold",
+        ]
         assert {item["entry_point"] for item in _fake_errors(listed["discovery_errors"])} == {
             "invalid = fakemlx:INVALID",
             "missing = fakemlx_absent:MODEL",
@@ -427,8 +441,10 @@ def test_readiness_fails_every_model_when_mlx_is_unusable(
         assert readiness["mlx_usable"] is False
         assert [row["runtime_ready"] for row in readiness["models"]] == [False, False]
         assert readiness["models"][0]["setup_hint"] == "stage the weights"
-        listed = await _call(client, "list_models", {}, ModelListPayload)
-        assert _fake_ids(listed["models"]) == _SERVED
+        listed = await _call(
+            client, "list_models", {"verbose": True, "limit": 200}, ModelListPagePayload,
+        )
+        assert _fake_ids(cast(Sequence[ModelPayload], listed["models"])) == _SERVED
         result = await client.call_tool(
             "run_model", {"model_id": "sleeper", "arguments": {"seconds": 0}})
         assert result.is_error
@@ -492,10 +508,13 @@ SLEEPER.update(summary="Abdominal CT", labels={7: "left kidney"})
     async def body(client: Client) -> None:
         request: dict[str, object] = {
             "family": "segment", "query": "CT", "output_label": "left kidney", "cohort": True,
+            "verbose": True,
         }
-        assert await _call(client, "list_models", request, ModelListPayload) == found
+        page = await _call(client, "list_models", request, ModelListPagePayload)
+        assert page["models"] == found["models"]
+        assert page["discovery_errors"] == found["discovery_errors"]
         request["cohort"] = False
-        other = await _call(client, "list_models", request, ModelListPayload)
+        other = await _call(client, "list_models", request, ModelListPagePayload)
         assert [row["id"] for row in other["models"]] == ["sleeper"]
         assert other["models"][0].get("matched_labels") == {"7": "left kidney"}
 
@@ -526,9 +545,10 @@ THRESHOLD["input_requirements"] = [
 
     async def body(client: Client) -> None:
         result = await _call(client, "list_models", {
-            "family": "segment", "available_inputs": json.loads(scans),
-        }, ModelListPayload)
-        assert result == filtered
+            "family": "segment", "available_inputs": json.loads(scans), "verbose": True,
+        }, ModelListPagePayload)
+        assert result["models"] == filtered["models"]
+        assert result["discovery_errors"] == filtered["discovery_errors"]
         typo = await client.call_tool("list_models", {
             "available_inputs": [{"modality": "MRI", "seq": "T2"}],
         })
@@ -576,7 +596,9 @@ def test_list_packages_shows_families_sub_packages_and_their_models(
         assert [(row["name"], row["version"]) for row in families["generate"]] == [
             ("absent-mlx", None)]
         assert "loose" in tree["other_models"]
-        listed = await _call(client, "list_models", {"family": "segment"}, ModelListPayload)
+        listed = await _call(
+            client, "list_models", {"family": "segment", "limit": 200}, ModelListPagePayload,
+        )
         assert sorted(model["id"] for model in listed["models"]) == _SERVED
 
     _with_client(tmp_path, body)
@@ -590,10 +612,295 @@ def test_checkpoint_catalog_does_not_register_or_qualify_research_sources(tmp_pa
         assert all(row["model_id"] == "nnunet-autopet" for row in listed["checkpoints"])
         assert all(row["qualification"] == "not_assessed_by_catalog"
                    for row in listed["checkpoints"])
-        models = {row["id"] for row in (await _call(client, "list_models", {},
-                                                    ModelListPayload))["models"]}
+        models = {
+            row["id"]
+            for row in (await _call(
+                client, "list_models", {"limit": 200}, ModelListPagePayload,
+            ))["models"]
+        }
         assert not models & {row["id"] for row in listed["checkpoints"]}
         assert await _jobs(client) == []
         assert list(tmp_path.iterdir()) == []
 
     _with_client(tmp_path, body)
+
+
+def test_mcp_list_models_pagination_compact_synonyms_filters_and_recommend(
+    model_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from medmlx import memory
+
+    provider = model_site / "fakemlx" / "__init__.py"
+    with provider.open("a") as stream:
+        stream.write("""
+THRESHOLD.update(
+    summary="Radiograph and liver tumor segmentation on CT",
+    labels={"1": "liver", "2": "liver_tumor", "3": "kidney_left"},
+    peak_memory_gb=2.0,
+    requires_weights=False,
+    cohort="fakemlx:load_model",
+    train="fakemlx:train_model",
+)
+SLEEPER.update(
+    task="generation",
+    run="fakemlx:run",
+    summary="Synthetic liver tumor CT generator",
+    peak_memory_gb=99.0,
+)
+class _Model:
+    def run(self, *, image_path: str) -> dict[str, object]:
+        return {"image_path": image_path}
+    def close(self) -> None:
+        pass
+def load_model(*, weights_path: str | None = None, precision: str = "fast-fp32") -> _Model:
+    '''Prepare the threshold model.
+
+    Args:
+        weights_path: Optional weights directory.
+        precision: Numerical precision tier.
+    '''
+    return _Model()
+def train_model(*, dataset_dir: str, epochs: int = 5, progress=None, stop_requested=None) -> dict:
+    '''Train threshold model.
+
+    Args:
+        dataset_dir: Training dataset directory.
+        epochs: Number of epochs.
+    '''
+    return {}
+""")
+    monkeypatch.setattr(memory, "available_bytes", lambda: 8_000_000_000)
+
+    async def body(client: Client) -> None:
+        # Compact rows drop internal dispatch fields and support limit/offset pagination.
+        page1 = await _call(
+            client, "list_models", {"family": "segment", "limit": 2, "offset": 0},
+            ModelListPagePayload,
+        )
+        assert page1["total_count"] == 4 and page1["offset"] == 0 and page1["has_more"] is True
+        assert len(page1["models"]) == 2
+        for item in page1["models"]:
+            assert not (set(item) & {"run", "readiness", "entry_point", "package", "version"})
+        page2 = await _call(
+            client, "list_models", {"family": "segment", "limit": 2, "offset": 2, "verbose": True},
+            ModelListPagePayload,
+        )
+        assert page2["offset"] == 2 and page2["has_more"] is False and len(page2["models"]) == 2
+        assert "run" in page2["models"][0] and "package" in page2["models"][0]
+
+        # Clinical synonyms (cxr -> radiograph, renal -> kidney, hcc -> liver tumor) and
+        # relevance ranking (segmentation match ranks ahead of synthetic generator).
+        for syn in ("cxr", "renal", "hepatic", "hcc"):
+            hit = await _call(
+                client, "list_models", {"family": "segment", "query": syn}, ModelListPagePayload,
+            )
+            assert hit["models"] and hit["models"][0]["id"] == "threshold", (syn, hit)
+
+        # fits_memory, cached, trainable filters.
+        fit_models = await _call(
+            client, "list_models",
+            {"family": "segment", "fits_memory": True, "cached": True, "trainable": True},
+            ModelListPagePayload,
+        )
+        assert [row["id"] for row in fit_models["models"]] == ["threshold"]
+
+        # describe_model surfaces preparation_parameters and train_parameters.
+        described = await _call(
+            client, "describe_model", {"model_id": "threshold"}, ModelDescription,
+        )
+        prep_params = described["preparation_parameters"]
+        train_params = described["train_parameters"]
+        assert prep_params is not None and [p["name"] for p in prep_params] == [
+            "weights_path", "precision",
+        ]
+        assert train_params is not None and [p["name"] for p in train_params] == [
+            "dataset_dir", "epochs",
+        ]
+
+        # recommend_models ranks clinical segmentation ahead of synthetic generator.
+        rec = await _call(
+            client, "recommend_models", {"goal": "segment HCC on CT", "limit": 5},
+            RecommendationPayload,
+        )
+        ids = [item["id"] for item in rec["recommendations"]]
+        assert "threshold" in ids
+        if "sleeper" in ids:
+            assert ids.index("threshold") < ids.index("sleeper")
+
+    _with_client(tmp_path, body)
+
+
+def test_mcp_list_jobs_summary_and_get_job_progress_notifications(
+    model_site: Path, tmp_path: Path,
+) -> None:
+    provider = model_site / "fakemlx" / "__init__.py"
+    with provider.open("a") as stream:
+        stream.write("""
+THRESHOLD["cohort"] = "fakemlx:load_model"
+class _ProgModel:
+    def run(self, *, image_path: str, output_path: str) -> dict[str, object]:
+        time.sleep(0.15)
+        return run(image_path, output_path)
+    def close(self) -> None:
+        pass
+def load_model() -> _ProgModel:
+    return _ProgModel()
+""")
+    (tmp_path / "a.json").write_text("[0.2, 0.8]")
+    (tmp_path / "b.json").write_text("[0.9, 0.9]")
+
+    progress_events: list[tuple[float, float | None, str | None]] = []
+
+    async def on_progress(
+        progress: float, total: float | None, message: str | None,
+    ) -> None:
+        progress_events.append((progress, total, message))
+
+    async def body(client: Client) -> None:
+        started = await _call(
+            client,
+            "run_cohort",
+            {
+                "model_id": "threshold",
+                "cases": [
+                    {"image_path": "a.json", "output_path": "out_a.json"},
+                    {"image_path": "b.json", "output_path": "out_b.json"},
+                ],
+            },
+            JobPayload,
+        )
+        raw_done = await client.call_tool(
+            "get_job",
+            {"job_id": started["job_id"], "wait_seconds": 30},
+            progress_callback=on_progress,
+        )
+        done = tool_json(raw_done, JobPayload)
+        assert done["state"] == "completed"
+        assert progress_events, "Expected at least one MCP progress notification from get_job"
+        assert any(total == 2.0 for _, total, _ in progress_events)
+
+        # list_jobs returns compact summaries omitting result and log_tail.
+        summaries = await _jobs(client)
+        assert len(summaries) == 1
+        summary = summaries[0]
+        assert summary["job_id"] == started["job_id"]
+        assert summary["has_result"] is True
+        assert "progress" in summary and summary["progress"]["completed"] == 2
+        assert "result" not in summary and "log_tail" not in summary
+
+    _with_client(tmp_path, body)
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+def test_mcp_stateful_sessions_open_step_close(
+    model_site: Path, tmp_path: Path, restricted: bool,
+) -> None:
+    provider = model_site / "fakemlx" / "__init__.py"
+    with provider.open("a") as stream:
+        stream.write("""
+THRESHOLD["cohort"] = "fakemlx:load_model"
+class _SessionModel:
+    def __init__(self) -> None:
+        self.image = None
+        self.clicks = []
+    def run(self, *, image_path: str, output_path: str) -> dict[str, object]:
+        return run(image_path, output_path)
+    def set_image(self, *, image_path: str) -> dict[str, object]:
+        self.image = json.loads(Path(image_path).read_text())
+        self.clicks = []
+        return {"loaded": len(self.image)}
+    def add_prompt(self, *, index: int, output_path: str) -> dict[str, object]:
+        self.clicks.append(index)
+        Path(output_path).write_text(json.dumps(self.clicks))
+        return {"clicks": list(self.clicks), "output_path": output_path}
+    def close(self) -> None:
+        pass
+def load_model() -> _SessionModel:
+    return _SessionModel()
+""")
+    (tmp_path / "scan.json").write_text("[0.1, 0.8, 0.9]")
+
+    async def body(client: Client) -> None:
+        opened = await _call(
+            client, "open_session", {"model_id": "threshold", "idle_timeout_seconds": 60},
+            SessionPayload,
+        )
+        session_id = opened["session_id"]
+        assert {"run", "set_image", "add_prompt"} <= set(opened["methods"])
+        step1 = await _call(
+            client, "session_step",
+            {"session_id": session_id, "method": "set_image",
+             "arguments": {"image_path": "scan.json"}},
+            SessionStepPayload,
+        )
+        assert step1["ok"] is True and step1.get("result") == {"loaded": 3}
+        step2 = await _call(
+            client, "session_step",
+            {"session_id": session_id, "method": "add_prompt",
+             "arguments": {"index": 2, "output_path": "clicks.json"}},
+            SessionStepPayload,
+        )
+        assert step2["ok"] is True
+        assert step2.get("result") == {"clicks": [2], "output_path": "clicks.json"}
+        closed = await _call(
+            client, "close_session", {"session_id": session_id}, SessionClosePayload,
+        )
+        assert closed == {"session_id": session_id, "model_id": "threshold", "closed": True}
+        # Closing releases memory so a fresh run succeeds right away.
+        assert (await _finish(client, "sleeper", {"seconds": 0.05}))["state"] == "completed"
+
+    _with_client(tmp_path, body, restricted=restricted)
+    assert json.loads((tmp_path / "clicks.json").read_text()) == [2]
+
+
+def test_mcp_http_server_persists_jobs_across_client_reconnect(
+    model_site: Path, tmp_path: Path,
+) -> None:
+    import socket
+    import time
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    url = f"http://127.0.0.1:{port}/mcp"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "medmlx", "serve", "--root", str(tmp_path),
+         "--http", "--port", str(port)],
+        env=dict(os.environ),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            assert proc.poll() is None, proc.stderr.read().decode() if proc.stderr else ""
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                if probe.connect_ex(("127.0.0.1", port)) == 0:
+                    break
+            time.sleep(0.05)
+        else:
+            pytest.fail("HTTP MCP server did not start listening")
+
+        async def check_reconnect() -> None:
+            async with Client(url) as first_client:
+                started = await _start(first_client, "sleeper", {"seconds": 30})
+                job_id = started["job_id"]
+            # First client disconnected; reconnect with a brand-new client and find the same job.
+            async with Client(url) as second_client:
+                listed = await _jobs(second_client)
+                assert [j["job_id"] for j in listed] == [job_id]
+                assert listed[0]["state"] == "running"
+                cancelled = await _call(
+                    second_client, "cancel_job", {"job_id": job_id}, JobPayload,
+                )
+                assert cancelled["state"] == "cancelled"
+
+        anyio.run(check_reconnect)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)

@@ -632,3 +632,182 @@ def test_mlx_slab_accumulator_mlx_sink_streams_without_host_float_copy() -> None
 
     with pytest.raises(ValueError, match="exactly one"):
         MlxSlabAccumulator(shape, roi, crop, 3, importance, None, mlx_sink=None)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 4, 11])
+@pytest.mark.parametrize("apply_importance", [False, True])
+def test_channel_chunked_mlx_slab_matches_monolithic_across_ties_wraps_and_images(
+    chunk_size: int, apply_importance: bool,
+) -> None:
+    shape = (7, 5, 4)
+    roi = (4, 3, 4)
+    crop = (slice(1, 6), slice(0, 5), slice(0, 4))
+    channels = 11
+    importance = mx.array(compute_importance_map(roi, mode="gaussian", dtype=np.float32))
+    label_ids = mx.array(np.arange(100, 100 + channels, dtype=np.uint16))
+    windows = dense_patch_slices(shape, roi, (2, 2, 4))
+    rng = np.random.default_rng(17)
+    patches_by_image: list[list[np.ndarray]] = []
+    for _img in range(2):
+        img_patches: list[np.ndarray] = []
+        for _win in windows:
+            patch = rng.normal(-1.5, 1.0, size=(channels, *roi)).astype(np.float32)
+            # Create exact cross-chunk ties (channel 3 == channel 4, channel 7 == channel 8).
+            patch[4, 0, 0, 0] = patch[3, 0, 0, 0]
+            patch[8, :, :, :] = patch[7, :, :, :]
+            img_patches.append(patch)
+        patches_by_image.append(img_patches)
+
+    def run_labels(channel_chunk: int | None, use_apply: bool) -> np.ndarray:
+        out = np.empty((2, crop[0].stop - crop[0].start, shape[1], shape[2]), dtype=np.uint16)
+
+        def sink(image: int, first: int, slab: mx.array) -> None:
+            eval_arrays(slab)
+            vals = np.asarray(slab, dtype=np.uint16)
+            out[image, first : first + vals.shape[0]] = vals
+
+        with MlxSlabAccumulator(
+            shape, roi, crop, channels, importance, None,
+            mlx_sink=sink, label_ids=label_ids, channel_chunk_size=channel_chunk,
+        ) as acc:
+            for image, img_patches in enumerate(patches_by_image):
+                for window, patch in zip(windows, img_patches, strict=True):
+                    arr = mx.array(patch)
+                    if use_apply:
+                        acc.add(image, window, arr, apply_importance=True)
+                    else:
+                        acc.add(image, window, arr * importance)
+            acc.finish()
+        return out
+
+    expected_labels = run_labels(None, False)
+    actual_labels = run_labels(chunk_size, apply_importance)
+    np.testing.assert_array_equal(actual_labels, expected_labels)
+
+    # Host float32 sink must also match monolithic float32 scores bit-for-bit.
+    def run_scores(channel_chunk: int | None) -> np.ndarray:
+        out = np.empty(
+            (2, channels, crop[0].stop - crop[0].start, shape[1], shape[2]), dtype=np.float32
+        )
+
+        def sink(image: int, first: int, values: FloatArray) -> None:
+            out[image, :, first : first + values.shape[1]] = values
+
+        with MlxSlabAccumulator(
+            shape, roi, crop, channels, importance, sink, channel_chunk_size=channel_chunk,
+        ) as acc:
+            for image, img_patches in enumerate(patches_by_image):
+                for window, patch in zip(windows, img_patches, strict=True):
+                    acc.add(image, window, mx.array(patch), apply_importance=True)
+            acc.finish()
+        return out
+
+    np.testing.assert_array_equal(run_scores(chunk_size), run_scores(None))
+
+
+def test_channel_chunked_label_reduction_propagates_nonfinite_and_bad_count_guards() -> None:
+    shape = (4, 3, 2)
+    roi = (4, 3, 2)
+    crop = (slice(0, 4), slice(0, 3), slice(0, 2))
+    channels = 9
+    importance = mx.ones(roi, dtype=mx.float32)
+    importance = cast(IndexedUpdates, importance.at)[1, 1, 1].multiply(0.0)
+    label_ids = mx.array(np.arange(10, 10 + channels, dtype=np.uint16))
+
+    patch = np.full((channels, *roi), -2.0, dtype=np.float32)
+    patch[5] = 1.0  # winning channel in middle chunk
+    patch[0, 0, 0, 0] = np.nan  # non-winning NaN in first chunk
+    patch[8, 2, 1, 0] = np.inf  # Inf in final chunk
+
+    results: list[np.ndarray] = []
+
+    def sink(_image: int, _first: int, slab: mx.array) -> None:
+        eval_arrays(slab)
+        results.append(np.asarray(slab, dtype=np.uint16))
+
+    with MlxSlabAccumulator(
+        shape, roi, crop, channels, importance, None,
+        mlx_sink=sink, label_ids=label_ids, channel_chunk_size=3,
+    ) as acc:
+        acc.add(0, (slice(0, 4), slice(0, 3), slice(0, 2)), mx.array(patch), apply_importance=True)
+        acc.finish()
+
+    labels = results[0]
+    assert labels[0, 0, 0] == INVALID_LABEL
+    assert labels[2, 1, 0] == INVALID_LABEL
+    assert labels[1, 1, 1] == INVALID_LABEL
+    assert labels[3, 2, 1] == 15
+
+    with pytest.raises(ValueError, match="channel_chunk_size"):
+        MlxSlabAccumulator(
+            shape, roi, crop, channels, importance, None,
+            mlx_sink=sink, label_ids=label_ids, channel_chunk_size=0,
+        )
+
+
+def test_sliding_window_labels_channel_chunked_matches_monolithic_and_lowers_metal_peak() -> None:
+    inputs = real_image((1, 1, 20, 18, 16))
+    roi = (12, 12, 16)
+    channels = 32
+    offsets = mx.reshape(
+        mx.linspace(-1.0, 1.0, channels, dtype=mx.float32), (1, channels, 1, 1, 1)
+    )
+
+    def predict(patch: mx.array) -> mx.array:
+        return patch + offsets
+
+    expected = sliding_window_labels(inputs, roi, 1, predict, mode="gaussian", overlap=0.5)
+    chunked = sliding_window_labels(
+        inputs, roi, 1, predict, mode="gaussian", overlap=0.5, channel_chunk_size=6,
+    )
+    np.testing.assert_array_equal(chunked, expected)
+
+    # Verify bounded Metal peak memory on a 64-channel slab accumulation workload.
+    shape = (48, 64, 64)
+    slab_roi = (36, 48, 64)
+    slab_crop = (slice(0, 48), slice(0, 64), slice(0, 64))
+    slab_channels = 64
+    weights = mx.array(compute_importance_map(slab_roi, mode="gaussian", dtype=np.float32))
+    ids = mx.arange(slab_channels, dtype=mx.uint16)
+    eval_arrays(weights, ids)
+    wins = dense_patch_slices(shape, slab_roi, (12, 16, 64))
+    ch_bias = mx.reshape(
+        mx.linspace(-0.5, 0.5, slab_channels, dtype=mx.float32), (slab_channels, 1, 1, 1)
+    )
+    eval_arrays(ch_bias)
+
+    def measure(chunk: int | None) -> tuple[np.ndarray, int]:
+        out = np.empty(shape, dtype=np.uint16)
+
+        def sink(_img: int, first: int, slab: mx.array) -> None:
+            eval_arrays(slab)
+            vals = np.asarray(slab, dtype=np.uint16)
+            out[first : first + vals.shape[0]] = vals
+
+        mx.clear_cache()
+        mx.reset_peak_memory()
+        with MlxSlabAccumulator(
+            shape, slab_roi, slab_crop, slab_channels, weights, None,
+            mlx_sink=sink, label_ids=ids, channel_chunk_size=chunk,
+        ) as acc:
+            for idx, win in enumerate(wins):
+                pred = mx.contiguous(
+                    mx.broadcast_to(ch_bias + float(idx) * 0.05, (slab_channels, *slab_roi))
+                )
+                eval_arrays(pred)
+                if chunk is None:
+                    weighted = pred * weights
+                    del pred
+                    acc.add(0, win, weighted)
+                    del weighted
+                else:
+                    acc.add(0, win, pred, apply_importance=True)
+                    del pred
+                mx.synchronize()
+            acc.finish()
+        return out, int(mx.get_peak_memory())
+
+    mono_out, mono_peak = measure(None)
+    chunk_out, chunk_peak = measure(8)
+    np.testing.assert_array_equal(chunk_out, mono_out)
+    assert chunk_peak < mono_peak * 0.65

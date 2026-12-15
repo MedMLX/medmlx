@@ -57,9 +57,9 @@ print(result.outputs["mask"])
 
 ## Guides
 
-- [Models and memory](https://github.com/MedMLX/medmlx/blob/dev/docs/models.md) · Run `medmlx models` to see what’s installed.
+- [Models and memory](https://github.com/MedMLX/medmlx/blob/main/docs/models.md) · Run `medmlx models` to see what’s installed.
 - [Weights and setup](https://github.com/MedMLX/medmlx/blob/main/docs/setup.md) · Download weights in advance with `medmlx setup --all --progress`.
-- [Workflows](https://github.com/MedMLX/medmlx/blob/dev/docs/workflows.md) · Extract radiomics, train nnU-Net, prepare DICOM studies or review masks.
+- [Workflows](https://github.com/MedMLX/medmlx/blob/main/docs/workflows.md) · Extract radiomics, train nnU-Net, prepare DICOM studies or review masks.
 
 ## Citation and license
 

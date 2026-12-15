@@ -431,3 +431,101 @@ def test_checkpoint_refuses_output_collisions_and_corrupt_receipts(
             "threshold", root=tmp_path, cases=[case], preparation=prepared,
             checkpoint_dir="state", resume=True,
         ).wait(timeout=10)
+
+
+def test_cohort_prevalidates_typed_case_signatures_before_loading_weights(
+    model_site: Path, tmp_path: Path,
+) -> None:
+    loaded_marker = tmp_path / "weights_loaded"
+    path = model_site / "fakemlx" / "__init__.py"
+    path.write_text(
+        path.read_text()
+        + '\nTHRESHOLD["cohort"] = "fakemlx:load_model"\n'
+        + "class TypedPrepared:\n"
+        + "    def run(self, *, image_path: str, output_path: str) -> dict[str, object]:\n"
+        + "        return {'image_path': image_path, 'output_path': output_path}\n"
+        + "    def close(self) -> None:\n"
+        + "        pass\n"
+        + "def load_model(*, marker_path: str) -> TypedPrepared:\n"
+        + "    Path(marker_path).touch()\n"
+        + "    return TypedPrepared()\n"
+    )
+    with pytest.raises(ValueError, match="bogus_arg"):
+        medmlx.start_cohort(
+            "threshold",
+            preparation={"marker_path": str(loaded_marker)},
+            cases=[{"image_path": "a.json", "output_path": "b.json", "bogus_arg": 1}],
+            root=tmp_path,
+        )
+    assert not loaded_marker.exists()
+
+
+def test_session_dispatches_named_methods_and_auto_unloads_on_idle(
+    model_site: Path, tmp_path: Path,
+) -> None:
+    closed_marker = tmp_path / "idle_closed"
+    path = model_site / "fakemlx" / "__init__.py"
+    path.write_text(
+        path.read_text()
+        + '\nTHRESHOLD["cohort"] = "fakemlx:load_model"\n'
+        + "class InteractiveModel:\n"
+        + "    def __init__(self, close_path: str) -> None:\n"
+        + "        self.close_path = Path(close_path)\n"
+        + "        self.image = None\n"
+        + "        self.prompts = []\n"
+        + "    def run(self, *, value: int = 0) -> dict[str, object]:\n"
+        + "        return {'value': value, 'image': self.image}\n"
+        + "    def set_image(self, *, image_path: str) -> dict[str, object]:\n"
+        + "        self.image = image_path\n"
+        + "        self.prompts = []\n"
+        + "        return {'image': self.image}\n"
+        + "    def add_prompt(self, *, point: list[int]) -> dict[str, object]:\n"
+        + "        self.prompts.append(point)\n"
+        + "        return {'count': len(self.prompts), 'image': self.image}\n"
+        + "    def refine(self, *, label: int) -> dict[str, object]:\n"
+        + "        return {'refined': label, 'prompts': len(self.prompts)}\n"
+        + "    def propagate(self) -> dict[str, object]:\n"
+        + "        return {'propagated': True}\n"
+        + "    def chat(self, *, message: str) -> dict[str, object]:\n"
+        + "        return {'reply': message.upper()}\n"
+        + "    def reset(self) -> None:\n"
+        + "        self.image = None\n"
+        + "        self.prompts = []\n"
+        + "    def close(self) -> None:\n"
+        + "        self.close_path.touch()\n"
+        + "def load_model(*, close_path: str) -> InteractiveModel:\n"
+        + "    return InteractiveModel(close_path)\n"
+    )
+    session = medmlx.open_session(
+        "threshold",
+        preparation={"close_path": str(closed_marker)},
+        root=tmp_path,
+        idle_timeout_seconds=0.35,
+    )
+    try:
+        assert set(session.methods) == {
+            "add_prompt", "chat", "propagate", "refine", "reset", "run", "set_image",
+        }
+        assert session.step("set_image", image_path="ct.nii.gz").result == {"image": "ct.nii.gz"}
+        assert session.step("add_prompt", point=[1, 2, 3]).result == {
+            "count": 1, "image": "ct.nii.gz",
+        }
+        assert session.step("refine", label=1).result == {"refined": 1, "prompts": 1}
+        assert session.step("propagate").result == {"propagated": True}
+        assert session.step("chat", message="hi").result == {"reply": "HI"}
+        reset_res = session.step("reset")
+        assert reset_res.ok and reset_res.result == {}
+        with pytest.raises(ValueError, match="Unsupported session method"):
+            session.step("arbitrary_method")
+
+        # Wait past idle_timeout_seconds and confirm auto-unload releases memory lock.
+        deadline = monotonic() + 5.0
+        while not session.closed and monotonic() < deadline:
+            sleep(0.02)
+        assert session.closed and session.closed_reason == "idle timeout"
+        assert closed_marker.exists()
+        assert memory.active_runs() == []
+        with pytest.raises(RuntimeError, match="idle timeout"):
+            session.step("run")
+    finally:
+        session.close()

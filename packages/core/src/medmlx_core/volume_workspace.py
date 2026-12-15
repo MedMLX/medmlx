@@ -92,26 +92,6 @@ class VolumeWorkspace:
         return output
 
 
-def restored_argmax(
-    probabilities: Float32Array, restore: Callable[[Float32Array], Float32Array]
-) -> Float32Array:
-    """Restore one channel at a time and retain the first maximum on the source grid.
-
-    All interpolation/orientation work is supplied by the model's existing
-    transform. Restore probabilities before comparing; argmax before bilinear
-    restoration is not equivalent. Additional working memory is independent of
-    the class count; the caller still supplies the full probability array.
-    """
-    best = restore(probabilities[:1])[0].copy()
-    labels = np.zeros(best.shape, dtype=np.float32)
-    for channel in range(1, probabilities.shape[0]):
-        value = restore(probabilities[channel : channel + 1])[0]
-        selected = value > best
-        labels[selected] = channel
-        np.maximum(best, value, out=best)
-    return labels
-
-
 class SlabAccumulator:
     """Blend lexicographically ordered windows into a first-axis ring buffer.
 

@@ -23,10 +23,10 @@ import stat
 import textwrap
 from collections import Counter
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from medmlx.payloads import (
     ConvertedSeries,
@@ -36,7 +36,11 @@ from medmlx.payloads import (
     OutputSummary,
     QCGeometry,
     QCMetrics,
+    RoiIntensityStats,
 )
+
+type PreviewAxis = Literal["axial", "coronal", "sagittal", "orthoview"]
+type PreviewWindow = str | tuple[float, float] | list[float]
 
 if TYPE_CHECKING:
     import nibabel
@@ -44,6 +48,38 @@ if TYPE_CHECKING:
     import SimpleITK
     from numpy.typing import NDArray
     from PIL import Image
+    from pydicom.dataset import Dataset
+
+
+class _SitkArrayImage(Protocol):
+    def GetDimension(self) -> int: ...
+    def GetNumberOfComponentsPerPixel(self) -> int: ...
+    def GetOrigin(self) -> tuple[float, ...]: ...
+    def GetSpacing(self) -> tuple[float, ...]: ...
+    def GetDirection(self) -> tuple[float, ...]: ...
+
+
+class _SitkArrayModule(Protocol):
+    def GetArrayViewFromImage(self, image: SimpleITK.Image) -> NDArray[np.generic]: ...
+
+
+class _Nifti4DHeader(Protocol):
+    def set_zooms(self, zooms: Sequence[float]) -> None: ...
+
+
+class _ConvexHullResult(Protocol):
+    vertices: NDArray[np.int32]
+
+
+class _SpatialModule(Protocol):
+    QhullError: type[Exception]
+    def ConvexHull(self, points: NDArray[np.float64]) -> _ConvexHullResult: ...
+
+
+_DECODE_TAGS = [
+    "Rows", "Columns", "NumberOfFrames", "SamplesPerPixel", "BitsAllocated",
+    "ImagePositionPatient", "PerFrameFunctionalGroupsSequence",
+]
 
 # Integer masks with more distinct values than this are treated as images.
 _MAX_LABELS = 512
@@ -52,6 +88,16 @@ _MASK_KINDS = {"binary_mask", "label_map"}
 _SUMMARY_BLOCK_VOXELS = 262_144
 _PREVIEW_SIZE = 512
 _CT_WINDOW = (-160.0, 240.0)
+_WINDOW_PRESETS: dict[str, tuple[float, float]] = {
+    "soft_tissue": (-160.0, 240.0),
+    "lung": (-1350.0, 150.0),
+    "bone": (-450.0, 1050.0),
+    "brain": (0.0, 80.0),
+    "liver": (-35.0, 115.0),
+}
+_AXIS_INDEX: dict[str, int] = {"sagittal": 0, "coronal": 1, "axial": 2}
+_AXIS_LETTER: tuple[str, str, str] = ("x", "y", "z")
+_GRID_STEPS_MM: tuple[int, ...] = (1, 2, 5, 10, 20, 25, 50, 100)
 _MIB = 1024 * 1024
 # Admission policy for medical data parsed on behalf of API and MCP callers.
 _MAX_INPUT_BYTES = 1024 * _MIB
@@ -257,6 +303,7 @@ def measure_mask(image_path: Path, mask_path: Path) -> QCMetrics:
 def summarize_output(
     path: str | Path, *, labels: Mapping[int, str] | None = None, root: str | Path | None = None,
     artifact_kind: str | None = None, frame: int = 0,
+    image_path: str | Path | None = None,
 ) -> OutputSummary:
     """Summarize NIfTI intensities, NIfTI mask volumes or PNG mask pixel counts.
 
@@ -268,20 +315,173 @@ def summarize_output(
     Declared spatial units are converted to millimetres; unspecified units are
     treated as millimetres.
 
+    When ``image_path`` is supplied for a 3D NIfTI label mask on a matching physical
+    grid, each label entry additionally reports ROI intensity statistics
+    (mean, median, std, iqr, p5, p95), 3D bounding box, centroid, spherical
+    equivalent diameter and maximum in-plane axial diameter in millimetres.
+
     Raises:
-        FileNotFoundError: ``path`` does not exist.
-        ValueError: Unsupported file format, mask values or image dimensions.
+        FileNotFoundError: ``path`` or ``image_path`` does not exist.
+        ValueError: Unsupported file format, mask values, image dimensions or mismatched grids.
         ImportError: The required image reader is missing.
     """
     import numpy as np
 
     file = _resolve(path, root)
     if file.suffix.lower() == ".png":
+        if image_path is not None:
+            raise ValueError("ROI intensity and 3D geometry statistics require a 3D NIfTI mask")
         _frame_indices(frame, ())
         with _open_raster(file, mask=True) as image_mask:
             return _pixel_summary(file, image_mask, labels, artifact_kind)
     image, axes = _canonical_frame(file, frame)
-    return _summarize(file, image, np.asanyarray(image.dataobj), labels, artifact_kind, axes, frame)
+    data = np.asanyarray(image.dataobj)
+    summary = _summarize(file, image, data, labels, artifact_kind, axes, frame)
+    if image_path is not None:
+        if summary["kind"] != "labels":
+            raise ValueError("image_path ROI summary requires a label mask output")
+        scan_data = _canonical_scan_volume(_resolve(image_path, root), image, data.shape, frame)
+        _enrich_roi_stats(summary, image, data, scan_data)
+    return summary
+
+
+def _axial_longest_diameter_mm(
+    roi: NDArray[np.bool_], basis_mm: NDArray[np.float64],
+) -> float:
+    """Return the maximum in-plane center-to-center axial diameter (mm) for a 3D ROI."""
+    from importlib import import_module
+
+    import numpy as np
+
+    best_d2 = 0.0
+    spatial: _SpatialModule | None = None
+    with suppress(ImportError):
+        spatial = cast(_SpatialModule, import_module("scipy.spatial"))
+
+    basis_t = basis_mm.T
+    for z in range(roi.shape[2]):
+        sl = roi[:, :, z]
+        ys = np.flatnonzero(sl.any(axis=0))
+        if ys.size == 0:
+            continue
+        # Only leftmost and rightmost foreground pixels per row can be convex hull extremes.
+        coords: list[tuple[float, float]] = []
+        for y_val in ys.tolist():
+            col = sl[:, y_val]
+            first_x = int(np.argmax(col))
+            last_x = int(col.size - 1 - np.argmax(col[::-1]))
+            y_f = float(y_val)
+            coords.append((float(first_x), y_f))
+            if last_x != first_x:
+                coords.append((float(last_x), y_f))
+        if len(coords) < 2:
+            continue
+        pts_ij = np.asarray(coords, dtype=np.float64)
+        if spatial is not None and pts_ij.shape[0] >= 4:
+            with suppress(spatial.QhullError):
+                pts_ij = pts_ij[spatial.ConvexHull(pts_ij).vertices]
+        pts_mm = pts_ij @ basis_t
+        diffs = pts_mm[:, None, :] - pts_mm[None, :, :]
+        slice_d2 = float(np.max(np.sum(diffs * diffs, axis=-1)))
+        if slice_d2 > best_d2:
+            best_d2 = slice_d2
+    return round(math.sqrt(best_d2), 3)
+
+
+def _enrich_roi_stats(
+    summary: OutputSummary,
+    image: nibabel.Nifti1Image,
+    data: NDArray[np.generic],
+    scan_data: NDArray[np.generic],
+) -> None:
+    """Attach per-label intensity distributions and 3D/axial geometry to ``summary``."""
+    from importlib import import_module
+
+    import numpy as np
+    from medmlx_core.postprocess import binary_mask_slices
+
+    rows = summary["labels"]
+    if not rows:
+        return
+    scale = _millimetres_per_unit(image)
+    affine = image.affine
+    if affine is None:
+        raise ValueError("Mask volume has no spatial affine")
+    affine_mm = affine.astype(np.float64, copy=True)
+    affine_mm[:3] *= scale
+    dx, dy, dz = summary["spacing_mm"][:3]
+    voxel_mm3 = abs(float(np.linalg.det(affine_mm[:3, :3])))
+
+    boxes: list[tuple[slice, ...] | None] | None = None
+    highest = max(row["value"] for row in rows)
+    lowest = min(row["value"] for row in rows)
+    if lowest > 0 and highest <= 4096:
+        try:
+            ndimage = import_module("scipy.ndimage")
+            ids = data if data.dtype.kind in "iu" else data.astype(np.uint16)
+            boxes = cast(
+                list[tuple[slice, ...] | None],
+                ndimage.find_objects(ids, max_label=highest),
+            )
+        except ImportError:
+            boxes = None
+
+    for row in rows:
+        value = row["value"]
+        count = row["voxels"]
+        if count is None or count <= 0:
+            continue
+        box = (
+            boxes[value - 1]
+            if boxes is not None and 0 < value <= len(boxes)
+            else binary_mask_slices(data == value)
+        )
+        if box is None or len(box) != 3:
+            continue
+        sx, sy, sz = box
+        roi = data[box] == value
+        samples = scan_data[box][roi]
+        finite = samples[np.isfinite(samples)].astype(np.float64, copy=False)
+        if finite.size:
+            p5, p25, median, p75, p95 = (
+                float(v) for v in np.percentile(finite, (5, 25, 50, 75, 95))
+            )
+            stats: RoiIntensityStats = {
+                "mean": float(finite.mean()),
+                "median": median,
+                "std": float(finite.std()),
+                "iqr": p75 - p25,
+                "p5": p5,
+                "p95": p95,
+            }
+            row["intensity"] = stats
+        # Compute centroid inside the tight box without allocating full coordinate lists.
+        ci = sx.start + float(
+            np.dot(roi.sum(axis=(1, 2), dtype=np.float64),
+                   np.arange(roi.shape[0], dtype=np.float64))
+        ) / count
+        cj = sy.start + float(
+            np.dot(roi.sum(axis=(0, 2), dtype=np.float64),
+                   np.arange(roi.shape[1], dtype=np.float64))
+        ) / count
+        ck = sz.start + float(
+            np.dot(roi.sum(axis=(0, 1), dtype=np.float64),
+                   np.arange(roi.shape[2], dtype=np.float64))
+        ) / count
+        world = affine_mm @ np.array([ci, cj, ck, 1.0], dtype=np.float64)
+        volume_mm3 = count * voxel_mm3
+        equiv_diam = 2.0 * (3.0 * volume_mm3 / (4.0 * math.pi)) ** (1.0 / 3.0)
+        row["bbox_ijk"] = [[sx.start, sx.stop], [sy.start, sy.stop], [sz.start, sz.stop]]
+        row["bbox_mm"] = [
+            round((sx.stop - sx.start) * dx, 3),
+            round((sy.stop - sy.start) * dy, 3),
+            round((sz.stop - sz.start) * dz, 3),
+        ]
+        row["centroid_ijk"] = [round(ci, 3), round(cj, 3), round(ck, 3)]
+        row["centroid_mm"] = [round(float(world[0]), 3), round(float(world[1]), 3),
+                              round(float(world[2]), 3)]
+        row["equivalent_diameter_mm"] = round(equiv_diam, 3)
+        row["axial_longest_diameter_mm"] = _axial_longest_diameter_mm(roi, affine_mm[:3, :2])
 
 
 def _summarize(
@@ -336,27 +536,57 @@ def _display(plane: NDArray[np.generic]) -> NDArray[np.generic]:
     return plane[::-1, ::-1].T
 
 
-def _most_foreground_slice(data: NDArray[np.generic]) -> int:
-    """Count foreground per axial slice in storage order, one plane at a time."""
+def _most_foreground_slice(data: NDArray[np.generic], axis_idx: int = 2) -> int:
+    """Count foreground per slice along canonical ``axis_idx`` in storage order."""
     import numpy as np
 
-    counts = np.zeros(data.shape[2], dtype=np.intp)
-    axis = int(np.argmax(np.abs(data.strides)))
-    for index, plane in enumerate(np.moveaxis(data, axis, 0)):
-        if axis == 2:
-            counts[index] = np.count_nonzero(plane)
-        else:
-            counts += np.count_nonzero(plane, axis=0)
+    if axis_idx == 2:
+        counts = np.zeros(data.shape[2], dtype=np.intp)
+        stride_axis = int(np.argmax(np.abs(data.strides)))
+        for index, plane in enumerate(np.moveaxis(data, stride_axis, 0)):
+            if stride_axis == 2:
+                counts[index] = np.count_nonzero(plane)
+            else:
+                counts += np.count_nonzero(plane, axis=0)
+        return int(np.argmax(counts))
+    other = tuple(i for i in range(3) if i != axis_idx)
+    counts = np.count_nonzero(data, axis=other)
     return int(np.argmax(counts))
 
 
-def _scan_plane(
-    path: Path, output: nibabel.Nifti1Image, output_shape: tuple[int, ...], z: int, frame: int,
-) -> NDArray[np.generic]:
-    """Check the physical grid and read the native slice for the requested axial plane."""
+def _resolve_window(window: object) -> tuple[float, float] | None:
+    """Validate and resolve a named HU window preset or explicit ``[low, high]`` pair."""
+    if window is None:
+        return None
+    if isinstance(window, str):
+        key = window.strip().lower().replace("-", "_").replace(" ", "_")
+        if key not in _WINDOW_PRESETS:
+            choices = ", ".join(sorted(_WINDOW_PRESETS))
+            raise ValueError(
+                f"Unknown window preset {window!r}; choose one of {choices} or [low, high]"
+            )
+        return _WINDOW_PRESETS[key]
+    if isinstance(window, list | tuple):
+        items = cast(Sequence[object], window)
+        if len(items) == 2:
+            low_raw, high_raw = items[0], items[1]
+            if (
+                not isinstance(low_raw, bool) and isinstance(low_raw, int | float)
+                and not isinstance(high_raw, bool) and isinstance(high_raw, int | float)
+            ):
+                low, high = float(low_raw), float(high_raw)
+                if math.isfinite(low) and math.isfinite(high) and low < high:
+                    return (low, high)
+    raise ValueError("window must be a preset name or [low, high] with finite low < high")
+
+
+def _open_matching_scan(
+    path: Path, output: nibabel.Nifti1Image, output_shape: tuple[int, ...],
+) -> tuple[nibabel.Nifti1Image, NDArray[np.float64], NDArray[np.intp]]:
+    """Open ``path`` and verify that its canonical grid matches ``output`` within 1e-5 mm."""
     import numpy as np
     from medmlx_core.geometry import same_grid
-    from nibabel.orientations import apply_orientation, inv_ornt_aff, io_orientation
+    from nibabel.orientations import inv_ornt_aff, io_orientation
 
     scan = _nifti(path)
     affine = scan.affine
@@ -373,61 +603,396 @@ def _scan_plane(
     canonical_affine[:3] *= _millimetres_per_unit(scan)
     if not same_grid(output_shape, output_mm, shape, canonical_affine, atol_mm=1e-5):
         raise ValueError("Output affine differs from scan affine; overlay grids must match")
+    return scan, orientation, axis_order
 
-    axis = int(axis_order[2])
-    native_z = z if orientation[axis, 1] > 0 else scan.shape[axis] - 1 - z
+
+def _canonical_scan_volume(
+    path: Path, output: nibabel.Nifti1Image, output_shape: tuple[int, ...], frame: int,
+) -> NDArray[np.generic]:
+    """Read a grid-verified scan frame in canonical RAS orientation."""
+    from nibabel.orientations import apply_orientation
+
+    scan, orientation, _ = _open_matching_scan(path, output, output_shape)
+    indices = _frame_indices(frame, scan.shape[3:]) if len(scan.shape) > 3 else ()
+    selection: tuple[slice | int, ...] = (slice(None), slice(None), slice(None), *indices)
+    return apply_orientation(scan.dataobj[selection], orientation)
+
+
+def _scan_slice(
+    scan: nibabel.Nifti1Image,
+    orientation: NDArray[np.float64],
+    axis_order: NDArray[np.intp],
+    axis_idx: int,
+    index: int,
+    frame: int,
+) -> NDArray[np.generic]:
+    """Read one native slice corresponding to canonical ``(axis_idx, index)``."""
+    from nibabel.orientations import apply_orientation
+
+    axis = int(axis_order[axis_idx])
+    native_idx = index if orientation[axis, 1] > 0 else scan.shape[axis] - 1 - index
     # A static source image may underlie every frame of a mask.
     indices = _frame_indices(frame, scan.shape[3:]) if len(scan.shape) > 3 else ()
     selection: list[slice | int] = [slice(None), slice(None), slice(None), *indices]
-    selection[axis] = slice(native_z, native_z + 1)
-    return apply_orientation(scan.dataobj[tuple(selection)], orientation)[:, :, 0]
+    selection[axis] = slice(native_idx, native_idx + 1)
+    oriented = apply_orientation(scan.dataobj[tuple(selection)], orientation)
+    if axis_idx == 0:
+        return oriented[0, :, :]
+    if axis_idx == 1:
+        return oriented[:, 0, :]
+    return oriented[:, :, 0]
+
+
+def _scan_plane(
+    path: Path, output: nibabel.Nifti1Image, output_shape: tuple[int, ...], z: int, frame: int,
+    *, axis_idx: int = 2,
+) -> NDArray[np.generic]:
+    """Check the physical grid and read the native slice for the requested canonical plane."""
+    scan, orientation, axis_order = _open_matching_scan(path, output, output_shape)
+    return _scan_slice(scan, orientation, axis_order, axis_idx, z, frame)
 
 
 def preview_output(
     path: str | Path, *, image_path: str | Path | None = None, root: str | Path | None = None,
     labels: Mapping[int, str] | None = None, names_from: OutputNamesFrom = None,
     artifact_kind: str | None = None, frame: int = 0,
+    axis: PreviewAxis = "axial", slice_index: int | None = None,
+    montage: int | None = None, window: PreviewWindow | None = None,
+    focus_label: int | None = None, grid_overlay: bool = False,
 ) -> bytes:
-    """Render one axial NIfTI slice or one PNG mask, optionally over its source image.
+    """Render NIfTI slice(s) or a PNG mask, optionally over its source image.
 
     Volumes are reoriented to RAS and shown radiologically: patient right on the
-    image left, anterior at the top. For a label mask the slice with the most
-    labeled voxels is shown, colored by label; otherwise the middle slice. A
-    scan whose values reach below -500 is shown in a soft-tissue CT window
-    (-160 to 240 HU); other scans use their 1st to 99th percentiles.
-    Overlays require matching shapes and canonical affines within 1e-5 mm; images
-    on different physical grids must be registered or resampled first.
-    Named labels appear in a legend. PNG text fields contain ``labels`` as JSON
-    and ``names_from`` as ``outputs``, ``declaration`` or ``null``.
+    image left for axial and coronal views, superior at the top for coronal and
+    sagittal views, and anterior at the top for axial views. ``axis`` selects
+    ``"axial"`` (default), ``"coronal"``, ``"sagittal"``, or ``"orthoview"``
+    (three-panel axial/coronal/sagittal). ``slice_index`` picks an explicit
+    canonical slice; ``montage`` tiles 2..25 evenly spaced slices. ``window``
+    accepts ``"soft_tissue"``, ``"lung"``, ``"bone"``, ``"brain"``, ``"liver"``
+    or ``[low, high]``. ``focus_label`` isolates one label and ``grid_overlay``
+    draws a millimeter coordinate grid.
 
     Raises:
         FileNotFoundError: A path does not exist.
-        ValueError: Unsupported format, image size or mismatched overlay grids.
+        ValueError: Unsupported format, invalid preview options or mismatched overlay grids.
         ImportError: nibabel or Pillow is not installed.
     """
     png, _ = preview_with_summary(
         path, image_path=image_path, root=root, labels=labels, names_from=names_from,
-        artifact_kind=artifact_kind, frame=frame,
+        artifact_kind=artifact_kind, frame=frame, axis=axis, slice_index=slice_index,
+        montage=montage, window=window, focus_label=focus_label, grid_overlay=grid_overlay,
     )
     return png
 
 
-def _qc_slice(data: NDArray[np.generic], label: int, boundary: bool) -> int:
+def _qc_slice(data: NDArray[np.generic], label: int, boundary: bool, axis_idx: int = 2) -> int:
     """Select a flagged structure in canonical space, showing an edge when requested."""
     if label == 0:
-        return data.shape[2] // 2
+        return data.shape[axis_idx] // 2
     selected = data == label
     if boundary:
         # Keep the six outer faces only. The original mask is never modified.
         selected[1:-1, 1:-1, 1:-1] = False
     if not selected.any():
         raise ValueError("Flagged label or boundary changed after measurement")
-    return _most_foreground_slice(selected)
+    return _most_foreground_slice(selected, axis_idx=axis_idx)
+
+
+def _slice_2d(data: NDArray[np.generic], axis_idx: int, index: int) -> NDArray[np.generic]:
+    if axis_idx == 0:
+        return data[index, :, :]
+    if axis_idx == 1:
+        return data[:, index, :]
+    return data[:, :, index]
+
+
+def _plane_spacings(spacing_mm: list[float], axis_idx: int) -> tuple[float, float]:
+    """Return ``(col_mm, row_mm)`` for ``_display(_slice_2d(data, axis_idx, idx))``."""
+    dx, dy, dz = spacing_mm[:3]
+    if axis_idx == 0:
+        return (dy, dz)
+    if axis_idx == 1:
+        return (dx, dz)
+    return (dx, dy)
+
+
+def _render_plane(
+    plane: NDArray[np.float64],
+    label_plane: NDArray[np.generic] | None,
+    *,
+    has_image: bool,
+    window_range: tuple[float, float] | None,
+    focus_label: int | None,
+) -> tuple[NDArray[np.uint8], NDArray[np.uint8], NDArray[np.bool_] | None]:
+    """Window a 2D grayscale plane and blend optional segmentation label colors."""
+    import numpy as np
+
+    if window_range is not None:
+        low, high = window_range
+    else:
+        finite = plane[np.isfinite(plane)]
+        if has_image and finite.size and float(finite.min()) < -500:
+            low, high = _CT_WINDOW
+        elif finite.size:
+            low, high = float(np.percentile(finite, 1)), float(np.percentile(finite, 99))
+        else:
+            low, high = 0.0, 1.0
+    gray = np.clip((plane - low) / max(high - low, 1e-6), 0, 1)
+    np.nan_to_num(gray, copy=False)
+    gray *= 255
+    rgb = np.empty((*gray.shape, 3), dtype=np.uint8)
+    rgb[:] = gray[:, :, None]
+    selected: NDArray[np.bool_] | None = None
+    if label_plane is not None:
+        if focus_label == 0:
+            selected = np.zeros(label_plane.shape, dtype=bool)
+        elif focus_label is not None:
+            selected = label_plane == focus_label
+        else:
+            selected = label_plane != 0
+        # Reduce in the label's own dtype so even values above int64 match the legend.
+        indices = np.remainder(label_plane[selected], len(_PALETTE)).astype(np.intp)
+        colors = (0.55 * np.asarray(_PALETTE))[indices]
+        colors += 0.45 * gray[selected, None]
+        rgb[selected] = colors
+    return gray.astype(np.uint8), rgb, selected
+
+
+def _fit_size(
+    raw_w: int, raw_h: int, col_mm: float, row_mm: float, max_side: int, output: Path,
+) -> tuple[int, int]:
+    width, height = raw_w * col_mm, raw_h * row_mm
+    if not (math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0):
+        raise ValueError(f"{output} has invalid spatial zooms ({col_mm}, {row_mm})")
+    scale = max_side / max(width, height)
+    return (max(1, round(width * scale)), max(1, round(height * scale)))
+
+
+def _draw_grid_overlay(
+    picture: Image.Image, width_mm: float, height_mm: float,
+) -> Image.Image:
+    """Draw a millimeter reference grid and spacing caption on a rendered 2D image."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    longest_mm = max(width_mm, height_mm)
+    step_mm = _GRID_STEPS_MM[-1]
+    for candidate in _GRID_STEPS_MM:
+        if longest_mm / candidate <= 10.0:
+            step_mm = candidate
+            break
+    px_per_mm_x = picture.width / width_mm
+    px_per_mm_y = picture.height / height_mm
+    overlay = picture.convert("RGBA")
+    grid_layer = Image.new("RGBA", overlay.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(grid_layer)
+    line_color = (220, 220, 220, 96)
+    pos_mm = float(step_mm)
+    while pos_mm < width_mm:
+        x = round(pos_mm * px_per_mm_x)
+        draw.line([(x, 0), (x, picture.height - 1)], fill=line_color, width=1)
+        pos_mm += step_mm
+    pos_mm = float(step_mm)
+    while pos_mm < height_mm:
+        y = round(pos_mm * px_per_mm_y)
+        draw.line([(0, y), (picture.width - 1, y)], fill=line_color, width=1)
+        pos_mm += step_mm
+    font = ImageFont.load_default(size=12)
+    caption = f"Grid: {step_mm} mm"
+    text_w = int(draw.textlength(caption, font=font))
+    box_h = 18
+    y0 = max(0, picture.height - box_h - 4)
+    draw.rectangle((4, y0, min(picture.width - 1, 12 + text_w), y0 + box_h), fill=(0, 0, 0, 160))
+    draw.text((8, y0 + 2), caption, font=font, fill=(255, 255, 255, 230))
+    return Image.alpha_composite(overlay, grid_layer).convert("RGB")
+
+
+def _montage_indices(
+    data: NDArray[np.generic], axis_idx: int, count: int,
+    *, mask: bool, focus_label: int | None,
+) -> list[int]:
+    """Select ``count`` evenly spaced canonical slice indices spanning foreground or volume."""
+    import numpy as np
+
+    axis_len = data.shape[axis_idx]
+    lo, hi = 0, axis_len - 1
+    if mask:
+        other = tuple(i for i in range(3) if i != axis_idx)
+        target = (data == focus_label) if focus_label not in (None, 0) else (data != 0)
+        present = np.flatnonzero(target.any(axis=other))
+        if present.size > 0:
+            lo, hi = int(present[0]), int(present[-1])
+    raw = np.linspace(lo, hi, count)
+    return [max(0, min(axis_len - 1, round(float(v)))) for v in raw]
+
+
+def _render_montage(
+    output: Path,
+    volume: nibabel.Nifti1Image,
+    data: NDArray[np.generic],
+    summary: OutputSummary,
+    *,
+    axis_idx: int,
+    montage: int,
+    image_path: Path | None,
+    frame: int,
+    window_range: tuple[float, float] | None,
+    focus_label: int | None,
+    grid_overlay: bool,
+) -> Image.Image:
+    """Render a multi-slice tiled grid along one canonical axis."""
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+
+    mask = summary["kind"] == "labels"
+    indices = _montage_indices(data, axis_idx, montage, mask=mask, focus_label=focus_label)
+    scan_info = _open_matching_scan(image_path, volume, data.shape) if image_path else None
+    col_mm, row_mm = _plane_spacings(summary["spacing_mm"], axis_idx)
+    tile_side = 256 if montage <= 9 else 192 if montage <= 16 else 160
+    planes: list[tuple[int, NDArray[np.float64], NDArray[np.generic] | None]] = []
+    for idx in indices:
+        lbl = _display(_slice_2d(data, axis_idx, idx)) if mask else None
+        if scan_info is not None:
+            scan, orientation, axis_order = scan_info
+            sl = _scan_slice(scan, orientation, axis_order, axis_idx, idx, frame)
+            plane = _display(sl).astype(np.float64)
+        elif lbl is not None:
+            plane = np.zeros(lbl.shape, dtype=np.float64)
+        else:
+            plane = _display(_slice_2d(data, axis_idx, idx)).astype(np.float64)
+        planes.append((idx, plane, lbl))
+
+    # Share one consistent intensity window across every tile in the montage.
+    shared_window = window_range
+    if shared_window is None and (scan_info is not None or not mask):
+        all_finite = np.concatenate([p[np.isfinite(p)] for _, p, _ in planes])
+        if scan_info is not None and all_finite.size and float(all_finite.min()) < -500:
+            shared_window = _CT_WINDOW
+        elif all_finite.size:
+            shared_window = (
+                float(np.percentile(all_finite, 1)), float(np.percentile(all_finite, 99)),
+            )
+
+    sharp = mask and scan_info is None
+    mode = Image.Resampling.NEAREST if sharp else Image.Resampling.BILINEAR
+    cols = math.ceil(math.sqrt(montage))
+    rows = math.ceil(montage / cols)
+    gap, header_h = 4, 20
+    letter = _AXIS_LETTER[axis_idx]
+    font = ImageFont.load_default(size=13)
+    tiles: list[tuple[int, Image.Image]] = []
+    tile_w, tile_h = 1, 1
+    for idx, plane, lbl in planes:
+        _, rgb, _ = _render_plane(
+            plane, lbl, has_image=scan_info is not None,
+            window_range=shared_window, focus_label=focus_label,
+        )
+        pic = Image.fromarray(rgb)
+        size = _fit_size(pic.width, pic.height, col_mm, row_mm, tile_side, output)
+        pic = pic.resize(size, mode)
+        if grid_overlay:
+            pic = _draw_grid_overlay(pic, plane.shape[1] * col_mm, plane.shape[0] * row_mm)
+        tile_w, tile_h = max(tile_w, pic.width), max(tile_h, pic.height)
+        tiles.append((idx, pic))
+
+    cell_w, cell_h = tile_w, tile_h + header_h
+    canvas = Image.new("RGB", (cols * cell_w + (cols - 1) * gap, rows * cell_h + (rows - 1) * gap))
+    draw = ImageDraw.Draw(canvas)
+    for pos, (idx, pic) in enumerate(tiles):
+        r, c = divmod(pos, cols)
+        x0 = c * (cell_w + gap)
+        y0 = r * (cell_h + gap)
+        draw.text((x0 + 4, y0 + 2), f"{letter}={idx}", font=font, fill="white")
+        canvas.paste(pic, (x0 + (tile_w - pic.width) // 2, y0 + header_h))
+    return canvas
+
+
+def _render_orthoview(
+    output: Path,
+    volume: nibabel.Nifti1Image,
+    data: NDArray[np.generic],
+    summary: OutputSummary,
+    *,
+    image_path: Path | None,
+    frame: int,
+    window_range: tuple[float, float] | None,
+    focus_label: int | None,
+    grid_overlay: bool,
+) -> Image.Image:
+    """Render axial, coronal and sagittal views side by side around the structure center."""
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+
+    mask = summary["kind"] == "labels"
+    scan_info = _open_matching_scan(image_path, volume, data.shape) if image_path else None
+    indices: list[int] = []
+    for axis_idx in (2, 1, 0):
+        if focus_label is not None:
+            indices.append(_qc_slice(data, focus_label, False, axis_idx=axis_idx))
+        elif mask:
+            indices.append(_most_foreground_slice(data, axis_idx=axis_idx))
+        else:
+            indices.append(data.shape[axis_idx] // 2)
+
+    views: list[tuple[str, int, int, NDArray[np.float64], NDArray[np.generic] | None]] = []
+    for title, axis_idx, idx in zip(
+        ("Axial", "Coronal", "Sagittal"), (2, 1, 0), indices, strict=True,
+    ):
+        lbl = _display(_slice_2d(data, axis_idx, idx)) if mask else None
+        if scan_info is not None:
+            scan, orientation, axis_order = scan_info
+            sl = _scan_slice(scan, orientation, axis_order, axis_idx, idx, frame)
+            plane = _display(sl).astype(np.float64)
+        elif lbl is not None:
+            plane = np.zeros(lbl.shape, dtype=np.float64)
+        else:
+            plane = _display(_slice_2d(data, axis_idx, idx)).astype(np.float64)
+        views.append((title, axis_idx, idx, plane, lbl))
+
+    shared_window = window_range
+    if shared_window is None and (scan_info is not None or not mask):
+        all_finite = np.concatenate([p[np.isfinite(p)] for _, _, _, p, _ in views])
+        if scan_info is not None and all_finite.size and float(all_finite.min()) < -500:
+            shared_window = _CT_WINDOW
+        elif all_finite.size:
+            shared_window = (
+                float(np.percentile(all_finite, 1)), float(np.percentile(all_finite, 99)),
+            )
+
+    sharp = mask and scan_info is None
+    mode = Image.Resampling.NEAREST if sharp else Image.Resampling.BILINEAR
+    panel_side, heading, gap = 384, 28, 8
+    font = ImageFont.load_default(size=15)
+    rendered_panels: list[tuple[str, Image.Image]] = []
+    for title, axis_idx, idx, plane, lbl in views:
+        col_mm, row_mm = _plane_spacings(summary["spacing_mm"], axis_idx)
+        _, rgb, _ = _render_plane(
+            plane, lbl, has_image=scan_info is not None,
+            window_range=shared_window, focus_label=focus_label,
+        )
+        pic = Image.fromarray(rgb)
+        size = _fit_size(pic.width, pic.height, col_mm, row_mm, panel_side, output)
+        pic = pic.resize(size, mode)
+        if grid_overlay:
+            pic = _draw_grid_overlay(pic, plane.shape[1] * col_mm, plane.shape[0] * row_mm)
+        rendered_panels.append((f"{title} ({_AXIS_LETTER[axis_idx]}={idx})", pic))
+
+    total_w = 3 * panel_side + 2 * gap
+    canvas = Image.new("RGB", (total_w, heading + panel_side))
+    draw = ImageDraw.Draw(canvas)
+    for pos, (caption, pic) in enumerate(rendered_panels):
+        x0 = pos * (panel_side + gap)
+        draw.text((x0 + 8, heading // 2), caption, font=font, anchor="lm", fill="white")
+        canvas.paste(
+            pic,
+            (x0 + (panel_side - pic.width) // 2, heading + (panel_side - pic.height) // 2),
+        )
+    return canvas
 
 
 def _qc_panel(
     source: Image.Image, overlay: Image.Image, selected: NDArray[np.bool_],
     size: tuple[int, int], summary: OutputSummary, focus: int, index: int,
+    *, col_mm: float = 1.0, row_mm: float = 1.0, grid_overlay: bool = False,
 ) -> Image.Image:
     """Show a clean reference and the selected label with the same orientation and window."""
     from medmlx_core.postprocess import binary_mask_slices
@@ -438,7 +1003,12 @@ def _qc_panel(
     offset = ((side - width) // 2, heading + (side - height) // 2)
     box = binary_mask_slices(selected)
     canvas = Image.new("RGB", (2 * side + gap if box else side, heading + side))
-    canvas.paste(source.resize(size, Image.Resampling.BILINEAR), offset)
+    source_panel = source.resize(size, Image.Resampling.BILINEAR)
+    if grid_overlay:
+        source_panel = _draw_grid_overlay(
+            source_panel, source.width * col_mm, source.height * row_mm,
+        )
+    canvas.paste(source_panel, offset)
     draw = ImageDraw.Draw(canvas)
     font = ImageFont.load_default(size=16)
     title = f"Source   /   Axial slice {index + 1} of {summary['shape'][2]}"
@@ -460,6 +1030,8 @@ def _qc_panel(
         y = max(0.0, min(source.height - h, (rows.start + rows.stop - h) / 2))
         view = (x, y, x + w, y + h)
         overlay = overlay.resize(size, Image.Resampling.BILINEAR, box=view)
+        if grid_overlay:
+            overlay = _draw_grid_overlay(overlay, w * col_mm, h * row_mm)
         sx, sy = width / source.width, height / source.height
         left, top = offset[0] + x * sx, offset[1] + y * sy
         draw.rectangle((left, top, left + w * sx - 1, top + h * sy - 1),
@@ -467,6 +1039,10 @@ def _qc_panel(
         detail = f"   /   {zoom}x detail"
     else:
         overlay = overlay.resize(size, Image.Resampling.BILINEAR)
+        if grid_overlay:
+            overlay = _draw_grid_overlay(
+                overlay, source.width * col_mm, source.height * row_mm,
+            )
     canvas.paste(overlay, (side + gap + offset[0], offset[1]))
     row = next((item for item in summary["labels"] if item["value"] == focus), None)
     if row is None:
@@ -486,6 +1062,9 @@ def preview_with_summary(
     labels: Mapping[int, str] | None, names_from: OutputNamesFrom,
     artifact_kind: str | None = None, frame: int = 0,
     focus_label: int | None = None, boundary: bool = False,
+    axis: PreviewAxis = "axial", slice_index: int | None = None,
+    montage: int | None = None, window: PreviewWindow | None = None,
+    grid_overlay: bool = False,
 ) -> tuple[bytes, OutputSummary]:
     """Render a PNG and return the summary used to choose its slice, colors and legend."""
     import numpy as np
@@ -494,8 +1073,30 @@ def preview_with_summary(
         from PIL import Image
     except ImportError as error:
         raise ImportError(_MISSING.format(name="Pillow", extra="all")) from error
+    if axis not in ("axial", "coronal", "sagittal", "orthoview"):
+        raise ValueError(
+            f"Unsupported preview axis {axis!r}; choose axial, coronal, sagittal or orthoview"
+        )
+    window_range = _resolve_window(window)
+    if montage is not None and (type(montage) is not int or not 2 <= montage <= 25):
+        raise ValueError("montage must be an integer between 2 and 25")
+    if slice_index is not None and type(slice_index) is not int:
+        raise ValueError("slice_index must be an integer")
+    if axis == "orthoview" and (slice_index is not None or montage is not None):
+        raise ValueError("slice_index and montage are not supported with axis='orthoview'")
+    if slice_index is not None and montage is not None:
+        raise ValueError("Choose either slice_index or montage")
+    if type(grid_overlay) is not bool:
+        raise ValueError("grid_overlay must be a boolean")
+
     output = _resolve(path, root)
     if output.suffix.lower() == ".png":
+        if (axis != "axial" or slice_index is not None or montage is not None
+                or window is not None or focus_label is not None or grid_overlay):
+            raise ValueError(
+                "3D preview options (axis, slice_index, montage, window, focus_label, "
+                "grid_overlay) require a NIfTI volume"
+            )
         _frame_indices(frame, ())
         background = None if image_path is None else _resolve(image_path, root)
         return _pixel_preview(output, background, labels, artifact_kind, names_from)
@@ -504,63 +1105,73 @@ def preview_with_summary(
     summary = _summarize(output, volume, data, labels, artifact_kind, axes, frame)
     summary["names_from"] = names_from
     mask = summary["kind"] == "labels"
-    if focus_label is not None:
-        if focus_label == 0 and summary["labels"]:
-            raise ValueError("Focus label 0 requires an empty mask")
-        index = _qc_slice(data, focus_label, boundary)
-        summary["axial_index"] = index
+    resolved_image = None if image_path is None else _resolve(image_path, root)
+    if resolved_image is not None and artifact_kind is not None and not mask:
+        raise ValueError("An overlay requires a mask output")
+    if focus_label is not None and focus_label == 0 and summary["labels"]:
+        raise ValueError("Focus label 0 requires an empty mask")
+
+    if axis == "orthoview":
+        picture = _render_orthoview(
+            output, volume, data, summary, image_path=resolved_image, frame=frame,
+            window_range=window_range, focus_label=focus_label, grid_overlay=grid_overlay,
+        )
+        return _encode_preview(picture, summary), summary
+
+    axis_idx = _AXIS_INDEX[axis]
+    if montage is not None:
+        picture = _render_montage(
+            output, volume, data, summary, axis_idx=axis_idx, montage=montage,
+            image_path=resolved_image, frame=frame, window_range=window_range,
+            focus_label=focus_label, grid_overlay=grid_overlay,
+        )
+        return _encode_preview(picture, summary), summary
+
+    if slice_index is not None:
+        if not 0 <= slice_index < data.shape[axis_idx]:
+            raise ValueError(
+                f"slice_index {slice_index} outside valid range 0..{data.shape[axis_idx] - 1} "
+                f"for {axis} axis"
+            )
+        index = slice_index
+    elif focus_label is not None:
+        index = _qc_slice(data, focus_label, boundary, axis_idx=axis_idx)
+        if axis_idx == 2:
+            summary["axial_index"] = index
     else:
-        index = _most_foreground_slice(data) if mask else data.shape[2] // 2
-    label_plane = _display(data[:, :, index]) if mask else None
-    if image_path is not None:
-        if artifact_kind is not None and not mask:
-            raise ValueError("An overlay requires a mask output")
-        scan = _scan_plane(_resolve(image_path, root), volume, data.shape, index, frame)
+        index = (
+            _most_foreground_slice(data, axis_idx=axis_idx) if mask else data.shape[axis_idx] // 2
+        )
+
+    label_plane = _display(_slice_2d(data, axis_idx, index)) if mask else None
+    if resolved_image is not None:
+        scan = _scan_plane(resolved_image, volume, data.shape, index, frame, axis_idx=axis_idx)
         plane = _display(scan).astype(np.float64)
     elif label_plane is not None:
-        plane = np.zeros(label_plane.shape)
+        plane = np.zeros(label_plane.shape, dtype=np.float64)
     else:
-        plane = _display(data[:, :, index]).astype(np.float64)
-    finite = plane[np.isfinite(plane)]
-    if image_path is not None and finite.size and float(finite.min()) < -500:
-        low, high = _CT_WINDOW
-    elif finite.size:
-        low, high = float(np.percentile(finite, 1)), float(np.percentile(finite, 99))
-    else:
-        low, high = 0.0, 1.0
-    gray = np.clip((plane - low) / max(high - low, 1e-6), 0, 1)
-    np.nan_to_num(gray, copy=False)
-    gray *= 255
-    rgb = np.empty((*gray.shape, 3), dtype=np.uint8)
-    rgb[:] = gray[:, :, None]
-    selected = None
-    if label_plane is not None:
-        if focus_label == 0:
-            selected = np.zeros(label_plane.shape, dtype=bool)
-        elif focus_label is not None:
-            selected = label_plane == focus_label
-        else:
-            selected = label_plane != 0
-        # Reduce in the label's own dtype so even values above int64 match the legend.
-        indices = np.remainder(label_plane[selected], len(_PALETTE)).astype(np.intp)
-        colors = (0.55 * np.asarray(_PALETTE))[indices]
-        colors += 0.45 * gray[selected, None]
-        rgb[selected] = colors
+        plane = _display(_slice_2d(data, axis_idx, index)).astype(np.float64)
+
+    gray_u8, rgb, selected = _render_plane(
+        plane, label_plane, has_image=resolved_image is not None,
+        window_range=window_range, focus_label=focus_label,
+    )
     picture = Image.fromarray(rgb)
-    # Keep the physical aspect: columns follow x spacing, rows follow y spacing.
-    x_mm, y_mm = summary["spacing_mm"][:2]
-    width, height = picture.width * x_mm, picture.height * y_mm
-    if not (math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0):
-        raise ValueError(f"{output} has invalid spatial zooms ({x_mm}, {y_mm})")
-    scale = _PREVIEW_SIZE / max(width, height)
-    size = (max(1, round(width * scale)), max(1, round(height * scale)))
-    sharp = label_plane is not None and image_path is None
-    if focus_label is not None and selected is not None:
-        picture = _qc_panel(Image.fromarray(gray.astype(np.uint8)), picture, selected, size,
-                            summary, focus_label, index)
+    raw_w, raw_h = picture.width, picture.height
+    col_mm, row_mm = _plane_spacings(summary["spacing_mm"], axis_idx)
+    size = _fit_size(raw_w, raw_h, col_mm, row_mm, _PREVIEW_SIZE, output)
+    sharp = label_plane is not None and resolved_image is None
+    if (focus_label is not None and selected is not None
+            and axis_idx == 2 and slice_index is None):
+        picture = _qc_panel(
+            Image.fromarray(gray_u8), picture, selected, size, summary, focus_label, index,
+            col_mm=col_mm, row_mm=row_mm, grid_overlay=grid_overlay,
+        )
     else:
         mode = Image.Resampling.NEAREST if sharp else Image.Resampling.BILINEAR
         picture = picture.resize(size, mode)
+        if grid_overlay:
+            picture = _draw_grid_overlay(picture, raw_w * col_mm, raw_h * row_mm)
     return _encode_preview(picture, summary), summary
 
 
@@ -690,17 +1301,23 @@ def _series_reader() -> SimpleITK.ImageSeriesReader:
 
 def _series_info(uid: str, files: tuple[str, ...]) -> DicomHeader:
     """Read the first file's header once for the requested series metadata."""
-    import SimpleITK as sitk
+    from pydicom.errors import InvalidDicomError
+    from pydicom.filereader import dcmread
 
-    reader = sitk.ImageFileReader()
-    reader.SetFileName(files[0])
-    reader.ReadImageInformation()
+    try:
+        header = dcmread(
+            files[0], specific_tags=["Modality", "SeriesDescription"], stop_before_pixels=True,
+        )
+    except InvalidDicomError as error:
+        raise ValueError(f"Cannot read DICOM header: {files[0]}") from error
 
     def tag(key: str) -> str | None:
-        return (reader.GetMetaData(key).strip() or None) if reader.HasMetaDataKey(key) else None
+        raw = header.get(key)
+        text = "" if raw is None else str(raw).strip()
+        return text or None
 
-    return {"series_uid": uid, "modality": tag("0008|0060"),
-            "description": tag("0008|103e"), "files": len(files)}
+    return {"series_uid": uid, "modality": tag("Modality"),
+            "description": tag("SeriesDescription"), "files": len(files)}
 
 
 def _admit_dicom_directory(folder: Path) -> None:
@@ -745,15 +1362,16 @@ def _admit_dicom_files(files: tuple[str, ...]) -> None:
 
 
 def _dicom_integer(
-    reader: SimpleITK.ImageFileReader, key: str, label: str, *, default: int | None = None,
+    header: Dataset, key: str, label: str, *, default: int | None = None,
 ) -> int:
     """Read one positive integer needed to bound a DICOM file's decoded pixels."""
-    if not reader.HasMetaDataKey(key):
+    raw = header.get(key)
+    if raw is None or not str(raw).strip():
         if default is not None:
             return default
         raise ValueError(f"DICOM image has no {label} ({key})")
     try:
-        value = int(reader.GetMetaData(key).strip())
+        value = int(str(raw).strip())
     except ValueError as error:
         raise ValueError(f"DICOM image has invalid {label} ({key})") from error
     if value <= 0:
@@ -771,27 +1389,20 @@ def _slice_position(values: Sequence[str | float]) -> tuple[float, float, float]
     return position
 
 
-def _dicom_positions(
-    reader: SimpleITK.ImageFileReader, name: str, frames: int,
-) -> list[tuple[float, float, float]]:
-    """Read source slice origins without decoding pixels or inferring missing positions."""
+def _dicom_positions(header: Dataset, frames: int) -> list[tuple[float, float, float]]:
+    """Read source slice origins from an already-parsed DICOM header without re-opening it."""
     if frames == 1:
-        if not reader.HasMetaDataKey("0020|0032"):
+        origin = header.get("ImagePositionPatient")
+        if origin is None:
             raise ValueError("Cannot verify DICOM slice spacing without Image Position (Patient)")
-        return [_slice_position(reader.GetMetaData("0020|0032").split("\\"))]
+        return [_slice_position(cast(Sequence[str | float], origin))]
 
-    from pydicom.dataset import Dataset
-    from pydicom.filereader import dcmread
-
-    header = dcmread(
-        name, specific_tags=["PerFrameFunctionalGroupsSequence"], stop_before_pixels=True,
-    )
-    groups = cast(Sequence[Dataset], header.get("PerFrameFunctionalGroupsSequence", ()))
+    groups = cast("Sequence[Dataset]", header.get("PerFrameFunctionalGroupsSequence", ()))
     if len(groups) != frames:
         raise ValueError("Cannot verify DICOM slice spacing without per-frame positions")
     positions: list[tuple[float, float, float]] = []
     for group in groups:
-        planes = cast(Sequence[Dataset], group.get("PlanePositionSequence", ()))
+        planes = cast("Sequence[Dataset]", group.get("PlanePositionSequence", ()))
         if len(planes) != 1:
             raise ValueError("Cannot verify DICOM slice spacing without a frame plane position")
         origin = cast(Sequence[float], planes[0].get("ImagePositionPatient", ()))
@@ -800,20 +1411,22 @@ def _dicom_positions(
 
 
 def _admit_dicom_decode(files: tuple[str, ...]) -> list[tuple[float, float, float]]:
-    """Bound decoded pixels and collect ordered slice positions before reading the series."""
-    import SimpleITK as sitk
+    """Bound decoded pixels and collect slice positions in a single pass per DICOM file."""
+    from pydicom.errors import InvalidDicomError
+    from pydicom.filereader import dcmread
 
-    reader = sitk.ImageFileReader()
     decoded_bytes = 0
     positions: list[tuple[float, float, float]] = []
     for name in files:
-        reader.SetFileName(name)
-        reader.ReadImageInformation()
-        rows = _dicom_integer(reader, "0028|0010", "rows")
-        columns = _dicom_integer(reader, "0028|0011", "columns")
-        frames = _dicom_integer(reader, "0028|0008", "number of frames", default=1)
-        samples = _dicom_integer(reader, "0028|0002", "samples per pixel", default=1)
-        bits = _dicom_integer(reader, "0028|0100", "bits allocated")
+        try:
+            header = dcmread(name, specific_tags=_DECODE_TAGS, stop_before_pixels=True)
+        except InvalidDicomError as error:
+            raise ValueError(f"Cannot read DICOM header: {name}") from error
+        rows = _dicom_integer(header, "Rows", "rows")
+        columns = _dicom_integer(header, "Columns", "columns")
+        frames = _dicom_integer(header, "NumberOfFrames", "number of frames", default=1)
+        samples = _dicom_integer(header, "SamplesPerPixel", "samples per pixel", default=1)
+        bits = _dicom_integer(header, "BitsAllocated", "bits allocated")
         if rows > _MAX_SPATIAL_AXIS or columns > _MAX_SPATIAL_AXIS:
             raise ValueError(
                 f"DICOM spatial axes are limited to {_MAX_SPATIAL_AXIS}; got {rows}x{columns}"
@@ -825,8 +1438,48 @@ def _admit_dicom_decode(files: tuple[str, ...]) -> list[tuple[float, float, floa
                 f"limited to {_MAX_DECODED_BYTES} bytes"
             )
         if len(files) > 1 or frames > 1:
-            positions.extend(_dicom_positions(reader, name, frames))
+            positions.extend(_dicom_positions(header, frames))
     return positions
+
+
+def _write_dicom_nifti(image: SimpleITK.Image, destination: Path) -> None:
+    """Write a 3D/4D scalar SimpleITK image as NIfTI via parallel gzip with exact LPS->RAS."""
+    import SimpleITK as sitk
+
+    sitk_image = cast(_SitkArrayImage, image)
+    dim = sitk_image.GetDimension()
+    if sitk_image.GetNumberOfComponentsPerPixel() != 1 or dim not in (3, 4):
+        sitk.WriteImage(image, str(destination))
+        return
+    try:
+        import nibabel as nib
+        import numpy as np
+        from medmlx_core.volumes import save_nifti
+    except ImportError as error:
+        raise ImportError(_MISSING.format(name="nibabel", extra="dicom")) from error
+
+    # SimpleITK yields (z, y, x) or (t, z, y, x) C-order; reversing axes gives zero-copy F-order.
+    view = cast(_SitkArrayModule, sitk).GetArrayViewFromImage(image)
+    data = np.transpose(view, (2, 1, 0)) if dim == 3 else np.transpose(view, (3, 2, 1, 0))
+    origin = np.array(sitk_image.GetOrigin()[:3], dtype=np.float64)
+    spacing = np.array(sitk_image.GetSpacing()[:3], dtype=np.float64)
+    direction = np.array(sitk_image.GetDirection(), dtype=np.float64).reshape(dim, dim)[:3, :3]
+    affine = np.eye(4, dtype=np.float64)
+    affine[:3, :3] = direction * spacing[None, :]
+    affine[:3, 3] = origin
+    # Convert ITK LPS physical coordinates to NIfTI RAS coordinates.
+    affine[0, :] *= -1.0
+    affine[1, :] *= -1.0
+    nifti = nib.Nifti1Image(data, affine)
+    nifti.header.set_data_dtype(data.dtype)
+    nifti.header.set_xyzt_units("mm")
+    if dim == 4:
+        cast(_Nifti4DHeader, nifti.header).set_zooms(
+            tuple(float(size) for size in sitk_image.GetSpacing()[:4])
+        )
+    nifti.set_qform(affine, code=1)
+    nifti.set_sform(affine, code=1)
+    save_nifti(nifti, destination)
 
 
 def _check_slice_positions(
@@ -928,7 +1581,6 @@ def convert_dicom(
         series_uid = next(iter(series))
     if series_uid not in series:
         raise ValueError(f"Unknown series_uid {series_uid}")
-    import SimpleITK as sitk
 
     files = reader.GetGDCMSeriesFileNames(str(folder), series_uid)
     _admit_dicom_files(files)
@@ -950,7 +1602,7 @@ def convert_dicom(
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".medmlx-dicom-", dir=target.parent) as staging:
         temporary = Path(staging) / target.name
-        sitk.WriteImage(image, str(temporary))
+        _write_dicom_nifti(image, temporary)
         size = temporary.stat().st_size
         if size > MAX_OUTPUT_BYTES:
             raise ValueError(

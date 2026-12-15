@@ -4,13 +4,19 @@ build-backend = "hatchling.build"
 
 [project]
 name = "medmlx-core"
-version = "0.3.7"
+version = "0.3.8"
 description = "Shared MLX runtime for MedMLX model packages"
 readme = "README.md"
 requires-python = ">=3.13,<3.15"
 license = "Apache-2.0 AND MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Joseph Sandoval" }, { name = "Alfredo Sandoval Jr." }]
+classifiers = [
+  "Operating System :: MacOS :: MacOS X",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.13",
+  "Typing :: Typed",
+]
 dependencies = [
   "mlx>=0.32.4,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "numpy>=2.0,<3",
@@ -21,7 +27,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://medmlx.org"
-Documentation = "https://github.com/MedMLX/medmlx/blob/core-v0.3.7/packages/core/README.md"
+Documentation = "https://github.com/MedMLX/medmlx/blob/core-v0.3.8/packages/core/README.md"
 Repository = "https://github.com/MedMLX/medmlx"
 Issues = "https://github.com/MedMLX/medmlx/issues"
 

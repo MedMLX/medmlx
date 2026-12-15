@@ -45,9 +45,11 @@ def test_close_waits_for_starting_worker_and_stops_it(
     def paused_job(*, job_id: str, model_id: str, control_dir: Path,
                    process: subprocess.Popen[bytes], started_at: str,
                    version: str | None = None, is_cohort: bool = False,
+                   holds_memory: bool = True,
                    restricted_request: RestrictedRequest | None = None) -> Job:
         job = Job(job_id, model_id, control_dir, process, started_at, version=version,
-                  is_cohort=is_cohort, restricted_request=restricted_request)
+                  is_cohort=is_cohort, holds_memory=holds_memory,
+                  restricted_request=restricted_request)
         observed.append(job)
         deadline = time.monotonic() + 5
         while not ready.exists() and time.monotonic() < deadline:

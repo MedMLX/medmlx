@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import signal
 import subprocess
@@ -20,11 +21,19 @@ from uuid import uuid4
 from medmlx_core.outputs import validate_outputs
 
 from medmlx import memory
-from medmlx.payloads import CohortProgress, JobPayload, JobState, JsonValue, WorkerResponse
+from medmlx.payloads import (
+    CohortProgress,
+    JobPayload,
+    JobState,
+    JobSummaryPayload,
+    JsonValue,
+    WorkerResponse,
+)
 from medmlx.restricted import RestrictedRequest, RestrictedRoot
 
 _TERMINATE_GRACE_SECONDS = 5.0
 _LOG_TAIL_BYTES = 4000
+_SLOT_WAIT_SECONDS = 30.0
 
 # Workers execute third-party model packages. Preserve only the process, cache,
 # network, and runtime settings those packages need instead of exposing every
@@ -127,6 +136,7 @@ class Job:
     version: str | None = None
     outputs_error: str | None = None
     is_cohort: bool = False
+    holds_memory: bool = True
     restricted_request: RestrictedRequest | None = field(default=None, repr=False, compare=False)
     watcher_done: threading.Event = field(default_factory=threading.Event, init=False,
                                           repr=False, compare=False)
@@ -160,17 +170,9 @@ class Job:
         }
         # Cohort events are bounded numeric records. Ignore incomplete or corrupted lines.
         if self.is_cohort:
-            tail = _tail(self.control_dir / "cohort.jsonl", limit=65536)
-            for line in reversed(tail.split("\n")[:-1]):
-                if not line.strip():
-                    continue
-                try:
-                    progress = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(progress, dict):
-                    payload["progress"] = cast(CohortProgress, progress)
-                    break
+            progress = _latest_cohort_progress(self.control_dir)
+            if progress is not None:
+                payload["progress"] = progress
         if state != "running" and self.response is not None:
             if self.response.get("ok"):
                 payload["result"] = self.response.get("result")
@@ -182,6 +184,34 @@ class Job:
                     payload["memory_metrics"] = self.response["memory_metrics"]
                 if self.outputs_error is not None:
                     payload["outputs_error"] = self.outputs_error
+            else:
+                payload["error"] = self.response.get("error")
+        return payload
+
+    def to_summary_payload(self) -> JobSummaryPayload:
+        """Compact job record for MCP list_jobs without full result bodies or 4 KB log_tail."""
+        state = self.state
+        has_result = (
+            state != "running" and self.response is not None and bool(self.response.get("ok"))
+        )
+        payload: JobSummaryPayload = {
+            "job_id": self.job_id,
+            "model_id": self.model_id,
+            "state": state,
+            "pid": self.process.pid,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at if state != "running" else None,
+            "exit_code": self.exit_code if state != "running" else None,
+            "has_result": has_result,
+        }
+        if self.is_cohort:
+            progress = _latest_cohort_progress(self.control_dir)
+            if progress is not None:
+                payload["progress"] = progress
+        if state != "running" and self.response is not None:
+            if self.response.get("ok"):
+                if "measured_peak_memory_gb" in self.response:
+                    payload["measured_peak_memory_gb"] = self.response["measured_peak_memory_gb"]
             else:
                 payload["error"] = self.response.get("error")
         return payload
@@ -214,7 +244,7 @@ class Jobs:
         """Hold the session's staging slot across one request or a series of flat snapshots."""
         if self._restricted is None:
             raise RuntimeError("This job session does not restrict paths")
-        if not self._staging_slot.acquire(blocking=False):
+        if not self._staging_slot.acquire(timeout=max(0.0, _SLOT_WAIT_SECONDS)):
             raise RuntimeError("A restricted medical output request is already running")
         try:
             yield self._restricted
@@ -266,12 +296,17 @@ class Jobs:
         with self._lock:
             if self._closed:
                 raise RuntimeError("Cannot start a worker in a closed session")
-            active = next((job for job in self._jobs.values() if job.state == "running"), None)
-            if active is not None:
-                raise RuntimeError(
-                    f"MedMLX already has an active model run ({active.job_id}); "
-                    "wait for it to finish or cancel it before starting another."
-                )
+            if holds_memory:
+                active = [
+                    job for job in self._jobs.values()
+                    if job.state == "running" and job.holds_memory
+                ]
+                if len(active) >= memory.max_runs():
+                    ids = ", ".join(job.job_id for job in active)
+                    raise RuntimeError(
+                        f"MedMLX already has an active model run ({ids}); "
+                        "wait for it to finish or cancel it before starting another."
+                    )
             return self._start(model_id, run, arguments, holds_memory, peak_memory_gb,
                                version, channel_fd)
 
@@ -284,13 +319,15 @@ class Jobs:
         job_id = uuid4().hex[:12]
         if not holds_memory:
             job = self._launch(
-                job_id, model_id, run, arguments, None, None, channel_fd, start_watcher=False
+                job_id, model_id, run, arguments, None, None, channel_fd,
+                holds_memory=False, start_watcher=False,
             )
             threading.Thread(target=self._wait, args=(job,), daemon=True).start()
             return job
         with memory.admit(job_id, model_id, peak_memory_gb, version=version) as lock:
             job = self._launch(
-                job_id, model_id, run, arguments, lock, version, channel_fd, start_watcher=False
+                job_id, model_id, run, arguments, lock, version, channel_fd,
+                holds_memory=True, start_watcher=False,
             )
             memory.record_pid(job_id, job.process.pid)
         threading.Thread(target=self._wait, args=(job,), daemon=True).start()
@@ -299,7 +336,7 @@ class Jobs:
     def _launch(
         self, job_id: str, model_id: str, run: str, arguments: dict[str, JsonValue],
         lock: int | None, version: str | None, channel_fd: int | None,
-        *, start_watcher: bool = True,
+        *, holds_memory: bool = True, start_watcher: bool = True,
     ) -> Job:
         """Start the worker; it inherits ``lock`` so the run's memory claim ends with it."""
 
@@ -358,6 +395,7 @@ class Jobs:
             started_at=_now(),
             version=version,
             is_cohort=is_cohort,
+            holds_memory=holds_memory,
             restricted_request=restricted_request,
         )
         self._jobs[job_id] = job
@@ -433,7 +471,8 @@ class Jobs:
             # output files. No subprocess may outlive this session's job, even
             # when it ignored SIGTERM or the worker crashed before reporting.
             stop_worker_group(job.process, kill=True)
-            memory.release(job.job_id)
+            if job.holds_memory:
+                memory.release(job.job_id)
             response_path = job.control_dir / "response.json"
             if response_path.is_file():
                 # The worker owns this packet's serialization and schema; a corrupt
@@ -536,6 +575,99 @@ def _group_stopped(group: int) -> bool:
     if not states:
         return result.returncode == 1
     return result.returncode == 0 and all(state.startswith("Z") for state in states)
+
+
+def _latest_cohort_progress(control_dir: Path) -> CohortProgress | None:
+    """Return the newest complete JSON record from ``cohort.jsonl``, or None."""
+    tail = _tail(control_dir / "cohort.jsonl", limit=65536)
+    for line in reversed(tail.split("\n")[:-1]):
+        if not line.strip():
+            continue
+        try:
+            progress: object = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(progress, dict):
+            return cast(CohortProgress, progress)
+    return None
+
+
+def _finite_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def latest_job_progress(control_dir: Path) -> tuple[float, float | None, str | None] | None:
+    """Extract ``(progress, total, message)`` from cohort, training or setup logs."""
+    cohort_event = _latest_cohort_progress(control_dir)
+    if cohort_event is not None:
+        completed = _finite_number(cohort_event.get("completed"))
+        total = _finite_number(cohort_event.get("total"))
+        if completed is not None:
+            succeeded = cohort_event.get("succeeded", 0)
+            failed = cohort_event.get("failed", 0)
+            total_text = str(int(total)) if total is not None else "?"
+            msg = f"Cohort {int(completed)}/{total_text} ({succeeded} ok, {failed} failed)"
+            return completed, total, msg
+
+    progress_tail = _tail(control_dir / "progress.jsonl", limit=65536)
+    if progress_tail:
+        lines = [line for line in progress_tail.split("\n")[:-1] if line.strip()]
+        for line in reversed(lines):
+            try:
+                raw: object = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            event = cast(dict[str, object], raw)
+            raw_message = event.get("message")
+            message: str | None = raw_message if isinstance(raw_message, str) else None
+            if message is None and isinstance(event.get("stage"), str):
+                message = str(event["stage"])
+            for current_key, total_keys in (
+                ("completed", ("total",)),
+                ("step", ("total_steps", "steps", "total")),
+                ("epoch", ("total_epochs", "epochs", "total")),
+            ):
+                current = _finite_number(event.get(current_key))
+                if current is not None:
+                    total_val: float | None = None
+                    for key in total_keys:
+                        total_val = _finite_number(event.get(key))
+                        if total_val is not None:
+                            break
+                    if message is None:
+                        suffix = f"/{int(total_val)}" if total_val is not None else ""
+                        message = f"{current_key} {int(current)}{suffix}"
+                    return current, total_val, message
+            percent = _finite_number(event.get("percent"))
+            if percent is not None:
+                return percent, 100.0, message or f"{percent:.1f}%"
+            return float(len(lines)), None, message or json.dumps(event, sort_keys=True)
+
+    log_tail = _tail(control_dir / "worker.log", limit=16384)
+    if log_tail:
+        for line in reversed(log_tail.splitlines()):
+            stripped = line.strip()
+            if not stripped.startswith("{"):
+                continue
+            try:
+                raw_log: object = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(raw_log, dict):
+                continue
+            log_event = cast(dict[str, object], raw_log)
+            downloaded = _finite_number(log_event.get("bytes"))
+            if downloaded is not None:
+                total_bytes = _finite_number(log_event.get("total_bytes"))
+                raw_msg = log_event.get("message")
+                msg = raw_msg if isinstance(raw_msg, str) else None
+                return downloaded, total_bytes, msg
+    return None
 
 
 def _tail(path: Path, *, limit: int = _LOG_TAIL_BYTES) -> str:

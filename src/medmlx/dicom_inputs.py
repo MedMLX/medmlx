@@ -34,7 +34,12 @@ _SEQUENCES = {
     "t2": r"\bt2(?:w|wi|weighted)?\b",
     "flair": r"\b(?:t2)?flair\b",
     "diffusion": r"\b(?:diffusion|dwi)\b",
+    "adc": r"\b(?:adc|apparent diffusion coefficient)\b",
 }
+_EXCLUDED_IMAGE_TYPES = frozenset({
+    "LOCALIZER", "SECONDARY", "SCOUT", "TOPOGRAM", "SURVEY", "MIP", "MPR", "SUBTRACTION",
+    "REFORMATTED", "PROJECTION IMAGE", "SCREEN SAVE",
+})
 
 
 def _text(header: Dataset, key: str) -> str:
@@ -73,8 +78,19 @@ def _contrast(header: Dataset, text: str, image: ImageInput) -> None:
         image["contrast"] = "noncontrast"
 
 
-def _mr(header: Dataset, text: str, image: ImageInput) -> None:
+def _image_types(header: Dataset) -> tuple[str, ...]:
+    raw = header.get("ImageType", ())
+    if isinstance(raw, str):
+        return tuple(part.strip().upper() for part in raw.split("\\") if part.strip())
+    return tuple(
+        text for part in cast(Sequence[object], raw) if (text := str(part).strip().upper())
+    )
+
+
+def _mr(header: Dataset, text: str, types: tuple[str, ...], image: ImageInput) -> None:
     sequences = {key for key, pattern in _SEQUENCES.items() if re.search(pattern, text)}
+    if "ADC" in types[2:]:
+        sequences.add("adc")
     acquisition = _text(header, "AcquisitionContrast")
     if acquisition:
         values = {"T1": "t1", "T2": "t2", "FLUID_ATTENUATED": "flair", "DIFFUSION": "diffusion"}
@@ -83,6 +99,8 @@ def _mr(header: Dataset, text: str, image: ImageInput) -> None:
         sequences.add(values[acquisition])
     if sequences == {"t2", "flair"}:
         sequences = {"flair"}
+    elif sequences == {"diffusion", "adc"}:
+        sequences = {"adc"}
     if len(sequences) > 1:
         raise ValueError("Multiple MRI sequences")
     if sequences:
@@ -130,14 +148,21 @@ def _image(header: Dataset) -> ImageInput:
     if (modality not in classes or _text(header, "SOPClassUID") != classes[modality]
             or _text(header, "NumberOfFrames") not in {"", "1"}):
         raise ValueError("Automatic matching supports classic single-frame CT, MR and PT images")
-    kind = _text(header, "ImageType")
+    types = _image_types(header)
     raw = _text(header, "SeriesDescription").lower()
     text = re.sub(r"[^a-z0-9]+", " ", raw).strip()
     text = re.sub(r"\bnon enhanced\b", "unenhanced", text)
-    excluded = r"\b(?:locali[sz]er|scout|topogram|survey|mip|mpr|adc|subtraction)\b"
-    if ("DERIVED" in kind or "SECONDARY" in kind or "LOCALIZER" in kind
-            or re.search(excluded, text)):
+    excluded = r"\b(?:locali[sz]er|scout|topogram|survey|mip|mpr|subtraction)\b"
+    if any(token in _EXCLUDED_IMAGE_TYPES for token in types) or re.search(excluded, text):
         raise ValueError("Localizer or derived image")
+    if "DERIVED" in types:
+        is_primary = len(types) >= 2 and types[1] == "PRIMARY"
+        is_axial = len(types) >= 3 and types[2] == "AXIAL"
+        is_mr_adc = modality == "MR" and (
+            "ADC" in types[2:] or bool(re.search(_SEQUENCES["adc"], text))
+        )
+        if not (modality in {"CT", "MR"} and is_primary and (is_axial or is_mr_adc)):
+            raise ValueError("Localizer or derived image")
     image: ImageInput = {"modality": {"CT": "CT", "MR": "MRI", "PT": "PET"}[modality]}
     if modality == "PT":
         _pet(header, image)
@@ -151,11 +176,10 @@ def _image(header: Dataset) -> ImageInput:
     if modality == "MR":
         if re.search(r"\bt2\s*\*|\bt2star\b", raw):
             raise ValueError("T2* requires separate review")
-        _mr(header, text, image)
+        _mr(header, text, types, image)
     else:
         units = _text(header, "RescaleType")
         # PS3.3 C.8.2 specifies HU for original non-localizer, single-energy CT.
-        types = cast(Sequence[str], header.get("ImageType", ()))
         if _text(header, "MultienergyCTAcquisition") not in {"", "NO"}:
             raise ValueError("Check multi-energy CT reconstruction and units")
         if units == "HU" or (not units and len(types) >= 3 and types[0] == "ORIGINAL"

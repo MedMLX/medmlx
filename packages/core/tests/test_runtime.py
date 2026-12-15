@@ -192,3 +192,79 @@ def test_evaluate_and_apple_gpu_generation_helpers() -> None:
         assert runtime.apple_gpu_generation(m3) == 15
         assert runtime.supports_nax(m3) is False
         assert runtime.supports_pre_nax_simdgroup_conv(m3) is True
+
+
+@pytest.mark.parametrize(
+    ("total_gib", "expected_mib"),
+    [(None, 1024), (16, 512), (24, 512), (32, 1024), (48, 1024), (64, 2048), (128, 2048)],
+)
+def test_recommended_cache_limit_bytes_scales_with_host_memory(
+    total_gib: int | None, expected_mib: int
+) -> None:
+    if total_gib is None:
+        with patch.object(runtime, "_memory_bytes", return_value=None):
+            assert runtime.recommended_cache_limit_bytes() == expected_mib << 20
+    else:
+        assert runtime.recommended_cache_limit_bytes(total_gib << 30) == expected_mib << 20
+
+
+def test_apply_default_cache_limit_honors_env_overrides_and_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import cast
+
+    from medmlx_core.typing import MlxRuntime
+
+    limits: list[int] = []
+    backend = cast(MlxRuntime, SimpleNamespace(set_cache_limit=limits.append))
+
+    monkeypatch.delenv(runtime.CACHE_LIMIT_VARIABLE, raising=False)
+    with patch.object(runtime, "_memory_bytes", return_value=16 << 30):
+        assert runtime.apply_default_cache_limit(backend) == 512 << 20
+    assert limits == [512 << 20]
+
+    for raw, expected in [("0", 0), ("256", 256 << 20), (" 768 ", 768 << 20)]:
+        monkeypatch.setenv(runtime.CACHE_LIMIT_VARIABLE, raw)
+        assert runtime.apply_default_cache_limit(backend) == expected
+    assert limits[1:] == [0, 256 << 20, 768 << 20]
+
+    for disabled in ("unlimited", "OFF", " None "):
+        monkeypatch.setenv(runtime.CACHE_LIMIT_VARIABLE, disabled)
+        assert runtime.apply_default_cache_limit(backend) is None
+    assert len(limits) == 4
+
+    for invalid in ("-1", "1.5", "abc", "\u00b2"):
+        monkeypatch.setenv(runtime.CACHE_LIMIT_VARIABLE, invalid)
+        with pytest.raises(errors.InvalidInputError, match=runtime.CACHE_LIMIT_VARIABLE):
+            runtime.apply_default_cache_limit(backend)
+
+    # Explicit limit_bytes overrides the environment variable, and rejects negatives.
+    monkeypatch.setenv(runtime.CACHE_LIMIT_VARIABLE, "unlimited")
+    assert runtime.apply_default_cache_limit(backend, limit_bytes=64 << 20) == 64 << 20
+    assert limits[-1] == 64 << 20
+    with pytest.raises(errors.InvalidInputError, match="limit_bytes"):
+        runtime.apply_default_cache_limit(backend, limit_bytes=-1)
+
+
+def test_import_mlx_applies_cache_limit_once_per_env_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    selected: list[str] = []
+    limits: list[int] = []
+    backend = SimpleNamespace(
+        __version__="0.32.5",
+        metal=SimpleNamespace(is_available=lambda: True),
+        gpu="gpu",
+        default_device=lambda: "Device(gpu, 0)",
+        set_default_device=selected.append,
+        set_cache_limit=limits.append,
+    )
+    monkeypatch.setattr(runtime, "_default_cache_limit_key", None)
+    monkeypatch.setenv(runtime.CACHE_LIMIT_VARIABLE, "384")
+    with _darwin_arm64(backend):
+        assert runtime.import_mlx() is backend
+        assert runtime.import_mlx() is backend
+        assert limits == [384 << 20]
+        monkeypatch.setenv(runtime.CACHE_LIMIT_VARIABLE, "512")
+        assert runtime.import_mlx() is backend
+        assert limits == [384 << 20, 512 << 20]

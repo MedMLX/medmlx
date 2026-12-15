@@ -20,7 +20,7 @@ from tqdm.auto import tqdm
 
 from medmlx_core import _download_progress
 from medmlx_core.errors import AssetNotReadyError
-from medmlx_core.graph._mlx import invoke
+from medmlx_core.typing import MlxRuntime
 from medmlx_core.weights import (
     DownloadProgress,
     cached_weights,
@@ -43,6 +43,8 @@ REPRESENTATIVE_BUNDLES = [
     ("mlx-generate-ctmr-ct", "MedMLX/mlx-generate-ctmr"),
     ("radimagenet-resnet50", "MedMLX/radimagenet-mlx"),
     ("nnunet-autopet", "MedMLX/nnunet-autopet-mlx"),
+    ("merlin", "MedMLX/merlin"),
+    ("siam", "MedMLX/siam"),
 ]
 BUNDLE_LAYOUTS = {
     "mlx-generate-ctmr-ct": ("ct", "model.safetensors"),
@@ -676,6 +678,30 @@ def test_nnunet_hub_selects_only_the_named_full_training_checkpoint(
     assert cached_weights(model_id) is None
 
 
+def test_merlin_and_siam_use_exact_pinned_revisions(
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = [
+        ("merlin", "MedMLX/merlin", "1fc7897d1c4b7cef386a99eea06976a2eb60ce67"),
+        ("siam", "MedMLX/siam", "43c680354278888fd96b6ba7479522a60b468f8c"),
+    ]
+    for model_id, repo, expected_pin in expected:
+        assert weights_repo(model_id) == repo
+        assert pinned_revision(model_id) == expected_pin
+        calls: list[bool] = []
+        hub(
+            monkeypatch,
+            files("network.safetensors", calls=calls, expected_revision=expected_pin),
+            repo,
+            revision=expected_pin,
+        )
+        folder = weights_dir(model_id)
+        assert folder == cache / model_id
+        assert weights_revision(folder) == expected_pin
+        assert calls == [False]
+        assert cached_weights(model_id) == folder
+
+
 def test_siam_v4_selective_allow_patterns_and_offline_reuse(
     cache: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1247,9 +1273,15 @@ def test_real_hub_snapshot_hook_aggregates_concurrent_files_without_rendering_ba
 
 
 
+def _save_safetensors(path: Path, tensors: dict[str, mx.array]) -> None:
+    from typing import cast
+
+    cast(MlxRuntime, mx).save_safetensors(path, tensors)
+
+
 def _write(path: Path, tensors: dict[str, tuple[tuple[int, ...], float]]) -> Path:
-    invoke(
-        mx, "save_safetensors", path,
+    _save_safetensors(
+        path,
         {name: mx.full(shape, value) for name, (shape, value) in tensors.items()},
     )
     return path
@@ -1293,7 +1325,7 @@ def test_load_tensors_returns_validated_tensors(tmp_path: Path) -> None:
 
 def test_load_tensors_accepts_a_declared_non_float32_dtype(tmp_path: Path) -> None:
     path = tmp_path / "net.safetensors"
-    invoke(mx, "save_safetensors", path, {"a": mx.zeros((2,), dtype=mx.float16)})
+    _save_safetensors(path, {"a": mx.zeros((2,), dtype=mx.float16)})
 
     tensors = load_tensors(
         path, model_id="unest", label="UNesT", shapes={"a": (2,)}, dtypes={"a": mx.float16},
@@ -1329,7 +1361,7 @@ def test_load_tensors_rejects_wrong_inventory_shape_or_values(
 
 def test_load_tensors_rejects_wrong_dtype(tmp_path: Path) -> None:
     path = tmp_path / "net.safetensors"
-    invoke(mx, "save_safetensors", path, {"a": mx.zeros((2,), dtype=mx.float16)})
+    _save_safetensors(path, {"a": mx.zeros((2,), dtype=mx.float16)})
 
     with pytest.raises(AssetNotReadyError) as error:
         load_tensors(path, model_id="unest", label="UNesT", shapes={"a": (2,)})

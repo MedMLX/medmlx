@@ -142,6 +142,9 @@ _SOURCES = {
     "medsam2": _HubSource(
         "MedMLX/medsam2-ct-lesion-mlx", revision="2ff9749e8b79f41e0ed913b38b1b9e6e6534413d"
     ),
+    "merlin": _HubSource(
+        "MedMLX/merlin", revision="1fc7897d1c4b7cef386a99eea06976a2eb60ce67"
+    ),
     "mlx-generate-ctmr-ct": _HubSource(
         "MedMLX/mlx-generate-ctmr", "ct", "model.safetensors",
         revision="08f664c9b31245001cd0536e0ba91447ae77428d", companion_subfolder="mask",
@@ -494,6 +497,9 @@ _SOURCES = {
     ),
     "segresnet-renal-cect": _HubSource(
         "MedMLX/segresnet-renal-cect-mlx", revision="56338646d0f56ae39e565aabfaaec9f9aca05e70"
+    ),
+    "siam": _HubSource(
+        "MedMLX/siam", revision="43c680354278888fd96b6ba7479522a60b468f8c"
     ),
     "siam-v4": _HubSource(
         "RomainValabregue/siam-model-v04",
@@ -1126,6 +1132,21 @@ def weights_file(model_id: str, weights_path: str | os.PathLike[str] | None, fil
     return path
 
 
+_compiled_isfinite_cache: tuple[int, Callable[[mx.array], mx.array]] | None = None
+
+
+def _compiled_isfinite(mx_module: object) -> Callable[[mx.array], mx.array]:
+    """Cache the shapeless ``mx.isfinite`` graph once per ``mlx.core`` module."""
+    global _compiled_isfinite_cache
+    if _compiled_isfinite_cache is not None and _compiled_isfinite_cache[0] == id(mx_module):
+        return _compiled_isfinite_cache[1]
+    import mlx.core as mx
+
+    compiled = mx.compile(mx.isfinite, shapeless=True)
+    _compiled_isfinite_cache = (id(mx_module), compiled)
+    return compiled
+
+
 def load_tensors(
     path: Path,
     *,
@@ -1194,7 +1215,7 @@ def load_tensors(
     if floating:
         # One rank lets all checkpoint shapes share the fused NaN and infinity
         # checks. Keep separate reductions so errors still identify the tensor.
-        finite = mx.compile(mx.isfinite, shapeless=True)
+        finite = _compiled_isfinite(mx)
         checks = [mx.all(finite(mx.reshape(tensors[name], (-1,)))) for name in floating]
         runtime.eval(checks)
         for name, check in zip(floating, checks, strict=True):

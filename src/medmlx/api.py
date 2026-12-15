@@ -13,11 +13,12 @@ import json
 import math
 import re
 import struct
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from multiprocessing.connection import Connection, Pipe
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Timer
 from types import TracebackType
 from typing import Literal, Self, cast, get_args, get_origin
 
@@ -27,7 +28,7 @@ from medmlx_core.outputs import Artifact, validate_outputs
 from medmlx_core.weights import cached_weights, weights_repo
 from packaging.utils import canonicalize_name
 
-from medmlx import catalog, families, inputs, memory, output_runner, outputs, registry
+from medmlx import catalog, cohort, families, inputs, memory, output_runner, outputs, registry
 from medmlx.cohort_qc import qc_cohort as qc_cohort
 from medmlx.dicom_cohort import plan as plan_dicom_cohort
 from medmlx.jobs import Jobs
@@ -46,11 +47,13 @@ from medmlx.payloads import (
     ModelListItem,
     ModelListPayload,
     ModelReadiness,
+    ModelRecommendation,
     OutputNamesFrom,
     OutputSummary,
     PackageListPayload,
     PathCheck,
     ReadinessPayload,
+    RecommendationPayload,
     RunCheck,
     UnmatchedInputs,
     WeightsCheck,
@@ -122,9 +125,105 @@ def list_packages() -> PackageListPayload:
     }
 
 
+_SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"xray", "cxr", "radiograph", "radiographs"}),
+    frozenset({"renal", "kidney", "kidneys"}),
+    frozenset({"hepatic", "liver"}),
+    frozenset({"cardiac", "heart"}),
+    frozenset({"brain", "cerebral"}),
+    frozenset({"interactive", "promptable", "prompted", "prompt", "prompts"}),
+    frozenset({"pulmonary", "lung", "lungs"}),
+    frozenset({"tumor", "tumors", "tumour", "tumours"}),
+    frozenset({"lesion", "lesions"}),
+    frozenset({"nodule", "nodules"}),
+    frozenset({"vessel", "vessels", "vascular"}),
+    frozenset({"cyst", "cysts"}),
+    frozenset({"bleed", "hemorrhage", "haemorrhage"}),
+    frozenset({"stroke", "ischemic", "infarct", "infarction"}),
+    frozenset({"spine", "spinal", "vertebra", "vertebrae"}),
+    frozenset({"prostate", "prostatic"}),
+    frozenset({"pancreas", "pancreatic"}),
+    frozenset({"mri", "mr"}),
+)
+_SYNONYMS: dict[str, frozenset[str]] = {
+    word: group for group in _SYNONYM_GROUPS for word in group
+}
+_PHRASE_SYNONYMS: dict[str, tuple[frozenset[str], ...]] = {
+    "hcc": (
+        frozenset({"hcc"}),
+        frozenset({"hepatocellular"}),
+        frozenset({"liver", "tumor"}),
+        frozenset({"liver", "lesion"}),
+    ),
+    "pdac": (
+        frozenset({"pdac"}),
+        frozenset({"pancreas", "cancer"}),
+        frozenset({"pancreatic", "cancer"}),
+        frozenset({"pancreas", "tumor"}),
+    ),
+    "gbm": (frozenset({"gbm"}), frozenset({"glioblastoma"})),
+    "nsclc": (frozenset({"nsclc"}), frozenset({"lung", "cancer"}), frozenset({"lung", "tumor"})),
+}
+_GENERATION_INTENT = frozenset({
+    "generate", "generation", "synthetic", "synthesis", "simulate", "simulated", "diffusion",
+})
+_TASK_HINTS: dict[str, str] = {
+    "segment": "segmentation",
+    "segmentation": "segmentation",
+    "mask": "segmentation",
+    "parcellation": "segmentation",
+    "detect": "detection",
+    "detection": "detection",
+    "report": "report-generation",
+    "reports": "report-generation",
+    "findings": "report-generation",
+    "radiomics": "feature-extraction",
+    "feature": "feature-extraction",
+    "features": "feature-extraction",
+    "embedding": "feature-extraction",
+    "embeddings": "feature-extraction",
+    "generate": "generation",
+    "generation": "generation",
+    "synthetic": "generation",
+    "synthesis": "generation",
+    "simulate": "generation",
+    "simulated": "generation",
+}
+_GOAL_STOPWORDS = frozenset({
+    "a", "an", "and", "best", "clinical", "find", "for", "from", "i", "image", "images", "in",
+    "into", "me", "model", "models", "my", "need", "of", "on", "or", "run", "scan", "scans",
+    "show", "that", "the", "to", "use", "volume", "volumes", "want", "which", "with", "3d", "2d",
+})
+_REGION_MODIFIERS = frozenset({
+    "abdomen", "abdominal", "body", "chest", "head", "neck", "pelvic", "pelvis", "thoracic",
+    "torso", "whole",
+})
+_MODALITY_HINTS: dict[str, str] = {
+    "ct": "ct",
+    "cta": "ct",
+    "ctpa": "ct",
+    "cbct": "ct",
+    "mri": "mri",
+    "mr": "mri",
+    "mra": "mri",
+    "pet": "pet",
+    "xray": "radiograph",
+    "cxr": "radiograph",
+    "radiograph": "radiograph",
+    "radiographs": "radiograph",
+}
+_MODALITY_SYNONYMS: dict[str, frozenset[str]] = {
+    "ct": frozenset({"ct", "cta", "ctpa", "cbct"}),
+    "mri": frozenset({"mri", "mr", "mra"}),
+    "pet": frozenset({"pet", "fdg"}),
+    "radiograph": frozenset({"xray", "cxr", "radiograph", "radiographs"}),
+}
+
+
 def _words(text: str) -> set[str]:
     """Treat separators in provider names such as kidney_left as word boundaries."""
-    return set(re.findall(r"[^\W_]+", text.casefold()))
+    normalized = re.sub(r"\bx[- ]ray\b", "xray", text.casefold())
+    return set(re.findall(r"[^\W_]+", normalized))
 
 
 def _search_terms(field: str, text: str | None) -> set[str]:
@@ -136,23 +235,91 @@ def _search_terms(field: str, text: str | None) -> set[str]:
     return terms
 
 
+def _word_matches(words: set[str], token: str) -> bool:
+    """Whether ``words`` contains ``token`` or any synonym in its equivalence group."""
+    return bool(words & _SYNONYMS.get(token, frozenset({token})))
+
+
+def _satisfies_token(words: set[str], token: str) -> bool:
+    """Whether ``words`` satisfies ``token`` directly, by synonym, or via phrase expansion."""
+    if _word_matches(words, token):
+        return True
+    phrases = _PHRASE_SYNONYMS.get(token)
+    if phrases is None:
+        return False
+    return any(all(_word_matches(words, part) for part in phrase) for phrase in phrases)
+
+
 def _matching_labels(
     spec: registry.ModelSpec, query: set[str], output_label: set[str],
 ) -> dict[str, str] | None:
     """Return matching labels, an empty mapping for a text-only hit, or None for a miss."""
     metadata = (spec.id, spec.label, spec.task, spec.package or "", spec.summary or "")
-    remaining = query - _words(" ".join(metadata))
+    meta_words = _words(" ".join(metadata))
+    remaining = {token for token in query if not _satisfies_token(meta_words, token)}
     if output_label:
         # An exact label request for "left kidney" must exclude "kidney_cyst_left".
-        if not remaining <= output_label:
+        if not all(_satisfies_token(output_label, token) for token in remaining):
             return None
         return {str(k): name for k, name in spec.labels if _words(name) == output_label} or None
 
     # A description can mention "liver tumor" without declaring a tumor label.
     # If the metadata alone matches, only report labels matching the full query.
     required = remaining or query
-    matches = {str(k): name for k, name in spec.labels if required <= _words(name)}
+    matches = {
+        str(k): name for k, name in spec.labels
+        if all(_satisfies_token(_words(name), token) for token in required)
+    }
     return matches if matches or not remaining else None
+
+
+def _is_cached(spec: registry.ModelSpec) -> bool:
+    """Whether automatic weights are cached locally (or the model needs no weights)."""
+    if not spec.requires_weights:
+        return True
+    return _weights(spec, None, Path.cwd())["source"] == "cache"
+
+
+def _relevance_score(
+    spec: registry.ModelSpec,
+    matched_labels: dict[str, str],
+    query: set[str],
+    output_label: set[str],
+) -> float:
+    """Score search relevance so exact task and organ matches rank ahead of generators."""
+    score = 0.0
+    id_label_words = _words(f"{spec.id} {spec.label}")
+    summary_words = _words(spec.summary or "")
+    all_terms = query | output_label
+    for token in all_terms:
+        if token in id_label_words:
+            score += 18.0
+        elif _satisfies_token(id_label_words, token):
+            score += 12.0
+        elif token in summary_words:
+            score += 8.0
+        elif _satisfies_token(summary_words, token):
+            score += 5.0
+    if matched_labels:
+        score += 22.0
+        label_word_sets = [_words(name) for name in matched_labels.values()]
+        if output_label and any(words == output_label for words in label_word_sets):
+            score += 16.0
+        elif query and any(words <= query or query <= words for words in label_word_sets):
+            score += 10.0
+        # Focused models (e.g. liver-tumor specialist) slightly outrank 100-class atlas models
+        # when both match the requested organ/pathology.
+        if 0 < len(spec.labels) <= 10:
+            score += 4.0
+    if query and all(_satisfies_token(id_label_words, token) for token in query):
+        score += 20.0
+    for token in query:
+        hinted_task = _TASK_HINTS.get(token)
+        if hinted_task is not None and spec.task == hinted_task:
+            score += 25.0
+    if spec.task == "generation" and not (query & _GENERATION_INTENT):
+        score -= 35.0
+    return score
 
 
 def list_models(
@@ -160,6 +327,8 @@ def list_models(
     output_label: str | None = None, cohort: bool | None = None,
     modality: str | None = None, available_inputs: list[ImageInput] | None = None,
     dicom_series: list[DicomSeries] | None = None,
+    fits_memory: bool | None = None, cached: bool | None = None,
+    trainable: bool | None = None,
 ) -> ModelListPayload:
     """List installed model declarations and every failed declaration.
 
@@ -168,8 +337,9 @@ def list_models(
         family: Keep only models whose runtime belongs to this extra
             (``segment``, ``generate`` or ``vision``). Models outside every
             family have ``family`` of ``None`` and never match a family filter.
-        query: Match all words across ID, title, task, package, summary and at most
-            one declared output label. Word order, case and separators are ignored.
+        query: Match all words (with clinical synonym expansion) across ID, title,
+            task, package, summary and at most one declared output label. Word order,
+            case and separators are ignored.
         output_label: Require the same set of words as one complete declared label.
         cohort: True selects models with a cohort loader, False those without one.
         modality: Require this modality in an input option, including multi-image options.
@@ -179,10 +349,16 @@ def list_models(
         dicom_series: Rows from ``list_dicom_series`` in place of ``available_inputs``.
             Each option must match within one study. Returned ``dicom_matches`` give
             candidate series and proposed input arguments. No files are converted.
+        fits_memory: True keeps models whose effective peak fits available memory;
+            False keeps models whose effective peak exceeds available memory.
+        cached: True keeps models whose automatic weights are cached locally (or
+            that require no weights); False keeps models without cached weights.
+        trainable: True keeps models declaring a trainer; False keeps non-trainable ones.
 
     Returns:
-        ``models`` contains one row per matching declaration. Text searches include
-        ``matched_labels`` keyed by label value, empty for a metadata-only match.
+        ``models`` contains one row per matching declaration, ranked by relevance when
+        ``query`` or ``output_label`` is provided. Text searches include ``matched_labels``
+        keyed by label value, empty for a metadata-only match.
         Input filters return only matching options. Models without declared image
         requirements appear only when neither input filter is set. With a query
         or output label, ``unmatched_inputs`` lists unmet alternatives by study.
@@ -200,21 +376,32 @@ def list_models(
             raise ValueError("modality must be non-empty text")
     discovery = registry.discover()
     members = families.family_index(families.families())
-    rows: list[ModelListItem] = []
+    mem_snapshot = memory.ReadinessMemory() if fits_memory is not None else None
+    scored_rows: list[tuple[float, str, ModelListItem]] = []
     unmatched: list[UnmatchedInputs] = []
     for spec in discovery.models.values():
         if task is not None and spec.task != task:
             continue
         if cohort is not None and (spec.cohort is not None) != cohort:
             continue
+        if trainable is not None and (spec.train is not None) != trainable:
+            continue
+        if cached is not None and _is_cached(spec) != cached:
+            continue
+        if mem_snapshot is not None:
+            fit = mem_snapshot.check(spec.id, spec.version, spec.peak_memory_gb)["fits"]
+            if fit is not fits_memory:
+                continue
         member = members.get(_runtime_package(spec))
         if family is not None and member != family:
             continue
         row: ModelListItem = {**spec.to_payload(), "family": member}
+        matched: dict[str, str] = {}
         if terms or label_terms:
             labels = _matching_labels(spec, terms, label_terms)
             if labels is None:
                 continue
+            matched = labels
             row["matched_labels"] = labels
         if modality is not None or available is not None or groups is not None:
             options = [option for option in row.get("input_requirements", [])
@@ -225,9 +412,9 @@ def list_models(
             if groups is not None:
                 accepted, plans = inputs.dicom_matches(options, groups)
                 if explain:
-                    matched = {plan["study_uid"] for plan in plans}
+                    matched_uids = {plan["study_uid"] for plan in plans}
                     for uid, entries in groups.items():
-                        if uid not in matched:
+                        if uid not in matched_uids:
                             unmatched.append(inputs.unmet(
                                 spec.id, options, uid, [facts for _, facts in entries],
                             ))
@@ -240,7 +427,11 @@ def list_models(
             if not options:
                 continue
             row["input_requirements"] = options
-        rows.append(row)
+        score = _relevance_score(spec, matched, terms, label_terms) if (terms or label_terms) else 0
+        scored_rows.append((score, spec.id, row))
+    if terms or label_terms:
+        scored_rows.sort(key=lambda item: (-item[0], item[1]))
+    rows = [item[2] for item in scored_rows]
     result: ModelListPayload = {
         "models": rows,
         "discovery_errors": discovery.errors,
@@ -250,6 +441,221 @@ def list_models(
         result["dicom_series"] = dicom_series
     if unmatched:
         result["unmatched_inputs"] = unmatched
+    return result
+
+
+def recommend_models(
+    goal: str,
+    *,
+    modality: str | None = None,
+    available_inputs: list[ImageInput] | None = None,
+    dicom_series: list[DicomSeries] | None = None,
+    task: str | None = None,
+    fits_memory: bool = False,
+    cached_only: bool = False,
+    limit: int = 5,
+) -> RecommendationPayload:
+    """Rank installed models for a clinical imaging goal using synonyms, inputs and memory.
+
+    Args:
+        goal: Plain-English clinical description, such as ``"segment HCC on abdominal CT"``.
+        modality: Optional required input modality (e.g. ``"CT"``, ``"MRI"``).
+        available_inputs: Optional available scans to filter compatible input requirements.
+        dicom_series: Optional rows from ``list_dicom_series`` to match by study.
+        task: Optional required model task.
+        fits_memory: When True, exclude models whose peak exceeds available memory.
+        cached_only: When True, include only locally cached (or weight-free) models.
+        limit: Maximum number of top recommendations to return (1 to 25).
+
+    Raises:
+        ValueError: ``goal`` has no words, ``limit`` is out of bounds, or both
+            ``available_inputs`` and ``dicom_series`` are provided.
+    """
+    goal_words = _search_terms("goal", goal)
+    if type(limit) is not int or not 1 <= limit <= 25:
+        raise ValueError("limit must be an integer between 1 and 25")
+    if dicom_series is not None and available_inputs is not None:
+        raise ValueError("Choose either dicom_series or available_inputs")
+    groups = inputs.studies(dicom_series) if dicom_series is not None else None
+    available = inputs.inventory(available_inputs)
+    norm_modality: str | None = None
+    if modality is not None:
+        norm_modality = modality.strip().casefold()
+        if not norm_modality:
+            raise ValueError("modality must be non-empty text")
+
+    # Separate clinical content terms from natural-language filler words.
+    # Keep radiograph/xray/cxr in clinical terms because radiograph models declare no CT/MRI reqs.
+    hinted_tasks = {_TASK_HINTS[w] for w in goal_words if w in _TASK_HINTS}
+    hinted_modalities = {_MODALITY_HINTS[w] for w in goal_words if w in _MODALITY_HINTS}
+    radiograph_words = _MODALITY_SYNONYMS["radiograph"]
+    clinical_terms = {
+        w for w in goal_words
+        if w not in _GOAL_STOPWORDS
+        and w not in _TASK_HINTS
+        and (w not in _MODALITY_HINTS or w in radiograph_words)
+    }
+    search_terms = (
+        clinical_terms or {w for w in goal_words if w not in _GOAL_STOPWORDS} or goal_words
+    )
+
+    def _term_weight(term: str) -> float:
+        if term in _PHRASE_SYNONYMS:
+            return 2.0
+        if term in radiograph_words:
+            return 1.8
+        if term in _REGION_MODIFIERS:
+            return 0.4
+        return 1.0
+
+    total_term_weight = sum(_term_weight(t) for t in search_terms) or 1.0
+
+    discovery = registry.discover()
+    members = families.family_index(families.families())
+    mem_snapshot = memory.ReadinessMemory()
+    avail_bytes = memory.available_bytes()
+    available_gb = None if avail_bytes is None else round(avail_bytes / 1e9, 1)
+
+    ranked: list[tuple[float, str, ModelRecommendation]] = []
+    for spec in discovery.models.values():
+        if task is not None and spec.task != task:
+            continue
+        is_cached = _is_cached(spec)
+        if cached_only and not is_cached:
+            continue
+        mem_check = mem_snapshot.check(spec.id, spec.version, spec.peak_memory_gb)
+        model_fits = mem_check["fits"]
+        if fits_memory and model_fits is False:
+            continue
+
+        payload = spec.to_payload()
+        dicom_plans = None
+        if norm_modality is not None or available is not None or groups is not None:
+            options = [option for option in payload.get("input_requirements", [])
+                       if inputs.matches(option, norm_modality, None)]
+            if not options:
+                continue
+            if groups is not None:
+                accepted, plans = inputs.dicom_matches(options, groups)
+                if not accepted:
+                    continue
+                dicom_plans = plans
+            elif available is not None:
+                accepted = [option for option in options if inputs.matches(option, None, available)]
+                if not accepted:
+                    continue
+
+        meta_words = _words(
+            f"{spec.id} {spec.label} {spec.task} {spec.package or ''} {spec.summary or ''}"
+        )
+        id_label_words = _words(f"{spec.id} {spec.label}")
+        hit_terms = [t for t in search_terms if _satisfies_token(meta_words, t)]
+        matched_labels: dict[str, str] = {}
+        label_hits: set[str] = set()
+        for value, name in spec.labels:
+            name_words = _words(name)
+            matched_here = [t for t in search_terms if _satisfies_token(name_words, t)]
+            if matched_here:
+                label_hits.update(matched_here)
+                specific_terms = [t for t in search_terms if t not in _REGION_MODIFIERS]
+                if all(_satisfies_token(name_words, t) for t in (specific_terms or search_terms)):
+                    matched_labels[str(value)] = name
+        covered = set(hit_terms) | label_hits
+        if clinical_terms and not covered:
+            continue
+        if not covered and not (hinted_tasks and spec.task in hinted_tasks):
+            continue
+
+        reasons: list[str] = []
+        score = 0.0
+        covered_weight = sum(_term_weight(t) for t in covered)
+        score += 48.0 * (covered_weight / total_term_weight)
+        for t in covered:
+            w = _term_weight(t)
+            if t in id_label_words:
+                score += 12.0 * w
+            elif _satisfies_token(id_label_words, t):
+                score += 8.0 * w
+            elif t in meta_words:
+                score += 6.0 * w
+            else:
+                score += 4.0 * w
+        if matched_labels:
+            score += 20.0
+            sample = ", ".join(list(matched_labels.values())[:3])
+            reasons.append(f"declares matching labels ({sample})")
+        elif hit_terms:
+            reasons.append(f"matches {', '.join(sorted(hit_terms)[:4])}")
+        if hinted_tasks:
+            if spec.task in hinted_tasks:
+                score += 22.0
+                reasons.append(f"task is {spec.task}")
+            elif spec.task == "generation":
+                score -= 35.0
+        elif spec.task == "generation" and not (goal_words & _GENERATION_INTENT):
+            score -= 35.0
+        if hinted_modalities:
+            req_modalities = {
+                img["modality"].casefold()
+                for opt in payload.get("input_requirements", [])
+                for img in opt["images"].values()
+            }
+            if req_modalities & hinted_modalities or any(
+                meta_words & _MODALITY_SYNONYMS[mod] for mod in hinted_modalities
+            ):
+                score += 18.0
+                reasons.append("matches modality")
+            elif req_modalities or any(
+                meta_words & words
+                for mod, words in _MODALITY_SYNONYMS.items() if mod not in hinted_modalities
+            ):
+                score -= 30.0
+        if 0 < len(spec.labels) <= 10 and matched_labels:
+            score += 5.0
+        if model_fits is True:
+            score += 5.0
+            reasons.append("fits available memory")
+        elif model_fits is False:
+            score -= 10.0
+        if is_cached:
+            score += 3.0
+            reasons.append("weights cached" if spec.requires_weights else "weight-free")
+        if spec.cohort is not None:
+            score += 1.0
+
+        if score <= 0:
+            continue
+        rec: ModelRecommendation = {
+            "id": spec.id,
+            "label": spec.label,
+            "task": spec.task,
+            "family": members.get(_runtime_package(spec)),
+            "summary": spec.summary,
+            "score": round(score, 2),
+            "reasons": reasons,
+            "matched_labels": matched_labels,
+            "peak_memory_gb": mem_check["effective_peak_memory_gb"],
+            "fits_memory": model_fits,
+            "weights_cached": is_cached,
+            "cohort_supported": spec.cohort is not None,
+            "trainable": spec.train is not None,
+        }
+        if dicom_plans is not None:
+            rec["dicom_matches"] = dicom_plans
+        ranked.append((score, spec.id, rec))
+
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    top = [item[2] for item in ranked[:limit]]
+    result: RecommendationPayload = {
+        "goal": goal,
+        "recommendations": top,
+        "total_matches": len(ranked),
+        "available_memory_gb": available_gb,
+        "discovery_errors": discovery.errors,
+        "discovery_warnings": discovery.warnings,
+    }
+    if dicom_series is not None:
+        result["dicom_series"] = dicom_series
     return result
 
 
@@ -313,6 +719,8 @@ def describe_model(model_id: str) -> ModelDescription:
         **spec.to_payload(),
         "family": members.get(_runtime_package(spec)),
         "parameters": registry.parameters(spec),
+        "preparation_parameters": registry.preparation_parameters(spec),
+        "train_parameters": registry.train_parameters(spec),
         "instructions": inspect.getdoc(registry.resolve(spec.run)),
         "labels": {str(value): name for value, name in spec.labels} or None,
         "example_arguments": spec.example(),
@@ -442,9 +850,10 @@ def _declared_names(
 def _named_summary(
     path: str | Path, names: Mapping[int, str] | None, source: OutputNamesFrom,
     root: str | Path | None, kind: str | None = None, *, frame: int = 0,
+    image_path: str | Path | None = None,
 ) -> OutputSummary:
     summary = outputs.summarize_output(
-        path, labels=names, root=root, artifact_kind=kind, frame=frame,
+        path, labels=names, root=root, artifact_kind=kind, frame=frame, image_path=image_path,
     )
     summary["names_from"] = source
     return summary
@@ -495,7 +904,8 @@ def _job_metadata(
 
 def summarize_job_output(
     jobs: Jobs, path: str | Path, *, job_id: str | None, model_id: str | None,
-    frame: int = 0, _read_path: str | Path | None = None,
+    frame: int = 0, image_path: str | Path | None = None,
+    _read_path: str | Path | None = None, _read_image_path: str | Path | None = None,
 ) -> OutputSummary:
     """Summarize an output for the MCP server, naming labels from a session job.
 
@@ -513,6 +923,7 @@ def summarize_job_output(
         path if _read_path is None else _read_path,
         labels=names,
         names_from=source, artifact_kind=kind, frame=frame,
+        image_path=image_path if _read_path is None else _read_image_path,
         root=jobs.root if _read_path is None else None,
     )
 
@@ -521,6 +932,9 @@ def preview_job_output_with_summary(
     jobs: Jobs, path: str | Path, *, job_id: str | None, model_id: str | None,
     image_path: str | Path | None, _read_path: str | Path | None = None,
     _read_image_path: str | Path | None = None, frame: int = 0,
+    axis: outputs.PreviewAxis = "axial", slice_index: int | None = None,
+    montage: int | None = None, window: outputs.PreviewWindow | None = None,
+    focus_label: int | None = None, grid_overlay: bool = False,
 ) -> tuple[bytes, OutputSummary]:
     """Render the job preview and its structured report from the same volume and label map."""
     names, source, kind = _job_metadata(jobs, path, job_id=job_id, model_id=model_id)
@@ -529,6 +943,8 @@ def preview_job_output_with_summary(
         image_path=image_path if _read_path is None else _read_image_path,
         labels=names,
         names_from=source, artifact_kind=kind, frame=frame,
+        axis=axis, slice_index=slice_index, montage=montage,
+        window=window, focus_label=focus_label, grid_overlay=grid_overlay,
         root=jobs.root if _read_path is None else None,
     )
 
@@ -536,6 +952,7 @@ def preview_job_output_with_summary(
 def summarize_output(
     path: str | Path, *, model_id: str | None = None, root: str | Path | None = None,
     labels: Mapping[int, str] | None = None, frame: int = 0,
+    image_path: str | Path | None = None,
 ) -> OutputSummary:
     """Summarize NIfTI intensities or label volumes, or count labels in a PNG mask.
 
@@ -543,25 +960,30 @@ def summarize_output(
     zero-based frame. The fourth axis varies fastest for higher-dimensional files.
     ``model_id`` names labels from that model's declaration and sets
     ``names_from`` to ``declaration``; otherwise ``labels`` supplies names and
-    ``names_from`` is None. Relative paths resolve against ``root`` (the current
-    directory by default). ``RunResult.summarize`` names labels from a run's
-    own outputs instead.
+    ``names_from`` is None. Supply ``image_path`` on a matching 3D NIfTI grid to
+    include per-label ROI intensity statistics, 3D bounding box, centroid,
+    equivalent diameter and axial longest diameter. Relative paths resolve against
+    ``root`` (the current directory by default). ``RunResult.summarize`` names
+    labels from a run's own outputs instead.
 
     Raises:
         LookupError: ``model_id`` is unknown.
-        ValueError: Unsupported image or mask format.
+        ValueError: Unsupported image or mask format or mismatched grids.
         FileNotFoundError: ``path`` does not exist.
         ImportError: nibabel is not installed.
     """
     names, source = _declared_names(model_id, labels)
-    return _named_summary(path, names, source, root, frame=frame)
+    return _named_summary(path, names, source, root, frame=frame, image_path=image_path)
 
 
 def preview_output(
     path: str | Path, *, model_id: str | None = None, image_path: str | Path | None = None,
     root: str | Path | None = None, labels: Mapping[int, str] | None = None, frame: int = 0,
+    axis: outputs.PreviewAxis = "axial", slice_index: int | None = None,
+    montage: int | None = None, window: outputs.PreviewWindow | None = None,
+    focus_label: int | None = None, grid_overlay: bool = False,
 ) -> bytes:
-    """Render a NIfTI slice as PNG bytes with a label legend, over ``image_path`` when given.
+    """Render NIfTI slice(s) as PNG bytes with a label legend, over ``image_path`` when given.
 
     For NIfTI, frame selects the same zero-based frame in the output and any
     multiframe background. A static background applies to every output frame.
@@ -571,12 +993,14 @@ def preview_output(
 
     Raises:
         LookupError: ``model_id`` is unknown.
-        ValueError: Unsupported image format or mismatched grids.
+        ValueError: Unsupported image format, invalid preview options or mismatched grids.
         FileNotFoundError: A path does not exist.
         ImportError: nibabel or Pillow is not installed.
     """
     png, _ = preview_with_summary(
         path, model_id=model_id, image_path=image_path, root=root, labels=labels, frame=frame,
+        axis=axis, slice_index=slice_index, montage=montage, window=window,
+        focus_label=focus_label, grid_overlay=grid_overlay,
     )
     return png
 
@@ -584,11 +1008,16 @@ def preview_output(
 def preview_with_summary(
     path: str | Path, *, model_id: str | None = None, image_path: str | Path | None = None,
     root: str | Path | None = None, labels: Mapping[int, str] | None = None, frame: int = 0,
+    axis: outputs.PreviewAxis = "axial", slice_index: int | None = None,
+    montage: int | None = None, window: outputs.PreviewWindow | None = None,
+    focus_label: int | None = None, grid_overlay: bool = False,
 ) -> tuple[bytes, OutputSummary]:
     """Return the rendered PNG and measurements from the same selected frame."""
     names, source = _declared_names(model_id, labels)
     return outputs.preview_with_summary(
         path, image_path=image_path, labels=names, names_from=source, root=root, frame=frame,
+        axis=axis, slice_index=slice_index, montage=montage, window=window,
+        focus_label=focus_label, grid_overlay=grid_overlay,
     )
 
 
@@ -1098,17 +1527,27 @@ class CaseResult:
     stage_seconds: dict[str, float] = field(default_factory=dict[str, float])
     case_id: str | None = None
 
-    def summarize(self, role: str, *, frame: int = 0) -> OutputSummary:
+    def summarize(
+        self, role: str, *, frame: int = 0, image_path: str | Path | None = None,
+    ) -> OutputSummary:
         """Summarize this case's output ``role``; see ``RunResult.summarize``."""
         path, names, source, kind = _role_output(self.outputs, self.artifacts, role)
-        return _named_summary(path, names, source, self.root, kind, frame=frame)
+        return _named_summary(
+            path, names, source, self.root, kind, frame=frame, image_path=image_path,
+        )
 
-    def preview(self, role: str, image_path: str | Path | None = None, *, frame: int = 0) -> bytes:
+    def preview(
+        self, role: str, image_path: str | Path | None = None, *, frame: int = 0,
+        axis: outputs.PreviewAxis = "axial", slice_index: int | None = None,
+        montage: int | None = None, window: outputs.PreviewWindow | None = None,
+        focus_label: int | None = None, grid_overlay: bool = False,
+    ) -> bytes:
         """Render this case's output ``role``; see ``RunResult.preview``."""
         path, names, source, kind = _role_output(self.outputs, self.artifacts, role)
         return outputs.preview_output(
             path, image_path=image_path, labels=names, names_from=source, root=self.root,
-            artifact_kind=kind, frame=frame,
+            artifact_kind=kind, frame=frame, axis=axis, slice_index=slice_index,
+            montage=montage, window=window, focus_label=focus_label, grid_overlay=grid_overlay,
         )
 
     @classmethod
@@ -1168,7 +1607,9 @@ class RunResult:
         """Seconds spent in each measured provider stage."""
         return self.job.get("stage_seconds", {})
 
-    def summarize(self, role: str, *, frame: int = 0) -> OutputSummary:
+    def summarize(
+        self, role: str, *, frame: int = 0, image_path: str | Path | None = None,
+    ) -> OutputSummary:
         """Summarize the output file of ``role``, a key of ``outputs``.
 
         Label names come from this run's ``artifacts`` entry for the role, with
@@ -1183,9 +1624,16 @@ class RunResult:
             ImportError: nibabel is not installed.
         """
         path, names, source, kind = _role_output(self.outputs, self.artifacts, role)
-        return _named_summary(path, names, source, self.root, kind, frame=frame)
+        return _named_summary(
+            path, names, source, self.root, kind, frame=frame, image_path=image_path,
+        )
 
-    def preview(self, role: str, image_path: str | Path | None = None, *, frame: int = 0) -> bytes:
+    def preview(
+        self, role: str, image_path: str | Path | None = None, *, frame: int = 0,
+        axis: outputs.PreviewAxis = "axial", slice_index: int | None = None,
+        montage: int | None = None, window: outputs.PreviewWindow | None = None,
+        focus_label: int | None = None, grid_overlay: bool = False,
+    ) -> bytes:
         """Render the output file of ``role`` as PNG bytes, over ``image_path`` when given.
 
         Labels are named as in ``summarize``; a relative ``image_path`` resolves
@@ -1200,7 +1648,8 @@ class RunResult:
         path, names, source, kind = _role_output(self.outputs, self.artifacts, role)
         return outputs.preview_output(
             path, image_path=image_path, labels=names, names_from=source, root=self.root,
-            artifact_kind=kind, frame=frame,
+            artifact_kind=kind, frame=frame, axis=axis, slice_index=slice_index,
+            montage=montage, window=window, focus_label=focus_label, grid_overlay=grid_overlay,
         )
 
     @classmethod
@@ -1424,6 +1873,17 @@ def start_cohort_job(
             raise ValueError(f"Expected a unique nonempty string case_id at index {index}")
         ids.add(case_id)
     spec, arguments = _prepared_arguments(model_id, preparation)
+    # Pre-validate per-case argument signatures before launching a worker or loading weights.
+    case_sig = registry.case_signature(spec)
+    if case_sig is not None:
+        for index, case in enumerate(cases):
+            case_args = {k: v for k, v in case.items() if k != "case_id"}
+            try:
+                case_sig.bind(**case_args)
+            except TypeError as error:
+                raise ValueError(
+                    f"Invalid arguments for {model_id} case {index}: {error}"
+                ) from error
     arguments["cases"] = [dict(case) for case in cases]
     arguments["model_id"] = spec.id
     arguments["version"] = spec.version
@@ -1464,21 +1924,105 @@ def _prepared_arguments(
 
 
 class ModelSession:
-    """One resident worker. Serial submissions return the same CaseResult as a cohort."""
+    """One resident worker supporting named session methods and optional idle auto-unload."""
 
-    def __init__(self, jobs: Jobs, job_id: str, channel: Connection, load_seconds: float) -> None:
+    def __init__(
+        self,
+        jobs: Jobs,
+        job_id: str,
+        channel: Connection,
+        load_seconds: float,
+        *,
+        model_id: str = "",
+        default_method: str = "run",
+        methods: Sequence[str] = ("run",),
+        idle_timeout_seconds: float | None = None,
+        owns_jobs: bool = True,
+        on_close: Callable[[], None] | None = None,
+    ) -> None:
         self._jobs = jobs
         self._job_id = job_id
         self._channel = channel
         self._lock = Lock()
+        self._default_method = default_method
+        self._allowed_methods = cohort.SESSION_METHODS | {default_method}
+        self._idle_timeout = idle_timeout_seconds
+        self._idle_timer: Timer | None = None
+        self._in_flight = False
+        self._owns_jobs = owns_jobs
+        self._on_close = on_close
+        self._notified = False
+        self._closed = False
+        self.model_id = model_id
+        self.job_id = job_id
         self.load_seconds = load_seconds
-
-    def submit(self, **case: JsonValue) -> CaseResult:
-        """Run one case. Provider errors are returned in the case and leave the model usable."""
-        packet = json.dumps(case, allow_nan=False).encode()
+        self.methods = tuple(methods)
+        self.idle_timeout_seconds = idle_timeout_seconds
+        self.closed_reason: str | None = None
         with self._lock:
-            if self._channel.closed:
-                raise RuntimeError("Model session is closed")
+            self._arm_idle_timer()
+
+    @property
+    def closed(self) -> bool:
+        """Whether this session has finished unloading and releasing GPU memory."""
+        return self._closed
+
+    def _cancel_idle_timer(self) -> None:
+        timer = self._idle_timer
+        if timer is not None:
+            timer.cancel()
+            self._idle_timer = None
+
+    def _arm_idle_timer(self) -> None:
+        self._cancel_idle_timer()
+        if self._idle_timeout is None or self._channel.closed or self._in_flight:
+            return
+        timer = Timer(self._idle_timeout, self._on_idle_timeout)
+        timer.daemon = True
+        timer.start()
+        self._idle_timer = timer
+
+    def _notify_closed(self) -> None:
+        callback = self._on_close
+        if callback is not None and not self._notified:
+            self._notified = True
+            with suppress(Exception):
+                callback()
+
+    def _on_idle_timeout(self) -> None:
+        with self._lock:
+            if self._in_flight or self._channel.closed:
+                return
+            self._idle_timer = None
+            self.closed_reason = "idle timeout"
+            self._channel.close()
+            try:
+                with suppress(Exception):
+                    self._jobs.get(self._job_id, wait_seconds=None)
+            finally:
+                if self._owns_jobs:
+                    with suppress(Exception):
+                        self._jobs.close()
+                self._closed = True
+                self._notify_closed()
+
+    def step(self, method: str = "run", **arguments: JsonValue) -> CaseResult:
+        """Invoke one named session method on the resident model."""
+        if not isinstance(cast(object, method), str) or method not in self._allowed_methods:
+            allowed = ", ".join(sorted(self._allowed_methods))
+            raise ValueError(f"Unsupported session method {method!r}; allowed: {allowed}")
+        envelope: dict[str, JsonValue] = {
+            "__medmlx_step__": True,
+            "method": method,
+            "arguments": dict(arguments),
+        }
+        packet = json.dumps(envelope, allow_nan=False).encode()
+        with self._lock:
+            if self._channel.closed or self._closed:
+                suffix = f" ({self.closed_reason})" if self.closed_reason else ""
+                raise RuntimeError(f"Model session is closed{suffix}")
+            self._cancel_idle_timer()
+            self._in_flight = True
             try:
                 self._channel.send_bytes(packet)
                 entry = json.loads(self._channel.recv_bytes())
@@ -1488,18 +2032,37 @@ class ModelSession:
                     job = self._jobs.get(self._job_id, wait_seconds=None)
                     raise ModelRunError(job.to_payload()) from error
                 finally:
-                    self._jobs.close()
+                    if self._owns_jobs:
+                        self._jobs.close()
+                    self._closed = True
+                    self._notify_closed()
             except BaseException:
                 # An interrupted exchange cannot be paired with a subsequent request.
                 self._channel.close()
-                self._jobs.close()
+                if self._owns_jobs:
+                    self._jobs.close()
+                else:
+                    with suppress(Exception):
+                        self._jobs.cancel(self._job_id)
+                self._closed = True
+                self._notify_closed()
                 raise
+            finally:
+                self._in_flight = False
+                if not self._channel.closed:
+                    self._arm_idle_timer()
             return CaseResult.from_entry(entry, self._jobs.root)
+
+    def submit(self, **case: JsonValue) -> CaseResult:
+        """Run one case. Provider errors are returned in the case and leave the model usable."""
+        return self.step(self._default_method, **case)
 
     def close(self) -> None:
         """Finish any current submission, close the provider and wait for GPU memory release."""
         with self._lock:
+            self._cancel_idle_timer()
             if self._channel.closed:
+                self._closed = True
                 return
             self._channel.close()
             try:
@@ -1507,15 +2070,22 @@ class ModelSession:
                 if job.state != "completed":
                     raise ModelRunError(job.to_payload())
             finally:
-                self._jobs.close()
+                if self._owns_jobs:
+                    self._jobs.close()
+                self._closed = True
+                self._notify_closed()
 
     def cancel(self) -> None:
         """Stop an active submission from another thread and release the worker."""
         self._jobs.cancel(self._job_id)
         with self._lock:
+            self._cancel_idle_timer()
             if not self._channel.closed:
                 self._channel.close()
-                self._jobs.close()
+                if self._owns_jobs:
+                    self._jobs.close()
+                self._closed = True
+                self._notify_closed()
 
     def __enter__(self) -> Self:
         return self
@@ -1524,18 +2094,34 @@ class ModelSession:
         self.close()
 
 
-def open_session(
-    model_id: str, *, preparation: Mapping[str, JsonValue] | None = None,
-    root: str | Path | None = None,
-) -> ModelSession:
-    """Load a cohort-capable model once and accept cases until close or context exit.
+def _validate_idle_timeout(idle_timeout_seconds: object) -> float | None:
+    if idle_timeout_seconds is None:
+        return None
+    if (
+        isinstance(idle_timeout_seconds, bool)
+        or not isinstance(idle_timeout_seconds, int | float)
+        or not math.isfinite(float(idle_timeout_seconds))
+        or float(idle_timeout_seconds) <= 0
+    ):
+        raise ValueError("idle_timeout_seconds must be a finite positive number or None")
+    return float(idle_timeout_seconds)
 
-    The loader runs in the supervised worker with its memory reservation. Opening waits
-    for preparation. The returned session's load_seconds measures the provider loader.
-    """
+
+def open_session_in_jobs(
+    jobs: Jobs,
+    model_id: str,
+    *,
+    preparation: Mapping[str, JsonValue] | None = None,
+    idle_timeout_seconds: float | None = 300.0,
+    owns_jobs: bool = False,
+    on_close: Callable[[], None] | None = None,
+) -> ModelSession:
+    """Start a resident model session inside an existing ``Jobs`` supervisor."""
+    timeout = _validate_idle_timeout(idle_timeout_seconds)
     spec, arguments = _prepared_arguments(model_id, preparation or {})
-    jobs = Jobs(_root_directory(root))
+    default_method = registry.operation(spec)
     parent, child = Pipe()
+    job_id: str | None = None
     try:
         with child:
             arguments["channel_fd"] = child.fileno()
@@ -1543,16 +2129,62 @@ def open_session(
                 model_id, "medmlx.cohort:serve", arguments, channel_fd=child.fileno(),
                 peak_memory_gb=spec.peak_memory_gb, version=spec.version,
             )
+            job_id = job.job_id
         try:
-            load_seconds = float(json.loads(parent.recv_bytes()))
+            handshake: object = json.loads(parent.recv_bytes())
         except (EOFError, ConnectionError) as error:
-            failed = jobs.get(job.job_id, wait_seconds=None)
+            failed = jobs.get(job_id, wait_seconds=None)
             raise ModelRunError(failed.to_payload()) from error
-        return ModelSession(jobs, job.job_id, parent, load_seconds)
+        if isinstance(handshake, dict):
+            raw_handshake = cast(dict[str, object], handshake)
+            load_seconds = float(cast(int | float, raw_handshake["load_seconds"]))
+            raw_methods = cast(list[str], raw_handshake.get("methods", [default_method]))
+            methods = tuple(raw_methods)
+        else:
+            load_seconds = float(cast(int | float, handshake))
+            methods = (default_method,)
+        return ModelSession(
+            jobs,
+            job_id,
+            parent,
+            load_seconds,
+            model_id=spec.id,
+            default_method=default_method,
+            methods=methods,
+            idle_timeout_seconds=timeout,
+            owns_jobs=owns_jobs,
+            on_close=on_close,
+        )
     except BaseException:
         parent.close()
-        jobs.close()
+        if owns_jobs:
+            jobs.close()
+        elif job_id is not None:
+            with suppress(Exception):
+                jobs.cancel(job_id)
         raise
+
+
+def open_session(
+    model_id: str, *, preparation: Mapping[str, JsonValue] | None = None,
+    root: str | Path | None = None, idle_timeout_seconds: float | None = None,
+) -> ModelSession:
+    """Load a cohort-capable model once and accept named steps until close or idle timeout.
+
+    The loader runs in the supervised worker with its memory reservation. Opening waits
+    for preparation. The returned session's ``load_seconds`` measures the provider loader
+    and ``methods`` lists the supported session methods (such as ``run``, ``refine``,
+    ``set_image``, ``add_prompt``, ``propagate``, ``chat`` and ``reset``).
+    """
+    _validate_idle_timeout(idle_timeout_seconds)
+    jobs = Jobs(_root_directory(root))
+    return open_session_in_jobs(
+        jobs,
+        model_id,
+        preparation=preparation,
+        idle_timeout_seconds=idle_timeout_seconds,
+        owns_jobs=True,
+    )
 
 
 def start_cohort(

@@ -250,3 +250,36 @@ def test_cli_memory_cohort_summarize_preview_and_dicom(
     assert json.loads(capsys.readouterr().out) == {"series": []}
     assert cli.main(["convert-dicom", "empty_dcm", "scan.nii.gz", "--root", str(tmp_path)]) == 1
     _ = capsys.readouterr()
+
+
+def test_cli_formats_table_compact_json_and_siam_checkpoint(
+    model_site: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    siam = medmlx.list_checkpoints("siam")["checkpoints"]
+    assert len(siam) == 1 and siam[0]["id"] == "siam-hf" and siam[0]["model_id"] == "siam"
+
+    for command in (
+        ["models", "--family", "segment"],
+        ["packages"],
+        ["memory"],
+        ["checkpoints", "siam"],
+        ["setup"],
+        ["recommend", "threshold"],
+    ):
+        cli.main([*command, "--format", "table"])
+        table = capsys.readouterr().out
+        if command[0] == "memory":
+            assert "Memory:" in table
+        else:
+            assert "---" in table
+        cli.main([*command, "--format", "compact"])
+        compact = capsys.readouterr().out
+        assert compact.strip() and not compact.lstrip().startswith("{")
+
+    # Non-TTY defaults to JSON; TTY defaults to table.
+    cli.main(["memory"])
+    assert json.loads(capsys.readouterr().out)["max_runs"] >= 1
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    cli.main(["memory"])
+    tty_out = capsys.readouterr().out
+    assert tty_out.startswith("Memory:")

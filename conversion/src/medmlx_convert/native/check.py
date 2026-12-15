@@ -10,11 +10,11 @@ from typing import cast
 
 import numpy as np
 import torch
-from medmlx_core.graph.runtime import Session
 from medmlx_core.runtime import import_mlx
 
 from medmlx_convert.boundary import Array, as_array, as_tensors
 from medmlx_convert.evidence import OutputComparison, Verdict, compare_output
+from medmlx_convert.graph.runtime import Session
 from medmlx_convert.native.capture import convert
 from medmlx_convert.provenance import BuildSource
 

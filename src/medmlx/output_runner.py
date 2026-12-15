@@ -32,6 +32,7 @@ _PROTOCOL = 1
 _TIMEOUT_SECONDS = 120
 _LOG_TAIL_BYTES = 4000
 _MAX_RESPONSE_BYTES = 24 * 1024 * 1024
+_SLOT_WAIT_SECONDS = 30.0
 _PARSER_SLOT = threading.Lock()
 
 
@@ -90,7 +91,7 @@ def _raise_error(value: object) -> Never:
 
 def _invoke(request: dict[str, JsonValue]) -> object:
     """Run one parser request with wall-clock supervision and a bounded response."""
-    if not _PARSER_SLOT.acquire(blocking=False):
+    if not _PARSER_SLOT.acquire(timeout=max(0.0, _SLOT_WAIT_SECONDS)):
         raise OutputBusyError("A medical output request is already running")
     try:
         return _invoke_one(request)
@@ -171,20 +172,31 @@ def _labels(labels: Mapping[int, str] | None) -> JsonValue:
 def summarize_output(
     path: str | Path, *, labels: Mapping[int, str] | None, names_from: OutputNamesFrom,
     root: str | Path | None, artifact_kind: str | None = None, frame: int = 0,
+    image_path: str | Path | None = None,
 ) -> OutputSummary:
     """Summarize a NIfTI volume or PNG mask in the supervised parser process."""
     result = _invoke({
         "action": "summarize", "path": str(path), "labels": _labels(labels),
         "names_from": names_from, "artifact_kind": artifact_kind, "frame": frame,
+        "image_path": None if image_path is None else str(image_path),
         "root": None if root is None else str(root),
     })
     return cast(OutputSummary, _object(result, "summary"))
+
+
+def _window_json(window: outputs.PreviewWindow | None) -> JsonValue:
+    if window is None or isinstance(window, str):
+        return window
+    return [float(window[0]), float(window[1])]
 
 
 def preview_with_summary(
     path: str | Path, *, image_path: str | Path | None, labels: Mapping[int, str] | None,
     names_from: OutputNamesFrom, root: str | Path | None, artifact_kind: str | None = None,
     frame: int = 0, focus_label: int | None = None, boundary: bool = False,
+    axis: outputs.PreviewAxis = "axial", slice_index: int | None = None,
+    montage: int | None = None, window: outputs.PreviewWindow | None = None,
+    grid_overlay: bool = False,
 ) -> tuple[bytes, OutputSummary]:
     """Render a NIfTI or pixel-mask preview in the supervised parser process."""
     result = _object(_invoke({
@@ -192,6 +204,8 @@ def preview_with_summary(
         "image_path": None if image_path is None else str(image_path),
         "labels": _labels(labels), "names_from": names_from, "artifact_kind": artifact_kind,
         "frame": frame, "focus_label": focus_label, "boundary": boundary,
+        "axis": axis, "slice_index": slice_index, "montage": montage,
+        "window": _window_json(window), "grid_overlay": grid_overlay,
         "root": None if root is None else str(root),
     }), "preview")
     encoded = result.get("png")

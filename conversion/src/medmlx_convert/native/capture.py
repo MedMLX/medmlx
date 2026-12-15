@@ -17,8 +17,14 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
 import torch
-from medmlx_core.graph.codec import dumps
-from medmlx_core.graph.schema import (
+from medmlx_core.runtime import import_mlx
+from torch._ops import OperatorBase
+from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
+from torch.fx import Node
+
+from medmlx_convert.boundary import as_tensors
+from medmlx_convert.graph.codec import dumps
+from medmlx_convert.graph.schema import (
     Argument,
     Call,
     DType,
@@ -30,12 +36,6 @@ from medmlx_core.graph.schema import (
     Tensor,
     Value,
 )
-from medmlx_core.runtime import import_mlx
-from torch._ops import OperatorBase
-from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
-from torch.fx import Node
-
-from medmlx_convert.boundary import as_tensors
 from medmlx_convert.native.torch_ops import OPERATORS, lower_call
 
 

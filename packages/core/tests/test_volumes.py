@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import gzip
 import multiprocessing
+import os
 import signal
 import struct
 import zlib
@@ -500,3 +501,124 @@ def test_read_volume_handles_large_single_and_multimember_nii_gz(tmp_path: Path)
     loaded_multi = read_volume(multi)
     assert loaded_multi.data.flags.c_contiguous and loaded_multi.data.flags.writeable
     np.testing.assert_array_equal(loaded_multi.data, data.astype(np.float32))
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_read_volume_opens_nifti_file_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compressed: bool,
+) -> None:
+    stored = np.arange(32 * 32 * 16, dtype=np.int16).reshape(32, 32, 16)
+    file = tmp_path / "scan.nii"
+    write_nifti(file, stored, slope=0.5, intercept=-100.0)
+    if compressed:
+        gz = tmp_path / "scan.nii.gz"
+        gz.write_bytes(gzip.compress(file.read_bytes(), compresslevel=1))
+        file = gz
+
+    opens = 0
+    real_gzip_open = gzip.open
+    real_path_open = Path.open
+
+    def counting_gzip_open(filename: str | Path, mode: str = "rb") -> object:
+        nonlocal opens
+        if Path(filename) == file:
+            opens += 1
+        return real_gzip_open(filename, mode)
+
+    def counting_path_open(self: Path, mode: str = "r") -> object:
+        nonlocal opens
+        if self == file:
+            opens += 1
+        return real_path_open(self, mode)
+
+    def forbid_nib_load(*_args: object, **_kwargs: object) -> object:
+        pytest.fail("read_volume must parse and stream directly without nibabel.load")
+
+    monkeypatch.setattr(nib, "load", forbid_nib_load)
+    if compressed:
+        monkeypatch.setattr(gzip, "open", counting_gzip_open)
+    else:
+        monkeypatch.setattr(Path, "open", counting_path_open)
+
+    loaded = read_volume(file)
+    assert opens == 1
+    np.testing.assert_array_equal(loaded.data, stored.astype(np.float32) * 0.5 - 100.0)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permission checks")
+@pytest.mark.parametrize("compressed", [False, True])
+def test_read_volume_maps_unreadable_open_error_to_invalid_input(
+    tmp_path: Path, compressed: bool,
+) -> None:
+    file = tmp_path / "unreadable.nii"
+    write_nifti(file, np.zeros((2, 2, 2), dtype=np.float32))
+    if compressed:
+        gz = tmp_path / "unreadable.nii.gz"
+        gz.write_bytes(gzip.compress(file.read_bytes(), compresslevel=1))
+        file = gz
+    file.chmod(0o000)
+    try:
+        with pytest.raises(InvalidInputError, match=r"^scan is not a readable NIfTI file"):
+            read_volume(file, role="scan")
+    finally:
+        file.chmod(0o600)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("suffix", [".nii", ".nii.gz"])
+@pytest.mark.parametrize(
+    ("shape", "dtype"),
+    [((128, 128, 260), np.float32), ((128, 128, 130, 4), np.int16)],
+    ids=["3d-gt16MiB", "4d-gt16MiB"],
+)
+def test_save_nifti_slabbed_c_to_f_matches_nibabel_bit_for_bit(
+    tmp_path: Path,
+    version: int,
+    suffix: str,
+    shape: tuple[int, ...],
+    dtype: type[np.generic],
+) -> None:
+    data = (np.arange(int(np.prod(shape)), dtype=np.int64) % 97).astype(dtype).reshape(shape)
+    assert data.flags.c_contiguous and not data.flags.f_contiguous
+    assert data.nbytes >= 16 << 20
+    affine = np.diag([0.75, 0.85, 2.0, 1.0])
+    affine[:3, 3] = [-10.0, 20.0, -30.0]
+    image_cls = nib.Nifti1Image if version == 1 else nib.Nifti2Image
+    ref_image = image_cls(data, affine)
+    out_image = image_cls(data, affine)
+    cast(NiftiHeader, ref_image.header).set_xyzt_units("mm")
+    cast(NiftiHeader, out_image.header).set_xyzt_units("mm")
+
+    ref_path = tmp_path / f"ref{suffix}"
+    out_path = tmp_path / f"out{suffix}"
+    _NIB.save(ref_image, ref_path)
+    save_nifti(out_image, out_path)
+
+    raw_ref = ref_path.read_bytes()
+    raw_out = out_path.read_bytes()
+    if suffix == ".nii.gz":
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        decompressed = decoder.decompress(raw_out)
+        assert decoder.eof and not decoder.unused_data
+        assert decompressed == gzip.decompress(raw_ref)
+    else:
+        assert raw_out == raw_ref
+    np.testing.assert_array_equal(np.asarray(_NIB.load(out_path).dataobj), data)
+
+
+def test_save_nifti_streams_c_order_volumes_above_128mib_without_cap(tmp_path: Path) -> None:
+    """Slabbed streaming handles >128 MiB C-order volumes without materializing a full F copy."""
+    shape = (512, 512, 520)  # 136.3 MiB uint8 (> 128 MiB former reorder cap)
+    data = np.empty(shape, dtype=np.uint8)
+    data[:] = (np.arange(shape[2], dtype=np.uint8) % 23)[None, None, :]
+    data[17, 29, :] ^= 0x5A
+    assert data.flags.c_contiguous and data.nbytes > 128 << 20
+
+    affine = np.diag([0.5, 0.5, 1.0, 1.0])
+    ref_path = tmp_path / "ref_large.nii"
+    out_path = tmp_path / "out_large.nii"
+    _NIB.save(nib.Nifti1Image(data, affine), ref_path)
+    save_nifti(nib.Nifti1Image(data, affine), out_path)
+
+    assert out_path.stat().st_size == ref_path.stat().st_size
+    assert out_path.read_bytes() == ref_path.read_bytes()

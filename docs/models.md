@@ -7,7 +7,7 @@
 ## Models
 
 Run `medmlx models` to see which models are installed. Entries
-marked [dev](#development-models) require the development version of nnU-Net or TotalSegmentator.
+marked [dev](#development-models) require the development version of MedMLX, nnU-Net or TotalSegmentator.
 
 | Model ID | Task | Input | Extra |
 | :--- | :--- | :--- | :--- |
@@ -130,8 +130,12 @@ marked [dev](#development-models) require the development version of nnU-Net or 
 | `flexray` | Radiograph anatomy | Radiographs | segment |
 | `flexible-unet` | Surgical tools | Endoscopy frames | segment |
 | `lung-nodule` | Lung nodule detection | Chest CT | vision |
+| `merlin` | 2,048 CT features, optional spatial grids and 1,692 phenotype probabilities | Abdominal CT | vision |
+| `merlin-five-year` | Five-year onset probabilities for six chronic diseases | Abdominal CT | vision |
+| `merlin-text` | Radiology report text embeddings and CT-report similarity | Report text, optional `merlin` features | vision |
+| `merlin-report` | Draft findings across 13 abdominal organ systems | Abdominal CT | vision |
 | `radimagenet-*` | Radiology image features | 2D images | vision |
-| `segment-radiomics` | Extract radiomics for one or more segmented organs | CT | segment, vision |
+| `segment-radiomics` | Extract radiomics for one or more segmented organs | CT | segment, vision (dev) |
 | `mlxradiomics` | Radiomics features and voxel maps | Image and label mask | vision |
 | `mlx-reason-ct` | CT reports and question answering | CT | generate |
 | `reason-ct-tools` | Reason-CT with nodule detection and MedSAM2 masks | Chest CT | reason-tools |
@@ -190,6 +194,15 @@ peaks depend on the variant.
 | `medgemma-2` | E4B | 6.6 GB |
 | `medgemma-2` | 26B-A4B | 16.9 GB |
 
+`merlin-mlx` (included in `vision` and `all`) adds four abdominal CT and report models:
+
+| Model | Input | Peak MLX memory |
+| :--- | :--- | ---: |
+| `merlin-report` | 224×224×160 CT, all 13 organ systems | 16.0 GB |
+| `merlin` | 224×224×160 CT with a shared encoder | 1.9 GB |
+| `merlin-five-year` | 224×224×160 CT with a shared encoder | 1.9 GB |
+| `merlin-text` | Report text scored against CT features | 0.7 GB |
+
 #### Development models
 
 The [nnU-Net](https://github.com/MedMLX/nnunet-mlx/tree/dev) and
@@ -199,7 +212,7 @@ and `totalsegmentator-mlx` 0.4.2.
 
 | Model | Input | Peak MLX memory |
 | :--- | :--- | ---: |
-| `siam-v4` | 192×192×160 T1 MRI with the 0.5 mm `Head` pass | 13.6 GB |
+| `siam-v4` | 192×192×160 T1 MRI, one fold, 0.5 mm `Head_P2` stage | 9.9 GB |
 | `nnunet-enhance-pet-1-6k-ct` | 128×128×96 torso CT crop | 9.2 GB |
 | `nnunet-toothfairy3` | 36×36×16 jaw CT crop (73×73×48 mm) | 7.0 GB |
 | `nnunet-duke-liver` | 256×256×72 abdominal MRI | 6.0 GB |
@@ -273,13 +286,13 @@ and `totalsegmentator-mlx` 0.4.2.
 | `totalsegmentator-lung-vessels` | 160×140×120 chest CT crop | 2.8 GB |
 | `totalsegmentator-teeth` | 144×144×96 head/neck CT crop | 2.8 GB |
 | `nnunet-panorama` | 512×512×99 abdominal CT | 2.7 GB |
+| `totalsegmentator-liver-lesions` | 512×512×99 abdominal CT | 2.7 GB |
+| `totalsegmentator-liver-segments` | 512×512×99 abdominal CT | 2.7 GB |
 | `nnunet-msd-braintumour` | 192×192×128 four-sequence brain MRI | 2.6 GB |
+| `totalsegmentator-kidney-cysts` | 512×512×99 abdominal CT | 2.6 GB |
 | `totalsegmentator-head-glands-cavities` | 144×144×96 head/neck CT crop | 2.5 GB |
-| `totalsegmentator-liver-lesions` | 512×512×99 abdominal CT | 2.5 GB |
-| `totalsegmentator-liver-segments` | 512×512×99 abdominal CT | 2.5 GB |
 | `totalsegmentator-mr` | 320×260×72 abdominal MRI | 2.5 GB |
 | `nnunet-isles2022` | 240×240×155 two-channel brain MRI | 2.4 GB |
-| `totalsegmentator-kidney-cysts` | 512×512×99 abdominal CT | 2.4 GB |
 | `totalsegmentator-liver-lesions-mr` | 320×260×72 abdominal MRI | 2.4 GB |
 | `totalsegmentator-vertebrae-mr` | 320×260×72 abdominal MRI | 2.4 GB |
 | `nnunet-hanseg-ct` | 120×120×60 head and neck CT crop | 2.3 GB |
@@ -355,7 +368,7 @@ Update the installed tool with `uv tool upgrade medmlx`. For a smaller installat
 | `all` | All bundled runtimes (`segment`, `generate`, `vision`, `dicom` and `reason-tools`) |
 | `segment` | Segmentation runtimes, including SAM 3 video |
 | `generate` | Reason-CT, NV-Generate, LesionDiffusion and FDG PET synthesis |
-| `vision` | Lung nodule detection, RadImageNet features and radiomics |
+| `vision` | Merlin CT features and reports, lung nodule detection, RadImageNet features and radiomics |
 | `reason-tools` | Reason-CT with lung nodule detection and MedSAM2 segmentation |
 | `dicom` | SimpleITK, pydicom and NiBabel for DICOM discovery, NIfTI conversion and grid checks |
 | `mcp` | The MCP server |

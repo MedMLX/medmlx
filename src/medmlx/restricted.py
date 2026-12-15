@@ -8,14 +8,17 @@ for the request's lifetime.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import json
 import os
 import shutil
 import stat
+import sys
 from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
@@ -27,6 +30,52 @@ _PATH_KEY_SUFFIXES = ("_path", "_paths", "_dir", "_dirs", "_file", "_files")
 _PATH_KEYS = frozenset({"mask", "checkpoint"})
 _OPEN_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
 _SYMLINK_LIMIT = 40
+# Darwin <sys/clonefile.h> flags: never follow symlinks and keep caller ownership.
+_CLONE_NOFOLLOW = 0x0001
+_CLONE_NOOWNERCOPY = 0x0002
+_CLONE_FLAGS = _CLONE_NOFOLLOW | _CLONE_NOOWNERCOPY
+_CLONE_FALLBACK_ERRNOS = frozenset({
+    errno.EXDEV,
+    errno.ENOTSUP,
+    errno.EOPNOTSUPP,
+    errno.EPERM,
+    errno.EINVAL,
+    errno.ENOSYS,
+})
+
+
+@cache
+def _libc_fclonefileat() -> Callable[[int, int, bytes, int], int] | None:
+    """Resolve Darwin ``fclonefileat`` once, or return None off macOS."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = libc.fclonefileat
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+    fn.restype = ctypes.c_int
+    return cast(Callable[[int, int, bytes, int], int], fn)
+
+
+def _clone_fd_to_dir(src_fd: int, dst_dir_fd: int, name: str) -> bool:
+    """Attempt an APFS copy-on-write clone from a pinned fd into a pinned directory.
+
+    Returns True when cloned, or False when the host/filesystem requires streaming copy.
+    Raises OSError on unexpected errors (such as ENOSPC or EEXIST).
+    """
+    fn = _libc_fclonefileat()
+    if fn is None:
+        return False
+    ctypes.set_errno(0)
+    rc = fn(src_fd, dst_dir_fd, os.fsencode(name), _CLONE_FLAGS)
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in _CLONE_FALLBACK_ERRNOS:
+        return False
+    raise OSError(err, os.strerror(err), name)
 
 
 class RestrictedPathError(OSError):
@@ -130,12 +179,46 @@ class _CopyBudget:
     def copy(self, descriptor: int, destination: Path, size: int) -> None:
         if size > self.remaining_bytes:
             raise RestrictedPathError("Restricted input exceeds the staging byte limit")
+        if self._clone(descriptor, destination):
+            return
         with os.fdopen(os.dup(descriptor), "rb") as source, destination.open("wb") as target:
             while chunk := source.read(min(self.remaining_bytes + 1, 1024 * 1024)):
                 if len(chunk) > self.remaining_bytes:
                     raise RestrictedPathError("Restricted input exceeds the staging byte limit")
                 target.write(chunk)
                 self.remaining_bytes -= len(chunk)
+
+    def _clone(self, descriptor: int, destination: Path) -> bool:
+        """Clone a pinned input fd into the private mirror, enforcing the byte budget."""
+        parent_fd = os.open(
+            destination.parent, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW,
+        )
+        temp_name = f".clone-{uuid4().hex}"
+        try:
+            if not _clone_fd_to_dir(descriptor, parent_fd, temp_name):
+                return False
+            try:
+                cloned_fd = os.open(
+                    temp_name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=parent_fd,
+                )
+                try:
+                    info = os.fstat(cloned_fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > self.remaining_bytes:
+                        raise RestrictedPathError("Restricted input exceeds the staging byte limit")
+                    mode = stat.S_IMODE(info.st_mode) & 0o777
+                    if (mode & 0o600) != 0o600:
+                        os.fchmod(cloned_fd, mode | 0o600)
+                finally:
+                    os.close(cloned_fd)
+                os.replace(temp_name, destination.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                self.remaining_bytes -= info.st_size
+                return True
+            except BaseException:
+                with suppress(FileNotFoundError):
+                    os.unlink(temp_name, dir_fd=parent_fd)
+                raise
+        finally:
+            os.close(parent_fd)
 
 
 class RestrictedRoot:
@@ -634,18 +717,37 @@ class RestrictedRequest:
     @staticmethod
     def _publish_file(source: Path, parent: int, name: str, existed: bool) -> None:
         temporary = f".medmlx-{uuid4().hex}.tmp"
-        info = source.stat()
-        mode = stat.S_IMODE(info.st_mode) & 0o777
-        descriptor = os.open(
-            temporary,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
-            mode,
-            dir_fd=parent,
-        )
+        src_fd = os.open(source, _OPEN_FLAGS)
         try:
-            with source.open("rb") as reader, os.fdopen(os.dup(descriptor), "wb") as writer:
-                shutil.copyfileobj(reader, writer)
-            os.utime(descriptor, ns=(info.st_atime_ns, info.st_mtime_ns))
+            info = os.fstat(src_fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise RestrictedPathError(f"Worker produced an unsupported output: {source}")
+            mode = stat.S_IMODE(info.st_mode) & 0o777
+            if _clone_fd_to_dir(src_fd, parent, temporary):
+                tmp_fd = os.open(
+                    temporary, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=parent,
+                )
+                try:
+                    os.fchmod(tmp_fd, mode)
+                    os.utime(tmp_fd, ns=(info.st_atime_ns, info.st_mtime_ns))
+                finally:
+                    os.close(tmp_fd)
+            else:
+                descriptor = os.open(
+                    temporary,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                    mode,
+                    dir_fd=parent,
+                )
+                try:
+                    with (
+                        os.fdopen(os.dup(src_fd), "rb") as reader,
+                        os.fdopen(os.dup(descriptor), "wb") as writer,
+                    ):
+                        shutil.copyfileobj(reader, writer)
+                    os.utime(descriptor, ns=(info.st_atime_ns, info.st_mtime_ns))
+                finally:
+                    os.close(descriptor)
             if existed:
                 os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
             else:
@@ -655,7 +757,7 @@ class RestrictedRequest:
                 )
                 os.unlink(temporary, dir_fd=parent)
         finally:
-            os.close(descriptor)
+            os.close(src_fd)
             with suppress(FileNotFoundError):
                 os.unlink(temporary, dir_fd=parent)
 

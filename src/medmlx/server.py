@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import AsyncGenerator, Callable, Generator
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Annotated, cast
+from uuid import uuid4
 
 import anyio
 from anyio import to_thread
@@ -17,32 +19,39 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from medmlx_core.declarations import ImageInput
 from pydantic import Field, with_config
 
-from medmlx import __version__, api, output_runner
-from medmlx.jobs import Jobs
+from medmlx import __version__, api, output_runner, outputs
+from medmlx.jobs import Jobs, latest_job_progress
 from medmlx.payloads import (
     MAX_COHORT_BATCH_SIZE,
     CheckpointListPayload,
     CohortPlan,
+    CompactModelListItem,
     ConvertedSeries,
     DicomSeries,
-    JobListPayload,
     JobPayload,
+    JobSummaryListPayload,
     JsonValue,
     MemoryStatus,
     ModelDescription,
-    ModelListPayload,
+    ModelListItem,
+    ModelListPagePayload,
     OutputSummary,
     PackageListPayload,
     QCReport,
     QCRule,
     ReadinessPayload,
+    RecommendationPayload,
     RunCheck,
     RuntimeToolPayload,
+    SessionClosePayload,
+    SessionPayload,
+    SessionStepPayload,
 )
 from medmlx.probe import runtime_info as probe_runtime
 
 _MAX_WAIT_SECONDS = 60.0
 _WAIT_SLICE_SECONDS = 0.25
+_COMPACT_OMIT_KEYS = frozenset({"run", "readiness", "entry_point", "package", "version"})
 
 
 @with_config(extra="forbid")
@@ -58,12 +67,11 @@ class _QCRule(QCRule):
 _INSTRUCTIONS = """\
 MedMLX runs medical imaging models natively on this Mac with MLX and Metal. It is
 research software: outputs require human review and are not for clinical use.
-Workflow: list_models -> describe_model (parameters, example_arguments, labels and
-the provider's instructions) -> convert_dicom when the input is a DICOM folder
-(list_dicom_series first if it holds several series) -> setup_model when weights
-are not cached -> check_run with the intended arguments -> run_model (or run_cohort
-for batches of cases) -> get_job
-until the state is terminal -> summarize_output and preview_output on the outputs.
+Workflow: recommend_models or list_models -> describe_model (parameters,
+example_arguments, labels and provider instructions) -> convert_dicom for DICOM folders
+(list_dicom_series first if several series) -> setup_model when weights are uncached ->
+check_run -> run_model, run_cohort, or open_session/session_step/close_session ->
+get_job until terminal -> summarize_output and preview_output.
 For nested DICOM studies, start with discover_cohort and review missing inputs,
 candidate series and grid errors. prepare_cohort converts eligible studies into
 a new directory. Use its execution field to select run_model or run_cohort.
@@ -99,6 +107,7 @@ _PATHS_RESTRICTED = (
 _HINTS = {
     "unknown_model": "Call list_models for the installed model IDs.",
     "unknown_job": "Call list_jobs for this session's jobs.",
+    "unknown_session": "Call open_session to start a stateful model session.",
     "invalid_arguments": "Call describe_model for the runner's parameter names.",
     "manual_setup": "Pass a local weights_path folder; describe_model lists the assets.",
     "output_busy": "Wait for the active medical output request to finish, then retry.",
@@ -174,6 +183,17 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                 "path_outside_root", "Paths outside the server root: " + ", ".join(outside),
             )
 
+    sessions: dict[str, api.ModelSession] = {}
+    sessions_lock = threading.Lock()
+
+    def _close_all_sessions() -> None:
+        with sessions_lock:
+            active = list(sessions.values())
+            sessions.clear()
+        for session in active:
+            with suppress(Exception):
+                session.close()
+
     @asynccontextmanager
     async def lifespan(_server: MCPServer[Jobs]) -> AsyncGenerator[Jobs]:
         """Own one job supervisor per server session; on exit, cancel its running workers."""
@@ -181,6 +201,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         try:
             yield jobs
         finally:
+            await to_thread.run_sync(_close_all_sessions)
             await to_thread.run_sync(jobs.close)
 
     server: MCPServer[Jobs] = MCPServer(
@@ -202,21 +223,20 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         output_label: str | None = None, cohort: bool | None = None,
         modality: str | None = None, available_inputs: list[_AvailableImage] | None = None,
         dicom_dir: str | None = None,
-    ) -> ModelListPayload:
-        """Find installed models by task, family (segment/generate/vision) and cohort support.
+        fits_memory: bool | None = None, cached: bool | None = None,
+        trainable: bool | None = None,
+        limit: Annotated[int, Field(ge=1, le=200)] = 25,
+        offset: Annotated[int, Field(ge=0)] = 0,
+        verbose: bool = False,
+    ) -> ModelListPagePayload:
+        """Find installed models by task, family, clinical query, inputs, memory or cache.
 
-        query matches all words across ID, title, task, package, summary and at most one
-        output label. Use output_label to require a complete declared label name, e.g.
-        "left kidney". Searches ignore case, separators and word order. matched_labels
-        maps values to names and is empty for a text-only match. Check input requirements
-        with describe_model. modality finds any option using that modality. Pass
-        available_inputs as one object per scan to require a complete input option.
-        Each entry in input_requirements is an alternative. Supply all its images
-        together and respect same_grid. Or pass dicom_dir to inspect one folder
-        and match within each study. Check dicom_series and dicom_matches review
-        notes. With query or output_label, unmatched_inputs explains missing
-        acquisitions by study. Convert selected UIDs to their suggested paths before using
-        input_arguments. Header matches do not verify anatomy or alignment.
+        Returns paginated compact rows (default 25 per page) with total_count, offset
+        and has_more; pass verbose=True to include internal provider dispatch fields.
+        query expands clinical synonyms (e.g. xray/cxr, renal, hepatic, hcc, cardiac,
+        brain, interactive) and ranks relevant matches ahead of synthetic generators.
+        Use output_label for a complete declared label name. Pass available_inputs or
+        dicom_dir to match declared input requirements.
         """
         series = None
         if dicom_dir is not None:
@@ -224,11 +244,61 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                 raise _failure("invalid_arguments", "Choose either dicom_dir or available_inputs")
             series = (await list_dicom_series(ctx, dicom_dir))["series"]
         with _tool_errors():
-            return api.list_models(
+            full = api.list_models(
                 task, family, query=query, output_label=output_label, cohort=cohort,
                 modality=modality,
                 available_inputs=list(available_inputs) if available_inputs is not None else None,
                 dicom_series=series,
+                fits_memory=fits_memory, cached=cached, trainable=trainable,
+            )
+        all_models = full["models"]
+        total_count = len(all_models)
+        page = all_models[offset : offset + limit]
+        has_more = offset + len(page) < total_count
+        models_out: list[CompactModelListItem] | list[ModelListItem] = (
+            page if verbose else [_compact_model(row) for row in page]
+        )
+        payload: ModelListPagePayload = {
+            "models": models_out,
+            "total_count": total_count,
+            "offset": offset,
+            "has_more": has_more,
+            "discovery_errors": full["discovery_errors"],
+            "discovery_warnings": full["discovery_warnings"],
+        }
+        if "dicom_series" in full:
+            payload["dicom_series"] = full["dicom_series"]
+        if "unmatched_inputs" in full:
+            payload["unmatched_inputs"] = full["unmatched_inputs"]
+        return payload
+
+    async def recommend_models(
+        ctx: Context[Jobs, object],
+        goal: str,
+        modality: str | None = None,
+        available_inputs: list[_AvailableImage] | None = None,
+        dicom_dir: str | None = None,
+        task: str | None = None,
+        fits_memory: bool = False,
+        cached_only: bool = False,
+        limit: Annotated[int, Field(ge=1, le=25)] = 5,
+    ) -> RecommendationPayload:
+        """Rank installed models for a plain-English clinical goal, inputs and memory."""
+        series = None
+        if dicom_dir is not None:
+            if available_inputs is not None:
+                raise _failure("invalid_arguments", "Choose either dicom_dir or available_inputs")
+            series = (await list_dicom_series(ctx, dicom_dir))["series"]
+        with _tool_errors():
+            return api.recommend_models(
+                goal,
+                modality=modality,
+                available_inputs=list(available_inputs) if available_inputs is not None else None,
+                dicom_series=series,
+                task=task,
+                fits_memory=fits_memory,
+                cached_only=cached_only,
+                limit=limit,
             )
 
     def list_checkpoints(model_id: str | None = None) -> CheckpointListPayload:
@@ -385,54 +455,65 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         """Report this Mac's memory and every MedMLX model run holding it, from any session."""
         return api.memory_status()
 
-    def summarize_output(
+    async def summarize_output(
         ctx: Context[Jobs, object], path: str, model_id: str | None = None,
-        job_id: str | None = None, frame: int = 0,
+        job_id: str | None = None, frame: int = 0, image_path: str | None = None,
     ) -> OutputSummary:
         """Report NIfTI intensities or label volumes, or count each label in a PNG mask.
 
-        frame selects a zero-based NIfTI frame.
-        job_id supplies names from the run's artifacts for that file. Otherwise model_id
-        supplies declared names. names_from reports outputs, declaration or null.
-        Images report their value range. Nothing is interpreted.
-        """
-        check_paths({"output_path": path})
-        jobs = _jobs(ctx)
-        if job_id is not None:
-            with _tool_errors(missing="unknown_job"):
-                jobs.get(job_id)
-        with _tool_errors():
-            if restrict_paths:
-                with jobs.restricted_request({"input_path": path}) as request:
-                    read_path = cast(str, request.arguments["input_path"])
-                    summary = api.summarize_job_output(
-                        jobs, path, job_id=job_id, model_id=model_id, frame=frame,
-                        _read_path=read_path,
-                    )
-                    summary["path"] = cast(str, request.canonical_arguments["input_path"])
-                    return summary
-            return api.summarize_job_output(
-                jobs, path, job_id=job_id, model_id=model_id, frame=frame,
-            )
-
-    def preview_output(
-        ctx: Context[Jobs, object], path: str, image_path: str | None = None,
-        model_id: str | None = None, job_id: str | None = None, frame: int = 0,
-    ) -> Annotated[CallToolResult, OutputSummary]:
-        """Return a NIfTI slice or PNG mask preview, optionally over its source image.
-
-        Masks show the slice with the most labeled voxels, colored by label,
-        in radiological orientation (patient right on the image left).
-        frame selects a zero-based NIfTI frame.
-        job_id supplies output names before model_id supplies declared names.
-        names_from reports outputs, declaration or null.
+        Supply image_path for a 3D NIfTI label mask on a matching grid to include per-label
+        ROI intensity stats (mean/median/std/iqr/p5/p95), 3D bbox, centroid, equivalent
+        diameter and axial longest diameter. frame selects a zero-based NIfTI frame.
         """
         check_paths({"output_path": path, "image_path": image_path})
         jobs = _jobs(ctx)
         if job_id is not None:
             with _tool_errors(missing="unknown_job"):
                 jobs.get(job_id)
+
+        def _summarize() -> OutputSummary:
+            if restrict_paths:
+                stage_args: dict[str, JsonValue] = {"input_path": path}
+                if image_path is not None:
+                    stage_args["image_path"] = image_path
+                with jobs.restricted_request(stage_args) as request:
+                    read_path = cast(str, request.arguments["input_path"])
+                    read_image = cast(str | None, request.arguments.get("image_path"))
+                    summary = api.summarize_job_output(
+                        jobs, path, job_id=job_id, model_id=model_id, frame=frame,
+                        image_path=image_path,
+                        _read_path=read_path, _read_image_path=read_image,
+                    )
+                    summary["path"] = cast(str, request.canonical_arguments["input_path"])
+                    return summary
+            return api.summarize_job_output(
+                jobs, path, job_id=job_id, model_id=model_id, frame=frame, image_path=image_path,
+            )
+
         with _tool_errors():
+            return await to_thread.run_sync(_summarize)
+
+    async def preview_output(
+        ctx: Context[Jobs, object], path: str, image_path: str | None = None,
+        model_id: str | None = None, job_id: str | None = None, frame: int = 0,
+        axis: outputs.PreviewAxis = "axial", slice_index: int | None = None,
+        montage: int | None = None, window: str | list[float] | None = None,
+        focus_label: int | None = None, grid_overlay: bool = False,
+    ) -> CallToolResult:
+        """Return a NIfTI slice, montage or orthoview preview (or PNG mask), with its summary.
+
+        axis selects axial, coronal, sagittal or orthoview. slice_index picks one canonical
+        slice; montage tiles 2..25 evenly spaced slices. window accepts soft_tissue, lung,
+        bone, brain, liver or [low, high]. focus_label isolates one label; grid_overlay draws
+        a millimeter reference grid.
+        """
+        check_paths({"output_path": path, "image_path": image_path})
+        jobs = _jobs(ctx)
+        if job_id is not None:
+            with _tool_errors(missing="unknown_job"):
+                jobs.get(job_id)
+
+        def _preview() -> tuple[bytes, OutputSummary]:
             if restrict_paths:
                 with jobs.restricted_request(
                     {"input_path": path, "image_path": image_path},
@@ -443,19 +524,24 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                         job_id=job_id,
                         model_id=model_id, frame=frame,
                         image_path=image_path,
+                        axis=axis, slice_index=slice_index, montage=montage,
+                        window=window, focus_label=focus_label, grid_overlay=grid_overlay,
                         _read_path=cast(str, request.arguments["input_path"]),
                         _read_image_path=cast(str | None, request.arguments["image_path"]),
                     )
                     summary["path"] = cast(str, request.canonical_arguments["input_path"])
-            else:
-                png, summary = api.preview_job_output_with_summary(
-                    jobs, path, job_id=job_id, model_id=model_id, frame=frame,
-                    image_path=image_path,
-                )
+                    return png, summary
+            return api.preview_job_output_with_summary(
+                jobs, path, job_id=job_id, model_id=model_id, frame=frame,
+                image_path=image_path, axis=axis, slice_index=slice_index, montage=montage,
+                window=window, focus_label=focus_label, grid_overlay=grid_overlay,
+            )
+
+        with _tool_errors():
+            png, summary = await to_thread.run_sync(_preview)
         return CallToolResult(
             content=[Image(data=png, format="png").to_image_content(),
                      TextContent(type="text", text=json.dumps(summary))],
-            structured_content=summary,
         )
 
     async def list_dicom_series(
@@ -525,9 +611,21 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
 
         with _tool_errors(missing="unknown_job"):
             jobs = _jobs(ctx)
+            last_progress: tuple[float, float | None, str | None] | None = None
+
+            async def _emit_progress(control_dir: Path) -> None:
+                nonlocal last_progress
+                current = await to_thread.run_sync(latest_job_progress, control_dir)
+                if current is not None and current != last_progress:
+                    last_progress = current
+                    await ctx.report_progress(
+                        progress=current[0], total=current[1], message=current[2],
+                    )
+
             if wait_seconds > 0:
                 deadline = anyio.current_time() + wait_seconds
                 job = jobs.get(job_id)
+                await _emit_progress(job.control_dir)
                 while job.state == "running":
                     remaining = deadline - anyio.current_time()
                     if remaining <= 0:
@@ -536,14 +634,15 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                     job = await to_thread.run_sync(
                         lambda step=step: jobs.get(job_id, wait_seconds=step)
                     )
+                    await _emit_progress(job.control_dir)
             else:
                 job = jobs.get(job_id)
             return job.to_payload()
 
-    def list_jobs(ctx: Context[Jobs, object]) -> JobListPayload:
-        """List the runs started in this MCP session."""
+    def list_jobs(ctx: Context[Jobs, object]) -> JobSummaryListPayload:
+        """List summary status for runs started in this session; call get_job for full results."""
 
-        return {"jobs": [job.to_payload() for job in _jobs(ctx).all()]}
+        return {"jobs": [job.to_summary_payload() for job in _jobs(ctx).all()]}
 
     def cancel_job(ctx: Context[Jobs, object], job_id: str) -> JobPayload:
         """Stop a running job and its child processes."""
@@ -551,9 +650,115 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         with _tool_errors(missing="unknown_job"):
             return _jobs(ctx).cancel(job_id).to_payload()
 
+    async def open_session(
+        ctx: Context[Jobs, object],
+        model_id: str,
+        preparation: dict[str, JsonValue] | None = None,
+        idle_timeout_seconds: Annotated[
+            float,
+            Field(gt=0, le=3600, description="Auto-unload after this many idle seconds."),
+        ] = 300.0,
+    ) -> SessionPayload:
+        """Load a cohort-capable model once and keep it resident for interactive session_step calls.
+
+        Auto-unloads and releases GPU memory after idle_timeout_seconds without activity.
+        Call close_session when finished.
+        """
+        prep = preparation or {}
+        check_paths({"preparation": prep})
+        jobs = _jobs(ctx)
+        session_id = uuid4().hex[:12]
+
+        def _drop() -> None:
+            with sessions_lock:
+                sessions.pop(session_id, None)
+
+        def _open() -> api.ModelSession:
+            return api.open_session_in_jobs(
+                jobs,
+                model_id,
+                preparation=prep,
+                idle_timeout_seconds=idle_timeout_seconds,
+                owns_jobs=False,
+                on_close=_drop,
+            )
+
+        with _tool_errors():
+            session = await to_thread.run_sync(_open)
+        with sessions_lock:
+            if not session.closed:
+                sessions[session_id] = session
+        return {
+            "session_id": session_id,
+            "job_id": session.job_id,
+            "model_id": session.model_id,
+            "load_seconds": round(session.load_seconds, 4),
+            "methods": list(session.methods),
+            "idle_timeout_seconds": session.idle_timeout_seconds,
+        }
+
+    async def session_step(
+        ctx: Context[Jobs, object],
+        session_id: str,
+        method: str = "run",
+        arguments: dict[str, JsonValue] | None = None,
+    ) -> SessionStepPayload:
+        """Invoke a named method (run, refine, set_image, add_prompt, propagate, chat, reset)."""
+        step_args = arguments or {}
+        check_paths(step_args)
+        with sessions_lock:
+            session = sessions.get(session_id)
+        if session is None:
+            raise _failure("unknown_session", f"Unknown or expired session_id {session_id!r}")
+        jobs = _jobs(ctx)
+
+        def _invoke_step() -> SessionStepPayload:
+            if restrict_paths:
+                with jobs.restricted_request(step_args) as request:
+                    case = session.step(method, **request.arguments)
+                    result_value = case.result
+                    if case.ok:
+                        request.publish()
+                        result_value = request.restore_result(result_value)
+            else:
+                case = session.step(method, **step_args)
+                result_value = case.result
+            payload: SessionStepPayload = {
+                "session_id": session_id,
+                "method": method,
+                "index": case.index,
+                "ok": case.ok,
+            }
+            if case.ok:
+                payload["result"] = result_value
+                if case.stage_seconds:
+                    payload["stage_seconds"] = case.stage_seconds
+                if case.outputs_error is not None:
+                    payload["outputs_error"] = case.outputs_error
+            else:
+                payload["error"] = case.error
+            return payload
+
+        with _tool_errors(missing="unknown_session"):
+            return await to_thread.run_sync(_invoke_step)
+
+    async def close_session(
+        ctx: Context[Jobs, object], session_id: str,
+    ) -> SessionClosePayload:
+        """Close a resident model session and release its GPU memory immediately."""
+        del ctx
+        with sessions_lock:
+            session = sessions.pop(session_id, None)
+        if session is None:
+            raise _failure("unknown_session", f"Unknown or expired session_id {session_id!r}")
+        with _tool_errors(missing="unknown_session"):
+            await to_thread.run_sync(session.close)
+        return {"session_id": session_id, "model_id": session.model_id, "closed": True}
+
     tools: tuple[tuple[Tool, ToolAnnotations], ...] = (
         (list_packages, _READ_ONLY),
         (list_models, _READ_ONLY),
+        (recommend_models, _READ_ONLY),
         (list_checkpoints, _READ_ONLY),
         (describe_model, _READ_ONLY),
         (model_readiness, _READ_ONLY),
@@ -568,6 +773,9 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         (setup_model, _PREPARES),
         (run_model, _RUNS),
         (run_cohort, _RUNS),
+        (open_session, _RUNS),
+        (session_step, _RUNS),
+        (close_session, _CANCELS),
         (get_job, _READ_ONLY),
         (list_jobs, _READ_ONLY),
         (cancel_job, _CANCELS),
@@ -575,8 +783,16 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         (preview_output, _READ_ONLY),
     )
     for tool, hints in tools:
-        server.add_tool(tool, annotations=hints)
+        server.add_tool(tool, annotations=hints, structured_output=False)
     return server
+
+
+def _compact_model(row: ModelListItem) -> CompactModelListItem:
+    """Drop internal provider dispatch fields from an MCP list_models row."""
+    return cast(
+        CompactModelListItem,
+        {key: value for key, value in row.items() if key not in _COMPACT_OMIT_KEYS},
+    )
 
 
 def _jobs(ctx: Context[Jobs, object]) -> Jobs:

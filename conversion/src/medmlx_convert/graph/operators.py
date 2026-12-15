@@ -13,8 +13,8 @@ from typing import cast
 
 import mlx.core as mx
 
-from medmlx_core.graph._mlx import invoke, tensor
-from medmlx_core.graph.schema import Op, Scalar
+from medmlx_convert.graph._mlx import invoke, tensor
+from medmlx_convert.graph.schema import Op, Scalar
 
 type Result = mx.array | Scalar | tuple[Result, ...]
 type Parameters = dict[str, Result]

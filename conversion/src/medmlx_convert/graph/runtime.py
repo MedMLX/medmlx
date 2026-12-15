@@ -13,10 +13,10 @@ from typing import cast
 
 import mlx.core as mx
 
-from medmlx_core.graph._mlx import invoke
-from medmlx_core.graph.codec import loads
-from medmlx_core.graph.operators import Result, execute
-from medmlx_core.graph.schema import DType, Graph, Ref, Role, Tensor, Value, references
+from medmlx_convert.graph._mlx import invoke
+from medmlx_convert.graph.codec import loads
+from medmlx_convert.graph.operators import Result, execute
+from medmlx_convert.graph.schema import DType, Graph, Ref, Role, Tensor, Value, references
 
 DEFAULT_MAX_TENSOR_BYTES = 1 << 30
 _MLX_TO_DTYPE = {mx.float32: DType.FLOAT32, mx.int32: DType.INT32, mx.bool_: DType.BOOL}

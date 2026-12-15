@@ -27,9 +27,13 @@ from medmlx.cohort_files import (
     validate_destinations,
 )
 from medmlx.payloads import MAX_COHORT_BATCH_SIZE, CohortProgress, JsonValue
-from medmlx.registry import resolve
+from medmlx.registry import operation_signature, resolve
 from medmlx.restricted import relative_values
 from medmlx.worker import worker_error
+
+SESSION_METHODS = frozenset({
+    "run", "refine", "set_image", "add_prompt", "propagate", "chat", "reset",
+})
 
 
 def _destination(text: str | None, restricted: bool) -> Path | None:
@@ -78,6 +82,14 @@ def run(
     table = _destination(output_csv_path, restricted)
     ids = [str(case.get("case_id", i)) for i, case in enumerate(cases)]
     inputs = [{k: v for k, v in case.items() if k != "case_id"} for case in cases]
+    # Validate per-case signatures before touching checkpoints or loading weights.
+    inferred_sig = operation_signature(prepare, operation)
+    if inferred_sig is not None:
+        for index, case in enumerate(inputs):
+            try:
+                inferred_sig.bind(**case)
+            except TypeError as error:
+                raise ValueError(f"Invalid arguments for case {index}: {error}") from error
     validate_destinations(inputs, preparation, directory, table)
     replace = check_table(table, directory, resume) if table else False
     store = None
@@ -161,10 +173,10 @@ def run(
 
 
 @contextmanager
-def _prepared(
+def _prepared_model(
     prepare: str, operation: str, preparation: dict[str, JsonValue],
-) -> Generator[Callable[..., object]]:
-    """Own exactly one provider model until its last case leaves scope."""
+) -> Generator[object]:
+    """Own one loaded provider model until its session or batch leaves scope."""
     with measure_stage("loading"):
         prepared = resolve(prepare)(**preparation)
     close = cast(object, getattr(prepared, "close", None))
@@ -174,27 +186,88 @@ def _prepared(
         runner = cast(object, getattr(prepared, operation, None))
         if not callable(runner):
             raise TypeError(f"load_model must return an object with {operation}(**case)")
-        yield runner
+        yield prepared
     finally:
         close()
+
+
+@contextmanager
+def _prepared(
+    prepare: str, operation: str, preparation: dict[str, JsonValue],
+) -> Generator[Callable[..., object]]:
+    """Own exactly one provider model until its last case leaves scope."""
+    with _prepared_model(prepare, operation, preparation) as prepared:
+        yield cast(Callable[..., object], getattr(prepared, operation))
 
 
 def serve(
     *, prepare: str, operation: str, preparation: dict[str, JsonValue], channel_fd: int,
 ) -> dict[str, JsonValue]:
-    """Serve serial cases over a private socket until the owning client disconnects."""
+    """Serve named session method calls over a private socket until closed."""
     with Connection(channel_fd) as channel:
         started = perf_counter()
-        with _prepared(prepare, operation, preparation) as runner:
-            channel.send_bytes(json.dumps(perf_counter() - started).encode())
+        with _prepared_model(prepare, operation, preparation) as model:
+            allowed = SESSION_METHODS | {operation}
+            methods = sorted(name for name in allowed if callable(getattr(model, name, None)))
+            handshake: dict[str, JsonValue] = {
+                "load_seconds": perf_counter() - started,
+                "methods": cast(list[JsonValue], methods),
+            }
+            channel.send_bytes(json.dumps(handshake, allow_nan=False).encode())
             index = 0
             while True:
                 try:
                     packet = channel.recv_bytes()
                 except EOFError:
                     break
-                case = json.loads(packet)
-                result = _run_case(index, runner, case)
+                payload: object = json.loads(packet)
+                method: object = operation
+                raw_args: object = payload
+                if isinstance(payload, dict):
+                    envelope = cast(dict[str, object], payload)
+                    if envelope.get("__medmlx_step__") is True:
+                        method = envelope.get("method")
+                        raw_args = envelope.get("arguments", {})
+                if not isinstance(method, str) or method not in allowed:
+                    result: dict[str, JsonValue] = {
+                        "index": index,
+                        "ok": False,
+                        "error": {
+                            "type": "ValueError",
+                            "message": (
+                                f"Unsupported session method {method!r}; "
+                                f"allowed: {', '.join(sorted(allowed))}"
+                            ),
+                        },
+                    }
+                elif not isinstance(raw_args, dict):
+                    result = {
+                        "index": index,
+                        "ok": False,
+                        "error": {
+                            "type": "ValueError",
+                            "message": "Session step arguments must be a JSON object",
+                        },
+                    }
+                else:
+                    target = cast(object, getattr(model, method, None))
+                    if not callable(target):
+                        result = {
+                            "index": index,
+                            "ok": False,
+                            "error": {
+                                "type": "ValueError",
+                                "message": (
+                                    f"Model does not support session method {method!r}; "
+                                    f"available: {', '.join(methods)}"
+                                ),
+                            },
+                        }
+                    else:
+                        result = _run_case(
+                            index, target, cast(dict[str, JsonValue], raw_args),
+                            allow_none=(method != operation),
+                        )
                 channel.send_bytes(json.dumps(result, allow_nan=False).encode())
                 index += 1
     return {"submitted": index}
@@ -202,11 +275,14 @@ def serve(
 
 def _run_case(
     index: int, runner: Callable[..., object], case: dict[str, JsonValue],
+    *, allow_none: bool = False,
 ) -> dict[str, JsonValue]:
     """Return detached JSON, letting failed-case arrays and tracebacks leave scope."""
     try:
         with collect_stages() as stages:
             result = runner(**case)
+        if result is None and allow_none:
+            result = {}
         if not isinstance(result, dict):
             raise TypeError("Model run must return a JSON object")
         require_string_keys(cast(dict[object, object], result))

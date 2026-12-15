@@ -1,6 +1,6 @@
 """Translate installed ATen signatures into the core's portable graph contract."""
 
-from medmlx_core.graph.schema import Argument, Call, Op
+from medmlx_convert.graph.schema import Argument, Call, Op
 
 OPERATORS = {
     "aten.conv2d.default": Op.CONV2,

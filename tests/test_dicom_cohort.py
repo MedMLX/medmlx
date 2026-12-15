@@ -12,7 +12,9 @@ from pydicom.filereader import dcmread
 
 import medmlx
 from medmlx import cli
+from medmlx.payloads import CohortPlan
 from medmlx.server import build_server
+from tests.conftest import tool_json
 from tests.dicom import write_series as _series
 
 
@@ -97,7 +99,7 @@ def test_individual_run_cli_and_mcp(
         async with Client(build_server(tmp_path, restrict_paths=True)) as client:
             args = {"model_id": "sleeper", "directory": "studies"}
             report = await client.call_tool("discover_cohort", args)
-            assert not report.is_error and report.structured_content == found
+            assert tool_json(report, CohortPlan) == found
             refused = await client.call_tool("discover_cohort", {**args, "directory": ".."})
             assert refused.is_error and "path_outside_root" in str(refused.content)
             denied = await client.call_tool("prepare_cohort", {**args, "output_dir": "../escape"})

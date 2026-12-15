@@ -76,7 +76,7 @@ bash environment/setup.sh --run python recipes/nnunet_brats/native.py \
 <p>Choose a new repository-relative output directory each time; conversion refuses to replace one. The <code>verification.json</code> file records the source checkpoint/configuration, converter revision, graph operators and numerical comparisons. The exact source inputs/outputs remain in <code>source.npz</code>.</p>
 <pre>from pathlib import Path
 import mlx.core as mx
-from medmlx_core.graph.runtime import Session
+from medmlx_convert.graph.runtime import Session
 
 session = Session.load(Path("build/my-native-brats"))
 logits, = session(mx.zeros((1, 4, 64, 64, 64), dtype=mx.float32))</pre>

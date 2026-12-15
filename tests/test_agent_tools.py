@@ -18,7 +18,7 @@ import medmlx
 from medmlx import cli
 from medmlx.payloads import JobPayload, JsonValue, RunCheck
 from medmlx.server import build_server
-from tests.conftest import add_distribution
+from tests.conftest import add_distribution, tool_json
 
 # A weight-free model with a NIfTI input, a model with automatic weights, and one
 # whose weights can only be supplied by hand.
@@ -206,10 +206,9 @@ def test_setup_model_downloads_as_a_job_and_rejects_manual_assets(
 ) -> None:
     async def body(client: Client) -> None:
         started = await client.call_tool("setup_model", {"model_id": "shape"})
-        assert not started.is_error, started.content
-        job = cast(JobPayload, started.structured_content)
+        job = tool_json(started, JobPayload)
         finished = await client.call_tool("get_job", {"job_id": job["job_id"], "wait_seconds": 60})
-        payload = cast(JobPayload, finished.structured_content)
+        payload = tool_json(finished, JobPayload)
         assert payload["state"] == "completed", payload["log_tail"]
         assert payload.get("result") == {
             "model_id": "shape", "arguments": {}, "source_url": None, "revision": None}
@@ -231,7 +230,7 @@ def test_restricted_root_rejects_paths_outside_it(agent_site: Path, tmp_path: Pa
     async def body(client: Client) -> None:
         inside = await client.call_tool(
             "check_run", {"model_id": "shape", "arguments": {"image_path": "ct.nii.gz"}})
-        assert cast(RunCheck, inside.structured_content)["run_ready"] is True
+        assert tool_json(inside, RunCheck)["run_ready"] is True
         requests: tuple[tuple[str, dict[str, object]], ...] = (
             ("check_run", {"model_id": "shape", "arguments": {"image_path": str(outside)}}),
             ("run_model", {"model_id": "shape", "arguments": {"image_path": "../outside.nii.gz"}}),

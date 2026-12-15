@@ -10,7 +10,6 @@ from medmlx_core.volume_workspace import (
     FloatArray,
     SlabAccumulator,
     VolumeWorkspace,
-    restored_argmax,
 )
 
 
@@ -64,15 +63,6 @@ def test_workspace_cleanup_on_failure(tmp_path: Path) -> None:
         workspace.empty((2, 3, 4))[:] = 1
         raise RuntimeError("cancelled")
     assert not list(tmp_path.iterdir())
-
-
-def test_restore_probabilities_before_argmax_and_keep_first_tie() -> None:
-    probabilities = np.array([[0.51, 0.0, 0.5], [0.49, 1.0, 0.5]], dtype=np.float32)
-
-    def interpolate(channel: np.ndarray[tuple[int, ...], np.dtype[np.float32]]):
-        return np.stack(((channel[:, 0] + channel[:, 1]) * 0.5, channel[:, 2]), axis=1)
-
-    np.testing.assert_array_equal(restored_argmax(probabilities, interpolate), [1.0, 0.0])
 
 
 def test_blocked_channel_mapping_keeps_global_eight_lane_tail(tmp_path: Path) -> None:

@@ -67,19 +67,38 @@ def _run(request: dict[str, JsonValue]) -> object:
         summary = outputs.summarize_output(
             _string(request, "path"), artifact_kind=_optional_string(request, "artifact_kind"),
             labels=_labels(request.get("labels")), root=root, frame=frame,
+            image_path=_optional_string(request, "image_path"),
         )
         summary["names_from"] = cast(OutputNamesFrom, request.get("names_from"))
         return summary
     if action == "preview":
-        focus, boundary = request.get("focus_label"), request.get("boundary", False)
+        focus = request.get("focus_label")
+        boundary = request.get("boundary", False)
+        axis_raw = request.get("axis", "axial")
+        slice_index = request.get("slice_index")
+        montage = request.get("montage")
+        window = request.get("window")
+        grid_overlay = request.get("grid_overlay", False)
         if (focus is not None and type(focus) is not int) or type(boundary) is not bool:
             raise ValueError("Invalid QC preview selection")
+        if not isinstance(axis_raw, str):
+            raise ValueError("Preview axis must be a string")
+        if slice_index is not None and type(slice_index) is not int:
+            raise ValueError("slice_index must be an integer")
+        if montage is not None and type(montage) is not int:
+            raise ValueError("montage must be an integer")
+        if type(grid_overlay) is not bool:
+            raise ValueError("grid_overlay must be a boolean")
         png, summary = outputs.preview_with_summary(
             _string(request, "path"), image_path=_optional_string(request, "image_path"),
             artifact_kind=_optional_string(request, "artifact_kind"),
             root=root, labels=_labels(request.get("labels")), frame=frame,
             names_from=cast(OutputNamesFrom, request.get("names_from")),
             focus_label=focus, boundary=boundary,
+            axis=cast(outputs.PreviewAxis, axis_raw),
+            slice_index=slice_index, montage=montage,
+            window=cast(outputs.PreviewWindow | None, window),
+            grid_overlay=grid_overlay,
         )
         return {"png": base64.b64encode(png).decode("ascii"), "summary": summary}
     if action == "measure_mask":

@@ -153,54 +153,6 @@ These synthetic fixtures compare shared helpers with recorded upstream outputs.
 Run affected Metal tests for numerical changes and `make qa-core` for static
 checks. Model checkpoints and full-volume pipelines have their own comparisons.
 
-## Graph and geometry runtime
-
-Core owns portable inference contracts and their MLX Metal execution.
-Source-model capture, operation translation, checkpoint admission and comparison
-recipes belong to `conversion/` (`medmlx_convert`); topology, labels, prompts and
-pre- and postprocessing belong to each model package. The base runtime needs only
-MLX and NumPy, and execution never falls back to the CPU.
-
-```python
-from pathlib import Path
-
-import mlx.core as mx
-from medmlx_core.graph.runtime import Session
-
-session = Session.load(Path("build/my-native-brats"))
-(logits,) = session(mx.zeros((1, 4, 64, 64, 64), dtype=mx.float32))
-```
-
-**One graph contract.** `schema.py` defines graph schema 2: tensor roles, static
-shapes, float32/int32/bool dtypes, producer details, named calls and explicit tensor
-references. The single codec rejects unknown fields, operations and invalid
-references, and neither the format nor the loader executes source code. Operation
-names are independent of ATen; the converter translates source signatures and drops
-source-only options. Schema-1 bundles must be regenerated from their recipe. A
-bundle is `graph.json` plus `weights.safetensors`; the loader enforces exact state
-keys, shapes and dtypes, and arithmetic runs in an explicit Metal stream.
-
-| Operations | Scope |
-| --- | --- |
-| Convolution and normalization | 2D/3D convolution and transpose convolution, supported group and dilation variants, inference BatchNorm and InstanceNorm; the stride-2, kernel-2 3D decoder reuses core's one-matmul path |
-| Sampling and tensors | unpadded floor-mode 2D average pooling, integral-factor bilinear upsampling, activations, concatenation, slicing, LogSoftmax, arithmetic, reshape, split, casts, metadata assertions, tuple selection |
-| Unsupported | raises explicitly: dynamic shapes, training, mutable state, output pytrees and whole image pipelines |
-
-**Registration geometry.** `registration.py` provides
-`dense_warp3d(volume, displacement, fill_value=None)` and
-`integrate_stationary_velocity(velocity, steps=7)` on nonempty float32 DHWC arrays
-with three-channel fields and zero-based ij voxel coordinates. A pull field samples
-the input at `x + displacement[x]`; border extension and constant fill match the
-pinned VoxelMorph/Neurite TensorFlow functions, which the tests compare against.
-The HCC-TACE pixel oracle is stored locally in
-`packages/core/tests/oracles/real-images/synthmorph-geometry-tensorflow.npz`.
-Regenerate it with `conversion/scripts/record_synthmorph_geometry.py` in the
-TensorFlow 2.20.0 reference environment, passing that path as `--out`.
-This qualifies those operations, not a learned SynthMorph model.
-
-Converters and model packages share core's execution operators. Core has no
-converter dependencies.
-
 ## Precision profiles
 
 `medmlx_core.compensated` provides explicit accuracy profiles using FP32 Metal

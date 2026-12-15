@@ -742,6 +742,7 @@ def sliding_window_labels(
     padding_mode: str = "constant",
     cval: float = 0.0,
     preserve_window_strides: bool = False,
+    channel_chunk_size: int | None = None,
 ) -> NDArray[np.uint16]:
     """Return class indices on the input grid, reducing completed FP32 slabs on Metal.
 
@@ -749,7 +750,9 @@ def sliding_window_labels(
     float32 logits with one channel per class. Window placement and weighting
     follow :func:`sliding_window_inference` with MLX accumulation. Each voxel
     takes the first channel attaining the maximum normalized score. Only the
-    uint16 ``(N, D, H, W)`` labels cross to host memory.
+    uint16 ``(N, D, H, W)`` labels cross to host memory. Pass
+    ``channel_chunk_size`` to bound Metal accumulation and label-reduction
+    memory to a channel subset at a time via a temporary workspace ring.
 
     Use the score API for models requiring probability resampling, thresholding
     or ensembling before class selection.
@@ -789,6 +792,7 @@ def sliding_window_labels(
             grid.padded.shape[2:], grid.roi, grid.crop, channels, weights,
             mlx_sink=store, label_ids=mx.arange(channels, dtype=mx.uint16),
             unit_axes=grid.axes if importance is None else None,
+            channel_chunk_size=channel_chunk_size,
         )
 
     with mx.stream(mx.gpu):
@@ -851,7 +855,12 @@ def _mlx_sliding_window[T](
                     all_finite = (
                         batch_finite if all_finite is None else (all_finite & batch_finite)
                     )
-                weighted = prediction if importance is None else prediction * weights
+                apply_per_chunk = (
+                    importance is not None and accumulator.channel_chunk_size is not None
+                )
+                weighted = (
+                    prediction if importance is None or apply_per_chunk else prediction * weights
+                )
                 del prediction
                 if overlap_prediction:
                     if batch_finite is not None:
@@ -865,7 +874,9 @@ def _mlx_sliding_window[T](
                             runtime.eval(prior_weighted, prior_finite)
                         else:
                             runtime.eval(prior_weighted)
-                        accumulator.add_batch(prior_coords, prior_weighted)
+                        accumulator.add_batch(
+                            prior_coords, prior_weighted, apply_importance=apply_per_chunk
+                        )
                         del prior_coords, prior_weighted, prior_finite
                     pending = (coordinates, weighted, batch_finite)
                 else:
@@ -873,7 +884,9 @@ def _mlx_sliding_window[T](
                         runtime.eval(weighted, batch_finite)
                     else:
                         runtime.eval(weighted)
-                    accumulator.add_batch(coordinates, weighted)
+                    accumulator.add_batch(
+                        coordinates, weighted, apply_importance=apply_per_chunk
+                    )
                 del weighted
             if pending is not None:
                 last_coords, last_weighted, last_finite = pending
@@ -884,7 +897,12 @@ def _mlx_sliding_window[T](
                     runtime.eval(last_weighted)
                 if accumulator is None:
                     raise RuntimeError("MLX sliding window accumulator was not initialized")
-                accumulator.add_batch(last_coords, last_weighted)
+                apply_per_chunk = (
+                    importance is not None and accumulator.channel_chunk_size is not None
+                )
+                accumulator.add_batch(
+                    last_coords, last_weighted, apply_importance=apply_per_chunk
+                )
                 del last_coords, last_weighted, last_finite
             if output is None or accumulator is None:
                 raise RuntimeError("MLX sliding window produced no output")
@@ -904,6 +922,9 @@ def _mlx_sliding_window[T](
             except Exception:
                 if primary_error is None:
                     raise
+            finally:
+                if accumulator is not None:
+                    accumulator.close()
     if check_finite and all_finite is not None and not bool(all_finite.item()):
         raise ValueError("predictor produced non-finite outputs")
     return output

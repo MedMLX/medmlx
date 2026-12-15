@@ -28,7 +28,11 @@ _UNSUPPORTED_HINT = (
     "Install medmlx-core on macOS Apple Silicon with Metal available, then call import_mlx()."
 )
 TF32_VARIABLE = "MLX_ENABLE_TF32"
+CACHE_LIMIT_VARIABLE = "MEDMLX_MLX_CACHE_LIMIT_MB"
 _MLX_VERSIONS = SpecifierSet(">=0.32.4,<0.33", prereleases=False)
+_GIB = 1 << 30
+_MIB = 1 << 20
+_default_cache_limit_key: tuple[int, str | None] | None = None
 
 
 def default_full_float32() -> None:
@@ -319,6 +323,56 @@ def _memory_bytes(system: str) -> int | None:
     return int(raw)
 
 
+def recommended_cache_limit_bytes(total_memory_bytes: int | None = None) -> int:
+    """Choose a bounded MLX free-buffer cache cap from host unified memory.
+
+    Uncapped MLX allocator caches hold gigabytes of freed buffers between sliding
+    windows and cases, doubling or quadrupling process footprint on 16-32 GB Macs
+    with negligible wall-time gain.
+    """
+    total = _memory_bytes(platform.system()) if total_memory_bytes is None else total_memory_bytes
+    if total is None:
+        return _GIB
+    if total <= 24 * _GIB:
+        return 512 * _MIB
+    if total <= 48 * _GIB:
+        return _GIB
+    return 2 * _GIB
+
+
+def apply_default_cache_limit(
+    mx: MlxRuntime | None = None, *, limit_bytes: int | None = None
+) -> int | None:
+    """Apply a RAM-adaptive MLX cache limit unless disabled by ``MEDMLX_MLX_CACHE_LIMIT_MB``.
+
+    Set ``MEDMLX_MLX_CACHE_LIMIT_MB`` to a non-negative integer in MiB to override
+    the default cap, or to ``off`` / ``unlimited`` to leave MLX uncapped.
+    """
+    target: int | None = limit_bytes
+    if target is None:
+        raw = os.environ.get(CACHE_LIMIT_VARIABLE)
+        if raw is not None and raw.strip():
+            text = raw.strip().casefold()
+            if text in {"off", "unlimited", "none"}:
+                return None
+            if not (text.isascii() and text.isdigit()):
+                raise InvalidInputError(
+                    f"{CACHE_LIMIT_VARIABLE} must be a non-negative integer (MiB) or "
+                    f"'unlimited'; got {raw!r}"
+                )
+            target = int(text) * _MIB
+        else:
+            target = recommended_cache_limit_bytes()
+    elif isinstance(target, bool) or target < 0:
+        raise InvalidInputError(f"limit_bytes must be non-negative; got {target}")
+    runtime = import_mlx() if mx is None else mx
+    setter = getattr(runtime, "set_cache_limit", None)
+    if callable(setter):
+        setter(target)
+        return target
+    return None
+
+
 def import_mlx() -> MlxRuntime:
     """Import ``mlx.core``, make the Metal GPU the default device and check float32.
 
@@ -334,6 +388,7 @@ def import_mlx() -> MlxRuntime:
             still not the GPU after selecting it, or float32 matmul is reduced
             precision without an explicit opt-in (:func:`require_full_float32`).
     """
+    global _default_cache_limit_key
 
     mx, _, reason = _inspect_backend(platform.system(), platform.machine())
     if mx is None:
@@ -348,7 +403,12 @@ def import_mlx() -> MlxRuntime:
             hint=_UNSUPPORTED_HINT,
         )
     require_full_float32()
-    return cast("MlxRuntime", mx)
+    runtime = cast("MlxRuntime", mx)
+    key = (id(runtime), os.environ.get(CACHE_LIMIT_VARIABLE))
+    if key != _default_cache_limit_key:
+        apply_default_cache_limit(runtime)
+        _default_cache_limit_key = key
+    return runtime
 
 
 def evaluate(*values: ArrayTree) -> None:
@@ -397,13 +457,16 @@ def mlx_default_device_name(mx: DeviceRuntime) -> str:
 
 
 __all__ = [
+    "CACHE_LIMIT_VARIABLE",
     "MLX_EXTRA",
     "MlxHostReport",
     "apple_gpu_generation",
+    "apply_default_cache_limit",
     "evaluate",
     "import_mlx",
     "mlx_default_device_name",
     "probe_mlx_runtime",
+    "recommended_cache_limit_bytes",
     "request_tf32",
     "require_mlx_device",
     "require_mlx_runtime",

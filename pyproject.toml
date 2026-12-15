@@ -12,7 +12,7 @@ requires-python = ">=3.13,<3.14"
 license = "Apache-2.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Joseph Sandoval" }, { name = "Alfredo Sandoval Jr." }]
-dependencies = ["medmlx-core>=0.3.7,<0.4", "packaging>=24", "psutil>=7,<8"]
+dependencies = ["medmlx-core>=0.3.8,<0.4", "packaging>=24", "psutil>=7,<8"]
 
 [project.urls]
 Homepage = "https://medmlx.org"
@@ -63,6 +63,7 @@ generate = [
   "lesiondiffusion-mlx>=0.4.0,<0.5",
 ]
 vision = [
+  "merlin-mlx>=0.1.0,<0.2",
   "mlxradiomics>=1.3.0,<1.4",
   "radimagenet-mlx>=0.4.1,<0.5",
   "lung-nodule-mlx>=0.3.1,<0.4",
@@ -85,6 +86,7 @@ all = [
   "lesiondiffusion-mlx>=0.4.0,<0.5",
   "lung-nodule-mlx>=0.3.1,<0.4",
   "medsam2-mlx>=0.5.0,<0.6",
+  "merlin-mlx>=0.1.0,<0.2",
   "mlx-generate-ctmr>=0.8.0,<0.9",
   "mlx-segment-ct>=0.4.1,<0.5",
   "mlxradiomics>=1.3.0,<1.4",

@@ -104,6 +104,60 @@ class JobPayload(TypedDict):
     outputs_error: NotRequired[str]
 
 
+class JobSummaryPayload(TypedDict):
+    """Compact job status returned by MCP list_jobs without full result or log_tail."""
+
+    job_id: str
+    model_id: str
+    state: JobState
+    pid: int
+    started_at: str
+    finished_at: str | None
+    exit_code: int | None
+    has_result: bool
+    progress: NotRequired[CohortProgress]
+    measured_peak_memory_gb: NotRequired[float]
+    error: NotRequired[WorkerError | None]
+
+
+class JobSummaryListPayload(TypedDict):
+    """Compact summary of jobs retained by the current supervisor session."""
+
+    jobs: list[JobSummaryPayload]
+
+
+class SessionPayload(TypedDict):
+    """Opened resident model session returned by MCP open_session."""
+
+    session_id: str
+    job_id: str
+    model_id: str
+    load_seconds: float
+    methods: list[str]
+    idle_timeout_seconds: float | None
+
+
+class SessionStepPayload(TypedDict):
+    """One method invocation on a resident model session."""
+
+    session_id: str
+    method: str
+    index: int
+    ok: bool
+    result: NotRequired[JsonValue]
+    error: NotRequired[WorkerError | None]
+    stage_seconds: NotRequired[dict[str, float]]
+    outputs_error: NotRequired[str]
+
+
+class SessionClosePayload(TypedDict):
+    """Confirmation that a resident session was closed and its memory released."""
+
+    session_id: str
+    model_id: str
+    closed: bool
+
+
 class MlxProbe(TypedDict):
     """What MLX reports in the probe subprocess; ``reason`` explains ``usable=False``."""
 
@@ -210,6 +264,66 @@ class ModelListPayload(TypedDict):
     unmatched_inputs: NotRequired[list[UnmatchedInputs]]
 
 
+class CompactModelListItem(TypedDict):
+    """Compact MCP list_models row omitting internal provider dispatch fields."""
+
+    id: str
+    label: str
+    task: str
+    summary: str | None
+    family: str | None
+    requires_weights: bool
+    input_requirements: NotRequired[list[InputOption]]
+    cohort: NotRequired[str]
+    train: NotRequired[str]
+    matched_labels: NotRequired[dict[str, str]]
+    dicom_matches: NotRequired[list[DicomMatch]]
+
+
+class ModelListPagePayload(TypedDict):
+    """Paginated MCP model listing with compact or verbose rows."""
+
+    models: list[CompactModelListItem] | list[ModelListItem]
+    total_count: int
+    offset: int
+    has_more: bool
+    discovery_errors: list[DiscoveryError]
+    discovery_warnings: list[DiscoveryWarning]
+    dicom_series: NotRequired[list[DicomSeries]]
+    unmatched_inputs: NotRequired[list[UnmatchedInputs]]
+
+
+class ModelRecommendation(TypedDict):
+    """One ranked model suggestion for a clinical imaging goal."""
+
+    id: str
+    label: str
+    task: str
+    family: str | None
+    summary: str | None
+    score: float
+    reasons: list[str]
+    matched_labels: dict[str, str]
+    peak_memory_gb: float | None
+    fits_memory: bool | None
+    weights_cached: bool
+    cohort_supported: bool
+    trainable: bool
+    dicom_matches: NotRequired[list[DicomMatch]]
+
+
+class RecommendationPayload(TypedDict):
+    """Ranked model recommendations for a clinical goal."""
+
+    goal: str
+    recommendations: list[ModelRecommendation]
+    total_matches: int
+    available_memory_gb: float | None
+    discovery_errors: list[DiscoveryError]
+    discovery_warnings: list[DiscoveryWarning]
+    dicom_series: NotRequired[list[DicomSeries]]
+
+
 class ParameterPayload(TypedDict):
     """A runner parameter's signature and provider-authored description.
 
@@ -248,9 +362,22 @@ class ModelDescription(ModelListItem, MemoryPeak):
     """
 
     parameters: list[ParameterPayload]
+    preparation_parameters: list[ParameterPayload] | None
+    train_parameters: list[ParameterPayload] | None
     instructions: str | None
     labels: dict[str, str] | None
     example_arguments: dict[str, JsonValue] | None
+
+
+class RoiIntensityStats(TypedDict):
+    """Intensity summary within one foreground mask label on a matching 3D image."""
+
+    mean: float
+    median: float
+    std: float
+    iqr: float
+    p5: float
+    p95: float
 
 
 class LabelSummary(TypedDict):
@@ -261,6 +388,13 @@ class LabelSummary(TypedDict):
     voxels: int | None
     volume_ml: float | None
     pixels: NotRequired[int]
+    intensity: NotRequired[RoiIntensityStats]
+    bbox_ijk: NotRequired[list[list[int]]]
+    bbox_mm: NotRequired[list[float]]
+    centroid_ijk: NotRequired[list[float]]
+    centroid_mm: NotRequired[list[float]]
+    equivalent_diameter_mm: NotRequired[float]
+    axial_longest_diameter_mm: NotRequired[float]
 
 
 class OutputSummary(TypedDict):

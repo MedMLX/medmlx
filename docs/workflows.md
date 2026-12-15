@@ -12,6 +12,9 @@ Use the [sample CT](../README.md#segment-a-sample-ct) for the radiomics examples
 
 ## Segment organs and extract radiomics
 
+Use the [MedMLX development branch](https://github.com/MedMLX/medmlx/tree/dev) with the
+`segment` and `vision` extras. Run `medmlx describe segment-radiomics` to check your installation.
+
 ```sh
 medmlx run segment-radiomics image_path=ct.nii.gz structure=liver output_dir=liver-radiomics
 ```

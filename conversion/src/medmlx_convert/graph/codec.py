@@ -6,7 +6,7 @@ import json
 from dataclasses import asdict
 from typing import NoReturn, cast
 
-from medmlx_core.graph.schema import (
+from medmlx_convert.graph.schema import (
     Argument,
     Call,
     DType,

@@ -5,7 +5,6 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
-from typing import cast
 
 import anyio
 import nibabel as nib
@@ -19,6 +18,7 @@ import medmlx
 from medmlx import cli
 from medmlx.payloads import JobPayload, QCReport
 from medmlx.server import build_server
+from tests.conftest import tool_json
 
 
 def _pair(
@@ -224,15 +224,13 @@ class Loaded:
             cases = [{"case_id": "a", "image_path": pair["mask_path"], "output_path": "out.nii.gz"}]
             request = {"model_id": "threshold", "cases": cases}
             started = await client.call_tool("run_cohort", request)
-            assert not started.is_error, started.content
-            job_id = cast(JobPayload, started.structured_content)["job_id"]
+            job_id = tool_json(started, JobPayload)["job_id"]
             done = await client.call_tool("get_job", {"job_id": job_id, "wait_seconds": 10})
-            assert cast(JobPayload, done.structured_content)["state"] == "completed", done.content
+            assert tool_json(done, JobPayload)["state"] == "completed", done.content
             args = {"job_id": job_id, "cases": cases, "output_dir": "quality",
                     "rules": [{"value": 1, "min_ml": 1}]}
             checked = await client.call_tool("qc_cohort", args)
-            assert not checked.is_error, checked.content
-            report = cast(QCReport, checked.structured_content)
+            report = tool_json(checked, QCReport)
             assert report["counts"] == {"review": 1}, report
             assert _read(report)[0]["name"] == "test label"
             assert Path(report["flagged"][0]["overlay_path"] or "").is_file()

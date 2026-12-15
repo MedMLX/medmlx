@@ -65,9 +65,9 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from importlib.metadata import EntryPoint, entry_points
-from typing import cast
+from typing import cast, get_origin
 
-from medmlx_core.cli import argument_descriptions
+from medmlx_core.cli import argument_descriptions, evaluate_annotation
 
 from medmlx import inputs
 from medmlx.payloads import (
@@ -290,22 +290,16 @@ def resolve(reference: str) -> Callable[..., object]:
     return target
 
 
-def parameters(spec: ModelSpec) -> list[ParameterPayload]:
-    """Describe the signature and provider-authored argument prose.
-
-    Google-style Args entries take priority. Otherwise, introductory paragraphs
-    that explicitly name an argument in backticks supply its description.
-    Descriptions are documentation, not inferred validation constraints. The full
-    runner docstring remains available, including unsupported documentation formats.
-    """
-
-    runner = resolve(spec.run)
-    descriptions = argument_descriptions(inspect.getdoc(runner) or "")
+def _callable_parameters(
+    function: Callable[..., object], *, exclude: frozenset[str] = frozenset(),
+) -> list[ParameterPayload]:
+    """Extract parameter signatures and docstring descriptions from a callable."""
+    descriptions = argument_descriptions(inspect.getdoc(function) or "")
     rows: list[ParameterPayload] = []
-    for parameter in inspect.signature(runner).parameters.values():
+    for parameter in inspect.signature(function).parameters.values():
         if parameter.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             continue
-        if parameter.name == MODEL_ARGUMENT:
+        if parameter.name in exclude:
             continue
         required = parameter.default is inspect.Parameter.empty
         rows.append(
@@ -320,6 +314,77 @@ def parameters(spec: ModelSpec) -> list[ParameterPayload]:
             }
         )
     return rows
+
+
+def parameters(spec: ModelSpec) -> list[ParameterPayload]:
+    """Describe the signature and provider-authored argument prose.
+
+    Google-style Args entries take priority. Otherwise, introductory paragraphs
+    that explicitly name an argument in backticks supply its description.
+    Descriptions are documentation, not inferred validation constraints. The full
+    runner docstring remains available, including unsupported documentation formats.
+    """
+    return _callable_parameters(resolve(spec.run), exclude=frozenset({MODEL_ARGUMENT}))
+
+
+def preparation_parameters(spec: ModelSpec) -> list[ParameterPayload] | None:
+    """Describe the cohort/session ``load_model`` signature, or None when undeclared."""
+    if spec.cohort is None:
+        return None
+    return _callable_parameters(resolve(spec.cohort), exclude=frozenset({MODEL_ARGUMENT}))
+
+
+def train_parameters(spec: ModelSpec) -> list[ParameterPayload] | None:
+    """Describe the trainer signature excluding supervisor callbacks, or None when undeclared."""
+    if spec.train is None:
+        return None
+    return _callable_parameters(
+        resolve(spec.train), exclude=frozenset({"progress", "stop_requested"}),
+    )
+
+
+def operation_signature(prepare: str, operation_name: str) -> inspect.Signature | None:
+    """Infer a cohort model's per-case signature from ``prepare`` without loading weights.
+
+    Works when ``prepare`` is a class or a factory annotated with its model class return type.
+    Returns ``None`` when the factory lacks an evaluable class return annotation.
+    """
+    loader = resolve(prepare)
+    target_cls: object
+    if isinstance(loader, type):
+        target_cls = loader
+    else:
+        ret_annotation: object = inspect.signature(loader).return_annotation
+        if ret_annotation is inspect.Parameter.empty:
+            return None
+        try:
+            evaluated = evaluate_annotation(loader, ret_annotation)
+        except (NameError, TypeError, AttributeError, SyntaxError):
+            return None
+        origin = get_origin(evaluated)
+        target_cls = origin if isinstance(origin, type) else evaluated
+    if not isinstance(target_cls, type):
+        return None
+    method = cast(object, getattr(target_cls, operation_name, None))
+    if not callable(method):
+        return None
+    sig = inspect.signature(method)
+    raw_attr = cast(object, inspect.getattr_static(target_cls, operation_name, None))
+    if isinstance(raw_attr, staticmethod):
+        return sig
+    params = list(sig.parameters.values())
+    if params and params[0].kind in (
+        inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        return sig.replace(parameters=params[1:])
+    return sig
+
+
+def case_signature(spec: ModelSpec) -> inspect.Signature | None:
+    """Return the inferred per-case method signature for a cohort-capable model, if typed."""
+    if spec.cohort is None:
+        return None
+    return operation_signature(spec.cohort, operation(spec))
 
 
 def readiness(spec: ModelSpec) -> Readiness:

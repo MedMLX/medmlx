@@ -588,6 +588,15 @@ CHECKPOINTS = (
         "no checkpoint qualification is implied.",
     ),
     Checkpoint(
+        "siam-hf", "SIAM v0.3 head tissue segmentation", "siam",
+        "https://huggingface.co/MedMLX/siam",
+        "SIAM v0.3 (model 0, 17 head tissue and anomaly classes)", ("Head MRI or CT",),
+        "named_adapter",
+        "Omit weights_path to download the pinned five-fold SIAM v0.3 safetensors "
+        "checkpoint (revision 43c68035); medmlx setup siam pre-downloads it. "
+        "Verify upstream weight terms before redistribution.",
+    ),
+    Checkpoint(
         "siam-v4-hf", "SIAM v4 head tissue cascade and sub-regions", "siam-v4",
         "https://huggingface.co/RomainValabregue/siam-model-v04",
         "Dataset782_Ano4DS_vAllen_nolesP2", ("Head MRI or CT",), "named_adapter",

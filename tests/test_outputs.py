@@ -8,7 +8,7 @@ import json
 import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import cast
+from typing import Protocol, cast
 
 import anyio
 import nibabel as nib
@@ -24,7 +24,7 @@ import medmlx
 from medmlx.payloads import JobPayload, JsonValue, ModelDescription, OutputSummary
 from medmlx.server import build_server
 from tests._medical_images import ct_crop
-from tests.conftest import add_distribution
+from tests.conftest import add_distribution, tool_json
 
 _LABELLED = '''
 LABELLED = {"id": "labelled", "label": "Labelled", "task": "segmentation",
@@ -62,12 +62,12 @@ def test_outputs_report_named_volumes_and_a_preview(
 
     async def body(client: Client) -> None:
         described = await client.call_tool("describe_model", {"model_id": "labelled"})
-        description = cast(ModelDescription, described.structured_content)
+        description = tool_json(described, ModelDescription)
         assert description["labels"] == {"1": "liver", "2": "spleen"}
         assert description["example_arguments"] == {"seconds": 0}
         result = await client.call_tool(
             "summarize_output", {"path": "mask.nii.gz", "frame": 1, "model_id": "labelled"})
-        summary = cast(OutputSummary, result.structured_content)
+        summary = tool_json(result, OutputSummary)
         assert summary["kind"] == "labels" and summary["spacing_mm"] == [2.0, 2.0, 5.0]
         assert summary["names_from"] == "declaration"
         assert medmlx.summarize_output(
@@ -77,7 +77,7 @@ def test_outputs_report_named_volumes_and_a_preview(
         preview = await client.call_tool(
             "preview_output", {"path": "mask.nii.gz", "image_path": "ct.nii.gz", "frame": 1,
                                "model_id": "labelled"})
-        assert preview.structured_content == summary
+        assert tool_json(preview, OutputSummary) == summary
         image = next(item for item in preview.content if item.type == "image")
         with Image.open(io.BytesIO(base64.b64decode(image.data))) as picture:
             assert picture.info["names_from"] == "declaration"
@@ -117,21 +117,21 @@ def test_output_tools_use_run_names_for_the_resolved_file(
                                         {"value": 2, "name": "prompt two"}]},
                 },
             }})
-            job_id = cast(JobPayload, started.structured_content)["job_id"]
+            job_id = tool_json(started, JobPayload)["job_id"]
             finished = await client.call_tool("get_job", {"job_id": job_id, "wait_seconds": 5})
-            job = cast(JobPayload, finished.structured_content)
+            job = tool_json(finished, JobPayload)
             assert job["state"] == "completed", job["log_tail"]
             assert "outputs_error" not in job
             arguments = {"path": str(alias), "job_id": job_id, "model_id": "labelled"}
             result = await client.call_tool("summarize_output", arguments)
-            summary = cast(OutputSummary, result.structured_content)
+            summary = tool_json(result, OutputSummary)
             assert summary["names_from"] == "outputs"
             assert summary["labels"] == [
                 {"value": 1, "name": "prompt one", "voxels": 1, "volume_ml": 0.001},
                 {"value": 2, "name": "prompt two", "voxels": 1, "volume_ml": 0.001},
             ]
             preview = await client.call_tool("preview_output", arguments)
-            assert preview.structured_content == summary
+            assert tool_json(preview, OutputSummary) == summary
             image = next(item for item in preview.content if item.type == "image")
             with Image.open(io.BytesIO(base64.b64decode(image.data))) as picture:
                 assert picture.info["names_from"] == "outputs"
@@ -141,8 +141,8 @@ def test_output_tools_use_run_names_for_the_resolved_file(
                 args = {"path": file, "job_id": job_id}
                 measured = await client.call_tool("summarize_output", args)
                 rendered = await client.call_tool("preview_output", args)
-                values = cast(OutputSummary, measured.structured_content)
-                assert rendered.structured_content == values
+                values = tool_json(measured, OutputSummary)
+                assert tool_json(rendered, OutputSummary) == values
                 assert values["kind"] == kind
                 if kind == "labels":
                     assert values["labels"][0].get("pixels") == 1
@@ -464,17 +464,19 @@ def test_restricted_dicom_conversion(tmp_path: Path, dicom_folder: Path) -> None
 def test_dicom_conversion_preserves_destination_on_write_failure_or_conflict(
     tmp_path: Path, dicom_folder: Path, monkeypatch: pytest.MonkeyPatch, problem: str,
 ) -> None:
-    target = tmp_path / "ct.nii.gz"
-    original = sitk.WriteImage
+    from medmlx_core import volumes
 
-    def write(image: sitk.Image, filename: str) -> None:
+    target = tmp_path / "ct.nii.gz"
+    original = volumes.save_nifti
+
+    def write(image: object, filename: str | Path) -> None:
         if problem == "writer-failure":
             Path(filename).write_bytes(b"partial")
             raise RuntimeError("writer failed")
         target.write_bytes(b"concurrent output")
-        original(image, filename)
+        original(cast(nib.Nifti1Image, image), filename)
 
-    monkeypatch.setattr(sitk, "WriteImage", write)
+    monkeypatch.setattr(volumes, "save_nifti", write)
     expected = RuntimeError if problem == "writer-failure" else FileExistsError
     with pytest.raises(expected):
         medmlx.convert_dicom(dicom_folder, target)
@@ -575,3 +577,150 @@ def test_preview_focus_label_zero_handles_empty_and_rejects_nonempty(tmp_path: P
             artifact_kind="label_map",
             focus_label=0,
         )
+
+
+class _DirectedImage(Protocol):
+    def SetDirection(self, direction: tuple[float, ...]) -> None: ...
+
+
+def test_dicom_conversion_matches_sitk_oblique_affine_and_voxels(tmp_path: Path) -> None:
+    folder = tmp_path / "oblique"
+    folder.mkdir()
+    pixels = (np.arange(3 * 4 * 5, dtype=np.int16).reshape(3, 4, 5) * 10) - 200
+    theta = np.deg2rad(20.0)
+    c, s = float(np.cos(theta)), float(np.sin(theta))
+    direction = (c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0)
+    for z in range(3):
+        plane = sitk.GetImageFromArray(pixels[z : z + 1])
+        plane.SetSpacing((0.75, 0.85, 2.5))
+        plane.SetOrigin((-10.0, 20.0, -5.0 + z * 2.5))
+        cast(_DirectedImage, plane).SetDirection(direction)
+        for tag, value in (
+            ("0008|0060", "CT"), ("0020|000e", "1.2.99"), ("0020|000d", "1.2.9"),
+            ("0020|0013", str(z + 1)), ("0008|103e", "Oblique CT"),
+        ):
+            plane.SetMetaData(tag, value)
+        writer = sitk.ImageFileWriter()
+        writer.KeepOriginalImageUIDOn()
+        writer.SetFileName(str(folder / f"slice{z}.dcm"))
+        writer.Execute(plane)
+
+    # Reference written directly by SimpleITK.
+    reader = sitk.ImageSeriesReader()
+    files = reader.GetGDCMSeriesFileNames(str(folder), "1.2.99")
+    reader.SetFileNames(files)
+    sitk_ref_path = tmp_path / "ref.nii.gz"
+    sitk.WriteImage(reader.Execute(), str(sitk_ref_path))
+
+    fast_path = tmp_path / "fast.nii.gz"
+    medmlx.convert_dicom(folder, fast_path)
+    ref = cast(nib.Nifti1Image, nib.load(sitk_ref_path))
+    fast = cast(nib.Nifti1Image, nib.load(fast_path))
+    assert fast.shape == ref.shape
+    assert fast.get_data_dtype() == ref.get_data_dtype()
+    assert fast.header.get_zooms() == pytest.approx(ref.header.get_zooms(), rel=1e-6)
+    assert ref.affine is not None and fast.affine is not None
+    np.testing.assert_allclose(fast.affine, ref.affine, atol=1e-5)
+    np.testing.assert_array_equal(np.asarray(fast.dataobj), np.asarray(ref.dataobj))
+
+
+def test_summarize_output_with_image_path_computes_roi_stats_and_geometry(tmp_path: Path) -> None:
+    affine = np.diag([2.0, 3.0, 4.0, 1.0])
+    affine[:3, 3] = [10.0, 20.0, 30.0]
+    scan = np.zeros((10, 10, 6), dtype=np.float32)
+    mask = np.zeros((10, 10, 6), dtype=np.uint8)
+    # 3 x 2 x 2 box (12 voxels) at i in [1,4), j in [2,4), k in [1,3)
+    mask[1:4, 2:4, 1:3] = 1
+    roi_values = np.arange(10, 130, 10, dtype=np.float32).reshape(3, 2, 2)
+    scan[1:4, 2:4, 1:3] = roi_values
+    nib.save(nib.Nifti1Image(scan, affine), tmp_path / "scan.nii.gz")
+    nib.save(nib.Nifti1Image(mask, affine), tmp_path / "mask.nii.gz")
+
+    summary = medmlx.summarize_output(
+        "mask.nii.gz", image_path="scan.nii.gz", labels={1: "lesion"}, root=tmp_path,
+    )
+    row = summary["labels"][0]
+    assert row["voxels"] == 12
+    assert row["volume_ml"] == round(12 * 24 / 1000.0, 3)
+    stats = row.get("intensity")
+    assert stats is not None
+    assert stats["mean"] == pytest.approx(float(roi_values.mean()))
+    assert stats["median"] == pytest.approx(float(np.median(roi_values)))
+    assert stats["std"] == pytest.approx(float(roi_values.std()))
+    assert stats["iqr"] == pytest.approx(
+        float(np.percentile(roi_values, 75) - np.percentile(roi_values, 25))
+    )
+    assert stats["p5"] == pytest.approx(float(np.percentile(roi_values, 5)))
+    assert stats["p95"] == pytest.approx(float(np.percentile(roi_values, 95)))
+    assert row.get("bbox_ijk") == [[1, 4], [2, 4], [1, 3]]
+    assert row.get("bbox_mm") == [6.0, 6.0, 8.0]
+    assert row.get("centroid_ijk") == [2.0, 2.5, 1.5]
+    assert row.get("centroid_mm") == [14.0, 27.5, 36.0]
+    expected_eq_diam = round(2.0 * (3.0 * (12 * 24.0) / (4.0 * np.pi)) ** (1.0 / 3.0), 3)
+    assert row.get("equivalent_diameter_mm") == pytest.approx(expected_eq_diam, abs=1e-3)
+    # In-plane center-to-center max distance for i in {1,2,3} (4 mm) x j in {2,3} (3 mm) = 5 mm.
+    assert row.get("axial_longest_diameter_mm") == pytest.approx(5.0, abs=1e-3)
+
+    # Also verify via restricted MCP summarize_output.
+    async def check_mcp() -> None:
+        async with Client(build_server(tmp_path, restrict_paths=True)) as client:
+            res = await client.call_tool(
+                "summarize_output", {"path": "mask.nii.gz", "image_path": "scan.nii.gz"},
+            )
+            mcp_summary = tool_json(res, OutputSummary)
+            assert mcp_summary["labels"][0].get("axial_longest_diameter_mm") == pytest.approx(5.0)
+
+    anyio.run(check_mcp)
+
+
+def test_preview_output_axes_montage_windows_focus_and_grid(tmp_path: Path) -> None:
+    affine = np.diag([1.0, 1.0, 2.0, 1.0])
+    scan = ct_crop((16, 16, 12)).astype(np.int16)
+    mask = np.zeros((16, 16, 12), dtype=np.uint8)
+    mask[3:8, 3:8, 2:10] = 1
+    mask[10:13, 10:13, 4:8] = 2
+    nib.save(nib.Nifti1Image(scan, affine), tmp_path / "ct.nii.gz")
+    nib.save(nib.Nifti1Image(mask, affine), tmp_path / "mask.nii.gz")
+
+    coronal = medmlx.preview_output(
+        "mask.nii.gz", image_path="ct.nii.gz", root=tmp_path, axis="coronal", slice_index=5,
+        window="lung", grid_overlay=True,
+    )
+    sagittal = medmlx.preview_output(
+        "mask.nii.gz", image_path="ct.nii.gz", root=tmp_path, axis="sagittal", window="bone",
+    )
+    ortho = medmlx.preview_output(
+        "mask.nii.gz", image_path="ct.nii.gz", root=tmp_path, axis="orthoview",
+        window=[-100.0, 200.0], focus_label=1,
+    )
+    montage = medmlx.preview_output(
+        "mask.nii.gz", image_path="ct.nii.gz", root=tmp_path, montage=4, window="liver",
+        grid_overlay=True,
+    )
+    for blob in (coronal, sagittal, ortho, montage):
+        with Image.open(io.BytesIO(blob)) as pic:
+            assert pic.format == "PNG"
+    with Image.open(io.BytesIO(ortho)) as ortho_pic:
+        assert ortho_pic.width == 3 * 384 + 16
+    with Image.open(io.BytesIO(coronal)) as cor_pic, Image.open(io.BytesIO(sagittal)) as sag_pic:
+        assert cor_pic.size != ortho_pic.size and sag_pic.format == "PNG"
+    # Window presets alter grayscale intensity mapping, and grid_overlay applies on axial QC panels.
+    lung_plain = medmlx.preview_output("ct.nii.gz", root=tmp_path, window="lung", slice_index=6)
+    bone_plain = medmlx.preview_output("ct.nii.gz", root=tmp_path, window="bone", slice_index=6)
+    assert lung_plain != bone_plain
+    focus_plain = medmlx.preview_output(
+        "mask.nii.gz", image_path="ct.nii.gz", root=tmp_path, focus_label=1, grid_overlay=False,
+    )
+    focus_grid = medmlx.preview_output(
+        "mask.nii.gz", image_path="ct.nii.gz", root=tmp_path, focus_label=1, grid_overlay=True,
+    )
+    assert focus_grid != focus_plain
+
+    with pytest.raises(ValueError, match="window"):
+        medmlx.preview_output("ct.nii.gz", root=tmp_path, window="bogus_preset")
+    with pytest.raises(ValueError, match="slice_index"):
+        medmlx.preview_output("ct.nii.gz", root=tmp_path, slice_index=99)
+    with pytest.raises(ValueError, match="orthoview"):
+        medmlx.preview_output("ct.nii.gz", root=tmp_path, axis="orthoview", slice_index=1)
+    with pytest.raises(ValueError, match="montage"):
+        medmlx.preview_output("ct.nii.gz", root=tmp_path, slice_index=1, montage=4)

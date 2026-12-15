@@ -9,10 +9,10 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from medmlx_core.graph._mlx import invoke
-from medmlx_core.graph.codec import dumps, loads
-from medmlx_core.graph.runtime import Session
-from medmlx_core.graph.schema import (
+from medmlx_convert.graph._mlx import invoke
+from medmlx_convert.graph.codec import dumps, loads
+from medmlx_convert.graph.runtime import Session
+from medmlx_convert.graph.schema import (
     Argument,
     Call,
     DType,
