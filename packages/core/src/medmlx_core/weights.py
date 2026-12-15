@@ -103,6 +103,20 @@ def _nnunet_hub(
     )
 
 
+def _totalsegmentator_subtask(*folders: str) -> _HubSource:
+    """Select only the task and crop-localizer folders from MedMLX/totalsegmentator-mlx."""
+    return _HubSource(
+        "MedMLX/totalsegmentator-mlx",
+        revision="fb1ec3f3be38ad0c0cb32250268a54de5a78d064",
+        allow_patterns=(
+            *(f"{folder}/**" for folder in folders),
+            "config.json",
+            "LICENSE",
+            "NOTICE",
+        ),
+    )
+
+
 _SOURCES = {
     "musclemap": _HubSource(
         "MedMLX/musclemap-mlx", revision="52bb2c3c4c5c0a9eb1e130cfa36b51d103ef0ab4"
@@ -355,6 +369,16 @@ _SOURCES = {
     "totalsegmentator": _HubSource(
         "MedMLX/totalsegmentator-mlx", revision="f38adf6b3104510cf60040ec9f4647c277f38c2b"
     ),
+    "totalsegmentator-cerebral-bleed": _totalsegmentator_subtask("150", "298"),
+    "totalsegmentator-kidney-cysts": _totalsegmentator_subtask("789", "298"),
+    "totalsegmentator-liver-lesions": _totalsegmentator_subtask("591", "297"),
+    "totalsegmentator-liver-lesions-mr": _totalsegmentator_subtask("589", "852"),
+    "totalsegmentator-liver-segments": _totalsegmentator_subtask("570", "298"),
+    "totalsegmentator-liver-segments-mr": _totalsegmentator_subtask("576", "852"),
+    "totalsegmentator-mr": _totalsegmentator_subtask("850", "851", "852", "853"),
+    "totalsegmentator-pleural-effusion": _totalsegmentator_subtask("315", "298"),
+    "totalsegmentator-trunk-cavities": _totalsegmentator_subtask("343"),
+    "totalsegmentator-vertebrae-mr": _totalsegmentator_subtask("756"),
     "unest": _HubSource(
         "MedMLX/unest-renal-ct-mlx", revision="356ff220f6802d88f2ed549532077a11a45e18f4"
     ),

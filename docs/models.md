@@ -7,12 +7,22 @@
 ## Models
 
 Run `medmlx models` to see which models are installed. Entries
-marked [dev](#development-models) require the development version of nnU-Net.
+marked [dev](#development-models) require the development version of nnU-Net or TotalSegmentator.
 
 | Model ID | Task | Input | Extra |
 | :--- | :--- | :--- | :--- |
 | `musclemap` | 113 muscle and bone structures | MRI, CT | segment |
 | `totalsegmentator` | Whole-body CT segmentation | CT | segment |
+| `totalsegmentator-mr` | 50 whole-body structures in MRI | MRI | segment (dev) |
+| `totalsegmentator-liver-segments` | Eight Couinaud liver segments (I–VIII) | CT | segment (dev) |
+| `totalsegmentator-liver-segments-mr` | Eight Couinaud liver segments (I–VIII) | MRI | segment (dev) |
+| `totalsegmentator-liver-lesions` | Liver lesions | CT | segment (dev) |
+| `totalsegmentator-liver-lesions-mr` | Liver lesions | MRI | segment (dev) |
+| `totalsegmentator-cerebral-bleed` | Intracerebral hemorrhage | Head CT | segment (dev) |
+| `totalsegmentator-pleural-effusion` | Pleural and pericardial effusion | Chest CT | segment (dev) |
+| `totalsegmentator-vertebrae-mr` | 25 individual vertebrae (C1–L5) and sacrum | Spine or whole-body MRI | segment (dev) |
+| `totalsegmentator-kidney-cysts` | Left and right kidney cysts | Abdominal CT | segment (dev) |
+| `totalsegmentator-trunk-cavities` | Abdominal and thoracic cavities, pericardium and mediastinum | CT | segment (dev) |
 | `mlx-segment-ct`, `mlx-segment-ctmr` | Automatic and point-prompted segmentation (VISTA-3D) | CT, MRI | segment |
 | `nnunet-liver`, `nnunet-pancreas`, `nnunet-autopet`, `nnunet-brats2021` | Organ and tumor segmentation (nnU-Net v2) | CT, PET/CT, brain MRI | segment |
 | `nnunet-hepaticvessel` | Hepatic vessels and liver tumors | Portal venous CT | segment (dev) |
@@ -131,8 +141,10 @@ peaks depend on the variant.
 
 #### Development models
 
-The [nnU-Net development branch](https://github.com/MedMLX/nnunet-mlx/tree/dev)
-reports these measurements for models added after `nnunet-mlx` 0.11.0.
+The [nnU-Net](https://github.com/MedMLX/nnunet-mlx/tree/dev) and
+[TotalSegmentator](https://github.com/MedMLX/totalsegmentator-mlx/tree/dev)
+development branches report these measurements for models added after `nnunet-mlx` 0.11.0
+and `totalsegmentator-mlx` 0.4.2.
 
 | Model | Input | Peak MLX memory |
 | :--- | :--- | ---: |
@@ -165,16 +177,26 @@ reports these measurements for models added after `nnunet-mlx` 0.11.0.
 | `nnunet-trials2025-task3` | 512×512×99 abdominal CT | 3.1 GB |
 | `nnunet-msd-prostate` | 256×256×28 two-channel pelvic MRI | 3.1 GB |
 | `nnunet-tom500` | 100×80×48 orbital MRI slab | 2.9 GB |
+| `totalsegmentator-cerebral-bleed` | 140×140×84 head CT crop | 2.9 GB |
 | `nnunet-pddca` | 120×120×60 head and neck CT crop | 2.8 GB |
 | `nnunet-aeropath` | 240×200×170 chest CT | 2.8 GB |
 | `nnunet-wmh2017` | 240×240×155 two-channel brain MRI | 2.8 GB |
 | `nnunet-brats2024-gli` | 240×240×155 four-sequence brain MRI | 2.8 GB |
 | `nnunet-panorama` | 512×512×99 abdominal CT | 2.7 GB |
+| `totalsegmentator-liver-lesions` | 512×512×99 abdominal CT | 2.5 GB |
+| `totalsegmentator-liver-segments` | 512×512×99 abdominal CT | 2.5 GB |
+| `totalsegmentator-mr` | 320×260×72 abdominal MRI | 2.5 GB |
+| `totalsegmentator-vertebrae-mr` | 320×260×72 abdominal MRI | 2.4 GB |
 | `nnunet-isles2022` | 240×240×155 two-channel brain MRI | 2.4 GB |
+| `totalsegmentator-kidney-cysts` | 512×512×99 abdominal CT | 2.4 GB |
+| `totalsegmentator-liver-lesions-mr` | 320×260×72 abdominal MRI | 2.4 GB |
+| `totalsegmentator-trunk-cavities` | 512×512×99 abdominal CT | 2.3 GB |
 | `nnunet-parse2022` | 240×200×170 chest CT | 2.2 GB |
+| `totalsegmentator-pleural-effusion` | 240×200×170 chest CT | 2.2 GB |
 | `nnunet-emidec` | 256×256×16 cardiac MRI slab | 2.1 GB |
 | `nnunet-msd-lung` | 240×200×170 chest CT | 2.0 GB |
 | `nnunet-brats2024-met` | 240×240×155 four-sequence brain MRI | 2.0 GB |
+| `totalsegmentator-liver-segments-mr` | 320×260×72 abdominal MRI | 1.8 GB |
 | `nnunet-cc-tumor-heterogeneity` | 256×256×28 pelvic MRI | 1.5 GB |
 | `nnunet-soft-tissue-sarcoma` | 192×160×48 MRI slab | 1.4 GB |
 | `nnunet-msd-hippocampus` | 64×64×48 hippocampus MRI crop | 0.8 GB |

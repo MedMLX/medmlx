@@ -574,6 +574,41 @@ def test_siam_v4_selective_allow_patterns_and_offline_reuse(
     assert weights_dir("siam-v4") == folder
 
 
+@pytest.mark.parametrize(("model_id", "folders"), [
+    ("totalsegmentator-mr", ("850", "851", "852", "853")),
+    ("totalsegmentator-liver-segments", ("570", "298")),
+    ("totalsegmentator-liver-segments-mr", ("576", "852")),
+    ("totalsegmentator-liver-lesions", ("591", "297")),
+    ("totalsegmentator-liver-lesions-mr", ("589", "852")),
+    ("totalsegmentator-cerebral-bleed", ("150", "298")),
+    ("totalsegmentator-pleural-effusion", ("315", "298")),
+    ("totalsegmentator-vertebrae-mr", ("756",)),
+    ("totalsegmentator-kidney-cysts", ("789", "298")),
+    ("totalsegmentator-trunk-cavities", ("343",)),
+])
+def test_totalsegmentator_subtask_selects_only_its_folders(
+    cache: Path, monkeypatch: pytest.MonkeyPatch, model_id: str, folders: tuple[str, ...],
+) -> None:
+    pinned = pinned_revision(model_id)
+    assert pinned == "fb1ec3f3be38ad0c0cb32250268a54de5a78d064"
+    assert weights_repo(model_id) == "MedMLX/totalsegmentator-mlx"
+    required = [*(f"{folder}/fold_0/checkpoint_final/weights.safetensors" for folder in folders)]
+    unrelated = "291/fold_0/checkpoint_final/weights.safetensors"
+    calls: list[bool] = []
+    hub(
+        monkeypatch,
+        files("config.json", "LICENSE", "NOTICE", *required, unrelated,
+              calls=calls, expected_revision=pinned),
+        "MedMLX/totalsegmentator-mlx",
+        revision=pinned,
+    )
+    folder = weights_dir(model_id)
+    assert all((folder / item).is_file() for item in required)
+    assert not (folder / unrelated).exists()
+    assert weights_revision(folder) == pinned
+    assert calls == [False]
+
+
 def test_missing_selected_variant_is_not_marked_complete(
     cache: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
