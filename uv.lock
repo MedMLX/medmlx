@@ -732,12 +732,12 @@ requires-dist = [
     { name = "sam3-mlx", extras = ["video"], marker = "extra == 'segment'", specifier = ">=0.4.1,<0.5" },
     { name = "scipy", marker = "extra == 'all'", specifier = ">=1.18,<2" },
     { name = "scipy", marker = "extra == 'reason-tools'", specifier = ">=1.18,<2" },
-    { name = "segresnet-mlx", marker = "extra == 'all'", specifier = ">=0.6.0,<0.7" },
-    { name = "segresnet-mlx", marker = "extra == 'segment'", specifier = ">=0.6.0,<0.7" },
+    { name = "segresnet-mlx", marker = "extra == 'all'", git = "https://github.com/MedMLX/segresnet-mlx.git?rev=5ae6ed729f283d37075b30fb662652a6f28a3f81" },
+    { name = "segresnet-mlx", marker = "extra == 'segment'", git = "https://github.com/MedMLX/segresnet-mlx.git?rev=5ae6ed729f283d37075b30fb662652a6f28a3f81" },
     { name = "simpleitk", marker = "extra == 'all'", specifier = ">=2.5,<3" },
     { name = "simpleitk", marker = "extra == 'dicom'", specifier = ">=2.5,<3" },
-    { name = "swin-unetr-mlx", marker = "extra == 'all'", specifier = ">=0.4.0,<0.5" },
-    { name = "swin-unetr-mlx", marker = "extra == 'segment'", specifier = ">=0.4.0,<0.5" },
+    { name = "swin-unetr-mlx", marker = "extra == 'all'", specifier = ">=0.4.2,<0.5" },
+    { name = "swin-unetr-mlx", marker = "extra == 'segment'", specifier = ">=0.4.2,<0.5" },
     { name = "synthseg-mlx", marker = "extra == 'all'", specifier = ">=0.5.0,<0.6" },
     { name = "synthseg-mlx", marker = "extra == 'segment'", specifier = ">=0.5.0,<0.6" },
     { name = "totalsegmentator-mlx", marker = "extra == 'all'", specifier = ">=0.4.2,<0.5" },
@@ -1385,15 +1385,11 @@ wheels = [
 [[package]]
 name = "segresnet-mlx"
 version = "0.6.1"
-source = { registry = "https://pypi.org/simple" }
+source = { git = "https://github.com/MedMLX/segresnet-mlx.git?rev=5ae6ed729f283d37075b30fb662652a6f28a3f81#5ae6ed729f283d37075b30fb662652a6f28a3f81" }
 dependencies = [
     { name = "medmlx-core", extra = ["nifti"] },
     { name = "mlx" },
     { name = "numpy" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/72/9d/d4d0ed7c765e1fb445e009a8c5061029fa9cd34bd0457abfd43df3d1a104/segresnet_mlx-0.6.1.tar.gz", hash = "sha256:740162ab51e06d613d1cd3b13dcaf9e7d3ab5c1ab33ee51984a23f3f933fb6ac", size = 32766, upload-time = "2026-11-27T01:30:52.659Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/67/4b/1dd79c9c1ff85b55672a6efd10b26e56c098fbff01cac6d2b0374844c75a/segresnet_mlx-0.6.1-py3-none-any.whl", hash = "sha256:1e7d098358f30e035255481cbeaf8edee6525435133669ca09bde2d78debabec", size = 39690, upload-time = "2026-11-27T01:30:51.67Z" },
 ]
 
 [[package]]
@@ -1458,7 +1454,7 @@ wheels = [
 
 [[package]]
 name = "swin-unetr-mlx"
-version = "0.4.1"
+version = "0.4.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "medmlx-core", extra = ["nifti"] },
@@ -1466,9 +1462,9 @@ dependencies = [
     { name = "numpy" },
     { name = "simpleitk" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a0/6e/e5a6f105ce739d422ef8ad1bc2d6265a8e5d0739c25be6fd03fead14d905/swin_unetr_mlx-0.4.1.tar.gz", hash = "sha256:a5774684191af836679a4ee5bcdb973d7c8e602692c2b0b30fc783693ae2cbeb", size = 28740, upload-time = "2026-11-27T01:31:00.18Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/73/50/6d7c058e0fbd144fbdc9e81a21706d065642859de5f644a936a07b2e8c7d/swin_unetr_mlx-0.4.2.tar.gz", hash = "sha256:a7426056f336e1a2e1f36618dfdf597d7d705f8ea56cedf5ad1df1ba4464b237", size = 28262, upload-time = "2026-12-11T05:12:33.316Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/15/86/eaaf9b3a04ca1e836628f17a4d3830b52a48ba39b8e9420198b485304e12/swin_unetr_mlx-0.4.1-py3-none-any.whl", hash = "sha256:502c0bcecd4ee03e2285d06726ceb191b79b94cfe9f6650dc8194049c14c2cb6", size = 37718, upload-time = "2026-11-27T01:30:59.279Z" },
+    { url = "https://files.pythonhosted.org/packages/e9/ce/13234d293cb1cd3e35471ee3907a3b908ea656a0a01766d8e50bb800649f/swin_unetr_mlx-0.4.2-py3-none-any.whl", hash = "sha256:d3fdf91d5ce4591fb4cf9ac92bcca45ac8de3f5cfdadd7b559c481bbb3801845", size = 37389, upload-time = "2026-12-11T05:12:32.49Z" },
 ]
 
 [[package]]

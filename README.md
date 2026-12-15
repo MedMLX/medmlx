@@ -17,12 +17,13 @@ Run medical imaging models on Apple Silicon with one Python API, command line or
 ## Install
 
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
+uv tool install --python 3.13 --with "medmlx-core>=0.3.6,<0.3.7" "medmlx[all,mcp]"
 ```
 
-For a Python project, use `uv add "medmlx[all,mcp]"`. Run `uv tool upgrade medmlx` to
-update MedMLX and its models. Model weights download on first use and keep their own
-terms. For a smaller install, replace `all` with one group:
+The `all` and `segment` extras include SegResNet 0.6.1. Use `medmlx-core` 0.3.6 with these extras.
+For a Python project, use `uv add "medmlx[all,mcp]" "medmlx-core>=0.3.6,<0.3.7"`.
+Model weights download on first use and keep their own terms. For a smaller install,
+replace `all` with one group.
 
 | Extra | Installs |
 | :--- | :--- |
@@ -67,21 +68,21 @@ medmlx run mlx-segment-ct image_path=ct.nii.gz output_dir=segment-ct
   a local `weights_path`. See
   [automatic weights and readiness](https://github.com/MedMLX/medmlx/blob/main/docs/setup.md).
 
-To segment a structure and extract its radiomics features in one run:
+### Segment organs and extract radiomics
+
+The `segment-radiomics` workflow requires a source checkout. From the folder containing
+`ct.nii.gz`, a CT in Hounsfield units, run the following commands.
 
 ```sh
-medmlx run segment-radiomics image_path=ct.nii.gz structure=liver output_dir=liver-radiomics
+git clone --depth 1 --branch main https://github.com/MedMLX/medmlx.git
+uv run --project medmlx --locked --no-dev --extra segment --extra vision \
+  medmlx run segment-radiomics image_path=ct.nii.gz structure=liver output_dir=liver-radiomics
 ```
 
-The new output directory contains the source-grid mask, a feature CSV and a JSON report.
-For several structures, pass a list. Each CSV row contains the case ID, structure name,
-mask label and features. The case ID defaults to the input filename stem.
-
-```sh
-medmlx run segment-radiomics image_path=ct.nii.gz 'structure:=["liver","spleen"]' case_id=case01 output_dir=organ-radiomics
-```
-
-Use `params_path=settings.yaml` to select features and extraction settings.
+The output directory contains the mask on the CT grid, a feature CSV and a JSON report.
+For one row per organ, replace `structure=liver` with `'structure:=["liver","spleen"]'`.
+The case ID defaults to the filename stem. Set `case_id=case01` to override it or
+`params_path=settings.yaml` to select features and extraction settings.
 
 ### Train nnU-Net
 
@@ -161,18 +162,18 @@ medmlx prepare-cohort segresnet-renal-cect studies prepared
 Python and MCP expose `discover_cohort` and `prepare_cohort`. Preparation writes
 NIfTI files and a list of run arguments. Inference is a separate step.
 
-| Model ID | Task | Input | Extra |
+| Model ID | Task | Input | Install |
 | :--- | :--- | :--- | :--- |
 | `musclemap` | 113 muscle and bone structures | MRI, CT | segment |
 | `totalsegmentator` | Whole-body CT segmentation | CT | segment |
 | `mlx-segment-ct`, `mlx-segment-ctmr` | Automatic and point-prompted segmentation (VISTA-3D) | CT, MRI | segment |
 | `nnunet-liver`, `nnunet-pancreas`, `nnunet-autopet`, `nnunet-brats2021` | Organ and tumor segmentation (nnU-Net v2) | CT, PET/CT, brain MRI | segment |
-| `nnunet-hepaticvessel` | Hepatic vessels and liver tumors | Portal venous CT | segment |
-| `nnunet-veela` | Liver, hepatic veins and portal veins | Portal venous CT | segment |
-| `nnunet-atlas2023-liver` | Liver and tumor in hepatocellular carcinoma | Contrast-enhanced T1 MRI | segment |
+| `nnunet-hepaticvessel` | Hepatic vessels and liver tumors | Portal venous CT | [nnunet-mlx (dev)](https://github.com/MedMLX/nnunet-mlx/tree/dev) |
+| `nnunet-veela` | Liver, hepatic veins and portal veins | Portal venous CT | [nnunet-mlx (dev)](https://github.com/MedMLX/nnunet-mlx/tree/dev) |
+| `nnunet-atlas2023-liver` | Liver and tumor in hepatocellular carcinoma | Contrast-enhanced T1 MRI | [nnunet-mlx (dev)](https://github.com/MedMLX/nnunet-mlx/tree/dev) |
 | `mrsegmentator` | Multi-organ MRI segmentation | MRI | segment |
 | `siam` | Whole-head segmentation from any MRI contrast or CT | Head MRI, CT | segment |
-| `siam-v4` | Whole-head tissue cascade (1 mm → 0.5 mm) and sub-region parcellation (SIAM v0.4) | Head MRI, CT | segment |
+| `siam-v4` | Whole-head tissue cascade (1 mm → 0.5 mm) and sub-region parcellation (SIAM v0.4) | Head MRI, CT | [nnunet-mlx (dev)](https://github.com/MedMLX/nnunet-mlx/tree/dev) |
 | `synthseg` | Brain segmentation and parcellation | Brain MRI, CT | segment |
 | `medsam2` | Box-, point- or mask-prompted masks with propagation | NIfTI slices or volumes, frames | segment |
 | `sam3` | Text-, box- or point-prompted image segmentation | 2D images, video frames | segment |
@@ -183,8 +184,12 @@ NIfTI files and a list of run arguments. Inference is a separate step.
 | `flexray` | Radiograph anatomy | Radiographs | segment |
 | `flexible-unet` | Surgical tools | Endoscopy frames | segment |
 | `lung-nodule` | Lung nodule detection | Chest CT | vision |
+| `merlin` | CT embeddings, spatial feature maps and phenotype probabilities | CT | [merlin-mlx](https://github.com/MedMLX/merlin-mlx#install) |
+| `merlin-five-year` | Five-year risk estimates for six chronic diseases | CT | [merlin-mlx](https://github.com/MedMLX/merlin-mlx#install) |
+| `merlin-text` | Text embeddings and similarity between a CT and a report | Report text, optional CT features | [merlin-mlx](https://github.com/MedMLX/merlin-mlx#install) |
+| `merlin-report` | Draft findings for 13 organ systems | Abdominal CT | [merlin-mlx](https://github.com/MedMLX/merlin-mlx#install) |
 | `radimagenet-*` | Radiology image features | 2D images | vision |
-| `segment-radiomics` | Extract radiomics for one or more segmented organs | CT | segment, vision |
+| `segment-radiomics` | Extract radiomics for one or more segmented organs | CT | [From source](#segment-organs-and-extract-radiomics) |
 | `mlxradiomics` | Radiomics features and voxel maps | Image and label mask | vision |
 | `mlx-reason-ct` | CT reports and question answering | CT | generate |
 | `reason-ct-tools` | Reason-CT with nodule detection and MedSAM2 masks | Chest CT | reason-tools |
@@ -199,33 +204,30 @@ Each model has its own repository in the [MedMLX organization](https://github.co
 
 ### Memory
 
-MedMLX runs one model at a time by default. It never refuses a run for memory:
-readiness reports a model's peak next to the memory available, and the run starts
-either way, so a Mac with too little memory may swap or fail. Declared peaks:
+MedMLX runs one model at a time by default. Readiness compares the declared peak
+with available memory. The table follows the locked source checkout. The PyPI
+install above uses SegResNet 0.6.1, which declares 4.1 GB.
 
 <!-- memory-table:start -->
 | Model | Peak MLX memory |
 | :--- | ---: |
 | `siam` | 16.0 GB |
 | `nnunet-pancreas` | 14.5 GB |
-| `siam-v4` | 13.6 GB |
 | `mlx-reason-ct` | 12.5 GB |
 | `mlx-generate-ctmr-ct`, `synthseg` | 11.6 GB |
 | `mlx-segment-ctmr` | 11.0 GB |
 | `mlx-generate-ctmr-mr`, `mlx-generate-ctmr-mr-brain` | 8.7 GB |
-| `nnunet-brats2021`, `swin-unetr` | 7.5 GB |
+| `nnunet-brats2021` | 7.5 GB |
 | `unest` | 7.3 GB |
+| `swin-unetr` | 6.4 GB |
 | `lung-nodule`, `mlx-segment-ct` | 6.0 GB |
 | `nnunet-liver` | 5.6 GB |
 | `sam3` | 5.4 GB |
 | `lesiondiffusion` | 5.2 GB |
 | `totalsegmentator` | 5.0 GB |
 | `nnunet-autopet` | 4.8 GB |
-| `segresnet-renal-cect` | 4.1 GB |
 | `biomedparse-v2` | 3.9 GB |
-| `nnunet-veela` | 3.4 GB |
-| `nnunet-hepaticvessel` | 3.3 GB |
-| `nnunet-atlas2023-liver` | 3.2 GB |
+| `segresnet-renal-cect` | 2.9 GB |
 | `fdg-pet-ct` | 2.8 GB |
 | `musclemap` | 2.4 GB |
 | `medsam2` | 1.3 GB |
@@ -236,6 +238,20 @@ either way, so a Mac with too little memory may swap or fail. Declared peaks:
 
 Models without a declared peak (`mrsegmentator`, `nnunet`, `reason-ct-tools`, `segment-radiomics`) record their measured peak after each run, and `medmlx describe` reports it.
 <!-- memory-table:end -->
+
+#### Development models
+
+| Model | Measured on | Peak MLX memory |
+| :--- | :--- | ---: |
+| `siam-v4` | 192×192×160 T1 MRI with the 0.5 mm `Head` pass | 13.6 GB |
+| `nnunet-veela` | 512×512×46 portal venous CT | 3.35 GB |
+| `nnunet-hepaticvessel` | 512×512×46 portal venous CT | 3.31 GB |
+| `nnunet-atlas2023-liver` | 320×260×72 contrast-enhanced T1 MRI | 3.16 GB |
+
+#### Separately installed models
+
+With `merlin-mlx` 0.2.0, `merlin-report` declares 16.0 GB, `merlin` and `merlin-five-year`
+declare 1.9 GB each, and `merlin-text` declares 0.7 GB.
 
 Installing `med-vlm-mlx>=0.5.0` registers `medgemma` (4.5 GB declared peak for MedGemma 1.5 4B; 18.0 GB for 27B) and `medgemma-2` (6.6 GB declared peak for E4B; 16.9 GB for 26B-A4B) through MedMLX's native model registry.
 

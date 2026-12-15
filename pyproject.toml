@@ -45,7 +45,7 @@ segment = [
   "sam3-mlx[video]>=0.4.1,<0.5",
   "biomedparse-mlx>=0.3.0,<0.4",
   "flexible-unet-mlx>=0.4.0,<0.5",
-  "swin-unetr-mlx>=0.4.0,<0.5",
+  "swin-unetr-mlx>=0.4.2,<0.5",
   "segresnet-mlx>=0.6.0,<0.7",
   "medsam2-mlx>=0.5.0,<0.6",
   "mlx-segment-ct>=0.4.1,<0.5",
@@ -91,7 +91,7 @@ all = [
   "nnunet-mlx>=0.11.0,<0.12",
   "radimagenet-mlx>=0.4.1,<0.5",
   "segresnet-mlx>=0.6.0,<0.7",
-  "swin-unetr-mlx>=0.4.0,<0.5",
+  "swin-unetr-mlx>=0.4.2,<0.5",
   "synthseg-mlx>=0.5.0,<0.6",
   "totalsegmentator-mlx>=0.4.2,<0.5",
   "unest-mlx>=0.4.0,<0.5",
@@ -117,6 +117,8 @@ exclude = ["conversion"]
 
 [tool.uv.sources]
 medmlx-core = { workspace = true }
+# SegResNet 0.6.1 on PyPI imports geometry helpers removed in core 0.3.7.
+segresnet-mlx = { git = "https://github.com/MedMLX/segresnet-mlx.git", rev = "5ae6ed729f283d37075b30fb662652a6f28a3f81" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/medmlx"]
