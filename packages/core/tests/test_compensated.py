@@ -1,16 +1,13 @@
 """Higher-accuracy operator boundaries against independent float64 arithmetic."""
 
-from typing import cast
-
 import mlx.core as mlx
 import numpy as np
 import numpy.typing as npt
 
 from medmlx_core.compensated import CompensatedFloat32Operators, CompensatedFloat48Operators
 from medmlx_core.runtime import import_mlx
-from medmlx_core.typing import MlxRuntime
 
-mx = cast(MlxRuntime, import_mlx())
+mx = import_mlx()
 
 
 def _host(actual: mlx.array) -> npt.NDArray[np.float32]:

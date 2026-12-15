@@ -25,12 +25,12 @@ from __future__ import annotations
 
 import math
 import os
-import platform
-import re
 import weakref
 from collections.abc import Iterable
 from functools import lru_cache
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple
+
+from medmlx_core.runtime import supports_nax
 
 if TYPE_CHECKING:
     from mlx.core import Dtype
@@ -372,16 +372,7 @@ def nax_available(mx: MlxRuntime, *, disable_env: str | None = None) -> bool:
         return False
     if disable_env is not None and os.environ.get(disable_env, "1") == "0":
         return False
-    if not mx.metal.is_available():
-        return False
-    match = re.fullmatch(r"applegpu_g(\d+)\w*", str(mx.device_info().get("architecture", "")))
-    return match is not None and int(match.group(1)) >= 17 and _macos_release() >= (26, 2)
-
-
-@lru_cache(maxsize=1)
-def _macos_release() -> tuple[int, ...]:
-    """Major and minor macOS version; ``platform.mac_ver`` reads a plist on every call."""
-    return tuple(int(part) for part in (platform.mac_ver()[0] or "0").split(".")[:2])
+    return supports_nax(mx)
 
 
 def nax_eligible(weight: Array, *, layout: ConvLayout = "ncdhw") -> bool:

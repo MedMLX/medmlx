@@ -52,7 +52,9 @@ from medmlx_core.runtime import (
     MLX_EXTRA,
     TF32_VARIABLE,
     MlxHostReport,
+    apple_gpu_generation,
     default_full_float32,
+    evaluate,
     import_mlx,
     mlx_default_device_name,
     probe_mlx_runtime,
@@ -61,6 +63,8 @@ from medmlx_core.runtime import (
     require_mlx_device,
     require_mlx_runtime,
     require_tf32,
+    supports_nax,
+    supports_pre_nax_simdgroup_conv,
 )
 from medmlx_core.upsample import deconv2x_ncdhw
 from medmlx_core.weights import DownloadProgress, weights_dir, weights_revision
@@ -83,6 +87,7 @@ __all__ = [
     "MlxHostReport",
     "ModelDeclaration",
     "ModelExecutionError",
+    "apple_gpu_generation",
     "as_fp32",
     "avg_pool3d_ncdhw",
     "compute_importance_map",
@@ -94,6 +99,7 @@ __all__ = [
     "deconv2x_ncdhw",
     "default_full_float32",
     "dense_patch_slices",
+    "evaluate",
     "group_norm_ncdhw",
     "import_mlx",
     "linear",
@@ -112,6 +118,8 @@ __all__ = [
     "sliding_window_labels",
     "split_conv3d_ncdhw",
     "split_conv_transpose3d_ncdhw",
+    "supports_nax",
+    "supports_pre_nax_simdgroup_conv",
     "tensor_mapping_from_payload",
     "to_ncdhw",
     "to_ndhwc",

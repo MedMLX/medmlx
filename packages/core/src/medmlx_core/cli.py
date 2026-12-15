@@ -275,7 +275,8 @@ def evaluate_annotation(callable_object: Callable[..., object], annotation: obje
     if not isinstance(annotation, str):
         return annotation
     namespace = cast(dict[str, object], getattr(inspect.unwrap(callable_object), "__globals__", {}))
-    return eval(annotation, namespace)
+    holder = SimpleNamespace(__annotations__={"value": annotation})
+    return get_type_hints(holder, globalns=namespace)["value"]
 
 
 def annotation_members(annotation: object) -> tuple[list[object], bool]:

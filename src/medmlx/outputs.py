@@ -468,7 +468,9 @@ def _qc_panel(
     else:
         overlay = overlay.resize(size, Image.Resampling.BILINEAR)
     canvas.paste(overlay, (side + gap + offset[0], offset[1]))
-    row = next(item for item in summary["labels"] if item["value"] == focus)
+    row = next((item for item in summary["labels"] if item["value"] == focus), None)
+    if row is None:
+        raise ValueError(f"Focus label {focus} is not present in mask summary")
     name = " ".join((row["name"] or "").split())
     prefix = f"Label {focus}"
     suffix = f"   /   {row['volume_ml']} mL{detail}"
@@ -503,6 +505,8 @@ def preview_with_summary(
     summary["names_from"] = names_from
     mask = summary["kind"] == "labels"
     if focus_label is not None:
+        if focus_label == 0 and summary["labels"]:
+            raise ValueError("Focus label 0 requires an empty mask")
         index = _qc_slice(data, focus_label, boundary)
         summary["axial_index"] = index
     else:
@@ -531,7 +535,12 @@ def preview_with_summary(
     rgb[:] = gray[:, :, None]
     selected = None
     if label_plane is not None:
-        selected = label_plane == focus_label if focus_label else label_plane != 0
+        if focus_label == 0:
+            selected = np.zeros(label_plane.shape, dtype=bool)
+        elif focus_label is not None:
+            selected = label_plane == focus_label
+        else:
+            selected = label_plane != 0
         # Reduce in the label's own dtype so even values above int64 match the legend.
         indices = np.remainder(label_plane[selected], len(_PALETTE)).astype(np.intp)
         colors = (0.55 * np.asarray(_PALETTE))[indices]

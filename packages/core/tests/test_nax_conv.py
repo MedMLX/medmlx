@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import weakref
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -32,7 +32,6 @@ if TYPE_CHECKING:
     from mlx.core import array
 
     from medmlx_core.nax_conv import ConvLayout, PackActivation
-    from medmlx_core.typing import MlxRuntime
 
 type Float64Array = NDArray[np.float64]
 
@@ -40,7 +39,7 @@ _RELATIVE_FP32 = 2e-6
 
 
 def test_discarding_cache_releases_packed_weight_while_source_is_live() -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     source = mx.ones((32, 32, 3, 3, 3), dtype=mx.float32)
     cache = PackedWeightCache()
     packed = cache.get(source, mx=mx)
@@ -111,7 +110,7 @@ def test_nax_conv3d_fp32_matches_float64(
     out_channels: int,
     stride: tuple[int, int, int],
 ) -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("NAX convolution requires an M5-class GPU on macOS 26.2+")
     rng = np.random.default_rng(13 + out_channels)
@@ -140,7 +139,7 @@ def test_nax_conv3d_fp32_matches_float64(
 
 @pytest.mark.parametrize("layout", ["ncdhw", "ndhwc"])
 def test_nax_conv3d_fp16_matches_float64(layout: ConvLayout) -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("NAX convolution requires an M5-class GPU on macOS 26.2+")
     rng = np.random.default_rng(29)
@@ -168,7 +167,7 @@ def test_nax_conv3d_fp16_matches_float64(layout: ConvLayout) -> None:
 def test_nax_conv3d_fused_norm_activation_and_residual(
     layout: ConvLayout, activation: PackActivation
 ) -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("NAX convolution requires an M5-class GPU on macOS 26.2+")
     rng = np.random.default_rng(7)
@@ -226,7 +225,7 @@ def test_nax_conv3d_fused_norm_activation_and_residual(
 def test_nax_conv3d_upsample_and_depth_slabs(
     layout: ConvLayout, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("NAX convolution requires an M5-class GPU on macOS 26.2+")
     import medmlx_core.nax_conv as nax_mod
@@ -273,7 +272,7 @@ def test_nax_conv3d_upsample_and_depth_slabs(
 
 
 def test_nax_helpers_and_disable_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     monkeypatch.setenv("MEDMLX_NAX_CONV", "0")
     assert not nax_available(mx)
     monkeypatch.delenv("MEDMLX_NAX_CONV", raising=False)
@@ -290,7 +289,7 @@ def test_nax_helpers_and_disable_env(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize("layout", ["ncdhw", "ndhwc"])
 @pytest.mark.parametrize("dtype_name", ["float32", "float16"])
 def test_nax_conv3d_batch_invariant_and_fp16_cache(layout: ConvLayout, dtype_name: str) -> None:
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("NAX convolution requires an M5-class GPU on macOS 26.2+")
 
@@ -350,7 +349,7 @@ def test_independent_nax_views_keep_single_sample_tap_order(
     batch: int, width: int, channels: int,
 ) -> None:
     """Cross the reduction split thresholds of the liver and pancreas bottlenecks."""
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("M5 NAX required")
     rng = np.random.default_rng(37)
@@ -400,7 +399,7 @@ def test_channels_last_convolution_matches_packed_layout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Check decoder tiles, per-sample affine, partial rows and nonzero bias."""
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("M5 NAX required")
     rng = np.random.default_rng(572)
@@ -454,7 +453,7 @@ def test_dual_decoder_preserves_separate_convolution_rounding(
     compute_fp16: bool, width: int,
 ) -> None:
     """Cover independent rounded contributions, borders, partial tiles and batch offsets."""
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("M5 NAX required")
     rng = np.random.default_rng(920)
@@ -497,7 +496,7 @@ def test_convolution_sums_preserve_bias_and_spatial_order(
     paired: bool, shape: tuple[int, ...],
 ) -> None:
     """Check all 256 additions in every block, including repeated skip rows."""
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("M5 NAX required")
     rng = np.random.default_rng(317)
@@ -540,7 +539,7 @@ def test_normalized_convolution_keeps_samples_independent(
     batch: int, spatial: tuple[int, int, int], channels: int,
 ) -> None:
     """Compare batched statistics and sums with separate materialized inputs."""
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("M5 NAX required")
     rng = np.random.default_rng(973)
@@ -583,7 +582,7 @@ def test_normalized_convolution_keeps_samples_independent(
 
 def test_repeated_conv_rows_preserve_halos_and_skip_rounding() -> None:
     """Check x-varying rows, one-channel halo changes and the block boundaries."""
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("M5 NAX required")
     rng = np.random.default_rng(1024)
@@ -624,7 +623,7 @@ def test_repeated_conv_rows_preserve_halos_and_skip_rounding() -> None:
 
 def test_padded_plane_preserves_nonfinite_filter_product() -> None:
     """A NaN weight still contributes when its entire input plane is padding."""
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("M5 NAX required")
     weights = np.zeros((64, 64, 3, 3, 3), dtype=np.float32)
@@ -645,7 +644,7 @@ def test_concurrent_skip_matches_independent_convolutions(
     batch: int, width: int, channels: int,
 ) -> None:
     """Check both returned tensors and decoder arithmetic, including repeated background."""
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx) or tf32_active():
         pytest.skip("M5 FP32 matrix products required")
     rng = np.random.default_rng(752)
@@ -680,7 +679,7 @@ def test_concurrent_skip_matches_independent_convolutions(
 
 def test_input_activation_preserves_zero_padding_and_repeated_rows() -> None:
     """Use dyadic values so the separate affine expression has no intermediate rounding."""
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     if not nax_available(mx):
         pytest.skip("M5 NAX required")
     rng = np.random.default_rng(235)

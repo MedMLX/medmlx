@@ -466,7 +466,7 @@ def sliding_window_inference(
             "inputs must have float16 or float32 dtype; NumPy predictors also admit float64"
         )
     dtype = cast(np.dtype[np.floating], input_dtype)
-    runtime = cast(MlxRuntime, import_mlx())
+    runtime = import_mlx()
     grid = _window_grid(
         cast(FloatArray | mx.array, source), roi_size, sw_batch_size, overlap,
         padding_mode, cval, preserve_window_strides,

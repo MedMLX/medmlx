@@ -1,7 +1,6 @@
 """Ordered float32 convolution against independent float64 arithmetic."""
 
 from itertools import product
-from typing import cast
 
 import numpy as np
 import numpy.typing as npt
@@ -9,7 +8,6 @@ import pytest
 
 from medmlx_core.precision import Float32Operators
 from medmlx_core.runtime import import_mlx
-from medmlx_core.typing import MlxRuntime
 
 type Float64Array = npt.NDArray[np.float64]
 
@@ -52,7 +50,7 @@ def test_conv_matches_float64_reference(
     stride: int,
     padding: int,
 ) -> None:
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     rng = np.random.default_rng(kernel * 100 + outputs)
     values = rng.normal(size=(batch, inputs, *spatial)).astype(np.float32)
     weight = rng.normal(size=(outputs, inputs, kernel, kernel, kernel)).astype(np.float32)
@@ -76,7 +74,7 @@ def test_conv_matches_float64_reference(
 @pytest.mark.parametrize("kernel", [(3, 3, 3), (2, 4, 4), (3, 3, 4)])
 def test_virtual_padding_matches_explicit_zeros(kernel: tuple[int, int, int]) -> None:
     """Cover the highest mask bit, larger footprints and wholly padded positions."""
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     ops = Float32Operators(mx, 1, 1e-5)
     rng = np.random.default_rng(517)
     values = rng.standard_normal((2, 5, 3, 5, 8), dtype=np.float32)
@@ -95,7 +93,7 @@ def test_virtual_padding_matches_explicit_zeros(kernel: tuple[int, int, int]) ->
 @pytest.mark.parametrize("width", [0, 3])
 def test_padding_with_empty_or_nonfinite_input(width: int) -> None:
     """Wholly padded voxels stay zero even when the first input is NaN."""
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     ops = Float32Operators(mx, 1, 1e-5)
     values = np.ones((2, 1, 1, 2, width), dtype=np.float32)
     if width:
@@ -110,7 +108,7 @@ def test_padding_with_empty_or_nonfinite_input(width: int) -> None:
 
 
 def test_conv_uses_updated_weights() -> None:
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     values = mx.ones((1, 1, 2, 2, 2))
     weight = mx.ones((1, 1, 1, 1, 1))
     op = Float32Operators(mx, 1, 1e-5)
@@ -124,7 +122,7 @@ def test_conv_uses_updated_weights() -> None:
 
 def test_zero_channels_preserve_signed_zeros_and_nonfinite_products() -> None:
     """Adding an inactive channel must keep the bits of the padded K reduction."""
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     ops = Float32Operators(mx, 1, 1e-5)
     rng = np.random.default_rng(32)
     values = np.zeros((1, 32, 4, 5, 35), dtype=np.float32)
@@ -147,7 +145,7 @@ def test_zero_channels_preserve_signed_zeros_and_nonfinite_products() -> None:
 @pytest.mark.parametrize("size", [511, 512, 513, 1536])
 def test_group_norm_independent_samples_and_groups(size: int) -> None:
     """Full and partial reduction groups keep independent means and variances."""
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     values = np.random.default_rng(size).standard_normal((2, 2, 1, 1, size), dtype=np.float32)
     values[1] += 3
     values[:, 1] *= 2
@@ -161,7 +159,7 @@ def test_group_norm_independent_samples_and_groups(size: int) -> None:
 
 def test_group_norm_relu_matches_maximum_bitwise() -> None:
     """The fused output must preserve NaNs and select positive zero on ties."""
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     ops = Float32Operators(mx, 2, 1e-5)
     rng = np.random.default_rng(65)
     values = mx.array(rng.standard_normal((2, 4, 4, 4, 16), dtype=np.float32))

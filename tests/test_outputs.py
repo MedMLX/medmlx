@@ -539,3 +539,39 @@ def test_radiograph_overlay_preserves_contrast_above_eight_bits(tmp_path: Path) 
     with Image.open(io.BytesIO(png)) as preview:
         assert preview.getpixel((64, 256)) == (0, 0, 0)
         assert preview.getpixel((448, 256)) == (255, 255, 255)
+
+
+def test_preview_focus_label_zero_handles_empty_and_rejects_nonempty(tmp_path: Path) -> None:
+    from medmlx.outputs import preview_with_summary
+
+    affine = np.eye(4)
+    ct = np.zeros((8, 8, 4), dtype=np.int16)
+    nib.save(nib.Nifti1Image(ct, affine), tmp_path / "ct.nii.gz")
+    empty = np.zeros((8, 8, 4), dtype=np.uint8)
+    nib.save(nib.Nifti1Image(empty, affine), tmp_path / "empty.nii.gz")
+    png, summary = preview_with_summary(
+        "empty.nii.gz",
+        image_path="ct.nii.gz",
+        root=tmp_path,
+        labels=None,
+        names_from=None,
+        artifact_kind="label_map",
+        focus_label=0,
+    )
+    assert summary["labels"] == []
+    with Image.open(io.BytesIO(png)) as rendered:
+        assert rendered.size[0] == 512
+
+    nonempty = np.zeros((8, 8, 4), dtype=np.uint8)
+    nonempty[2:4, 2:4, 2] = 1
+    nib.save(nib.Nifti1Image(nonempty, affine), tmp_path / "nonempty.nii.gz")
+    with pytest.raises(ValueError, match="Focus label 0"):
+        preview_with_summary(
+            "nonempty.nii.gz",
+            image_path="ct.nii.gz",
+            root=tmp_path,
+            labels={1: "lesion"},
+            names_from="declaration",
+            artifact_kind="label_map",
+            focus_label=0,
+        )

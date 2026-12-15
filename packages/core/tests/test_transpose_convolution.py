@@ -10,7 +10,6 @@ from numpy.typing import NDArray
 
 from medmlx_core.ops import conv_transpose3d_ncdhw
 from medmlx_core.runtime import import_mlx
-from medmlx_core.typing import MlxRuntime
 
 
 def test_lazy_transpose_decoder_with_skip_matches_torch_repeated() -> None:
@@ -18,7 +17,7 @@ def test_lazy_transpose_decoder_with_skip_matches_torch_repeated() -> None:
     import torch
 
     from_numpy = cast(Callable[[NDArray[np.float32]], torch.Tensor], vars(torch)["from_numpy"])
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     rng = np.random.default_rng(43)
     values = rng.normal(size=(1, 32, 48, 48, 48)).astype(np.float32)
     weight = rng.normal(scale=0.1, size=(32, 32, 2, 2, 2)).astype(np.float32)

@@ -11,14 +11,15 @@ import mlx.core as mx
 import numpy as np
 from numpy.typing import NDArray
 
-from medmlx_core.typing import ArrayEvaluator, IndexedUpdates, MetalKernel
+from medmlx_core.typing import IndexedUpdates, MetalKernel, MlxRuntime
 from medmlx_core.volume_workspace import FloatArray, SlabSink
 
 INVALID_LABEL = 65535
 _FP32_COUNT_LIMIT = 1 << 24
 
-_eval = cast(ArrayEvaluator, vars(mx)["eval"])
-_async_eval = cast(ArrayEvaluator, vars(mx)["async_eval"])
+_RUNTIME = cast(MlxRuntime, mx)
+_eval = _RUNTIME.eval
+_async_eval = _RUNTIME.async_eval
 
 _REDUCE_LABEL_SOURCE = r"""
 uint voxel = thread_position_in_grid.x;

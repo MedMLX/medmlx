@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 from contextlib import suppress
 from dataclasses import dataclass
-from functools import cache
-from typing import TYPE_CHECKING, Protocol
+from functools import cache, lru_cache
+from typing import TYPE_CHECKING, Protocol, cast
 
 from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion
 
 if TYPE_CHECKING:
     from mlx.core import Device
+
+    from medmlx_core.typing import ArrayTree, MlxRuntime
 
 from medmlx_core.errors import InvalidInputError, MissingDependencyError
 
@@ -316,7 +319,7 @@ def _memory_bytes(system: str) -> int | None:
     return int(raw)
 
 
-def import_mlx():
+def import_mlx() -> MlxRuntime:
     """Import ``mlx.core``, make the Metal GPU the default device and check float32.
 
     The default device is process-global, so this changes it for every MLX user
@@ -345,7 +348,40 @@ def import_mlx():
             hint=_UNSUPPORTED_HINT,
         )
     require_full_float32()
-    return mx
+    return cast("MlxRuntime", mx)
+
+
+def evaluate(*values: ArrayTree) -> None:
+    """Materialize lazy MLX arrays on the default Metal GPU runtime."""
+    import_mlx().eval(*values)
+
+
+@lru_cache(maxsize=1)
+def _macos_release() -> tuple[int, ...]:
+    """Major and minor macOS version; ``platform.mac_ver`` reads a plist on every call."""
+    return tuple(int(part) for part in (platform.mac_ver()[0] or "0").split(".")[:2])
+
+
+def apple_gpu_generation(mx: MlxRuntime | None = None) -> int | None:
+    """Return the Apple GPU family number (for example ``17`` on M5), or ``None``."""
+    runtime = import_mlx() if mx is None else mx
+    if not runtime.metal.is_available():
+        return None
+    architecture = str(runtime.device_info().get("architecture", ""))
+    match = re.fullmatch(r"applegpu_g(\d+)\w*", architecture)
+    return None if match is None else int(match.group(1))
+
+
+def supports_nax(mx: MlxRuntime | None = None) -> bool:
+    """Whether Metal exposes Apple GPU generation 17+ NAX on macOS 26.2+."""
+    generation = apple_gpu_generation(mx)
+    return generation is not None and generation >= 17 and _macos_release() >= (26, 2)
+
+
+def supports_pre_nax_simdgroup_conv(mx: MlxRuntime | None = None) -> bool:
+    """Whether Metal is an Apple GPU before generation 17 (M1-M4 simdgroup MMA)."""
+    generation = apple_gpu_generation(mx)
+    return generation is not None and generation < 17
 
 
 class DeviceRuntime(Protocol):
@@ -363,6 +399,8 @@ def mlx_default_device_name(mx: DeviceRuntime) -> str:
 __all__ = [
     "MLX_EXTRA",
     "MlxHostReport",
+    "apple_gpu_generation",
+    "evaluate",
     "import_mlx",
     "mlx_default_device_name",
     "probe_mlx_runtime",
@@ -370,5 +408,7 @@ __all__ = [
     "require_mlx_device",
     "require_mlx_runtime",
     "require_tf32",
+    "supports_nax",
+    "supports_pre_nax_simdgroup_conv",
     "tf32_active",
 ]

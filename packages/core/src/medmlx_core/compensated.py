@@ -21,6 +21,17 @@ from medmlx_core.typing import MetalKernel, MlxRuntime
 if TYPE_CHECKING:
     from mlx.core import array as Array
 
+TWO_SUM_ADD_METAL_HEADER = r"""
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+inline void two_sum_add(thread float &s, thread float &c, float x) {
+    float t = s + x;
+    float v = t - s;
+    c += (s - (t - v)) + (x - v);
+    s = t;
+}
+"""
+
 DOUBLE_FLOAT_METAL_HEADER = r"""
 #include <metal_stdlib>
 #pragma clang fp contract(off)

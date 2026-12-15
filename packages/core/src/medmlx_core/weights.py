@@ -29,8 +29,6 @@ from medmlx_core.files import write_atomic
 if TYPE_CHECKING:
     import mlx.core as mx
 
-    from medmlx_core.typing import MlxRuntime
-
 _MODEL_ID = re.compile(r"[a-z0-9][a-z0-9._-]*\Z")
 _REVISION = re.compile(r"[0-9a-f]{40}\Z")
 _REVISION_FILE = ".medmlx-revision"
@@ -790,7 +788,7 @@ def load_tensors(
     """
     from medmlx_core.runtime import import_mlx
 
-    runtime = cast("MlxRuntime", import_mlx())
+    runtime = import_mlx()
     import mlx.core as mx
 
     hint = _weights_hint(model_id, path.name)

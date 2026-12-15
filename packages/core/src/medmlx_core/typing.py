@@ -4,8 +4,9 @@ Each protocol states the parts of one MLX namespace that MedMLX code calls, with
 installed stubs' parameter names, defaults and overloads. Where the stubs are wrong or
 incomplete (``eval`` and ``async_eval`` arguments, ``load`` and ``save_safetensors``
 results, ``fast.metal_kernel``, ``array`` from NumPy, ``array.at``, ``split``, ``roll``),
-the protocol states the behavior the runtime has. A module obtains a protocol with
-``cast``, for example ``cast(MlxRuntime, import_mlx())`` or ``cast(NeuralRuntime, nn)``.
+the protocol states the behavior the runtime has. :func:`medmlx_core.runtime.import_mlx`
+returns :class:`MlxRuntime`; other modules can also obtain a protocol with ``cast``,
+for example ``cast(NeuralRuntime, nn)``.
 """
 
 from __future__ import annotations
@@ -94,9 +95,11 @@ class IndexedUpdates(Protocol):
 
 
 class MetalRuntime(Protocol):
-    """The part of ``mx.metal`` used to check backend availability."""
+    """The part of ``mx.metal`` used to check backend availability and captures."""
 
     def is_available(self) -> bool: ...
+    def start_capture(self, path: str, /) -> None: ...
+    def stop_capture(self) -> None: ...
 
 
 class RandomRuntime(Protocol):

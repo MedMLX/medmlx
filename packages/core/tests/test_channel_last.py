@@ -10,9 +10,8 @@ from numerical import assert_reference
 
 from medmlx_core.channel_last import ChannelLastGraph
 from medmlx_core.runtime import import_mlx
-from medmlx_core.typing import MlxRuntime
 
-mx = cast(MlxRuntime, import_mlx())
+mx = import_mlx()
 make_array = mx.array
 
 

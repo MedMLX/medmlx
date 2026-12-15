@@ -72,7 +72,7 @@ def require_runtime(
     if parsed == "tf32":
         # Opt into TF32 before import_mlx() runs any Metal float32 probe.
         request_tf32(True)
-    runtime = cast(MlxRuntime, import_mlx()) if mx is None else mx
+    runtime = import_mlx() if mx is None else mx
     if not runtime.metal.is_available():
         raise RuntimeError(metal_error)
     if parsed == "tf32":
@@ -166,7 +166,7 @@ def precision_layers(
 ) -> PrecisionLayers:
     """Build and cache ``Autocast*`` / ``Float32*`` layer subclasses for ``nn_module``."""
     nn = import_module("mlx.nn") if nn_module is None else nn_module
-    runtime = cast(MlxRuntime, import_mlx()) if mx is None else mx
+    runtime = import_mlx() if mx is None else mx
     cache_key = (id(nn), id(runtime))
     cached = _PRECISION_LAYERS_CACHE.get(cache_key)
     if cached is not None:

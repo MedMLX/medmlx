@@ -9,7 +9,6 @@ from fixture_cases import HostArray
 from numerical import assert_reference
 
 from medmlx_core.runtime import import_mlx
-from medmlx_core.typing import MlxRuntime
 
 
 @pytest.mark.parametrize(
@@ -30,7 +29,7 @@ def test_deconv2x_matches_torch_repeated(
 
     from medmlx_core.upsample import deconv2x_ncdhw
 
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     pytest.importorskip("torch")
     import torch
 
