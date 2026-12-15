@@ -6,123 +6,123 @@
 
 ## Models
 
-Run `medmlx models` to see which models are installed. Entries
-marked [dev](#development-models) require the development version of MedMLX, nnU-Net or TotalSegmentator.
+Run `medmlx models` to see which models are installed.
 
 | Model ID | Task | Input | Extra |
 | :--- | :--- | :--- | :--- |
 | `musclemap` | 113 muscle and bone structures | MRI, CT | segment |
 | `totalsegmentator` | Whole-body CT segmentation | CT | segment |
-| `totalsegmentator-mr` | 50 whole-body structures in MRI | MRI | segment (dev) |
-| `totalsegmentator-liver-segments` | Eight Couinaud liver segments (I–VIII) | CT | segment (dev) |
-| `totalsegmentator-liver-segments-mr` | Eight Couinaud liver segments (I–VIII) | MRI | segment (dev) |
-| `totalsegmentator-liver-lesions` | Liver lesions | CT | segment (dev) |
-| `totalsegmentator-liver-lesions-mr` | Liver lesions | MRI | segment (dev) |
-| `totalsegmentator-cerebral-bleed` | Intracerebral hemorrhage | Head CT | segment (dev) |
-| `totalsegmentator-pleural-effusion` | Pleural and pericardial effusion | Chest CT | segment (dev) |
-| `totalsegmentator-vertebrae-mr` | 25 individual vertebrae (C1–L5) and sacrum | Spine or whole-body MRI | segment (dev) |
-| `totalsegmentator-kidney-cysts` | Left and right kidney cysts | Abdominal CT | segment (dev) |
-| `totalsegmentator-trunk-cavities` | Abdominal and thoracic cavities, pericardium and mediastinum | CT | segment (dev) |
-| `totalsegmentator-body` | Body trunk and extremities | CT | segment (dev) |
-| `totalsegmentator-body-mr` | Body trunk and extremities | MRI | segment (dev) |
-| `totalsegmentator-lung-vessels` | Pulmonary airways, airway walls, arteries and veins | Chest CT | segment (dev) |
-| `totalsegmentator-lung-nodules` | Lungs and pulmonary nodules | Chest CT | segment (dev) |
-| `totalsegmentator-head-glands-cavities` | 19 head glands, eyes, lenses, optic nerves, pharynx and palate | Head CT | segment (dev) |
-| `totalsegmentator-head-muscles` | 11 masticatory, tongue and digastric muscles | Head CT | segment (dev) |
-| `totalsegmentator-headneck-bones-vessels` | 12 laryngeal cartilages, hyoid, carotid arteries and jugular veins | Head and neck CT | segment (dev) |
-| `totalsegmentator-headneck-muscles` | 23 neck, scalene, pharyngeal constrictor and prevertebral muscles | Head and neck CT | segment (dev) |
-| `totalsegmentator-oculomotor-muscles` | 19 orbital extraocular muscles, eyeballs, optic nerves and skull | Head CT | segment (dev) |
-| `totalsegmentator-craniofacial-structures` | Mandible, skull, sinuses and dental arches | Head CT | segment (dev) |
-| `totalsegmentator-abdominal-muscles` | 22 abdominal, paraspinal and thoracic wall muscles | Trunk CT | segment (dev) |
-| `totalsegmentator-ventricle-parts` | 12 lateral, third and fourth cerebral ventricle subparts | Head CT | segment (dev) |
-| `totalsegmentator-hip-implant` | Hip implant | Pelvic CT | segment (dev) |
-| `totalsegmentator-breasts` | Breast tissue | Chest CT | segment (dev) |
-| `totalsegmentator-vertebrae-body` | Vertebral bodies and intervertebral discs | Spine CT | segment (dev) |
-| `totalsegmentator-teeth` | 77 maxillofacial, individual FDI tooth and dental pulp structures | Head CT or CBCT | segment (dev) |
+| `totalsegmentator-mr` | 50 whole-body structures in MRI | MRI | segment |
+| `totalsegmentator-liver-segments` | Eight Couinaud liver segments (I–VIII) | CT | segment |
+| `totalsegmentator-liver-segments-mr` | Eight Couinaud liver segments (I–VIII) | MRI | segment |
+| `totalsegmentator-liver-lesions` | Liver lesions | CT | segment |
+| `totalsegmentator-liver-lesions-mr` | Liver lesions | MRI | segment |
+| `totalsegmentator-cerebral-bleed` | Intracerebral hemorrhage | Head CT | segment |
+| `totalsegmentator-pleural-effusion` | Pleural and pericardial effusion | Chest CT | segment |
+| `totalsegmentator-vertebrae-mr` | 25 individual vertebrae (C1–L5) and sacrum | Spine or whole-body MRI | segment |
+| `totalsegmentator-kidney-cysts` | Left and right kidney cysts | Abdominal CT | segment |
+| `totalsegmentator-trunk-cavities` | Abdominal and thoracic cavities, pericardium and mediastinum | CT | segment |
+| `totalsegmentator-body` | Body trunk and extremities | CT | segment |
+| `totalsegmentator-body-mr` | Body trunk and extremities | MRI | segment |
+| `totalsegmentator-lung-vessels` | Pulmonary airways, airway walls, arteries and veins | Chest CT | segment |
+| `totalsegmentator-lung-nodules` | Lungs and pulmonary nodules | Chest CT | segment |
+| `totalsegmentator-head-glands-cavities` | 19 head glands, eyes, lenses, optic nerves, pharynx and palate | Head CT | segment |
+| `totalsegmentator-head-muscles` | 11 masticatory, tongue and digastric muscles | Head CT | segment |
+| `totalsegmentator-headneck-bones-vessels` | 12 laryngeal cartilages, hyoid, carotid arteries and jugular veins | Head and neck CT | segment |
+| `totalsegmentator-headneck-muscles` | 23 neck, scalene, pharyngeal constrictor and prevertebral muscles | Head and neck CT | segment |
+| `totalsegmentator-oculomotor-muscles` | 19 orbital extraocular muscles, eyeballs, optic nerves and skull | Head CT | segment |
+| `totalsegmentator-craniofacial-structures` | Mandible, skull, sinuses and dental arches | Head CT | segment |
+| `totalsegmentator-abdominal-muscles` | 22 abdominal, paraspinal and thoracic wall muscles | Trunk CT | segment |
+| `totalsegmentator-ventricle-parts` | 12 lateral, third and fourth cerebral ventricle subparts | Head CT | segment |
+| `totalsegmentator-hip-implant` | Hip implant | Pelvic CT | segment |
+| `totalsegmentator-breasts` | Breast tissue | Chest CT | segment |
+| `totalsegmentator-vertebrae-body` | Vertebral bodies and intervertebral discs | Spine CT | segment |
+| `totalsegmentator-teeth` | 77 maxillofacial, individual FDI tooth and dental pulp structures | Head CT or CBCT | segment |
 | `mlx-segment-ct`, `mlx-segment-ctmr` | Automatic and point-prompted segmentation (VISTA-3D) | CT, MRI | segment |
 | `nnunet-liver`, `nnunet-pancreas`, `nnunet-autopet`, `nnunet-brats2021` | Organ and tumor segmentation (nnU-Net v2) | CT, PET/CT, brain MRI | segment |
-| `nnunet-hepaticvessel` | Hepatic vessels and liver tumors | Portal venous CT | segment (dev) |
-| `nnunet-veela` | Liver, hepatic veins and portal veins | Portal venous CT | segment (dev) |
-| `nnunet-atlas2023-liver` | Liver and tumor in hepatocellular carcinoma | Contrast-enhanced T1 MRI | segment (dev) |
-| `nnunet-aortaseg2024` | 23 aortic zones and arch, visceral and iliac branches | CTA | segment (dev) |
-| `nnunet-panorama` | PDAC, peripancreatic vessels, pancreas and ducts | Contrast CT | segment (dev) |
-| `nnunet-kits2023` | Kidneys, renal tumors and cysts | Contrast CT | segment (dev) |
-| `nnunet-kipa2022` | Renal veins, kidneys, renal arteries and tumors | Renal CTA | segment (dev) |
-| `nnunet-topcow2024` | 13 Circle of Willis cerebral artery segments | Brain CTA, MRA | segment (dev) |
-| `nnunet-parse2022` | Pulmonary arterial tree | CTPA | segment (dev) |
-| `nnunet-spider` | Lumbar vertebrae, intervertebral discs and spinal canal | Sagittal spine MRI | segment (dev) |
-| `nnunet-mnms` | Left ventricle cavity, myocardium and right ventricle | Short-axis cine MRI | segment (dev) |
-| `nnunet-imagecas` | Coronary arterial tree | Coronary CTA | segment (dev) |
-| `nnunet-isles2022` | Ischemic stroke lesions | ADC and DWI brain MRI | segment (dev) |
-| `nnunet-mama-mia` | Breast tumors | Three-phase breast DCE-MRI | segment (dev) |
-| `nnunet-lidc-idri` | 3D lung nodules (>= 3 mm) | Chest CT | segment (dev) |
-| `nnunet-msd-lung` | Non-small cell lung cancer tumors | Chest CT | segment (dev) |
-| `nnunet-atm2022` | Pulmonary airway tree | Chest CT | segment (dev) |
-| `nnunet-aeropath` | Lungs and airways | Chest CT | segment (dev) |
-| `nnunet-ribfrac` | Rib fractures | Chest CT | segment (dev) |
-| `nnunet-cirrmri600` | Cirrhotic and non-cirrhotic liver | T1 or T2 abdominal MRI | segment (dev) |
-| `nnunet-lld-mmri` | Focal liver lesions | Abdominal MRI | segment (dev) |
-| `nnunet-trials2025-task3` | Liver and liver lesions across phases | Abdominal CT | segment (dev) |
-| `nnunet-mre-bowel` | 10 gastrointestinal tract structures | MR enterography | segment (dev) |
-| `nnunet-msd-colon` | Primary colon cancer | Abdominal CT | segment (dev) |
-| `nnunet-nci-isbi2013` | Prostate peripheral zone and central gland | T2 prostate MRI | segment (dev) |
-| `nnunet-msd-prostate` | Prostate peripheral and transition zones | T2 and ADC MRI | segment (dev) |
-| `nnunet-fedbca` | Bladder tumors | Pelvic MRI | segment (dev) |
-| `nnunet-cc-tumor-heterogeneity` | Cervix and cervical tumors | Pelvic MRI | segment (dev) |
-| `nnunet-adrenal-acc-ki67` | Adrenocortical carcinoma | Abdominal CT | segment (dev) |
-| `nnunet-brain-mets-lung-mri` | Brain metastasis whole tumor and core | T1ce and FLAIR MRI | segment (dev) |
-| `nnunet-brats2024-men-rt` | Meningioma radiotherapy gross tumor volume | T1ce brain MRI | segment (dev) |
-| `nnunet-brats2024-gli` | Post-treatment glioma and resection cavity | Four-sequence brain MRI | segment (dev) |
-| `nnunet-brats2024-met` | Brain metastasis necrosis, edema and enhancing tumor | Four-sequence brain MRI | segment (dev) |
-| `nnunet-wmh2017` | White matter hyperintensities | T1 and FLAIR brain MRI | segment (dev) |
-| `nnunet-crossmoda2022-cet1` | Vestibular schwannoma and cochlea | Contrast-enhanced T1 MRI | segment (dev) |
-| `nnunet-tom500` | Nine orbital muscles, nerve, fat and eyeball | T2w orbital MRI | segment (dev) |
-| `nnunet-toothfairy2` | 42 jaw, sinus, canal, restoration and tooth structures | Dental CBCT | segment (dev) |
-| `nnunet-pddca` | Nine head and neck radiotherapy organs at risk | Head and neck CT | segment (dev) |
-| `nnunet-emidec` | Left ventricle, myocardium, infarction and no-reflow | Cardiac LGE MRI | segment (dev) |
-| `nnunet-soft-tissue-sarcoma` | Extremity sarcoma mass and peritumoral edema | Extremity MRI | segment (dev) |
-| `nnunet-msd-hippocampus` | Anterior and posterior hippocampus | Brain MRI | segment (dev) |
-| `nnunet-acdc` | Right ventricle, myocardium and left ventricle cavity | Short-axis cine MRI | segment (dev) |
-| `nnunet-aiib2023` | Pulmonary airway tree in fibrotic lung disease | Chest CT | segment (dev) |
-| `nnunet-amos2022` | 15 abdominal organs | Abdominal CT or MRI | segment (dev) |
-| `nnunet-atlas2022-stroke` | Chronic ischemic stroke lesions | T1 brain MRI | segment (dev) |
-| `nnunet-atriaseg2018` | Left atrial cavity and wall | Cardiac LGE MRI | segment (dev) |
-| `nnunet-autopet2023` | FDG-avid tumors (ResEnc-L) | Whole-body PET/CT | segment (dev) |
-| `nnunet-brats2024-africa` | Glioma subregions (African cohort) | Four-sequence brain MRI | segment (dev) |
-| `nnunet-brats2024-goat` | Brain tumor subregions across tumor types | Four-sequence brain MRI | segment (dev) |
-| `nnunet-brats2024-ped` | Pediatric brain tumor subregions | Four-sequence brain MRI | segment (dev) |
-| `nnunet-btcv` | 13 abdominal organs and major vessels | Abdominal CT | segment (dev) |
-| `nnunet-care2025-whs` | Seven whole-heart chambers and great vessels | Cardiac CT or MRI | segment (dev) |
-| `nnunet-chaos-mri` | Liver, kidneys and spleen | Abdominal MRI | segment (dev) |
-| `nnunet-covid-19-20` | COVID-19 pulmonary abnormalities | Chest CT | segment (dev) |
-| `nnunet-ctspine1k` | 25 individual vertebrae (C1-L6) | Spine or trunk CT | segment (dev) |
-| `nnunet-curvas` | Pancreas, kidneys and liver | Abdominal CT | segment (dev) |
-| `nnunet-duke-liver` | Liver across abdominal MRI series | Abdominal MRI | segment (dev) |
-| `nnunet-enhance-pet-1-6k-ct` | 127 whole-body anatomical structures | Whole-body CT | segment (dev) |
-| `nnunet-flare2022` | 13 abdominal organs (FLARE 2022) | Abdominal CT | segment (dev) |
-| `nnunet-hanseg-ct` | 30 head and neck radiotherapy organs at risk | Head and neck CT | segment (dev) |
-| `nnunet-kits2019` | Kidneys and renal tumors (KiTS19) | Contrast CT | segment (dev) |
-| `nnunet-kits2021` | Kidneys, renal tumors and cysts (KiTS21) | Contrast CT | segment (dev) |
-| `nnunet-mouse-tumor-ct` | Preclinical mouse tumors | Micro-CT | segment (dev) |
-| `nnunet-mrbrains2018` | 10 brain tissue and lesion classes | Three-sequence brain MRI | segment (dev) |
-| `nnunet-msd-braintumour` | Brain tumor subregions (MSD) | Four-sequence brain MRI | segment (dev) |
-| `nnunet-msd-heart` | Left atrium | Cardiac MRI | segment (dev) |
-| `nnunet-msd-spleen` | Spleen | Abdominal CT | segment (dev) |
-| `nnunet-nih-pancreas-ct` | Pancreas (NIH Pancreas-CT) | Abdominal CT | segment (dev) |
-| `nnunet-nsclc-radiomics` | Non-small cell lung cancer (NSCLC-Radiomics) | Chest CT | segment (dev) |
-| `nnunet-promise12` | Whole prostate gland | T2 prostate MRI | segment (dev) |
-| `nnunet-segthor` | Esophagus, heart, trachea and aorta OARs | Chest CT | segment (dev) |
-| `nnunet-toothfairy3` | 77 jaw, sinus, canal, tooth and pulp structures | Dental CBCT | segment (dev) |
-| `nnunet-upenn-gbm` | Glioblastoma subregions (unstripped) | Four-sequence brain MRI | segment (dev) |
-| `nnunet-verse2019` | 25 individual vertebrae (VerSe 2019) | Spine CT | segment (dev) |
-| `nnunet-verse2020` | 28 vertebrae, sacrum and coccyx (VerSe 2020) | Spine CT | segment (dev) |
-| `nnunet-word` | 16 abdominal and pelvic organs | Abdominal CT | segment (dev) |
+| `nnunet-hepaticvessel` | Hepatic vessels and liver tumors | Portal venous CT | segment |
+| `nnunet-veela` | Liver, hepatic veins and portal veins | Portal venous CT | segment |
+| `nnunet-atlas2023-liver` | Liver and tumor in hepatocellular carcinoma | Contrast-enhanced T1 MRI | segment |
+| `nnunet-aortaseg2024` | 23 aortic zones and arch, visceral and iliac branches | CTA | segment |
+| `nnunet-panorama` | PDAC, peripancreatic vessels, pancreas and ducts | Contrast CT | segment |
+| `nnunet-kits2023` | Kidneys, renal tumors and cysts | Contrast CT | segment |
+| `nnunet-kipa2022` | Renal veins, kidneys, renal arteries and tumors | Renal CTA | segment |
+| `nnunet-topcow2024` | 13 Circle of Willis cerebral artery segments | Brain CTA, MRA | segment |
+| `nnunet-parse2022` | Pulmonary arterial tree | CTPA | segment |
+| `nnunet-spider` | Lumbar vertebrae, intervertebral discs and spinal canal | Sagittal spine MRI | segment |
+| `nnunet-mnms` | Left ventricle cavity, myocardium and right ventricle | Short-axis cine MRI | segment |
+| `nnunet-imagecas` | Coronary arterial tree | Coronary CTA | segment |
+| `nnunet-isles2022` | Ischemic stroke lesions | ADC and DWI brain MRI | segment |
+| `nnunet-mama-mia` | Breast tumors | Three-phase breast DCE-MRI | segment |
+| `nnunet-lidc-idri` | 3D lung nodules (>= 3 mm) | Chest CT | segment |
+| `nnunet-msd-lung` | Non-small cell lung cancer tumors | Chest CT | segment |
+| `nnunet-atm2022` | Pulmonary airway tree | Chest CT | segment |
+| `nnunet-aeropath` | Lungs and airways | Chest CT | segment |
+| `nnunet-ribfrac` | Rib fractures | Chest CT | segment |
+| `nnunet-cirrmri600` | Cirrhotic and non-cirrhotic liver | T1 or T2 abdominal MRI | segment |
+| `nnunet-lld-mmri` | Focal liver lesions | Abdominal MRI | segment |
+| `nnunet-trials2025-task3` | Liver and liver lesions across phases | Abdominal CT | segment |
+| `nnunet-mre-bowel` | 10 gastrointestinal tract structures | MR enterography | segment |
+| `nnunet-msd-colon` | Primary colon cancer | Abdominal CT | segment |
+| `nnunet-nci-isbi2013` | Prostate peripheral zone and central gland | T2 prostate MRI | segment |
+| `nnunet-msd-prostate` | Prostate peripheral and transition zones | T2 and ADC MRI | segment |
+| `nnunet-fedbca` | Bladder tumors | Pelvic MRI | segment |
+| `nnunet-cc-tumor-heterogeneity` | Cervix and cervical tumors | Pelvic MRI | segment |
+| `nnunet-adrenal-acc-ki67` | Adrenocortical carcinoma | Abdominal CT | segment |
+| `nnunet-brain-mets-lung-mri` | Brain metastasis whole tumor and core | T1ce and FLAIR MRI | segment |
+| `nnunet-brats2024-men-rt` | Meningioma radiotherapy gross tumor volume | T1ce brain MRI | segment |
+| `nnunet-brats2024-gli` | Post-treatment glioma and resection cavity | Four-sequence brain MRI | segment |
+| `nnunet-brats2024-met` | Brain metastasis necrosis, edema and enhancing tumor | Four-sequence brain MRI | segment |
+| `nnunet-wmh2017` | White matter hyperintensities | T1 and FLAIR brain MRI | segment |
+| `nnunet-crossmoda2022-cet1` | Vestibular schwannoma and cochlea | Contrast-enhanced T1 MRI | segment |
+| `nnunet-tom500` | Nine orbital muscles, nerve, fat and eyeball | T2w orbital MRI | segment |
+| `nnunet-toothfairy2` | 42 jaw, sinus, canal, restoration and tooth structures | Dental CBCT | segment |
+| `nnunet-pddca` | Nine head and neck radiotherapy organs at risk | Head and neck CT | segment |
+| `nnunet-emidec` | Left ventricle, myocardium, infarction and no-reflow | Cardiac LGE MRI | segment |
+| `nnunet-soft-tissue-sarcoma` | Extremity sarcoma mass and peritumoral edema | Extremity MRI | segment |
+| `nnunet-msd-hippocampus` | Anterior and posterior hippocampus | Brain MRI | segment |
+| `nnunet-acdc` | Right ventricle, myocardium and left ventricle cavity | Short-axis cine MRI | segment |
+| `nnunet-aiib2023` | Pulmonary airway tree in fibrotic lung disease | Chest CT | segment |
+| `nnunet-amos2022` | 15 abdominal organs | Abdominal CT or MRI | segment |
+| `nnunet-atlas2022-stroke` | Chronic ischemic stroke lesions | T1 brain MRI | segment |
+| `nnunet-atriaseg2018` | Left atrial cavity and wall | Cardiac LGE MRI | segment |
+| `nnunet-autopet2023` | FDG-avid tumors (ResEnc-L) | Whole-body PET/CT | segment |
+| `nnunet-brats2024-africa` | Glioma subregions (African cohort) | Four-sequence brain MRI | segment |
+| `nnunet-brats2024-goat` | Brain tumor subregions across tumor types | Four-sequence brain MRI | segment |
+| `nnunet-brats2024-ped` | Pediatric brain tumor subregions | Four-sequence brain MRI | segment |
+| `nnunet-btcv` | 13 abdominal organs and major vessels | Abdominal CT | segment |
+| `nnunet-care2025-whs` | Seven whole-heart chambers and great vessels | Cardiac CT or MRI | segment |
+| `nnunet-chaos-mri` | Liver, kidneys and spleen | Abdominal MRI | segment |
+| `nnunet-covid-19-20` | COVID-19 pulmonary abnormalities | Chest CT | segment |
+| `nnunet-ctspine1k` | 25 individual vertebrae (C1-L6) | Spine or trunk CT | segment |
+| `nnunet-curvas` | Pancreas, kidneys and liver | Abdominal CT | segment |
+| `nnunet-duke-liver` | Liver across abdominal MRI series | Abdominal MRI | segment |
+| `nnunet-enhance-pet-1-6k-ct` | 127 whole-body anatomical structures | Whole-body CT | segment |
+| `nnunet-flare2022` | 13 abdominal organs (FLARE 2022) | Abdominal CT | segment |
+| `nnunet-hanseg-ct` | 30 head and neck radiotherapy organs at risk | Head and neck CT | segment |
+| `nnunet-kits2019` | Kidneys and renal tumors (KiTS19) | Contrast CT | segment |
+| `nnunet-kits2021` | Kidneys, renal tumors and cysts (KiTS21) | Contrast CT | segment |
+| `nnunet-mouse-tumor-ct` | Preclinical mouse tumors | Micro-CT | segment |
+| `nnunet-mrbrains2018` | 10 brain tissue and lesion classes | Three-sequence brain MRI | segment |
+| `nnunet-msd-braintumour` | Brain tumor subregions (MSD) | Four-sequence brain MRI | segment |
+| `nnunet-msd-heart` | Left atrium | Cardiac MRI | segment |
+| `nnunet-msd-spleen` | Spleen | Abdominal CT | segment |
+| `nnunet-nih-pancreas-ct` | Pancreas (NIH Pancreas-CT) | Abdominal CT | segment |
+| `nnunet-nsclc-radiomics` | Non-small cell lung cancer (NSCLC-Radiomics) | Chest CT | segment |
+| `nnunet-promise12` | Whole prostate gland | T2 prostate MRI | segment |
+| `nnunet-segthor` | Esophagus, heart, trachea and aorta OARs | Chest CT | segment |
+| `nnunet-toothfairy3` | 77 jaw, sinus, canal, tooth and pulp structures | Dental CBCT | segment |
+| `nnunet-upenn-gbm` | Glioblastoma subregions (unstripped) | Four-sequence brain MRI | segment |
+| `nnunet-verse2019` | 25 individual vertebrae (VerSe 2019) | Spine CT | segment |
+| `nnunet-verse2020` | 28 vertebrae, sacrum and coccyx (VerSe 2020) | Spine CT | segment |
+| `nnunet-word` | 16 abdominal and pelvic organs | Abdominal CT | segment |
 | `mrsegmentator` | Multi-organ MRI segmentation | MRI | segment |
 | `siam` | Whole-head segmentation from any MRI contrast or CT | Head MRI, CT | segment |
-| `siam-v4` | Whole-head tissue cascade (1 mm → 0.5 mm) and sub-region parcellation (SIAM v0.4) | Head MRI, CT | segment (dev) |
+| `siam-v4` | Whole-head tissue cascade (1 mm → 0.5 mm) and sub-region parcellation (SIAM v0.4) | Head MRI, CT | segment |
 | `synthseg` | Brain segmentation and parcellation | Brain MRI, CT | segment |
 | `medsam2` | Box-, point- or mask-prompted masks with propagation | NIfTI slices or volumes, frames | segment |
 | `sam3` | Text-, box- or point-prompted image segmentation | 2D images, video frames | segment |
+| `nninteractive` | Point-, box-, scribble- or lasso-prompted 3D masks | 3D CT, MRI, PET or microscopy | segment |
 | `biomedparse-v2` | Text-prompted segmentation | 3D volumes, 2D images | segment |
 | `swin-unetr` | 13 abdominal organs | Contrast CT | segment |
 | `segresnet-renal-cect` | Renal arteries, veins, ureters, tumors and parenchyma | Arterial, venous and excretory CT | segment |
@@ -135,7 +135,10 @@ marked [dev](#development-models) require the development version of MedMLX, nnU
 | `merlin-text` | Radiology report text embeddings and CT-report similarity | Report text, optional `merlin` features | vision |
 | `merlin-report` | Draft findings across 13 abdominal organ systems | Abdominal CT | vision |
 | `radimagenet-*` | Radiology image features | 2D images | vision |
-| `segment-radiomics` | Extract radiomics for one or more segmented organs | CT | segment, vision (dev) |
+| `biomedclip` | Image-text matching and embeddings | 2D images and text | vision |
+| `unigradicon` | Deformable 3D registration and label-map warping | CT or MRI pairs | vision |
+| `multigradicon` | Deformable 3D registration across CT and MRI | CT and MRI pairs | vision |
+| `segment-radiomics` | Extract radiomics for one or more segmented organs | CT | segment, vision |
 | `mlxradiomics` | Radiomics features and voxel maps | Image and label mask | vision |
 | `mlx-reason-ct` | CT reports and question answering | CT | generate |
 | `reason-ct-tools` | Reason-CT with nodule detection and MedSAM2 masks | Chest CT | reason-tools |
@@ -203,119 +206,6 @@ peaks depend on the variant.
 | `merlin-five-year` | 224×224×160 CT with a shared encoder | 1.9 GB |
 | `merlin-text` | Report text scored against CT features | 0.7 GB |
 
-#### Development models
-
-The [nnU-Net](https://github.com/MedMLX/nnunet-mlx/tree/dev) and
-[TotalSegmentator](https://github.com/MedMLX/totalsegmentator-mlx/tree/dev)
-development branches report these measurements for models added after `nnunet-mlx` 0.11.0
-and `totalsegmentator-mlx` 0.4.2.
-
-| Model | Input | Peak MLX memory |
-| :--- | :--- | ---: |
-| `siam-v4` | 192×192×160 T1 MRI, one fold, 0.5 mm `Head_P2` stage | 9.9 GB |
-| `nnunet-enhance-pet-1-6k-ct` | 128×128×96 torso CT crop | 9.2 GB |
-| `nnunet-toothfairy3` | 36×36×16 jaw CT crop (73×73×48 mm) | 7.0 GB |
-| `nnunet-duke-liver` | 256×256×72 abdominal MRI | 6.0 GB |
-| `nnunet-spider` | 200×200×32 lumbar MRI slab | 4.8 GB |
-| `nnunet-toothfairy2` | 40×40×18 jaw CT crop (82×82×54 mm) | 4.8 GB |
-| `nnunet-verse2020` | 256×256×99 spine CT crop | 4.8 GB |
-| `nnunet-mama-mia` | 256×200×48 three-channel MRI | 4.7 GB |
-| `nnunet-ctspine1k` | 256×256×99 spine CT crop | 4.5 GB |
-| `nnunet-msd-spleen` | 256×256×99 abdominal CT crop | 4.5 GB |
-| `nnunet-aortaseg2024` | 512×512×99 abdominal CT | 4.4 GB |
-| `nnunet-lld-mmri` | 320×260×72 abdominal MRI | 4.4 GB |
-| `nnunet-msd-colon` | 512×512×99 abdominal CT | 4.3 GB |
-| `nnunet-promise12` | 256×256×28 pelvic MRI | 4.3 GB |
-| `nnunet-amos2022` | 256×256×99 abdominal CT crop | 4.2 GB |
-| `nnunet-crossmoda2022-cet1` | 240×240×155 brain T1ce MRI | 4.2 GB |
-| `nnunet-flare2022` | 256×256×99 abdominal CT crop | 4.2 GB |
-| `nnunet-kits2023` | 512×512×99 abdominal CT | 4.1 GB |
-| `nnunet-word` | 256×256×99 abdominal CT crop | 4.1 GB |
-| `nnunet-curvas` | 256×256×99 abdominal CT crop | 4.0 GB |
-| `nnunet-imagecas` | 112×100×88 cardiac CT | 4.0 GB |
-| `nnunet-nih-pancreas-ct` | 256×256×99 abdominal CT crop | 4.0 GB |
-| `nnunet-mrbrains2018` | 192×192×128 three-sequence brain MRI | 3.9 GB |
-| `nnunet-verse2019` | 256×256×99 spine CT crop | 3.9 GB |
-| `nnunet-adrenal-acc-ki67` | 512×512×99 abdominal CT | 3.7 GB |
-| `nnunet-aiib2023` | 140×120×100 chest CT crop | 3.7 GB |
-| `nnunet-cirrmri600` | 320×260×72 abdominal MRI | 3.7 GB |
-| `nnunet-kits2019` | 256×256×99 abdominal CT crop | 3.7 GB |
-| `nnunet-kits2021` | 256×256×99 abdominal CT crop | 3.7 GB |
-| `nnunet-lidc-idri` | 240×200×170 chest CT | 3.7 GB |
-| `nnunet-nsclc-radiomics` | 160×140×120 chest CT crop | 3.7 GB |
-| `nnunet-brain-mets-lung-mri` | 240×240×155 two-channel brain MRI | 3.6 GB |
-| `nnunet-atm2022` | 240×200×170 chest CT | 3.5 GB |
-| `nnunet-autopet2023` | 160×160×100 PET/CT crop | 3.5 GB |
-| `nnunet-brats2024-men-rt` | 240×240×155 brain T1ce MRI | 3.5 GB |
-| `nnunet-fedbca` | 256×256×28 pelvic MRI | 3.5 GB |
-| `nnunet-mnms` | 256×256×24 short-axis MRI | 3.5 GB |
-| `nnunet-nci-isbi2013` | 256×256×28 pelvic MRI | 3.4 GB |
-| `nnunet-veela` | 512×512×46 portal venous CT | 3.4 GB |
-| `nnunet-hepaticvessel` | 512×512×46 portal venous CT | 3.3 GB |
-| `totalsegmentator-hip-implant` | 180×160×110 pelvic CT crop | 3.3 GB |
-| `totalsegmentator-lung-nodules` | 160×140×120 chest CT crop | 3.3 GB |
-| `totalsegmentator-ventricle-parts` | 144×144×96 head/neck CT crop | 3.3 GB |
-| `nnunet-atlas2023-liver` | 320×260×72 contrast-enhanced T1 MRI | 3.2 GB |
-| `nnunet-atriaseg2018` | 128×128×20 cardiac MRI crop | 3.2 GB |
-| `nnunet-brats2024-goat` | 192×192×128 four-sequence brain MRI | 3.2 GB |
-| `nnunet-ribfrac` | 240×200×170 chest CT | 3.2 GB |
-| `nnunet-topcow2024` | 112×112×72 brain ROI MRI | 3.2 GB |
-| `totalsegmentator-body-mr` | 256×256×72 abdominal MRI | 3.2 GB |
-| `nnunet-btcv` | 256×256×99 abdominal CT crop | 3.1 GB |
-| `nnunet-covid-19-20` | 160×140×120 chest CT crop | 3.1 GB |
-| `nnunet-kipa2022` | 256×180×50 renal CTA crop | 3.1 GB |
-| `nnunet-mre-bowel` | 320×260×72 abdominal MRI | 3.1 GB |
-| `nnunet-msd-prostate` | 256×256×28 two-channel pelvic MRI | 3.1 GB |
-| `nnunet-trials2025-task3` | 512×512×99 abdominal CT | 3.1 GB |
-| `totalsegmentator-abdominal-muscles` | 256×256×99 abdominal CT crop | 3.1 GB |
-| `nnunet-atlas2022-stroke` | 192×192×128 brain T1 MRI | 3.0 GB |
-| `nnunet-brats2024-ped` | 192×192×128 four-sequence brain MRI | 3.0 GB |
-| `nnunet-care2025-whs` | 112×100×88 cardiac CT | 3.0 GB |
-| `nnunet-segthor` | 160×140×120 chest CT crop | 3.0 GB |
-| `totalsegmentator-headneck-bones-vessels` | 144×144×96 head/neck CT crop | 3.0 GB |
-| `totalsegmentator-headneck-muscles` | 144×144×96 head/neck CT crop | 3.0 GB |
-| `nnunet-tom500` | 100×80×48 orbital MRI slab | 2.9 GB |
-| `totalsegmentator-cerebral-bleed` | 140×140×84 head CT crop | 2.9 GB |
-| `totalsegmentator-craniofacial-structures` | 144×144×96 head/neck CT crop | 2.9 GB |
-| `totalsegmentator-oculomotor-muscles` | 144×144×96 head/neck CT crop | 2.9 GB |
-| `nnunet-aeropath` | 240×200×170 chest CT | 2.8 GB |
-| `nnunet-brats2024-gli` | 240×240×155 four-sequence brain MRI | 2.8 GB |
-| `nnunet-pddca` | 120×120×60 head and neck CT crop | 2.8 GB |
-| `nnunet-wmh2017` | 240×240×155 two-channel brain MRI | 2.8 GB |
-| `totalsegmentator-head-muscles` | 144×144×96 head/neck CT crop | 2.8 GB |
-| `totalsegmentator-lung-vessels` | 160×140×120 chest CT crop | 2.8 GB |
-| `totalsegmentator-teeth` | 144×144×96 head/neck CT crop | 2.8 GB |
-| `nnunet-panorama` | 512×512×99 abdominal CT | 2.7 GB |
-| `totalsegmentator-liver-lesions` | 512×512×99 abdominal CT | 2.7 GB |
-| `totalsegmentator-liver-segments` | 512×512×99 abdominal CT | 2.7 GB |
-| `nnunet-msd-braintumour` | 192×192×128 four-sequence brain MRI | 2.6 GB |
-| `totalsegmentator-kidney-cysts` | 512×512×99 abdominal CT | 2.6 GB |
-| `totalsegmentator-head-glands-cavities` | 144×144×96 head/neck CT crop | 2.5 GB |
-| `totalsegmentator-mr` | 320×260×72 abdominal MRI | 2.5 GB |
-| `nnunet-isles2022` | 240×240×155 two-channel brain MRI | 2.4 GB |
-| `totalsegmentator-liver-lesions-mr` | 320×260×72 abdominal MRI | 2.4 GB |
-| `totalsegmentator-vertebrae-mr` | 320×260×72 abdominal MRI | 2.4 GB |
-| `nnunet-hanseg-ct` | 120×120×60 head and neck CT crop | 2.3 GB |
-| `totalsegmentator-body` | 256×256×99 abdominal CT crop | 2.3 GB |
-| `totalsegmentator-breasts` | 160×140×120 chest CT crop | 2.3 GB |
-| `totalsegmentator-trunk-cavities` | 512×512×99 abdominal CT | 2.3 GB |
-| `totalsegmentator-vertebrae-body` | 256×256×99 abdominal CT crop | 2.3 GB |
-| `nnunet-parse2022` | 240×200×170 chest CT | 2.2 GB |
-| `totalsegmentator-pleural-effusion` | 240×200×170 chest CT | 2.2 GB |
-| `nnunet-chaos-mri` | 256×256×72 abdominal MRI | 2.1 GB |
-| `nnunet-emidec` | 256×256×16 cardiac MRI slab | 2.1 GB |
-| `nnunet-msd-heart` | 256×256×16 cardiac MRI slab | 2.1 GB |
-| `nnunet-brats2024-met` | 240×240×155 four-sequence brain MRI | 2.0 GB |
-| `nnunet-msd-lung` | 240×200×170 chest CT | 2.0 GB |
-| `nnunet-brats2024-africa` | 192×192×128 four-sequence brain MRI | 1.9 GB |
-| `nnunet-mouse-tumor-ct` | 128×128×96 micro-CT crop (0.21 mm) | 1.9 GB |
-| `totalsegmentator-liver-segments-mr` | 320×260×72 abdominal MRI | 1.8 GB |
-| `nnunet-acdc` | 256×256×16 cardiac MRI slab | 1.7 GB |
-| `nnunet-upenn-gbm` | 192×192×128 four-sequence brain MRI | 1.7 GB |
-| `nnunet-cc-tumor-heterogeneity` | 256×256×28 pelvic MRI | 1.5 GB |
-| `nnunet-soft-tissue-sarcoma` | 192×160×48 MRI slab | 1.4 GB |
-| `nnunet-msd-hippocampus` | 64×64×48 hippocampus MRI crop | 0.8 GB |
-
 ## Find a model
 
 Find CT segmentation models that declare a liver label and support cohorts.
@@ -366,9 +256,9 @@ Update the installed tool with `uv tool upgrade medmlx`. For a smaller installat
 | Extra | Installs |
 | :--- | :--- |
 | `all` | All bundled runtimes (`segment`, `generate`, `vision`, `dicom` and `reason-tools`) |
-| `segment` | Segmentation runtimes, including SAM 3 video |
+| `segment` | Segmentation runtimes, including nnInteractive and SAM 3 video |
 | `generate` | Reason-CT, NV-Generate, LesionDiffusion and FDG PET synthesis |
-| `vision` | Merlin CT features and reports, lung nodule detection, RadImageNet features and radiomics |
+| `vision` | Merlin CT features and reports, BiomedCLIP, uniGradICON registration, lung nodule detection, RadImageNet features and radiomics |
 | `reason-tools` | Reason-CT with lung nodule detection and MedSAM2 segmentation |
 | `dicom` | SimpleITK, pydicom and NiBabel for DICOM discovery, NIfTI conversion and grid checks |
 | `mcp` | The MCP server |
