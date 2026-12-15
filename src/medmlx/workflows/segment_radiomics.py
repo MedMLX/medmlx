@@ -12,6 +12,9 @@ from typing import TYPE_CHECKING, Literal, cast
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.outputs import CheckedOutputs, artifact
 
+from medmlx.cohort_files import csv_cell
+from medmlx.payloads import JsonValue
+
 if TYPE_CHECKING:
     from mlxradiomics.imaging.spatial import LoadedCase
 
@@ -61,7 +64,7 @@ def _multi_region_features(
     """Extract each label from the same loaded CT and retain its full provider report."""
     from mlxradiomics.medmlx import extract_case
 
-    rows: list[dict[str, object]] = []
+    rows: list[dict[str, str]] = []
     reports: list[dict[str, object]] = []
     for name, label in labels.items():
         measured = extract_case(case, output_dir=scratch / str(label), params_path=params_path,
@@ -69,7 +72,14 @@ def _multi_region_features(
         report = json.loads(Path(measured["outputs"]["features"]).read_text(encoding="utf-8"))
         key = {"case_id": case_id, "structure": name, "label": label}
         reports.append({**key, "report": report})
-        rows.append({**key, **cast(dict[str, object], report["features"])})
+        csv_row = {
+            item_key: csv_cell(cast(JsonValue, item_value))
+            for item_key, item_value in {
+                **key,
+                **cast(dict[str, object], report["features"]),
+            }.items()
+        }
+        rows.append(csv_row)
 
     table = stage / "features.csv"
     with table.open("w", newline="", encoding="utf-8") as stream:

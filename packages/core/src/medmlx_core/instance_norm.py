@@ -195,7 +195,10 @@ def instance_norm_ndhwc_eligible(x: array) -> bool:
     """Whether NDHWC ``x`` matches the native instance-norm kernels (5-D, FP16/FP32)."""
     if x.ndim != 5 or any(int(dim) <= 0 for dim in x.shape):
         return False
-    return str(x.dtype) in ("mlx.core.float16", "mlx.core.float32")
+    if str(x.dtype) not in ("mlx.core.float16", "mlx.core.float32"):
+        return False
+    spatial = int(x.shape[1]) * int(x.shape[2]) * int(x.shape[3])
+    return spatial <= 2**24 or spatial % _CHUNK == 0
 
 
 def _run_partials_ndhwc(x: array, mx: MlxRuntime) -> tuple[array, int, int, int, int]:
@@ -258,6 +261,28 @@ def group_norm_affine_ndhwc(
     channels = int(x.shape[-1])
     if groups <= 0 or channels % groups != 0:
         raise ValueError(f"groups {groups} must positively divide channels {channels}")
+    spatial = int(x.shape[1]) * int(x.shape[2]) * int(x.shape[3])
+    group_size = (channels // groups) * spatial
+    if group_size > 2**24 and spatial % _CHUNK != 0:
+        raise ValueError(
+            f"group_norm_affine_ndhwc group size {group_size} exceeds 2^24 "
+            f"without spatial % {_CHUNK} == 0"
+        )
+    if tuple(int(n) for n in weight.shape) != (channels,) or weight.dtype not in (
+        mx.float16,
+        mx.float32,
+    ):
+        raise ValueError(
+            f"Expected float16/float32 weight of shape ({channels},); "
+            f"got {weight.shape}, {weight.dtype}"
+        )
+    if tuple(int(n) for n in bias.shape) != (channels,) or bias.dtype not in (
+        mx.float16,
+        mx.float32,
+    ):
+        raise ValueError(
+            f"Expected float16/float32 bias of shape ({channels},); got {bias.shape}, {bias.dtype}"
+        )
     x_c = mx.contiguous(x)
     partials, batch, _, spatial, chunks = _run_partials_ndhwc(x_c, mx)
     group_merge_kernel = _kernels(mx)[4]
@@ -291,6 +316,8 @@ def instance_norm_ndhwc(
     spatial = d * h * w
     total = batch * spatial * channels
     target = x_c.dtype if out_dtype is None else out_dtype
+    if target not in (mx.float16, mx.float32):
+        raise ValueError(f"Expected float16 or float32 out_dtype; got {target}")
     grid_x = -(-total // _APPLY_THREADS) * _APPLY_THREADS
     apply_dims = mx.array([batch, spatial, channels], dtype=mx.uint32)
     return _kernels(mx)[2](
@@ -321,8 +348,11 @@ def dual_instance_norm_add_act_ndhwc(
     """Compute ``leaky_relu(in(y) + (in(x) if normalize_x else x))`` in one fused NDHWC pass."""
     if not instance_norm_ndhwc_eligible(y) or tuple(y.shape) != tuple(x.shape):
         raise ValueError(f"Mismatched or invalid NDHWC shapes: y={y.shape}, x={x.shape}")
-    if str(x.dtype) not in ("mlx.core.float16", "mlx.core.float32"):
+    if x.dtype not in (mx.float16, mx.float32):
         raise ValueError(f"Expected FP16 or FP32 residual tensor; got {x.dtype}")
+    target = mx.float32 if out_dtype is None else out_dtype
+    if target not in (mx.float16, mx.float32):
+        raise ValueError(f"Expected float16 or float32 out_dtype; got {target}")
     y_c = mx.contiguous(y)
     x_c = mx.contiguous(x)
     aff_y = _affine_on_contiguous(y_c, eps=eps, centered=True, mx=mx)
@@ -330,7 +360,6 @@ def dual_instance_norm_add_act_ndhwc(
     batch, d, h, w, channels = (int(n) for n in y_c.shape)
     spatial = d * h * w
     total = batch * spatial * channels
-    target = mx.float32 if out_dtype is None else out_dtype
     grid_x = -(-total // _APPLY_THREADS) * _APPLY_THREADS
     dims = mx.array([batch, spatial, channels], dtype=mx.uint32)
     return _kernels(mx)[3](

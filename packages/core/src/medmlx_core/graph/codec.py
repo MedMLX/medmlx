@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
-from typing import cast
+from typing import NoReturn, cast
 
 from medmlx_core.graph.schema import (
     Argument,
@@ -66,10 +66,16 @@ def _call(raw: object) -> Call:
     return Call(_text(row["id"]), Op(_text(row["op"])), tuple(args))
 
 
+def _reject_nonfinite(token: str) -> NoReturn:
+    raise ValueError(f"Unsupported non-finite graph constant: {token}")
+
+
 def loads(payload: str) -> Graph:
     """Parse schema 2 or raise ValueError for malformed/unsupported graph data."""
-    row = _mapping(json.loads(payload),
-                   {"schema_version", "tensors", "calls", "outputs", "producer"})
+    row = _mapping(
+        json.loads(payload, parse_constant=_reject_nonfinite),
+        {"schema_version", "tensors", "calls", "outputs", "producer"},
+    )
     version = row["schema_version"]
     if type(version) is not int:
         raise ValueError("schema_version must be an integer")

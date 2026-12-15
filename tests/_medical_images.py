@@ -7,6 +7,7 @@ from typing import cast
 
 import nibabel as nib
 import numpy as np
+import pytest
 from numpy.typing import NDArray
 
 
@@ -15,6 +16,8 @@ def ct_crop(shape: tuple[int, int, int]) -> NDArray[np.float32]:
     path = Path(os.environ.get(
         "MEDMLX_TEST_CT", str(Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz"),
     ))
+    if not path.is_file():
+        pytest.skip(f"Missing external CT test fixture {path}")
     load = cast(Callable[[Path], object], vars(nib)["load"])
     source = load(path)
     if not isinstance(source, nib.Nifti1Image):

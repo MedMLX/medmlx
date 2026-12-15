@@ -754,11 +754,9 @@ def _check_paths(arguments: dict[str, object], root: Path) -> list[PathCheck]:
     """Check conventional input/weight paths without reading data or writing outputs."""
     checks: list[PathCheck] = []
     for name, value in arguments.items():
-        if value is None or name.startswith("output"):
+        if value is None or name.startswith("output") or not is_path_key(name):
             continue
-        plural = name.endswith(("_paths", "_dirs"))
-        if not plural and not name.endswith(("_path", "_dir")):
-            continue
+        plural = name.endswith(("_paths", "_dirs", "_files"))
         if plural:
             if not isinstance(value, list | tuple | dict):
                 raise ValueError(f"{name} must be a list of paths or map names to paths")
@@ -962,11 +960,11 @@ def _iter_nested_paths(value: object) -> list[str]:
     return found
 
 
-def _collect_outside(value: object, root: Path, outside: list[str], *, check_all: bool) -> None:
+def _collect_outside(value: object, root: Path, outside: list[str]) -> None:
     if isinstance(value, Mapping):
         for key, item in cast(Mapping[object, object], value).items():
             key_str = str(key)
-            if check_all or is_path_key(key_str):
+            if is_path_key(key_str):
                 for text in _iter_nested_paths(item):
                     candidate = Path(text).expanduser()
                     resolved = (
@@ -977,11 +975,11 @@ def _collect_outside(value: object, root: Path, outside: list[str], *, check_all
                     if not resolved.is_relative_to(root):
                         outside.append(resolved.as_posix())
             elif isinstance(item, Mapping | list | tuple):
-                _collect_outside(cast(object, item), root, outside, check_all=False)
+                _collect_outside(cast(object, item), root, outside)
     elif isinstance(value, list | tuple):
         for item in cast(Sequence[object], value):
             if isinstance(item, Mapping | list | tuple):
-                _collect_outside(cast(object, item), root, outside, check_all=check_all)
+                _collect_outside(cast(object, item), root, outside)
 
 
 def paths_outside(arguments: dict[str, JsonValue], root: Path) -> list[str]:
@@ -993,7 +991,7 @@ def paths_outside(arguments: dict[str, JsonValue], root: Path) -> list[str]:
     """
     root = root.resolve()
     outside: list[str] = []
-    _collect_outside(arguments, root, outside, check_all=False)
+    _collect_outside(arguments, root, outside)
     return outside
 
 

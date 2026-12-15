@@ -44,9 +44,6 @@ class ArrayConstructor(Protocol):
     def __call__(self, val: ArrayInput, /, dtype: Dtype | None = None) -> array: ...
 
 
-ArrayFactory = ArrayConstructor
-
-
 class ArrayEvaluator(Protocol):
     """Callable that materializes lazy arrays on the compute device."""
 

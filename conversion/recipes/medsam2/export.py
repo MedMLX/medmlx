@@ -478,35 +478,43 @@ def main() -> None:
     """Fetch pinned MedSAM2 source/weights, check rewrites, and export all components."""
     options = recipe_args("medsam2")
     out_dir = options.out
-    source_workspace = TemporaryDirectory()
-    source_root = github_source(
-        SOURCE_REPO, SOURCE_REVISION, keep_source, Path(source_workspace.name),
-    )
-    sys.path.insert(0, str(source_root))
-    build = cast(_BuildSamModule, import_module("sam2.build_sam")).build_sam2_video_predictor_npz
-    raw_rope = cast(
-        _TransformerModule, import_module("sam2.modeling.sam.transformer"),
-    ).RoPEAttention
-    raw_ln = cast(_Sam2UtilsModule, import_module("sam2.modeling.sam2_utils")).LayerNorm2d
-    if (
-        not isinstance(raw_rope, type)
-        or not issubclass(raw_rope, torch.nn.Module)
-        or not isinstance(raw_ln, type)
-        or not issubclass(raw_ln, torch.nn.Module)
-    ):
-        raise TypeError("Expected SAM2 RoPEAttention and LayerNorm2d to subclass torch.nn.Module")
-    rope_class: type[torch.nn.Module] = raw_rope
-    # The memory encoder's custom channel normalization must retain FP32 statistics
-    # and original affine weights before the next FP16 convolution.
-    fp32_norm_types: tuple[type[torch.nn.Module], ...] = (raw_ln,)
+    with TemporaryDirectory() as source_workspace:
+        source_root = github_source(
+            SOURCE_REPO, SOURCE_REVISION, keep_source, Path(source_workspace),
+        )
+        sys.path.insert(0, str(source_root))
+        try:
+            build = cast(
+                _BuildSamModule, import_module("sam2.build_sam")
+            ).build_sam2_video_predictor_npz
+            raw_rope = cast(
+                _TransformerModule, import_module("sam2.modeling.sam.transformer"),
+            ).RoPEAttention
+            raw_ln = cast(_Sam2UtilsModule, import_module("sam2.modeling.sam2_utils")).LayerNorm2d
+            if (
+                not isinstance(raw_rope, type)
+                or not issubclass(raw_rope, torch.nn.Module)
+                or not isinstance(raw_ln, type)
+                or not issubclass(raw_ln, torch.nn.Module)
+            ):
+                raise TypeError(
+                    "Expected SAM2 RoPEAttention and LayerNorm2d to subclass torch.nn.Module"
+                )
+            rope_class: type[torch.nn.Module] = raw_rope
+            # The memory encoder's custom channel normalization must retain FP32 statistics
+            # and original affine weights before the next FP16 convolution.
+            fp32_norm_types: tuple[type[torch.nn.Module], ...] = (raw_ln,)
 
-    checkpoint = hf_download(WEIGHTS_REPO, CHECKPOINT, WEIGHTS_REVISION)
-    source = BuildSource.capture(
-        Path(__file__), checkpoint, origin=f"{WEIGHTS_REPO}@{WEIGHTS_REVISION}",
-        configuration={"source": f"{SOURCE_REPO}@{SOURCE_REVISION}",
-                       "config": CONFIG},
-    )
-    sam = as_module(build(CONFIG, str(checkpoint), device="cpu"), "MedSAM2").eval()
+            checkpoint = hf_download(WEIGHTS_REPO, CHECKPOINT, WEIGHTS_REVISION)
+            source = BuildSource.capture(
+                Path(__file__), checkpoint, origin=f"{WEIGHTS_REPO}@{WEIGHTS_REVISION}",
+                configuration={"source": f"{SOURCE_REPO}@{SOURCE_REVISION}",
+                               "config": CONFIG},
+            )
+            sam = as_module(build(CONFIG, str(checkpoint), device="cpu"), "MedSAM2").eval()
+        finally:
+            if str(source_root) in sys.path:
+                sys.path.remove(str(source_root))
     predictor = cast(_SAM2Predictor, sam)
 
     # One slice as medsam2-mlx feeds it: RGB in [0, 1], then ImageNet mean/std.

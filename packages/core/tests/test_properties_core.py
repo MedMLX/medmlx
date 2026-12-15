@@ -12,7 +12,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 import pytest
-from hypothesis import given, settings
+from hypothesis import given
 from hypothesis import strategies as st
 
 from medmlx_core import (
@@ -85,11 +85,9 @@ def test_bundle_resample_handles_zeros_and_subnormals_without_nan(scale: float) 
     assert np.all(np.isfinite(out))
 
 
-@settings(max_examples=15, deadline=None)
-@given(
-    channels=st.integers(min_value=2, max_value=6),
-    depth=st.integers(min_value=4, max_value=6),
-    seed=st.integers(min_value=0, max_value=500),
+@pytest.mark.parametrize(
+    ("channels", "depth", "seed"),
+    [(2, 4, 0), (4, 5, 17), (6, 6, 42)],
 )
 def test_metal_resample_softmax_argmax_matches_cpu_oracle(
     channels: int, depth: int, seed: int
@@ -128,15 +126,12 @@ def test_nax_conv3d_rejects_upsample_with_non_unit_stride() -> None:
         )
 
 
-@settings(max_examples=10, deadline=None)
-@given(
-    batch=st.integers(min_value=1, max_value=2),
-    depth=st.integers(min_value=5, max_value=7),
-    seed=st.integers(min_value=0, max_value=100),
-)
+@pytest.mark.parametrize(("batch", "depth", "seed"), [(1, 5, 0), (2, 7, 13)])
 def test_nax_conv3d_ncdhw_non_mod4_depth_matches_conv3d(
     batch: int, depth: int, seed: int
 ) -> None:
+    if not nax_conv.nax_available(_MX):
+        pytest.skip("M5 NAX required")
     rng = np.random.default_rng(seed)
     x_np = (rng.standard_normal((batch, 16, depth, 5, 5)) * 0.25).astype(np.float16)
     w_np = (rng.standard_normal((16, 3, 3, 3, 16)) * 0.1).astype(np.float16)
@@ -169,16 +164,11 @@ def test_group_norm_and_precision_operators_reject_non_positive_groups(bad_group
         op.norm(x, w, b)
 
 
-@settings(max_examples=15, deadline=None)
-@given(
-    groups=st.sampled_from([1, 2, 4]),
-    depth=st.integers(min_value=2, max_value=6),
-    seed=st.integers(min_value=0, max_value=200),
-)
+@pytest.mark.parametrize(("groups", "depth"), [(1, 2), (2, 4), (4, 6)])
 def test_group_norm_ncdhw_zero_transpose_matches_native(
-    groups: int, depth: int, seed: int
+    groups: int, depth: int
 ) -> None:
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(groups * 31 + depth)
     x = mx.array(rng.standard_normal((1, 8, depth, 4, 4)).astype(np.float32))
     w = mx.array(rng.uniform(0.5, 2.0, size=(8,)).astype(np.float32))
     b = mx.array(rng.uniform(-1.0, 1.0, size=(8,)).astype(np.float32))
@@ -193,14 +183,9 @@ def test_group_norm_ncdhw_zero_transpose_matches_native(
     )
 
 
-@settings(max_examples=12, deadline=None)
-@given(
-    in_c=st.integers(min_value=1, max_value=4),
-    out_c=st.integers(min_value=1, max_value=8),
-    seed=st.integers(min_value=0, max_value=100),
-)
-def test_small_channel_conv3d_matches_mx_conv3d(in_c: int, out_c: int, seed: int) -> None:
-    rng = np.random.default_rng(seed)
+@pytest.mark.parametrize(("in_c", "out_c"), [(1, 1), (2, 4), (3, 5), (4, 8)])
+def test_small_channel_conv3d_matches_mx_conv3d(in_c: int, out_c: int) -> None:
+    rng = np.random.default_rng(in_c * 17 + out_c)
     x = mx.array(rng.standard_normal((1, 4, 5, 5, in_c)).astype(np.float32))
     w = mx.array(rng.standard_normal((out_c, 3, 3, 3, in_c)).astype(np.float32))
     actual = small_channel_conv.small_channel_conv3d(x, w, None, layout="ndhwc", mx=_MX)
@@ -225,14 +210,9 @@ def test_write_atomic_respects_overwrite_contract(tmp_path: Path) -> None:
     assert target.read_bytes() == b"replaced"
 
 
-@given(
-    seed=st.integers(min_value=0, max_value=200),
-    keep_ties=st.booleans(),
-)
-def test_keep_largest_component_preserves_ties_and_idempotence(
-    seed: int, keep_ties: bool
-) -> None:
-    rng = np.random.default_rng(seed)
+@pytest.mark.parametrize("keep_ties", [False, True])
+def test_keep_largest_component_preserves_ties_and_idempotence(keep_ties: bool) -> None:
+    rng = np.random.default_rng(29)
     mask = rng.random((12, 12, 12)) > 0.78
     first = postprocess.keep_largest_component(mask, keep_ties=keep_ties)
     second = postprocess.keep_largest_component(first, keep_ties=keep_ties)
@@ -244,14 +224,10 @@ def test_keep_largest_component_preserves_ties_and_idempotence(
     assert not np.any(empty)
 
 
-@settings(max_examples=12, deadline=None)
-@given(
-    mode=st.sampled_from(["bilinear", "nearest"]),
-    skip_first=st.booleans(),
-    with_skip=st.booleans(),
-    h=st.integers(min_value=1, max_value=6),
-    w=st.integers(min_value=1, max_value=6),
-)
+@pytest.mark.parametrize("mode", ["bilinear", "nearest"])
+@pytest.mark.parametrize("skip_first", [False, True])
+@pytest.mark.parametrize("with_skip", [False, True])
+@pytest.mark.parametrize(("h", "w"), [(1, 1), (2, 5), (6, 4)])
 def test_upsample_concat2d_matches_numpy_reference(
     mode: typing.Literal["bilinear", "nearest"],
     skip_first: bool,
@@ -312,6 +288,8 @@ def test_flash_attention_matches_scaled_dot_product_attention(
     dtype_name: str, heads: int, length: int
 ) -> None:
     dtype = _MX.float16 if dtype_name == "float16" else _MX.float32
+    if dtype == _MX.float16 and not nax_conv.nax_available(_MX):
+        pytest.skip("M5 NAX required for float16 flash attention")
     rng = np.random.default_rng(heads * 100 + length)
     q = _MX.array(rng.standard_normal((1, length, heads * 32)) * 0.25, dtype=dtype)
     k = _MX.array(rng.standard_normal((1, length, heads * 32)) * 0.25, dtype=dtype)

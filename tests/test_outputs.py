@@ -362,7 +362,7 @@ def test_output_summary_and_preview_use_physical_millimetres(
 
 @given(
     scale=st.tuples(st.integers(1, 8), st.integers(1, 8), st.integers(1, 8)),
-    shear=st.sampled_from([-8, -4, -1, 1, 4, 8]),
+    shear=st.integers(-8, 8).filter(lambda value: value != 0),
 )
 @settings(max_examples=32, deadline=None)
 def test_output_summary_uses_voxel_volume_for_sheared_affines(

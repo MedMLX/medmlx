@@ -1,6 +1,7 @@
 """Independent MONAI 1.6.1 references for placement, padding, and FP32 blending."""
 
 from collections.abc import Callable, Sequence
+from itertools import permutations
 from typing import Literal, Never, TypedDict, cast
 
 import mlx.core as mx
@@ -13,7 +14,15 @@ from numpy.typing import DTypeLike
 from real_images import real_image
 
 from medmlx_core import sliding_window_labels
-from medmlx_core.sliding_window import FloatArray
+from medmlx_core.sliding_window import (
+    INVALID_LABEL,
+    FloatArray,
+    MlxSlabAccumulator,
+    compute_importance_map,
+    dense_patch_slices,
+    reduce_label_slab,
+    sliding_window_inference,
+)
 from medmlx_core.typing import ArrayEvaluator, IndexedUpdates
 from medmlx_core.volume_workspace import VolumeWorkspace
 
@@ -28,14 +37,6 @@ from monai.inferers import utils as monai_utils
 monai_inference = cast(
     Callable[..., torch.Tensor | Sequence[torch.Tensor] | dict[str, torch.Tensor]],
     vars(monai_utils)["sliding_window_inference"],
-)
-from medmlx_core.sliding_window import (  # noqa: E402
-    INVALID_LABEL,
-    MlxSlabAccumulator,
-    compute_importance_map,
-    dense_patch_slices,
-    reduce_label_slab,
-    sliding_window_inference,
 )
 
 eval_arrays = cast(ArrayEvaluator, vars(mx)["eval"])
@@ -99,10 +100,10 @@ def test_float64_host_windows_preserve_sub_float32_values_against_monai() -> Non
         np.testing.assert_array_equal(streamed, actual)
 
 
-@given(axes=st.permutations((2, 3, 4)), reverse=st.booleans())
-@settings(deadline=None)
+@pytest.mark.parametrize("axes", list(permutations((2, 3, 4))))
+@pytest.mark.parametrize("reverse", [False, True])
 def test_single_window_views_preserve_input_strides_without_copying(
-    axes: list[int], reverse: bool,
+    axes: tuple[int, ...], reverse: bool,
 ) -> None:
     values = real_image((2, 2, 6, 7, 8)).transpose((0, 1, *axes))
     if reverse:

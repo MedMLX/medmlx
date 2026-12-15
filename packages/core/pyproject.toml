@@ -21,7 +21,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://medmlx.org"
-Documentation = "https://github.com/MedMLX/medmlx/blob/core-v0.3.6/packages/core/README.md"
+Documentation = "https://github.com/MedMLX/medmlx/blob/core-v0.3.7/packages/core/README.md"
 Repository = "https://github.com/MedMLX/medmlx"
 Issues = "https://github.com/MedMLX/medmlx/issues"
 
@@ -44,9 +44,6 @@ dev = [
   "scipy>=1.14,<2",
   "torch==2.14.1",
 ]
-
-[tool.hatch.metadata]
-allow-direct-references = true
 
 [tool.hatch.build]
 exclude = ["**/.*"]

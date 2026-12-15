@@ -65,8 +65,7 @@ if (POSITIVE_ONLY && !(best_val > 0.0f)) {
 
 @lru_cache(maxsize=1)
 def _label_reduction_kernel() -> MetalKernel:
-    make_kernel = cast("Callable[..., MetalKernel]", vars(mx.fast)["metal_kernel"])
-    return make_kernel(
+    return _RUNTIME.fast.metal_kernel(
         name="medmlx_reduce_label_slab",
         input_names=["scores", "counts", "class_ids"],
         output_names=["labels"],
@@ -237,6 +236,8 @@ class MlxSlabAccumulator:
             start = end
 
     def _drain(self, stop: int) -> None:
+        if stop < self.start:
+            raise ValueError(f"Slab stop {stop} precedes current start {self.start}")
         if stop == self.start:
             return
         lower = max(self.start, self.crop[0].start)
@@ -309,7 +310,15 @@ class MlxSlabAccumulator:
 
     def finish(self) -> None:
         """Export the final image's remaining planes and wait for pending host copies."""
+        primary_error: BaseException | None = None
         try:
             self._drain(self.shape[0])
+        except BaseException as exc:
+            primary_error = exc
+            raise
         finally:
-            self.drain_copies()
+            try:
+                self.drain_copies()
+            except Exception:
+                if primary_error is None:
+                    raise

@@ -23,6 +23,8 @@ def checkpoint_archive(url: str, cache_key: str, workspace: Path, *, archive_byt
     The published file size limits transfer and extraction. It cannot authenticate
     checkpoint identity, which the conversion records as unverified.
     """
+    if not url.startswith("https://"):
+        raise ValueError(f"Checkpoint download requires an https:// URL, got {url!r}")
     cache = Path(torch.hub.get_dir()) / "nnunet-archives"
     cache.mkdir(parents=True, exist_ok=True)
     archive = cache / f"{cache_key}.zip"
@@ -54,11 +56,14 @@ def checkpoint_archive(url: str, cache_key: str, workspace: Path, *, archive_byt
                     raise ValueError(f"Unsafe checkpoint archive path: {path}")
                 if member.file_size > remaining:
                     raise ValueError("Expanded checkpoint archive exceeds its byte budget")
-                remaining -= member.file_size
                 target = root / path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zipped.open(member) as original, target.open("xb") as output:
-                    shutil.copyfileobj(original, output)
+                    while chunk := original.read(min(remaining + 1, 1024 * 1024)):
+                        if len(chunk) > remaining:
+                            raise ValueError("Expanded checkpoint archive exceeds its byte budget")
+                        output.write(chunk)
+                        remaining -= len(chunk)
     return root
 
 

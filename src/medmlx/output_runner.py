@@ -6,7 +6,6 @@ import base64
 import binascii
 import json
 import os
-import signal
 import subprocess
 import sys
 import threading
@@ -19,7 +18,7 @@ from typing import Never, cast
 
 import psutil
 
-from medmlx import outputs
+from medmlx import jobs, outputs
 from medmlx.payloads import (
     ConvertedSeries,
     DicomSeries,
@@ -36,20 +35,26 @@ _MAX_RESPONSE_BYTES = 24 * 1024 * 1024
 _PARSER_SLOT = threading.Lock()
 
 
+class OutputBusyError(RuntimeError):
+    """Raised when the synchronous output parser slot is already occupied."""
+
+
+def _process_rss(monitor: psutil.Process) -> int:
+    """Return resident bytes summed across the worker process and live descendants."""
+    total = 0
+    with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+        total += int(monitor.memory_info().rss)
+        for child in monitor.children(recursive=True):
+            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                total += int(child.memory_info().rss)
+    return total
+
+
 def _resolve(path: str | Path, root: str | Path | None) -> Path:
     candidate = Path(path).expanduser()
     if not candidate.is_absolute() and root is not None:
         candidate = Path(root).expanduser() / candidate
     return candidate.resolve()
-
-
-def _stop(process: subprocess.Popen[bytes]) -> None:
-    """Kill the parser process group without ever signalling the MCP server."""
-    with suppress(ProcessLookupError):
-        if os.name != "nt":
-            os.killpg(process.pid, signal.SIGKILL)
-        else:
-            process.kill()
 
 
 def _tail(path: Path) -> str:
@@ -86,7 +91,7 @@ def _raise_error(value: object) -> Never:
 def _invoke(request: dict[str, JsonValue]) -> object:
     """Run one parser request with wall-clock supervision and a bounded response."""
     if not _PARSER_SLOT.acquire(blocking=False):
-        raise RuntimeError("A medical output request is already running")
+        raise OutputBusyError("A medical output request is already running")
     try:
         return _invoke_one(request)
     finally:
@@ -105,6 +110,7 @@ def _invoke_one(request: dict[str, JsonValue]) -> object:
             [sys.executable, "-I", "-B", "-m", "medmlx._output_worker",
              str(request_path), str(response_path)],
             cwd=control, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            env=jobs.worker_environment(control_dir=control, cwd=control),
             start_new_session=os.name != "nt",
         ) as process:
             try:
@@ -113,9 +119,8 @@ def _invoke_one(request: dict[str, JsonValue]) -> object:
                 monitor = psutil.Process(process.pid)
                 deadline = time.monotonic() + _TIMEOUT_SECONDS
                 while process.poll() is None:
-                    with suppress(psutil.NoSuchProcess):
-                        if monitor.memory_info().rss > 3 * 1024**3:
-                            raise RuntimeError("Medical output worker exceeded its memory limit")
+                    if _process_rss(monitor) > 3 * 1024**3:
+                        raise RuntimeError("Medical output worker exceeded its memory limit")
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise subprocess.TimeoutExpired(process.args, _TIMEOUT_SECONDS)
@@ -123,17 +128,17 @@ def _invoke_one(request: dict[str, JsonValue]) -> object:
                         process.wait(timeout=min(remaining, 0.1))
                 code = process.returncode
             except subprocess.TimeoutExpired as error:
-                _stop(process)
+                jobs.stop_worker_group(process, kill=True)
                 process.wait()
                 raise RuntimeError(
                     f"Medical output processing exceeded {_TIMEOUT_SECONDS} seconds"
                 ) from error
             except BaseException:
-                _stop(process)
+                jobs.stop_worker_group(process, kill=True)
                 process.wait()
                 raise
-        # A parser library must not leave a descendant behind after its leader exits.
-        _stop(process)
+            # Terminate any surviving descendants while the leader PID/PGID is still valid.
+            jobs.stop_worker_group(process, kill=True)
         if not response_path.is_file():
             raise RuntimeError(
                 f"Medical output worker exited with code {code} without a response: "

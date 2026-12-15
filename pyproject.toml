@@ -118,9 +118,6 @@ exclude = ["conversion"]
 [tool.uv.sources]
 medmlx-core = { workspace = true }
 
-[tool.hatch.metadata]
-allow-direct-references = true
-
 [tool.hatch.build.targets.wheel]
 packages = ["src/medmlx"]
 
@@ -153,7 +150,6 @@ reportUnnecessaryTypeIgnoreComment = "error"
 [tool.hatch.build.targets.sdist]
 only-include = [
   "src/medmlx",
-  ".gitignore",
   "pyproject.toml",
   "README.md",
   "LICENSE",

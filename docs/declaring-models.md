@@ -100,7 +100,7 @@ return {
 }
 ```
 
-Use RadNN's output kinds and coordinate spaces. Name every nonzero label this
+Use the standard MedMLX output kinds and coordinate spaces. Name every nonzero label this
 call can write. Mask kinds require `labels`. For prompted runs, use the names
 from that call's prompts. `grid_of` names the input argument whose grid the
 output shares. It and `units` default to `null`. Paths may be absolute or relative

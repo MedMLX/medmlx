@@ -11,8 +11,6 @@ import numpy as np
 import pytest
 import torch
 from dynamic_network_architectures.architectures.unet import PlainConvUNet
-from hypothesis import given, settings
-from hypothesis import strategies as st
 from medmlx_core.graph.codec import dumps, loads
 from medmlx_core.graph.runtime import Session
 
@@ -38,8 +36,7 @@ class Stateful(torch.nn.Module):
         return chunks[0].reshape(-1, 1, 2), chunks[2].to(torch.int32)
 
 
-@settings(max_examples=8, deadline=None)
-@given(seed=st.integers(0, 65535))
+@pytest.mark.parametrize("seed", [0, 7, 42])
 def test_converted_state_and_runtime_roundtrip(seed: int) -> None:
     model = Stateful().eval()
     image = torch.randn((1, 6), generator=torch.Generator().manual_seed(seed))

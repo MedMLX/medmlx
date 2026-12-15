@@ -26,8 +26,8 @@ cd -- "$REPO_ROOT/$1" || die "repository does not exist: $REPO_ROOT/$1"
 
 echo "== $1"
 git status --short | sed -n '1,30p'
-echo '-- runtime imports of radnn/torch/monai in src (review lazy conversion paths):'
-if grep -rnE '^[[:space:]]*(import|from) (radnn|torch|monai)([[:space:].]|$)' src; then
+echo '-- runtime imports of torch/monai in src (review lazy conversion paths):'
+if grep -rnE '^[[:space:]]*(import|from) (torch|monai)([[:space:].]|$)' src; then
   :
 else
   status=$?

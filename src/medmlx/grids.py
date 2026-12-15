@@ -5,7 +5,7 @@ from __future__ import annotations
 import gzip
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import numpy as np
 from medmlx_core.geometry import Float64Array, same_grid
@@ -14,6 +14,13 @@ from medmlx.payloads import ImageGrid
 
 if TYPE_CHECKING:
     from pydicom.dataset import Dataset
+
+
+class _NiftiHeader(Protocol):
+    def get_data_shape(self) -> tuple[int, ...]: ...
+    def get_sform(self, coded: Literal[True]) -> tuple[Float64Array | None, int]: ...
+    def get_qform(self, coded: Literal[True]) -> tuple[Float64Array | None, int]: ...
+    def get_xyzt_units(self) -> tuple[str | None, str | None]: ...
 
 _GRID_ATOL_MM = 1e-5
 
@@ -76,19 +83,8 @@ class SliceStack:
         return grid
 
 
-def nifti_grid(path: Path) -> ImageGrid:
-    """Use the coded sform or qform without loading voxels, extensions or sidecar files."""
-    import nibabel as nib
-
-    opener = gzip.open if path.name.lower().endswith(".gz") else open
-    with opener(path, "rb") as stream:
-        block = stream.read(540)
-    if len(block) >= 348 and block[344:348] == b"n+1\0":
-        header = nib.Nifti1Header(block[:348], check=False)
-    elif len(block) == 540 and block[4:8] == b"n+2\0":
-        header = nib.Nifti2Header(block, check=False)
-    else:
-        raise ValueError("Expected a single-file NIfTI header")
+def header_grid(header: _NiftiHeader) -> ImageGrid:
+    """Validate and extract the coded 3D voxel-to-world transform from a NIfTI header."""
     shape = header.get_data_shape()
     if len(shape) != 3 or min(shape) < 1:
         raise ValueError("Expected a 3D volume")
@@ -105,6 +101,22 @@ def nifti_grid(path: Path) -> ImageGrid:
     if not np.isfinite(affine).all() or np.linalg.matrix_rank(affine[:3, :3]) != 3:
         raise ValueError("Invalid voxel-to-world transform")
     return {"shape": [int(d) for d in shape], "affine_mm": affine.tolist()}
+
+
+def nifti_grid(path: Path) -> ImageGrid:
+    """Use the coded sform or qform without loading voxels, extensions or sidecar files."""
+    import nibabel as nib
+
+    opener = gzip.open if path.name.lower().endswith(".gz") else open
+    with opener(path, "rb") as stream:
+        block = stream.read(540)
+    if len(block) >= 348 and block[344:348] == b"n+1\0":
+        header = nib.Nifti1Header(block[:348], check=False)
+    elif len(block) == 540 and block[4:8] == b"n+2\0":
+        header = nib.Nifti2Header(block, check=False)
+    else:
+        raise ValueError("Expected a single-file NIfTI header")
+    return header_grid(header)
 
 
 def require_same(grids: Mapping[str, ImageGrid]) -> None:

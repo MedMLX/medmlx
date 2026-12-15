@@ -719,10 +719,14 @@ def nax_conv3d(
     channels_last = layout == "ndhwc"
 
     steps = _steps(stride, upsample)
+    if x.ndim != 5:
+        raise ValueError(f"nax_conv3d requires 5D input, got {x.shape}")
     if channels_last:
         batch, d, h, w, in_channels = (int(size) for size in x.shape)
     else:
         batch, in_channels, d, h, w = (int(size) for size in x.shape)
+    if min(batch, in_channels, d, h, w) <= 0:
+        raise ValueError(f"nax_conv3d requires positive input extents, got {x.shape}")
 
     source_dims = (d, h, w)
     if trilinear:
@@ -740,6 +744,13 @@ def nax_conv3d(
     if not exact and x.dtype != mx.float16:
         raise ValueError(f"nax_conv3d requires float16 or float32 input; got {x.dtype}")
     dtype = mx.float32 if exact else mx.float16
+    if packed.dtype != mx.float16 or (
+        (packed.ndim != 3 or int(packed.shape[0]) != 8) if upsample else packed.ndim != 2
+    ):
+        raise ValueError(
+            f"nax_conv3d requires {'3D (8, ...)' if upsample else '2D'} float16 packed weights, "
+            f"got shape {packed.shape} dtype {packed.dtype}"
+        )
     taps = 8 if upsample else 27
     channels = in_channels + -in_channels % 16
     if int(packed.shape[-2]) != taps * channels * (2 if exact else 1):
@@ -747,8 +758,25 @@ def nax_conv3d(
             f"packed weight rows {int(packed.shape[-2])} do not fit {in_channels} "
             f"{'float32' if exact else 'float16'} input channels"
         )
+    if bias.ndim not in (1, 2) or bias.dtype not in (mx.float16, mx.float32):
+        raise ValueError(
+            f"nax_conv3d requires 1D/2D float16 or float32 bias, "
+            f"got shape {bias.shape} dtype {bias.dtype}"
+        )
+    if bias.ndim == 2 and int(bias.shape[0]) != batch:
+        raise ValueError(f"nax_conv3d batch bias rows {int(bias.shape[0])} != batch {batch}")
     width = int(packed.shape[-1])
     out_channels = int(bias.shape[-1])
+    if out_channels <= 0 or out_channels > width:
+        raise ValueError(f"Invalid bias channels {out_channels} for packed width {width}")
+    if affine is not None and (
+        affine.dtype not in (mx.float16, mx.float32)
+        or int(affine.size) != 2 * batch * in_channels
+    ):
+        raise ValueError(
+            f"nax_conv3d affine must have float16/float32 size {2 * batch * in_channels}, "
+            f"got shape {affine.shape} dtype {affine.dtype}"
+        )
     # Split fragments in registers, preserving the packed kernel's tap order.
     # The decoder can concatenate two branches. Four- and 24-channel inputs
     # use padded filters but keep their original input and output strides.
@@ -964,3 +992,62 @@ def nax_conv3d(
         # refers to ``output``; an update encoded in that window copies the whole array.
         mx.synchronize()
     return output
+
+
+def nax_group_norm_conv3d(
+    x: Array,
+    gn_weight: Array,
+    gn_bias: Array,
+    packed: Array,
+    conv_bias: Array,
+    *,
+    groups: int,
+    eps: float = 1e-5,
+    layout: ConvLayout = "ncdhw",
+    activation: PackActivation = "silu",
+    leaky_slope: float = 0.01,
+    stride: int | tuple[int, int, int] = 1,
+    upsample: bool = False,
+    output_scale: float = 1.0,
+    residual: Array | None = None,
+    match_single: bool = False,
+    mx: MlxRuntime,
+) -> Array:
+    """Compute GroupNorm affine pairs and run fused ``nax_conv3d`` in one path."""
+    from medmlx_core.group_norm import group_norm_affine, native_group_norm_eligible
+    from medmlx_core.instance_norm import group_norm_affine_ndhwc, instance_norm_ndhwc_eligible
+
+    if layout == "ncdhw":
+        if not native_group_norm_eligible(x, groups):
+            raise ValueError(
+                f"nax_group_norm_conv3d ncdhw input {x.shape}/{x.dtype} not eligible "
+                f"for groups={groups}"
+            )
+        x_c = mx.contiguous(x)
+        affine = group_norm_affine(x_c, gn_weight, gn_bias, groups=groups, eps=eps, mx=mx)
+    elif layout == "ndhwc":
+        if not instance_norm_ndhwc_eligible(x):
+            raise ValueError(
+                f"nax_group_norm_conv3d ndhwc input {x.shape}/{x.dtype} not eligible"
+            )
+        x_c = mx.contiguous(x)
+        affine = group_norm_affine_ndhwc(
+            x_c, gn_weight, gn_bias, groups=groups, eps=eps, mx=mx
+        )
+    else:
+        raise ValueError(f"Unsupported conv layout {layout!r}")
+    return nax_conv3d(
+        x_c,
+        packed,
+        conv_bias,
+        layout=layout,
+        affine=affine,
+        activation=activation,
+        leaky_slope=leaky_slope,
+        stride=stride,
+        upsample=upsample,
+        output_scale=output_scale,
+        residual=residual,
+        match_single=match_single,
+        mx=mx,
+    )

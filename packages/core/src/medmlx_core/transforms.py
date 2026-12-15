@@ -44,7 +44,6 @@ import numpy.typing as npt
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.geometry import (
     AFFINE_TOL,
-    _bmm,
     affine_to_spacing,
     compute_shape_offset,
     fma,
@@ -52,6 +51,7 @@ from medmlx_core.geometry import (
     to_affine_nd,
     torch_bmm,
     torch_mm,
+    unfused_bmm,
     zoom_affine,
 )
 from medmlx_core.postprocess import binary_mask_slices
@@ -297,9 +297,10 @@ def orientation_transform(affine: npt.ArrayLike, axcodes: str) -> IntArray:
     source = _io_orientation(to_affine_nd(3, affine))
     if np.isnan(source).any():
         raise InvalidInputError(f"Affine has a degenerate voxel axis: {affine}")
-    codes = axcodes[:3]
+    if len(axcodes) != 3:
+        raise InvalidInputError(f"Axis codes must have length 3, got {axcodes!r}")
     target: list[tuple[int, int]] = []
-    for code in codes:
+    for code in axcodes:
         matches = [
             (axis, -1 if code == pair[0] else 1)
             for axis, pair in enumerate(_LABELS)
@@ -541,10 +542,10 @@ def resample_plan(
     ):
         return None
     full = np.array(src_affine, dtype=np.float64, copy=True)
-    affine_product = _bmm if arithmetic == "unfused-paired" else torch_mm
+    affine_product = unfused_bmm if arithmetic == "unfused-paired" else torch_mm
     affine = affine_product(full, to_affine_nd(len(full) - 1, xform))
     # ``to_norm_affine``: Torch batched products of the normalizing transforms.
-    multiply = torch_bmm if arithmetic == "aten" else _bmm
+    multiply = torch_bmm if arithmetic == "aten" else unfused_bmm
     theta = multiply(
         multiply(_normalize_transform(source_shape), xform),
         np.asarray(np.linalg.inv(_normalize_transform(target_shape)), dtype=np.float64),

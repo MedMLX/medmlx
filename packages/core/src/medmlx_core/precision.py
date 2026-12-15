@@ -518,6 +518,15 @@ class Float32Operators:
         )[0]
 
     def _moments(self, values: Array) -> tuple[Array, Array]:
+        if values.ndim != 5:
+            raise ValueError(f"GroupNorm expects 5D NCDHW input, got {values.shape}")
+        if self.groups < 1:
+            raise ValueError(f"GroupNorm requires a positive group count, got {self.groups}")
+        channels = int(values.shape[1])
+        if channels <= 0 or channels % self.groups != 0:
+            raise ValueError(
+                f"GroupNorm groups {self.groups} must divide channels {channels}"
+            )
         groups = int(values.shape[0]) * self.groups
         if groups < 1 or int(values.size) < 1:
             raise ValueError("GroupNorm requires non-empty input and positive group count")

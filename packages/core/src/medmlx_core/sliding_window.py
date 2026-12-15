@@ -264,13 +264,26 @@ def _pad_input(
         if padding_mode == "circular" and max(before, after) > size:
             raise ValueError("Circular padding cannot wrap more than once")
     if isinstance(inputs, mx.array):
-        # Only circular padding needs NumPy's wrap mode.
         if padding_mode != "circular":
             mode = modes[padding_mode]
             assert mode != "wrap"
             padded = mx.pad(inputs, padding, mode=mode, constant_values=cval, stream=mx.gpu)
             return padded, tuple(crop)
-        inputs = np.asarray(inputs, dtype=np.float32)
+        padded = inputs
+        for axis, (before, after) in enumerate(padding):
+            if before or after:
+                parts: list[mx.array] = []
+                if before:
+                    idx = [slice(None)] * padded.ndim
+                    idx[axis] = slice(-before, None)
+                    parts.append(padded[tuple(idx)])
+                parts.append(padded)
+                if after:
+                    idx = [slice(None)] * padded.ndim
+                    idx[axis] = slice(0, after)
+                    parts.append(padded[tuple(idx)])
+                padded = mx.concatenate(parts, axis=axis, stream=mx.gpu)
+        return padded, tuple(crop)
     if padding_mode == "constant":
         padded = np.pad(inputs, padding, mode="constant", constant_values=cval)
     else:
@@ -408,7 +421,7 @@ def sliding_window_inference(
             exporting completed slabs into host or workspace output. Requires
             FP32 inputs and predictions and ``predictor_input='mlx'``. The
             default NumPy route retains float64 host blending support. MLX
-            inputs stay on device except when circular padding is required.
+            inputs stay on device across all padding modes.
             NumPy input and weights may share storage with MLX during inference.
         check_finite: When ``True``, check on-device (or on host for NumPy
             predictors) that all predictor outputs are finite and raise
@@ -639,6 +652,7 @@ def sliding_window_inference(
         pending_pred: tuple[list[list[slice]], mx.array | HostArray, mx.array | None] | None = None
         stitch_future: Future[FloatArray | None] | None = None
         mul_scratch: FloatArray | None = None
+        primary_error: BaseException | None = None
         with ThreadPoolExecutor(max_workers=1) as stitcher:
             try:
                 for coordinates in batches:
@@ -678,11 +692,18 @@ def sliding_window_inference(
                 if stitch_future is not None:
                     stitch_future.result()
                     stitch_future = None
+            except BaseException as exc:
+                primary_error = exc
+                raise
             finally:
-                if pending_pred is not None and isinstance(pending_pred[1], mx.array):
-                    runtime.eval(pending_pred[1])
-                if stitch_future is not None:
-                    stitch_future.result()
+                try:
+                    if pending_pred is not None and isinstance(pending_pred[1], mx.array):
+                        runtime.eval(pending_pred[1])
+                    if stitch_future is not None:
+                        stitch_future.result()
+                except Exception:
+                    if primary_error is None:
+                        raise
     else:
         def predictions() -> Generator[tuple[list[list[slice]], FloatArray]]:
             for coordinates in batches:
@@ -699,7 +720,8 @@ def sliding_window_inference(
 
     if check_finite and all_finite is not None and not bool(all_finite.item()):
         raise ValueError("predictor produced non-finite outputs")
-    assert output is not None  # Nonempty images always produce at least one window.
+    if output is None:
+        raise RuntimeError("sliding_window_inference produced no output")
     if accumulator is not None:
         accumulator.finish()
         return output
@@ -799,6 +821,7 @@ def _mlx_sliding_window[T](
     channels = 0
     pool_ctx = ThreadPoolExecutor(max_workers=1) if overlap_prediction else nullcontext(None)
     with pool_ctx as copier:
+        primary_error: BaseException | None = None
         try:
             for coordinates in grid.batches:
                 patches = [device_input[tuple(coord)] for coord in coordinates]
@@ -830,7 +853,6 @@ def _mlx_sliding_window[T](
                     )
                 weighted = prediction if importance is None else prediction * weights
                 del prediction
-                assert accumulator is not None
                 if overlap_prediction:
                     if batch_finite is not None:
                         runtime.async_eval(weighted, batch_finite)
@@ -860,19 +882,28 @@ def _mlx_sliding_window[T](
                     runtime.eval(last_weighted, last_finite)
                 else:
                     runtime.eval(last_weighted)
-                assert accumulator is not None
+                if accumulator is None:
+                    raise RuntimeError("MLX sliding window accumulator was not initialized")
                 accumulator.add_batch(last_coords, last_weighted)
                 del last_coords, last_weighted, last_finite
-            assert output is not None and accumulator is not None
+            if output is None or accumulator is None:
+                raise RuntimeError("MLX sliding window produced no output")
             accumulator.finish()
+        except BaseException as exc:
+            primary_error = exc
+            raise
         finally:
-            if pending is not None:
-                if pending[2] is not None:
-                    runtime.eval(pending[1], pending[2])
-                else:
-                    runtime.eval(pending[1])
-            if accumulator is not None:
-                accumulator.drain_copies()
+            try:
+                if pending is not None:
+                    if pending[2] is not None:
+                        runtime.eval(pending[1], pending[2])
+                    else:
+                        runtime.eval(pending[1])
+                if accumulator is not None:
+                    accumulator.drain_copies()
+            except Exception:
+                if primary_error is None:
+                    raise
     if check_finite and all_finite is not None and not bool(all_finite.item()):
         raise ValueError("predictor produced non-finite outputs")
     return output

@@ -1,6 +1,8 @@
 """Build a MONAI bundle's network the way the bundle's own config does."""
 
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -8,6 +10,32 @@ import torch
 from monai.bundle.config_parser import ConfigParser
 
 from medmlx_convert.boundary import as_state_dict, hf_snapshot, unwrap
+
+
+@contextmanager
+def _bundle_import_scope(root: Path) -> Generator[None]:
+    """Temporarily expose ``root`` on ``sys.path`` and isolate ``scripts.*`` imports."""
+    entry = str(root)
+    inserted = (root / "scripts").is_dir() and entry not in sys.path
+    saved_scripts = {
+        name: mod
+        for name, mod in list(sys.modules.items())
+        if name == "scripts" or name.startswith("scripts.")
+    }
+    for name in saved_scripts:
+        sys.modules.pop(name, None)
+    if inserted:
+        sys.path.insert(0, entry)
+    try:
+        yield
+    finally:
+        for name in [
+            name for name in list(sys.modules) if name == "scripts" or name.startswith("scripts.")
+        ]:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved_scripts)
+        if inserted and entry in sys.path:
+            sys.path.remove(entry)
 
 
 @dataclass(frozen=True)
@@ -36,9 +64,6 @@ def load_bundle_network(
     root = hf_snapshot(
         repo_id, revision, ["configs/*", "scripts/*", "scripts/**/*", checkpoint]
     )
-    # Bundles with custom networks reference them as `scripts.<module>`.
-    if (root / "scripts").is_dir() and str(root) not in sys.path:
-        sys.path.insert(0, str(root))
     parser = ConfigParser()
     parser.read_config(str(root / "configs" / "inference.json"))
     parser["bundle_root"] = str(root)
@@ -46,7 +71,8 @@ def load_bundle_network(
         del parser[network_key][name]
     for name, value in (set_args or {}).items():
         parser[f"{network_key}#{name}"] = value
-    network = parser.get_parsed_content(network_key)
+    with _bundle_import_scope(root):
+        network = parser.get_parsed_content(network_key)
     assert isinstance(network, torch.nn.Module)
     loaded: object = torch.load(root / checkpoint, map_location="cpu", weights_only=True)
     # Some bundles wrap the weights as {"model": state_dict}.

@@ -79,8 +79,14 @@ def runtime_info() -> RuntimePayload:
         detail = completed.stderr.strip().splitlines()[-1:] or [f"exit {completed.returncode}"]
         payload["mlx"] = {"usable": False, "reason": f"probe failed: {detail[0]}"}
         return payload
-    payload["mlx"] = cast(MlxProbe, json.loads(completed.stdout))
+    try:
+        payload["mlx"] = cast(MlxProbe, json.loads(completed.stdout))
+    except (ValueError, TypeError) as error:
+        payload["mlx"] = {"usable": False, "reason": f"malformed probe output: {error}"}
+        return payload
     if payload["mlx"]["usable"]:
+        if len(_CACHE) >= 16:
+            _CACHE.clear()
         _CACHE[cache_key] = deepcopy(payload)
     return payload
 
@@ -105,7 +111,7 @@ def _probe() -> MlxProbe:
             return {**report, "reason": "MLX Metal GPU is not available"}
         report["default_device"] = str(mx.default_device())
         report["device_info"] = {
-            str(key): _plain(value) for key, value in mx.metal.device_info().items()
+            str(key): _plain(value) for key, value in mx.device_info().items()
         }
         return report
     except Exception as error:

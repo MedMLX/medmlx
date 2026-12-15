@@ -18,15 +18,14 @@ def install_loader(
     monkeypatch: pytest.MonkeyPatch, video: Video, report: dict[str, set[str] | list[str]],
     snapshot: Path,
 ) -> None:
-    class VideoFactory:
-        @staticmethod
-        def from_pretrained(
-            path: str, *, local_files_only: bool, output_loading_info: bool,
-        ) -> tuple[Video, object]:
-            assert path == str(snapshot) and local_files_only and output_loading_info
-            return video, report
+    def from_pretrained(
+        path: str, *, local_files_only: bool, output_loading_info: bool,
+    ) -> tuple[Video, object]:
+        assert path == str(snapshot) and local_files_only and output_loading_info
+        return video, report
 
-    monkeypatch.setattr(sam3, "Sam3VideoModel", VideoFactory)
+    monkeypatch.setattr(sam3, "Sam3VideoModel", Video)
+    monkeypatch.setattr(Video, "from_pretrained", staticmethod(from_pretrained), raising=False)
 
 
 def test_returns_detector_from_fully_loaded_video(

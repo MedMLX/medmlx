@@ -1,14 +1,12 @@
 """Load the image detector from the pinned SAM 3 video checkpoint."""
 
 from pathlib import Path
-from typing import cast
 
 import torch
 from transformers import Sam3Model, Sam3VideoModel
 from transformers.modeling_outputs import BaseModelOutputWithPooling
 
 from medmlx_convert.boundary import (
-    as_module,
     as_sequence,
     as_str_dict,
     as_tensor,
@@ -33,14 +31,15 @@ def load_detector(snapshot: Path) -> Sam3Model:
     )
     if len(loaded) != 2:
         raise ValueError("Expected a SAM 3 video model and loading report")
-    video = as_module(loaded[0], "Sam3VideoModel")
+    if not isinstance(loaded[0], Sam3VideoModel):
+        raise TypeError(f"Expected Sam3VideoModel, got {type(loaded[0]).__name__}")
+    video = loaded[0]
     info = as_str_dict(loaded[1], "SAM 3 loading report")
     for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"):
         entries = info[key]
         if not isinstance(entries, (list, set, tuple)) or entries:
             raise RuntimeError(f"SAM 3 checkpoint loading {key}: {entries}")
-    detector = as_module(cast(Sam3VideoModel, video).detector_model, "detector_model")
-    return cast(Sam3Model, detector)
+    return video.detector_model
 
 
 class Sam3TextWithGeometry(torch.nn.Module):

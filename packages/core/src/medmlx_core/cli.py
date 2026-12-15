@@ -258,6 +258,11 @@ def _shown(value: object) -> str:
     return str(value).lower() if isinstance(value, bool) else str(value)
 
 
+def _resolve_type_hint(annotation: object, namespace: dict[str, object]) -> object:
+    holder = SimpleNamespace(__annotations__={"value": annotation})
+    return get_type_hints(holder, globalns=namespace)["value"]
+
+
 def _annotation(parameter: inspect.Parameter, namespace: dict[str, object]) -> object:
     """Resolve one parameter's annotation in its runner's module, ignoring the others.
 
@@ -266,8 +271,7 @@ def _annotation(parameter: inspect.Parameter, namespace: dict[str, object]) -> o
     """
     if parameter.annotation is inspect.Parameter.empty:
         return object
-    holder = SimpleNamespace(__annotations__={parameter.name: parameter.annotation})
-    return get_type_hints(holder, globalns=namespace)[parameter.name]
+    return _resolve_type_hint(parameter.annotation, namespace)
 
 
 def evaluate_annotation(callable_object: Callable[..., object], annotation: object) -> object:
@@ -275,8 +279,7 @@ def evaluate_annotation(callable_object: Callable[..., object], annotation: obje
     if not isinstance(annotation, str):
         return annotation
     namespace = cast(dict[str, object], getattr(inspect.unwrap(callable_object), "__globals__", {}))
-    holder = SimpleNamespace(__annotations__={"value": annotation})
-    return get_type_hints(holder, globalns=namespace)["value"]
+    return _resolve_type_hint(annotation, namespace)
 
 
 def annotation_members(annotation: object) -> tuple[list[object], bool]:
@@ -299,11 +302,6 @@ def annotation_members(annotation: object) -> tuple[list[object], bool]:
     return found, optional
 
 
-def _members(annotation: object) -> tuple[list[object], bool]:
-    """Flatten aliases and unions; return the non-``None`` members and whether ``None`` was one."""
-    return annotation_members(annotation)
-
-
 def _text_like(annotation: object) -> bool:
     return annotation is str or annotation is Path or annotation is os.PathLike \
         or get_origin(annotation) is os.PathLike
@@ -322,7 +320,7 @@ def _convert(members: list[object]) -> Converter | None:
 
 def _scalar(annotation: object) -> Converter | None:
     """Return the converter for a required text or number element annotation."""
-    members, optional = _members(annotation)
+    members, optional = annotation_members(annotation)
     return None if optional else _convert(members)
 
 
@@ -338,7 +336,7 @@ def _item(annotation: object) -> object | None:
 
 
 def _shape(annotation: object) -> _Shape:
-    members, _ = _members(annotation)
+    members, _ = annotation_members(annotation)
     if members == [bool]:
         return _Shape("flag")
     if len(members) == 1 and get_origin(members[0]) is Literal:

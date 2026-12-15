@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Protocol, cast
 
 import numpy as np
+from medmlx_core.files import write_atomic
 from medmlx_core.outputs import artifact
 
 from medmlx import registry
@@ -131,9 +132,8 @@ class _ReasonSession(Protocol):
 
 
 def _write_record(path: Path, record: dict[str, JsonValue]) -> None:
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(record, indent=2, allow_nan=False), encoding="utf-8")
-    temporary.replace(path)
+    payload = json.dumps(record, indent=2, allow_nan=False)
+    write_atomic(path, lambda temporary: temporary.write_text(payload, encoding="utf-8"))
 
 
 def execute(

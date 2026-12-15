@@ -97,11 +97,17 @@ def main() -> None:
     encoder = keras.models.model_from_json(json.dumps(graph["model"]))
     weights = Path(torch.hub.get_dir()) / "synthseg_1.0.h5"
     if not weights.is_file():
-        torch.hub.download_url_to_file(
-            "https://raw.githubusercontent.com/BBillot/SynthSeg/"
-            "2a2aa3bbfccb83f8253a51ca8b329b9938a2646d/models/synthseg_1.0.h5",
-            str(weights),
-        )
+        weights.parent.mkdir(parents=True, exist_ok=True)
+        import tempfile
+
+        with tempfile.TemporaryDirectory(dir=weights.parent) as tmp:
+            partial = Path(tmp) / "synthseg_1.0.h5"
+            torch.hub.download_url_to_file(
+                "https://raw.githubusercontent.com/BBillot/SynthSeg/"
+                "2a2aa3bbfccb83f8253a51ca8b329b9938a2646d/models/synthseg_1.0.h5",
+                str(partial),
+            )
+            os.replace(partial, weights)
     encoder.load_weights(weights)
     encoder = keras.models.clone_model(encoder, clone_function=clone_layer)
     model = Segmentation(encoder).eval()

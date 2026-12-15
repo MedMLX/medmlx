@@ -23,6 +23,8 @@ from medmlx_core.errors import (
     MissingDependencyError,
     ModelExecutionError,
 )
+from medmlx_core.group_norm import group_norm_affine_from_partials
+from medmlx_core.hole_fill import fill_small_holes_fp32, small_components
 from medmlx_core.layout import (
     conv3d_weight_to_mlx,
     conv_transpose3d_weight_to_mlx,
@@ -32,6 +34,7 @@ from medmlx_core.layout import (
     tokens_from_ncdhw,
     tokens_to_ncdhw,
 )
+from medmlx_core.nax_conv import nax_group_norm_conv3d
 from medmlx_core.ops import (
     as_fp32,
     avg_pool3d_ncdhw,
@@ -48,6 +51,8 @@ from medmlx_core.ops import (
     upsample_trilinear_ncdhw,
 )
 from medmlx_core.precision import Float32Operators
+from medmlx_core.resize_2d import interpolate_bicubic, interpolate_bilinear
+from medmlx_core.rope_2d import apply_rope, apply_rope_keys, rotary_qk
 from medmlx_core.runtime import (
     MLX_EXTRA,
     TF32_VARIABLE,
@@ -88,6 +93,8 @@ __all__ = [
     "ModelDeclaration",
     "ModelExecutionError",
     "apple_gpu_generation",
+    "apply_rope",
+    "apply_rope_keys",
     "as_fp32",
     "avg_pool3d_ncdhw",
     "compute_importance_map",
@@ -100,11 +107,16 @@ __all__ = [
     "default_full_float32",
     "dense_patch_slices",
     "evaluate",
+    "fill_small_holes_fp32",
+    "group_norm_affine_from_partials",
     "group_norm_ncdhw",
     "import_mlx",
+    "interpolate_bicubic",
+    "interpolate_bilinear",
     "linear",
     "mapping_from_pairs",
     "mlx_default_device_name",
+    "nax_group_norm_conv3d",
     "pad_spatial_trailing_ncdhw",
     "probe_mlx_runtime",
     "request_tf32",
@@ -113,9 +125,11 @@ __all__ = [
     "require_mlx_runtime",
     "require_ncdhw",
     "require_tf32",
+    "rotary_qk",
     "silu",
     "sliding_window_inference",
     "sliding_window_labels",
+    "small_components",
     "split_conv3d_ncdhw",
     "split_conv_transpose3d_ncdhw",
     "supports_nax",

@@ -58,6 +58,8 @@ def _inventory(
             with _folder(folder, restricted) as source:
                 try:
                     rows = listing(source)
+                except output_runner.OutputBusyError:
+                    raise
                 except (ValueError, OSError, RuntimeError) as error:
                     issues.append(f"{folder.name}: {str(error).replace(str(source), folder.name)}")
                     continue
@@ -175,7 +177,7 @@ def _prepare(
             study = selection.study
             try:
                 arguments = _convert(selection, stage, target, restricted, supervised)
-            except RestrictedPathError:
+            except (RestrictedPathError, output_runner.OutputBusyError):
                 raise
             except (ValueError, OSError, RuntimeError) as error:
                 study["status"] = "failed"

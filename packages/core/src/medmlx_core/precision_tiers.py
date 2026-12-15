@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import os
+import weakref
 from dataclasses import dataclass
 from importlib import import_module
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.runtime import import_mlx, request_tf32, require_tf32, tf32_active
-from medmlx_core.typing import MlxRuntime
+from medmlx_core.typing import ArrayLayer, MlxRuntime
 
 if TYPE_CHECKING:
     from mlx.core import array as Array
@@ -35,7 +36,6 @@ def parse_precision(value: object) -> Precision:
 
 def reduced_float32_matmul(mx: MlxRuntime | None = None) -> bool:
     """Whether float32 matmuls currently run in reduced TF32 precision."""
-    del mx
     return tf32_active()
 
 
@@ -87,7 +87,7 @@ def cast_visual_input(
     images: Array, precision: Precision, *, mx: MlxRuntime | None = None
 ) -> Array:
     """Cast normalized visual input to ``bfloat16`` or ``float32`` once at entry."""
-    runtime = cast(MlxRuntime, import_module("mlx.core")) if mx is None else mx
+    runtime = import_mlx() if mx is None else mx
     target = runtime.bfloat16 if precision == "fast-bf16" else runtime.float32
     return images if images.dtype == target else images.astype(target)
 
@@ -105,14 +105,8 @@ def copy_layer[T](source: T, implementation: type[T]) -> T:
     return result
 
 
-class _WeightedLayer(Protocol):
+class _WeightedLayer(ArrayLayer, Protocol):
     weight: Array
-
-    def __call__(self, x: Array) -> Array: ...
-
-
-class _ArrayLayer(Protocol):
-    def __call__(self, x: Array) -> Array: ...
 
 
 class _BoundModuleCall(Protocol):
@@ -150,7 +144,7 @@ def _float32_subclass(
     fp32 = mx.float32
     base_call = cast(_BoundModuleCall, base.__call__)
 
-    def __call__(self: _ArrayLayer, x: Array) -> Array:
+    def __call__(self: ArrayLayer, x: Array) -> Array:
         in_dtype = x.dtype
         out = base_call(self, x if in_dtype == fp32 else x.astype(fp32))
         return out.astype(in_dtype) if cast_back and out.dtype != in_dtype else out
@@ -158,7 +152,9 @@ def _float32_subclass(
     return type(name, (base,), {"__call__": __call__})
 
 
-_PRECISION_LAYERS_CACHE: dict[tuple[int, int], PrecisionLayers] = {}
+_PRECISION_LAYERS_CACHE: list[
+    tuple[weakref.ref[object], weakref.ref[object], PrecisionLayers]
+] = []
 
 
 def precision_layers(
@@ -167,8 +163,15 @@ def precision_layers(
     """Build and cache ``Autocast*`` / ``Float32*`` layer subclasses for ``nn_module``."""
     nn = import_module("mlx.nn") if nn_module is None else nn_module
     runtime = import_mlx() if mx is None else mx
-    cache_key = (id(nn), id(runtime))
-    cached = _PRECISION_LAYERS_CACHE.get(cache_key)
+    alive: list[tuple[weakref.ref[object], weakref.ref[object], PrecisionLayers]] = []
+    cached: PrecisionLayers | None = None
+    for nn_ref, rt_ref, layers in _PRECISION_LAYERS_CACHE:
+        if nn_ref() is None or rt_ref() is None:
+            continue
+        alive.append((nn_ref, rt_ref, layers))
+        if nn_ref() is nn and rt_ref() is runtime:
+            cached = layers
+    _PRECISION_LAYERS_CACHE[:] = alive
     if cached is not None:
         return cached
 
@@ -190,9 +193,14 @@ def precision_layers(
         ),
         gelu=_float32_subclass("Float32GELU", cls("GELU"), cast_back=True, mx=runtime),
     )
+    try:
+        nn_ref: weakref.ref[object] = weakref.ref(cast(object, nn))
+        rt_ref: weakref.ref[object] = weakref.ref(cast(object, runtime))
+    except TypeError:
+        return built
     if len(_PRECISION_LAYERS_CACHE) >= 8:
-        _PRECISION_LAYERS_CACHE.clear()
-    _PRECISION_LAYERS_CACHE[cache_key] = built
+        del _PRECISION_LAYERS_CACHE[0]
+    _PRECISION_LAYERS_CACHE.append((nn_ref, rt_ref, built))
     return built
 
 

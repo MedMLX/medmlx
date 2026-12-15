@@ -19,6 +19,7 @@ from medmlx_core.outputs import validate_outputs
 
 from medmlx import output_runner, outputs
 from medmlx.cohort_files import csv_cell
+from medmlx.output_runner import OutputBusyError
 from medmlx.payloads import JsonValue, QCDecision, QCMetrics, QCReport, QCRule
 from medmlx.restricted import RestrictedPathError, RestrictedRoot, new_output_directory
 
@@ -146,6 +147,8 @@ def _files(record: _Record, restricted: RestrictedRoot | None) -> Generator[tupl
             raise ValueError("Source and mask must be separate files")
         try:
             yield source, mask
+        except OutputBusyError:
+            raise
         except (ValueError, RuntimeError, OSError) as error:
             message = str(error).replace(str(source), record.image_path)
             raise ValueError(message.replace(str(mask), record.mask_path)) from error
@@ -318,7 +321,7 @@ def qc_cohort(
                 with _files(record, restricted) as (source, mask):
                     record.metrics = measure(source, mask)
                 _assess(record, expectations, allow_empty)
-            except RestrictedPathError:
+            except (RestrictedPathError, OutputBusyError):
                 raise
             except (ValueError, OSError, RuntimeError) as error:
                 record.metrics = None
@@ -331,7 +334,7 @@ def qc_cohort(
                 continue
             try:
                 png = _overlay(record, restricted, supervised)
-            except RestrictedPathError:
+            except (RestrictedPathError, OutputBusyError):
                 raise
             except (ValueError, OSError, RuntimeError) as error:
                 decision["status"] = "failed"

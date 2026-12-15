@@ -1,5 +1,27 @@
 # medmlx-core release notes
 
+## 0.3.7
+
+Adds shared Metal primitives for 2D and 3D vision models, speeds up NIfTI streaming and sliding-window inference, registers three nnU-Net weight bundles, and removes the PyTorch conversion extra.
+
+### Highlights
+
+- **Shared 2D and 3D Metal operations.** Added reusable Metal kernels for 2D rotary embeddings, bilinear and bicubic resizing, small-component hole filling, 3x3x3 Winograd convolutions, and fused 3D group normalization with convolution.
+- **Faster volume loading, resampling, and label stitching.** `read_volume` streams compressed NIfTI files in slabs while verifying gzip trailers, `sliding_window_labels` reduces class labels directly on Metal, and Metal resampling adds a consensus fast path.
+- **More automatic nnU-Net weight downloads.** Added pinned automatic downloads for HepaticVessel (`nnunet-hepaticvessel`), VEELA (`nnunet-veela`), and ATLAS 2023 liver (`nnunet-atlas2023-liver`).
+- **Explicit Apple GPU capability helpers.** `medmlx_core.runtime` adds typed GPU runtime imports and Apple silicon generation checks so model packages can pick Metal paths without custom hardware probing.
+
+### Fixes
+
+- **Stricter kernel and graph input validation.** Core Metal kernels and saved-graph loading now reject invalid ranks, mismatched dtypes, non-finite numbers, and unsafe output paths before GPU execution.
+- **Accurate batch sums and anisotropic 3D convolutions.** Ordered 3D reductions now index partial sums by sample and channel tile and read actual depth and height on anisotropic grids.
+- **On-device circular sliding-window padding.** Circular padding in `sliding_window_inference` now concatenates directly on Metal instead of copying tensors through NumPy.
+
+### Upgrade notes
+
+- **Removed `medmlx_core.conversion` and the `conversion` extra.** PyTorch checkpoint conversion now lives in the `conversion/` package of the `medmlx` repository; `medmlx-core` no longer installs PyTorch.
+- **Requires `mlx>=0.32.4,<0.33` on macOS arm64.**
+
 ## 0.3.6
 
 Adds shared Metal 3D normalization and fused convolutions, speeds up sliding-window stitching, and tightens NIfTI and weight-cache safety checks.

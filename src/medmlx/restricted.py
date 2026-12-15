@@ -181,6 +181,7 @@ class RestrictedRoot:
 
     def prepare(
         self, arguments: dict[str, JsonValue], workspace: Path, *, stage_outputs: bool = True,
+        exclusive_outputs: bool = False,
         max_bytes: int = 32 * 1024**3, max_entries: int = 65536, flat_inputs: bool = False,
     ) -> RestrictedRequest:
         """Stage one request and retain every selected output parent until publication."""
@@ -203,8 +204,12 @@ class RestrictedRoot:
         requested_targets: dict[Path, _OutputTarget] = {}
         targets: dict[Path, _OutputTarget] = {}
         try:
-            # Inputs are staged before outputs so an input/output alias retains its contents.
-            order = sorted(enumerate(occurrences), key=lambda item: item[1].output)
+            # With exclusive_outputs, fail on existing destinations before copying large inputs.
+            # Otherwise stage inputs first so an input/output alias retains its contents.
+            order = sorted(
+                enumerate(occurrences),
+                key=lambda item: not item[1].output if exclusive_outputs else item[1].output,
+            )
             for index, occurrence in order:
                 relative = self._relative(occurrence.text)
                 if occurrence.output and not stage_outputs:
@@ -213,7 +218,9 @@ class RestrictedRoot:
                 elif occurrence.output:
                     target = requested_targets.get(relative)
                     if target is None:
-                        candidate = self._output_target(relative, mirror, budget)
+                        candidate = self._output_target(
+                            relative, mirror, budget, exclusive=exclusive_outputs
+                        )
                         target = targets.get(candidate.relative)
                         if target is None:
                             target = candidate
@@ -425,7 +432,9 @@ class RestrictedRoot:
             os.close(descriptor)
             raise
 
-    def _output_target(self, relative: Path, mirror: Path, budget: _CopyBudget) -> _OutputTarget:
+    def _output_target(
+        self, relative: Path, mirror: Path, budget: _CopyBudget, *, exclusive: bool = False
+    ) -> _OutputTarget:
         if not relative.parts:
             raise RestrictedPathError("The restricted root itself cannot be an output target")
         parent, resolved_parent = self._open_parent(relative.parent)
@@ -460,6 +469,9 @@ class RestrictedRoot:
             except FileNotFoundError:
                 pass
             else:
+                if exclusive:
+                    os.close(source)
+                    raise FileExistsError(self.root / resolved)
                 existed = True
                 try:
                     self._copy_descriptor(source, stage, resolved, set(), budget)
@@ -703,11 +715,16 @@ def new_output_directory(
     """Only publish under a new output directory. Reported paths must survive staging."""
     if restricted is None:
         path.mkdir(mode=0o700, parents=True, exist_ok=False)
-        yield path, path
+        try:
+            yield path, path
+        except BaseException:
+            with suppress(OSError):
+                path.rmdir()
+            raise
         return
     with TemporaryDirectory(prefix="medmlx-manifest-") as workspace, closing(restricted.prepare(
         {"output_dir": str(path)}, Path(workspace) / "stage",
-        max_bytes=2 * 1024**3, max_entries=4098,
+        exclusive_outputs=True, max_bytes=2 * 1024**3, max_entries=4098,
     )) as request:
         stage = Path(cast(str, request.arguments["output_dir"]))
         target = Path(cast(str, request.canonical_arguments["output_dir"]))

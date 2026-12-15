@@ -55,7 +55,7 @@ def readiness() -> dict[str, object]:
         return {
             "ready": False,
             "reason": f"Missing {', '.join(missing)}",
-            "setup_hint": "Install this source checkout with its reason-tools extra.",
+            "setup_hint": "Install medmlx with its reason-tools extra (e.g. medmlx[reason-tools]).",
         }
     from mlx_reason_ct.medmlx import load_model
 
@@ -66,7 +66,9 @@ def readiness() -> dict[str, object]:
         "ready": supported,
         "reason": None if supported else "Reason-CT provider lacks the tool conversation API",
         "setup_hint": (
-            None if supported else "Install this source checkout with its reason-tools extra."
+            None
+            if supported
+            else "Install medmlx with its reason-tools extra (e.g. medmlx[reason-tools])."
         ),
     }
 

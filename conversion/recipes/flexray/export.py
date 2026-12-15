@@ -62,37 +62,44 @@ def fxr_unet(workspace: Path) -> type[torch.nn.Module]:
     return unet_cls
 
 
-options = recipe_args("flexray")
-out_dir = options.out
-snapshot = hf_snapshot(
-    REPO, REVISION, ["members/*/config.yml", "members/*/model.safetensors"]
-)
-# flexray-mlx runs one 256x256 radiograph after percentile min-max scaling to [0, 1].
-image = chest_tensor((256, 256), normalized=False, channels=1)
-source_workspace = TemporaryDirectory()
-model_class = fxr_unet(Path(source_workspace.name))
-passed = True
-for member_name in ("flux000", "flux025", "flux0375", "flux050", "flux075"):
-    member = snapshot / "members" / member_name
-    config_path = member / "config.yml"
-    document = as_str_dict(yaml.safe_load(config_path.read_text()), "config.yml")
-    config = as_str_dict(document["model"], "config.yml model")
-    if config.pop("_class") != "fxr.models.UNet":
-        raise ValueError(f"unexpected FleXray model class in {config_path}")
-    model = as_module(model_class(**config), "FleXray UNet")
-    model.load_state_dict(load_safetensors(member / "model.safetensors"))
-    # Independent sigmoid labels: argmax agreement is not a segmentation metric here.
-    passed &= export_and_check(
-        model, {"image": image}, ["multilabel_logits"],
-        out_dir / f"flexray_{member.name}", tolerance=1e-2,
-        source=BuildSource.capture(
-            Path(__file__), member / "model.safetensors", origin=f"{REPO}@{REVISION}",
-            configuration={"config": config_path.as_posix(),
-                           "source": f"VictorButoi/FleXray@{SOURCE_REVISION}"},
-        ),
-        profile=options.profile, source_device=options.source_device,
-        coreml_profile=options.coreml_profile,
-        # Each channel is an independent sigmoid decision at 0.5 (raw logit >0).
-        output_requirements=(LabelRequirement("multilabel_logits", LabelMode.INDEPENDENT, 0.999),),
+def main() -> None:
+    options = recipe_args("flexray")
+    out_dir = options.out
+    snapshot = hf_snapshot(
+        REPO, REVISION, ["members/*/config.yml", "members/*/model.safetensors"]
     )
-sys.exit(0 if passed else 1)
+    # flexray-mlx runs one 256x256 radiograph after percentile min-max scaling to [0, 1].
+    image = chest_tensor((256, 256), normalized=False, channels=1)
+    passed = True
+    with TemporaryDirectory() as source_workspace:
+        model_class = fxr_unet(Path(source_workspace))
+        for member_name in ("flux000", "flux025", "flux0375", "flux050", "flux075"):
+            member = snapshot / "members" / member_name
+            config_path = member / "config.yml"
+            document = as_str_dict(yaml.safe_load(config_path.read_text()), "config.yml")
+            config = as_str_dict(document["model"], "config.yml model")
+            if config.pop("_class") != "fxr.models.UNet":
+                raise ValueError(f"unexpected FleXray model class in {config_path}")
+            model = as_module(model_class(**config), "FleXray UNet")
+            model.load_state_dict(load_safetensors(member / "model.safetensors"))
+            # Independent sigmoid labels: argmax agreement is not a segmentation metric here.
+            passed &= export_and_check(
+                model, {"image": image}, ["multilabel_logits"],
+                out_dir / f"flexray_{member.name}", tolerance=1e-2,
+                source=BuildSource.capture(
+                    Path(__file__), member / "model.safetensors", origin=f"{REPO}@{REVISION}",
+                    configuration={"config": config_path.as_posix(),
+                                   "source": f"VictorButoi/FleXray@{SOURCE_REVISION}"},
+                ),
+                profile=options.profile, source_device=options.source_device,
+                coreml_profile=options.coreml_profile,
+                # Each channel is an independent sigmoid decision at 0.5 (raw logit >0).
+                output_requirements=(
+                    LabelRequirement("multilabel_logits", LabelMode.INDEPENDENT, 0.999),
+                ),
+            )
+    sys.exit(0 if passed else 1)
+
+
+if __name__ == "__main__":
+    main()

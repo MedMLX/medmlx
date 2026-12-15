@@ -708,3 +708,40 @@ def test_input_activation_preserves_zero_padding_and_repeated_rows() -> None:
             np.asarray(a, dtype=np.float32).view(np.uint32),
             np.asarray(b, dtype=np.float32).view(np.uint32),
         )
+
+
+@pytest.mark.parametrize("layout", ["ncdhw", "ndhwc"])
+def test_nax_group_norm_conv3d_matches_explicit_sequence(layout: ConvLayout) -> None:
+    from medmlx_core.group_norm import group_norm_affine
+    from medmlx_core.instance_norm import group_norm_affine_ndhwc
+    from medmlx_core.nax_conv import nax_group_norm_conv3d
+
+    mx = import_mlx()
+    if not nax_available(mx):
+        pytest.skip("M5 NAX required")
+    rng = np.random.default_rng(19)
+    shape = (1, 16, 4, 8, 8) if layout == "ncdhw" else (1, 4, 8, 8, 16)
+    x = mx.array(rng.standard_normal(shape, dtype=np.float32) * 0.5)
+    gn_w = mx.array(rng.standard_normal((16,), dtype=np.float32))
+    gn_b = mx.array(rng.standard_normal((16,), dtype=np.float32))
+    conv_w = mx.array(rng.standard_normal((16, 16, 3, 3, 3), dtype=np.float32) * 0.1)
+    conv_b = mx.array(rng.standard_normal((16,), dtype=np.float32))
+    packed = pack_weight(conv_w, mx)
+    affine = (
+        group_norm_affine(x, gn_w, gn_b, groups=4, eps=1e-5, mx=mx)
+        if layout == "ncdhw"
+        else group_norm_affine_ndhwc(x, gn_w, gn_b, groups=4, eps=1e-5, mx=mx)
+    )
+    expected = nax_conv3d(
+        x, packed, conv_b, layout=layout, affine=affine, activation="silu", mx=mx
+    )
+    actual = nax_group_norm_conv3d(
+        x, gn_w, gn_b, packed, conv_b, groups=4, eps=1e-5, layout=layout, activation="silu", mx=mx
+    )
+    mx.eval(expected, actual)
+    np.testing.assert_allclose(
+        np.asarray(actual, dtype=np.float32),
+        np.asarray(expected, dtype=np.float32),
+        rtol=0,
+        atol=0,
+    )

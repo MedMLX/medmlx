@@ -35,6 +35,22 @@ def ints(value: Result) -> tuple[int, ...]:
     return cast(tuple[int, ...], value)
 
 
+def _int(value: Result, name: str) -> int:
+    if type(value) is not int:
+        raise ValueError(f"{name} must be a plain int, got {value!r}")
+    return value
+
+
+def _opt_int(value: Result, name: str) -> int | None:
+    if value is not None and type(value) is not int:
+        raise ValueError(f"{name} must be an int or None, got {value!r}")
+    return value
+
+
+_DTYPE_NAMES = {"float32": mx.float32, "int32": mx.int32, "bool": mx.bool_}
+_DTYPE_BYTES = {mx.float32: 4, mx.int32: 4, mx.bool_: 1}
+
+
 def _last(x: mx.array) -> mx.array:
     return mx.transpose(x, (0, *range(2, x.ndim), 1))
 
@@ -46,7 +62,7 @@ def _first(x: mx.array) -> mx.array:
 def _conv(op: Op, p: Parameters) -> mx.array:
     x, weight = array(p, "input"), array(p, "weight")
     transpose = op in (Op.DECONV2, Op.DECONV3)
-    groups = cast(int, p["groups"])
+    groups = _int(p["groups"], "groups")
     if groups != 1 and (x.ndim == 5 or transpose):
         # MLX's conv3d, conv_transpose2d and conv_transpose3d all document
         # "Only the default groups=1 is currently supported" as of mlx 0.32.4,
@@ -59,7 +75,8 @@ def _conv(op: Op, p: Parameters) -> mx.array:
         # synchronization defect of the pinned mlx 0.32.4 floor and keeps full
         # FP32 products under MLX_ENABLE_TF32=1.
         core = import_module("medmlx_core.upsample")
-        return tensor(invoke(core, "deconv2x_ncdhw", x, weight, p["bias"], mx=mx))
+        bias = None if p["bias"] is None else array(p, "bias")
+        return tensor(invoke(core, "deconv2x_ncdhw", x, weight, bias, mx=mx))
     axes = (1, *range(2, weight.ndim), 0) if transpose else (
         0, *range(2, weight.ndim), 1)
     weight = mx.transpose(weight, axes)
@@ -109,10 +126,9 @@ def _bilinear(p: Parameters, max_tensor_bytes: int) -> mx.array:
     x = array(p, "input")
     if x.ndim != 4 or any(size < 1 for size in x.shape[2:]):
         raise ValueError("Pilot bilinear requires a nonempty NCHW tensor")
-    dtype = str(x.dtype).removeprefix("mlx.core.")
-    item_size = {"float32": 4, "int32": 4, "bool": 1}.get(dtype)
+    item_size = _DTYPE_BYTES.get(x.dtype)
     if item_size is None:
-        raise ValueError(f"Pilot bilinear does not support {dtype}")
+        raise ValueError(f"Pilot bilinear does not support {x.dtype}")
     max_elements = max_tensor_bytes // item_size
     max_dimension = min(max_elements, 1 << 53)
     spatial = tuple(x.shape[2:])
@@ -171,15 +187,16 @@ def _elementary(op: Op, p: Parameters) -> Result:
         x = array(p, "input")
         if p["shape"] is not None and tuple(x.shape) != ints(p["shape"]):
             raise ValueError("Captured tensor size assertion failed")
-        if (p["dtype"] is not None
-                and str(x.dtype).removeprefix("mlx.core.") != p["dtype"]):
-            raise ValueError("Captured tensor dtype assertion failed")
+        if p["dtype"] is not None:
+            expected_dtype = _DTYPE_NAMES.get(str(p["dtype"]))
+            if expected_dtype is None or x.dtype != expected_dtype:
+                raise ValueError("Captured tensor dtype assertion failed")
         return None
     if op == Op.GETITEM:
-        return cast(tuple[Result, ...], p["value"])[cast(int, p["index"])]
+        return cast(tuple[Result, ...], p["value"])[_int(p["index"], "index")]
     if op == Op.CAT:
         return mx.concatenate(list(cast(tuple[mx.array, ...], p["tensors"])),
-                              axis=cast(int, p["axis"]))
+                              axis=_int(p["axis"], "axis"))
     x = array(p, "input")
     if op == Op.RELU:
         return mx.maximum(x, 0)
@@ -188,23 +205,27 @@ def _elementary(op: Op, p: Parameters) -> Result:
     if op == Op.LOG_SOFTMAX:
         if p["dtype"] is not None:
             raise ValueError("LogSoftmax dtype override is outside the FP32 pilot")
-        return x - mx.logsumexp(x, axis=cast(int, p["axis"]), keepdims=True)
+        return x - mx.logsumexp(x, axis=_int(p["axis"], "axis"), keepdims=True)
     if op == Op.SLICE:
         slices = [slice(None)] * x.ndim
-        dim = cast(int, p["axis"])
-        source = slice(cast(int, p["start"]), cast(int, p["end"]), cast(int, p["step"]))
+        dim = _int(p["axis"], "axis")
+        source = slice(
+            _opt_int(p["start"], "start"),
+            _opt_int(p["end"], "end"),
+            _opt_int(p["step"], "step"),
+        )
         # Normalize open/large bounds before passing them to MLX's 32-bit indices.
         slices[dim] = slice(*source.indices(x.shape[dim]))
         return x[tuple(slices)]
     if op == Op.RESHAPE:
         return mx.reshape(x, ints(p["shape"]))
     if op == Op.SPLIT:
-        size, dim = cast(int, p["chunk_size"]), cast(int, p["axis"])
+        size, dim = _int(p["chunk_size"], "chunk_size"), _int(p["axis"], "axis")
         if size <= 0:
             raise ValueError("Pilot split requires positive chunk size")
         return tuple(mx.split(x, list(range(size, x.shape[dim], size)), axis=dim))
     if op == Op.CAST:
-        dtype = {"float32": mx.float32, "int32": mx.int32, "bool": mx.bool_}[str(p["dtype"])]
+        dtype = _DTYPE_NAMES[str(p["dtype"])]
         return x.astype(dtype)
     other = cast(mx.array | float, p["other"])
     if op == Op.ADD:

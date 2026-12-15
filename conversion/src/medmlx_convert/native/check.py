@@ -8,10 +8,10 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import cast
 
-import mlx.core as mx
 import numpy as np
 import torch
 from medmlx_core.graph.runtime import Session
+from medmlx_core.runtime import import_mlx
 
 from medmlx_convert.boundary import Array, as_array, as_tensors
 from medmlx_convert.evidence import OutputComparison, Verdict, compare_output
@@ -50,7 +50,9 @@ def convert_and_check(
     with torch.no_grad():
         original = model(*inputs)
     references = (original,) if isinstance(original, torch.Tensor) else as_tensors(original)
-    native = Session.load(folder)(*(mx.array(value.detach().numpy()) for value in inputs))
+    native = Session.load(folder)(
+        *(import_mlx().array(value.detach().numpy()) for value in inputs)
+    )
     comparisons: list[OutputComparison] = []
     stages = (("torch_capture", converted.captured_outputs),
               ("torch_functional", converted.functional_outputs), ("mlx_metal", native))

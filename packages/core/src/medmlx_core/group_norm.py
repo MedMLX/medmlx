@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 
 _CHUNK = 16384
 _THREADS = 256
+GROUP_NORM_CHUNK = _CHUNK
+GROUP_NORM_THREADS = _THREADS
 _ACTIVATIONS: dict[str, int] = {"none": 0, "silu": 1, "relu": 2, "leaky_relu": 3}
 
 
@@ -76,6 +78,7 @@ if (tid == 0) {
 
 _AFFINE = r"""
 const uint B = dims[0], G = dims[1], C = dims[2], SIZE = dims[3], CHUNKS = dims[4];
+const uint ANCHOR_STRIDE = dims[5];
 const uint bg = thread_position_in_grid.x;
 if (bg >= B * G) return;
 float count = 0.0f, mean = 0.0f, m2 = 0.0f;
@@ -89,9 +92,9 @@ for (uint c = 0; c < CHUNKS; c++) {
   m2 += max(ss - s * chunk_mean, 0.0f) + delta * delta * (count * n / total);
   count = total;
 }
-mean += float(x[ulong(bg) * SIZE]);
-const float rstd = metal::precise::rsqrt(m2 / count + epsilon[0]);
 const uint g = bg % G, b = bg / G;
+mean += float(x[(ulong(b) * C + g * (C / G)) * ANCHOR_STRIDE]);
+const float rstd = metal::precise::rsqrt(m2 / count + epsilon[0]);
 for (uint j = 0; j < C / G; j++) {
   const uint c = g * (C / G) + j;
   const float scale = rstd * float(weight[c]);
@@ -171,6 +174,64 @@ def native_group_norm_eligible(x: array, groups: int) -> bool:
     return size <= 2**24 or size % _CHUNK == 0
 
 
+def _validate_weight_bias(weight: array, bias: array, channels: int, mx: MlxRuntime) -> None:
+    if tuple(int(s) for s in weight.shape) != (channels,):
+        raise ValueError(f"group_norm weight shape {tuple(weight.shape)} != ({channels},)")
+    if tuple(int(s) for s in bias.shape) != (channels,):
+        raise ValueError(f"group_norm bias shape {tuple(bias.shape)} != ({channels},)")
+    if weight.dtype not in (mx.float16, mx.float32):
+        raise ValueError(f"group_norm weight must be float16 or float32, got {weight.dtype}")
+    if bias.dtype not in (mx.float16, mx.float32):
+        raise ValueError(f"group_norm bias must be float16 or float32, got {bias.dtype}")
+
+
+def group_norm_affine_from_partials(
+    anchor: array,
+    partials: array,
+    weight: array,
+    bias: array,
+    *,
+    batch: int,
+    groups: int,
+    channels: int,
+    size: int,
+    anchor_channel_stride: int,
+    eps: float,
+    mx: MlxRuntime,
+) -> array:
+    """Reduce chunked group partials and ``weight``/``bias`` into FP32 affine pairs.
+
+    ``anchor`` supplies each group's reference shift at channel ``g * (C // G)``
+    with stride ``anchor_channel_stride`` elements per channel.
+    """
+    if batch <= 0 or groups <= 0 or channels <= 0 or size <= 0 or anchor_channel_stride <= 0:
+        raise ValueError("group_norm_affine_from_partials requires positive dimensions")
+    if channels % groups != 0 or size % 4 != 0:
+        raise ValueError(f"Invalid groups={groups} for channels={channels}, size={size}")
+    if size > 2**24 and size % _CHUNK != 0:
+        raise ValueError(f"Group size {size} exceeds 2^24 and is not a multiple of {_CHUNK}")
+    _validate_weight_bias(weight, bias, channels, mx)
+    chunks = -(-size // _CHUNK)
+    if partials.dtype != mx.float32 or int(partials.size) != batch * groups * chunks * 2:
+        raise ValueError(
+            f"Expected float32 partials of size {batch * groups * chunks * 2}, "
+            f"got shape {tuple(partials.shape)}, dtype {partials.dtype}"
+        )
+    epsilon = _epsilon(float(eps), mx)
+    affine_dims = mx.array(
+        [batch, groups, channels, size, chunks, anchor_channel_stride], dtype=mx.uint32
+    )
+    _, affine_kernel, _ = _kernels(mx)
+    return affine_kernel(
+        inputs=[anchor, partials, weight, bias, epsilon, affine_dims],
+        template=[("CHUNK", _CHUNK)],
+        grid=(batch * groups, 1, 1),
+        threadgroup=(min(32, batch * groups), 1, 1),
+        output_shapes=[(batch * channels * 2,)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
 def group_norm_affine(
     x: array, weight: array, bias: array, *, groups: int, eps: float, mx: MlxRuntime
 ) -> array:
@@ -190,11 +251,17 @@ def group_norm_affine(
         scale and offset that normalize channel ``i = b * C + c`` as
         ``x * scale + offset``.
     """
+    if not native_group_norm_eligible(x, groups):
+        raise ValueError(
+            f"x shape {tuple(x.shape)} dtype {x.dtype} is not eligible "
+            f"for native_group_norm(groups={groups})"
+        )
     batch, channels = int(x.shape[0]), int(x.shape[1])
+    _validate_weight_bias(weight, bias, channels, mx)
     spatial = math.prod(int(size) for size in x.shape[2:])
     size = channels // groups * spatial
     chunks = -(-size // _CHUNK)
-    partial_kernel, affine_kernel, _ = _kernels(mx)
+    partial_kernel, _, _ = _kernels(mx)
     partial_dims = mx.array([size, chunks], dtype=mx.uint32)
     partials = partial_kernel(
         inputs=[x, partial_dims],
@@ -207,16 +274,19 @@ def group_norm_affine(
         output_shapes=[(batch * groups * chunks * 2,)],
         output_dtypes=[mx.float32],
     )[0]
-    epsilon = _epsilon(float(eps), mx)
-    affine_dims = mx.array([batch, groups, channels, size, chunks], dtype=mx.uint32)
-    return affine_kernel(
-        inputs=[x, partials, weight, bias, epsilon, affine_dims],
-        template=[("CHUNK", _CHUNK)],
-        grid=(batch * groups, 1, 1),
-        threadgroup=(min(32, batch * groups), 1, 1),
-        output_shapes=[(batch * channels * 2,)],
-        output_dtypes=[mx.float32],
-    )[0]
+    return group_norm_affine_from_partials(
+        x,
+        partials,
+        weight,
+        bias,
+        batch=batch,
+        groups=groups,
+        channels=channels,
+        size=size,
+        anchor_channel_stride=spatial,
+        eps=eps,
+        mx=mx,
+    )
 
 
 def native_group_norm(
@@ -254,21 +324,28 @@ def native_group_norm(
     Returns:
         Contiguous array with ``x``'s shape and ``output_dtype`` (or ``x.dtype``).
     """
+    if not native_group_norm_eligible(x, groups):
+        raise ValueError(
+            f"x shape {tuple(x.shape)} dtype {x.dtype} is not eligible "
+            f"for native_group_norm(groups={groups})"
+        )
     if activation is not None and silu:
         raise ValueError("Specify either silu=True or activation, not both")
     act_name = "silu" if silu else ("none" if activation is None else activation)
     if act_name not in _ACTIVATIONS:
         raise ValueError(f"Unsupported activation {act_name!r}")
     out_dtype = x.dtype if output_dtype is None else output_dtype
-    if str(out_dtype) not in ("mlx.core.float16", "mlx.core.float32"):
+    if out_dtype not in (mx.float16, mx.float32):
         raise ValueError(
             f"native_group_norm requires float16/float32 output_dtype; got {out_dtype}"
         )
     if residual is not None:
         if tuple(residual.shape) != tuple(x.shape):
             raise ValueError(f"residual shape {tuple(residual.shape)} != x {tuple(x.shape)}")
-        if str(residual.dtype) not in ("mlx.core.float16", "mlx.core.float32"):
+        if residual.dtype not in (mx.float16, mx.float32):
             raise ValueError(f"residual must be float16 or float32; got {residual.dtype}")
+    channels = int(x.shape[1])
+    _validate_weight_bias(weight, bias, channels, mx)
     # Every kernel reads x; one shared contiguous copy avoids three.
     x = mx.contiguous(x)
     affine = group_norm_affine(x, weight, bias, groups=groups, eps=eps, mx=mx)

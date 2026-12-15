@@ -30,7 +30,7 @@ from medmlx_core.graph.schema import (
     Tensor,
     Value,
 )
-from medmlx_core.typing import MlxRuntime
+from medmlx_core.runtime import import_mlx
 from torch._ops import OperatorBase
 from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
 from torch.fx import Node
@@ -45,6 +45,7 @@ class _DecomposableProgram(Protocol):
     def run_decompositions(
         self, decomp_table: dict[OperatorBase, Callable[..., object]] | None = None,
     ) -> torch.export.ExportedProgram: ...
+
 
 if TYPE_CHECKING:
     import mlx.core as mx
@@ -193,9 +194,9 @@ def convert(model: torch.nn.Module, inputs: tuple[torch.Tensor, ...], folder: Pa
     with torch.no_grad():
         replayed = program.module()(*inputs)
     functional_outputs = (replayed,) if isinstance(replayed, torch.Tensor) else as_tensors(replayed)
-    import mlx.core as mx
+    mx = import_mlx()
 
     folder.mkdir(parents=True)
-    cast(MlxRuntime, mx).save_safetensors(folder / "weights.safetensors", arrays)
+    mx.save_safetensors(folder / "weights.safetensors", arrays)
     (folder / "graph.json").write_text(dumps(graph))
     return Conversion(graph, captured_outputs, functional_outputs)

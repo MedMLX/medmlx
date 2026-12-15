@@ -470,11 +470,12 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         check_paths({"input_dir": directory})
         with _tool_errors():
             if restrict_paths:
-                with _jobs(ctx).restricted_request({"input_dir": directory}) as request:
-                    staged = cast(str, request.arguments["input_dir"])
-                    series = await to_thread.run_sync(
-                        lambda: output_runner.list_dicom_series(staged),
-                    )
+                def _run() -> list[DicomSeries]:
+                    with _jobs(ctx).restricted_request({"input_dir": directory}) as request:
+                        staged = cast(str, request.arguments["input_dir"])
+                        return output_runner.list_dicom_series(staged)
+
+                series = await to_thread.run_sync(_run)
             else:
                 series = await to_thread.run_sync(
                     lambda: output_runner.list_dicom_series(directory, root=root),
@@ -492,19 +493,23 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         check_paths({"input_dir": directory, "output_path": output_path})
         with _tool_errors():
             if restrict_paths:
-                with _jobs(ctx).restricted_request(
-                    {"input_dir": directory, "output_path": output_path},
-                ) as request:
-                    converted = await to_thread.run_sync(lambda: output_runner.convert_dicom(
-                        cast(str, request.arguments["input_dir"]),
-                        cast(str, request.arguments["output_path"]),
-                        series_uid=series_uid,
-                    ))
-                    request.publish()
-                    converted["output_path"] = cast(
-                        str, request.canonical_arguments["output_path"],
-                    )
-                    return converted
+                def _convert() -> ConvertedSeries:
+                    with _jobs(ctx).restricted_request(
+                        {"input_dir": directory, "output_path": output_path},
+                        exclusive_outputs=True,
+                    ) as request:
+                        converted = output_runner.convert_dicom(
+                            cast(str, request.arguments["input_dir"]),
+                            cast(str, request.arguments["output_path"]),
+                            series_uid=series_uid,
+                        )
+                        request.publish()
+                        converted["output_path"] = cast(
+                            str, request.canonical_arguments["output_path"],
+                        )
+                        return converted
+
+                return await to_thread.run_sync(_convert)
             return await to_thread.run_sync(lambda: output_runner.convert_dicom(
                 directory, output_path, series_uid=series_uid, root=root))
 

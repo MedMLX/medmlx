@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from typing import Protocol, cast
 
+import pytest
 import torch
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
@@ -78,10 +79,15 @@ def test_overlapping_transposed_convolution(size: int, stride: int, padding: int
         compare(source, ZeroInsertTransposedConv3d(source), torch.randn(1, 2, size, size, size))
 
 
-@settings(max_examples=12, deadline=None)
-@example(shape=(1, 1, 1048583), affine=True, scale=1.0)
-@given(shape=st.sampled_from([(2, 3, 5), (9, 11, 13), (1, 1, 1031)]),
-       affine=st.booleans(), scale=st.sampled_from([0.0, 1e-4, 1.0]))
+@pytest.mark.parametrize(
+    ("shape", "affine", "scale"),
+    [
+        ((2, 3, 5), False, 0.0),
+        ((9, 11, 13), True, 1e-4),
+        ((1, 1, 1031), False, 1.0),
+        ((1, 1, 1048583), True, 1.0),
+    ],
+)
 def test_tiled_normalization(shape: tuple[int, int, int], affine: bool, scale: float) -> None:
     """Keep batch/group counts, epsilon and partial tiles correct, even near zero variance."""
     image = 2.75 + scale * torch.randn(

@@ -15,7 +15,7 @@ Shared MLX building blocks for MedMLX medical imaging models on Apple Silicon.
 </div>
 
 - 3D convolutions, resampling and sliding-window inference
-- Tensor layouts, precision helpers and checkpoint conversion
+- Tensor layouts, precision helpers and shared Metal primitives
 - Saved-graph inference and registration geometry
 
 ## Quick start
@@ -60,8 +60,8 @@ session = Session.load(Path("my-model"))
 logits, = session(mx.zeros((1, 4, 64, 64, 64), dtype=mx.float32))
 ```
 
-Graph inference needs no PyTorch. The `conversion` extra supplies PyTorch for checkpoint conversion,
-and the `nifti` extra supplies nibabel for `medmlx_core.volumes`.
+Graph inference needs no PyTorch. The `nifti` extra supplies nibabel for `medmlx_core.volumes`,
+and the `postprocess` extra supplies SciPy for connected-component filtering.
 
 ## Automatic model folders
 

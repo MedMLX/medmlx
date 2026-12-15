@@ -238,7 +238,18 @@ class WinogradConv2D:
 
         ``O`` must be a multiple of four. Evaluate once and reuse across volumes/planes.
         """
-        c_out, _, _, c_in = (int(size) for size in filters.shape)
+        if filters.ndim != 4:
+            raise ValueError(f"Winograd filters must be 4D (O, 3, 3, C), got {filters.shape}")
+        c_out, kh, kw, c_in = (int(size) for size in filters.shape)
+        if kh != 3 or kw != 3:
+            raise ValueError(f"Winograd filters require 3x3 spatial extent, got ({kh}, {kw})")
+        if c_out <= 0 or c_in <= 0 or c_out % 4 != 0:
+            raise ValueError(
+                f"Winograd filters require positive channels with c_out % 4 == 0, "
+                f"got {filters.shape}"
+            )
+        if filters.dtype not in (self._mx.float16, self._mx.float32):
+            raise ValueError(f"Winograd requires float16 or float32 filters, got {filters.dtype}")
         return self._filter_kernel(
             inputs=[filters],
             template=[("T", filters.dtype)],
@@ -253,7 +264,28 @@ class WinogradConv2D:
 
         Both arrays share one floating dtype and ``C`` and ``O`` are multiples of 32.
         """
+        if x.ndim != 4:
+            raise ValueError(f"Winograd input must be 4D (N, H, W, C), got {x.shape}")
         batch, height, width, c_in = (int(size) for size in x.shape)
+        if batch <= 0 or height <= 0 or width <= 0 or c_in <= 0 or c_in % 32 != 0:
+            raise ValueError(
+                f"Winograd input requires positive extents and C % 32 == 0, got {x.shape}"
+            )
+        if prepared.ndim != 3:
+            raise ValueError(
+                f"Winograd prepared filters must be 3D (64, C, O), got {prepared.shape}"
+            )
+        tiles, prep_c_in, prep_c_out = (int(size) for size in prepared.shape)
+        if tiles != 64 or prep_c_in != c_in or prep_c_out <= 0 or prep_c_out % 32 != 0:
+            raise ValueError(
+                f"Winograd prepared filters must have shape (64, {c_in}, O) with O % 32 == 0, "
+                f"got {prepared.shape}"
+            )
+        if x.dtype not in (self._mx.float16, self._mx.float32) or x.dtype != prepared.dtype:
+            raise ValueError(
+                f"Winograd requires matching float16/float32 dtypes, "
+                f"got {x.dtype} and {prepared.dtype}"
+            )
         tiles_h = -(-height // 6)
         tiles_w = -(-width // 6)
         grid = (32 * tiles_w, 2 * tiles_h, 2 * batch)

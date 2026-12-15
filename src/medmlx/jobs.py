@@ -20,7 +20,7 @@ from uuid import uuid4
 from medmlx_core.outputs import validate_outputs
 
 from medmlx import memory
-from medmlx.payloads import JobPayload, JobState, JsonValue, WorkerResponse
+from medmlx.payloads import CohortProgress, JobPayload, JobState, JsonValue, WorkerResponse
 from medmlx.restricted import RestrictedRequest, RestrictedRoot
 
 _TERMINATE_GRACE_SECONDS = 5.0
@@ -86,7 +86,7 @@ _WORKER_ENVIRONMENT_PREFIXES = (
 )
 
 
-def _worker_environment(*, control_dir: Path, cwd: Path) -> dict[str, str]:
+def worker_environment(*, control_dir: Path, cwd: Path) -> dict[str, str]:
     """Build the supported environment boundary for a model subprocess."""
     environment = {
         name: value
@@ -100,6 +100,9 @@ def _worker_environment(*, control_dir: Path, cwd: Path) -> dict[str, str]:
         "PYTHONFAULTHANDLER": "1",
     })
     return environment
+
+
+_worker_environment = worker_environment
 
 
 @dataclass
@@ -150,11 +153,19 @@ class Job:
             "exit_code": self.exit_code if state != "running" else None,
             "log_tail": _tail(self.control_dir / "worker.log"),
         }
-        # Cohort events are bounded numeric records. Ignore an incomplete last write.
+        # Cohort events are bounded numeric records. Ignore incomplete or corrupted lines.
         if self.is_cohort:
-            events = _tail(self.control_dir / "cohort.jsonl").split("\n")
-            if len(events) > 1:
-                payload["progress"] = json.loads(events[-2])
+            tail = _tail(self.control_dir / "cohort.jsonl", limit=65536)
+            for line in reversed(tail.split("\n")[:-1]):
+                if not line.strip():
+                    continue
+                try:
+                    progress = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(progress, dict):
+                    payload["progress"] = cast(CohortProgress, progress)
+                    break
         if state != "running" and self.response is not None:
             if self.response.get("ok"):
                 payload["result"] = self.response.get("result")
@@ -207,13 +218,18 @@ class Jobs:
 
     @contextmanager
     def restricted_request(
-        self, arguments: dict[str, JsonValue], *, stage_outputs: bool = True,
+        self,
+        arguments: dict[str, JsonValue],
+        *,
+        stage_outputs: bool = True,
+        exclusive_outputs: bool = False,
     ) -> Generator[RestrictedRequest]:
         """Stage one synchronous operation when this is a restricted MCP session."""
         workspace = Path(self._control.name) / f"request-{uuid4().hex}"
         with self.restricted_access() as root:
             request = root.prepare(
                 arguments, workspace, stage_outputs=stage_outputs,
+                exclusive_outputs=exclusive_outputs,
                 max_bytes=2 * 1024**3, max_entries=4098,
                 flat_inputs=stage_outputs and "input_dir" in arguments,
             )
@@ -262,15 +278,23 @@ class Jobs:
 
         job_id = uuid4().hex[:12]
         if not holds_memory:
-            return self._launch(job_id, model_id, run, arguments, None, None, channel_fd)
+            job = self._launch(
+                job_id, model_id, run, arguments, None, None, channel_fd, start_watcher=False
+            )
+            threading.Thread(target=self._wait, args=(job,), daemon=True).start()
+            return job
         with memory.admit(job_id, model_id, peak_memory_gb, version=version) as lock:
-            job = self._launch(job_id, model_id, run, arguments, lock, version, channel_fd)
-        memory.record_pid(job_id, job.process.pid)
+            job = self._launch(
+                job_id, model_id, run, arguments, lock, version, channel_fd, start_watcher=False
+            )
+            memory.record_pid(job_id, job.process.pid)
+        threading.Thread(target=self._wait, args=(job,), daemon=True).start()
         return job
 
     def _launch(
         self, job_id: str, model_id: str, run: str, arguments: dict[str, JsonValue],
         lock: int | None, version: str | None, channel_fd: int | None,
+        *, start_watcher: bool = True,
     ) -> Job:
         """Start the worker; it inherits ``lock`` so the run's memory claim ends with it."""
 
@@ -329,7 +353,8 @@ class Jobs:
             restricted_request=restricted_request,
         )
         self._jobs[job_id] = job
-        threading.Thread(target=self._wait, args=(job,), daemon=True).start()
+        if start_watcher:
+            threading.Thread(target=self._wait, args=(job,), daemon=True).start()
         return job
 
     def _wait(self, job: Job) -> None:
@@ -457,7 +482,6 @@ class Jobs:
                             memory.record_peak(job.model_id, job.version, measured)
                     job.state = "completed"
             else:
-                job.state = "failed"
                 if job.response is None:
                     job.response = {
                         "ok": False,
@@ -466,6 +490,7 @@ class Jobs:
                             "message": f"Worker exited with code {code} before reporting",
                         },
                     }
+                job.state = "failed"
             if job.restricted_request is not None:
                 job.restricted_request.close()
 
@@ -505,12 +530,12 @@ def _group_stopped(group: int) -> bool:
     return result.returncode == 0 and all(state.startswith("Z") for state in states)
 
 
-def _tail(path: Path) -> str:
-    """Return the last ``_LOG_TAIL_BYTES`` of a log (invalid UTF-8 replaced); empty if absent."""
+def _tail(path: Path, *, limit: int = _LOG_TAIL_BYTES) -> str:
+    """Return the last ``limit`` bytes of a log (invalid UTF-8 replaced); empty if absent."""
     try:
         with path.open("rb") as log:
             log.seek(0, os.SEEK_END)
-            log.seek(max(0, log.tell() - _LOG_TAIL_BYTES))
+            log.seek(max(0, log.tell() - limit))
             return log.read().decode("utf-8", errors="replace")
     except FileNotFoundError:
         return ""

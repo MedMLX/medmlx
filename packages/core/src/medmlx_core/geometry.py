@@ -20,13 +20,12 @@ AFFINE_TOL = 1e-3
 # 2**27 + 1, Veltkamp's splitting constant for float64.
 _SPLIT = 134217729.0
 
-# The underscored names are imported directly by the SegResNet, Swin UNETR and
-# MuscleMap ports; ``torch_mm``, ``torch_bmm`` and ``linspace_from_neg_one`` are
-# their public names.
+# ``_fma`` remains module-private; public callers use
+# ``torch_mm``, ``torch_bmm``, ``unfused_bmm``, ``fma`` and ``linspace_from_neg_one``.
 __all__ = [
-    "AFFINE_TOL", "Float64Array", "_bmm", "_fma", "_linspace_from_neg_one", "_mm",
+    "AFFINE_TOL", "Float64Array",
     "affine_to_spacing", "compute_shape_offset", "fma", "linspace_from_neg_one",
-    "same_grid", "to_affine_nd", "torch_bmm", "torch_mm", "zoom_affine",
+    "same_grid", "to_affine_nd", "torch_bmm", "torch_mm", "unfused_bmm", "zoom_affine",
 ]
 
 
@@ -154,7 +153,7 @@ def torch_bmm(left: Float64Array, right: Float64Array) -> Float64Array:
     return result
 
 
-def _bmm(left: Float64Array, right: Float64Array) -> Float64Array:
+def unfused_bmm(left: Float64Array, right: Float64Array) -> Float64Array:
     """Unfused sequential float64 accumulation of a small matrix product.
 
     This is the order the SegResNet and Swin UNETR ports were recorded with. It agrees
@@ -244,7 +243,3 @@ def linspace_from_neg_one(steps: int) -> Float64Array:
     values *= steps - 1
     values /= steps
     return values
-
-
-_mm = torch_mm
-_linspace_from_neg_one = linspace_from_neg_one

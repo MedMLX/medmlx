@@ -115,7 +115,7 @@ def _nifti(path: Path) -> nibabel.Nifti1Image:
     spatial_shape = tuple(int(size) for size in image.shape[:3])
     if len(image.shape) == 2:
         spatial_shape += (1,)
-    if any(size < 0 or size > _MAX_SPATIAL_AXIS for size in spatial_shape):
+    if any(size <= 0 or size > _MAX_SPATIAL_AXIS for size in spatial_shape):
         raise ValueError(
             f"NIfTI spatial axes are limited to {_MAX_SPATIAL_AXIS}; got {spatial_shape}"
         )
@@ -211,12 +211,12 @@ def _qc_image(path: Path) -> tuple[nibabel.Nifti1Image, QCGeometry]:
     import numpy as np
     from nibabel.orientations import aff2axcodes
 
-    from medmlx.grids import nifti_grid
+    from medmlx.grids import header_grid
 
     if not path.name.lower().endswith((".nii", ".nii.gz")):
         raise ValueError("Mask QC requires single-file 3D NIfTI inputs")
     image = _nifti(path)
-    grid = nifti_grid(path)
+    grid = header_grid(image.header)
     affine = np.asarray(grid["affine_mm"], dtype=np.float64)
     return image, {
         **grid, "orientation": "".join(code or "?" for code in aff2axcodes(affine)),

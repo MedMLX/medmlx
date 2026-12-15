@@ -1,7 +1,7 @@
 """Checkpoint source references, separate from installed runners and qualification.
 
-Named entries follow nnunet_mlx.named_models. Liver and AutoPET source records match
-RadNN's nnunet_liver and gc_autopet_fpr catalogs at revision
+Named entries follow nnunet_mlx.named_models. Liver and AutoPET source records follow
+the upstream nnunet_liver and gc_autopet_fpr catalogs at revision
 55db0359be8295ca6b88a5031568e669eba0b9dd. These are source references only:
 this module neither downloads weights nor asserts that a checkpoint was qualified.
 """

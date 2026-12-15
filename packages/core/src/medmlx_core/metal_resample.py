@@ -5,14 +5,14 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator, Sequence
 from functools import cache
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import numpy as np
 import numpy.typing as npt
 
 from medmlx_core.compensated import DOUBLE_FLOAT_METAL_HEADER
 from medmlx_core.geometry import linspace_from_neg_one
-from medmlx_core.runtime import require_mlx_runtime
+from medmlx_core.runtime import import_mlx
 from medmlx_core.transforms import (
     Coordinates,
     Float32Array,
@@ -34,10 +34,7 @@ if TYPE_CHECKING:
 
 @cache
 def _runtime() -> MlxRuntime:
-    require_mlx_runtime()
-    from mlx import core
-
-    return cast(MlxRuntime, core)
+    return import_mlx()
 
 
 _SAMPLE = """
@@ -761,6 +758,8 @@ class CoveredScorePair:
             or not lower.size
         ):
             raise ValueError("Score planes must be matching nonempty (classes, pixels) arrays")
+        if lower.dtype != np.float32 or upper.dtype != np.float32 or ids.dtype != np.float32:
+            raise ValueError("Score planes and class ids must have float32 dtype")
         mx = _runtime()
         self.lower = mx.array(lower)
         self.upper = mx.array(upper)
@@ -777,9 +776,14 @@ class CoveredScorePair:
             weights.ndim != 2
             or weights.shape[0] != 8
             or corners.shape != (4, weights.shape[1])
-            or corners.max(initial=0) >= self.lower.shape[1]
+            or weights.dtype != np.float32
+            or corners.dtype != np.uint32
+            or int(corners.min(initial=0)) < 0
+            or int(corners.max(initial=0)) >= self.lower.shape[1]
         ):
-            raise ValueError("Expected four in-plane indices and eight corner weights per voxel")
+            raise ValueError(
+                "Expected uint32 four-corner indices in range and float32 eight-corner weights"
+            )
         size = weights.shape[1]
         if not size:
             return np.empty(0, dtype=np.float32)
