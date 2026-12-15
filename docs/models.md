@@ -187,7 +187,7 @@ which can cause swapping or failure. The table lists each model's declared peak.
 Models without a declared peak (`mrsegmentator`, `nnunet`, `reason-ct-tools`, `segment-radiomics`) record their measured peak after each run, and `medmlx describe` reports it.
 <!-- memory-table:end -->
 
-Installing `med-vlm-mlx>=0.5.0` adds two models to the registry. The declared
+Installing `med-vlm-mlx>=0.6.0` adds two models to the registry. The declared
 peaks depend on the variant.
 
 | Model | Variant | Peak MLX memory |
