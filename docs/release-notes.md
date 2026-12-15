@@ -4,7 +4,7 @@
 
 ## 0.14.0
 
-Prepares cohorts straight from DICOM, resumes long cohort runs, keeps models warm between calls and adds interactive 3D segmentation, image-text matching, deformable registration and over 100 new segmentation models.
+Adds over 100 models, prepares and resumes cohorts from DICOM, and keeps models loaded between calls.
 
 ### Highlights
 - **New models.** nnInteractive for point-, box-, scribble- and lasso-prompted 3D masks, BiomedCLIP for image-text matching, uniGradICON and multiGradICON for deformable registration, three more Merlin models, the 76 DKFZ nnU-Net Model Hub models, SIAM v4, and the TotalSegmentator MRI model with 25 subtasks.
@@ -15,7 +15,7 @@ Prepares cohorts straight from DICOM, resumes long cohort runs, keeps models war
 - **Segment and measure.** The `segment-radiomics` workflow segments structures with TotalSegmentator and extracts ROI radiomics on the original CT.
 
 ### Fixes
-- **Isolated file access over MCP.** Inputs are copied under the pinned root and outputs are published atomically.
+- **Safer file handling over MCP.** Inputs are copied into the MedMLX root before a model reads them, and outputs appear only once fully written.
 - **Cohort workers stay lean.** Workers that keep a model loaded no longer grow with each case: an eight-case SegResNet cohort used 4.85 GB instead of 6.01 GB.
 
 ### Runtime versions
@@ -31,7 +31,7 @@ Prepares cohorts straight from DICOM, resumes long cohort runs, keeps models war
   ```sh
   uv tool install --python 3.13 "medmlx[mcp]" --with "med-vlm-mlx>=0.6.0"
   ```
-- **`start_cohort` returns `CohortRun`.** It takes `cases`, an optional `preparation`, and the batching options above.
+- **`start_cohort` returns `CohortRun` instead of `ModelRun`.** `wait()` returns the same `RunResult`, and `preparation` is now optional.
 - **Reason-CT needs `mlx-reason-ct` 0.10.** The CT workflow passes the scan to each call and reports an older version as not ready.
 - **`uv` is no longer a dependency.**
 - Requires [`medmlx-core` 0.3.8](https://github.com/MedMLX/medmlx/releases/tag/core-v0.3.8).
