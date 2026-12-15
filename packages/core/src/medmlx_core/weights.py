@@ -103,17 +103,15 @@ def _nnunet_hub(
     )
 
 
-_TOTALSEG_SUBTASK_V1 = "fb1ec3f3be38ad0c0cb32250268a54de5a78d064"
-_TOTALSEG_SUBTASK_V2 = "08028519c8f6e74feb31fe029521d7a65bed0af1"
+# Every TotalSegmentator weight file is identical at this commit and the earlier pins.
+_TOTALSEG_REVISION = "08028519c8f6e74feb31fe029521d7a65bed0af1"
 
 
-def _totalsegmentator_subtask(
-    *folders: str, revision: str = _TOTALSEG_SUBTASK_V1
-) -> _HubSource:
+def _totalsegmentator_subtask(*folders: str) -> _HubSource:
     """Select only the task and crop-localizer folders from MedMLX/totalsegmentator-mlx."""
     return _HubSource(
         "MedMLX/totalsegmentator-mlx",
-        revision=revision,
+        revision=_TOTALSEG_REVISION,
         allow_patterns=(
             *(f"{folder}/**" for folder in folders),
             "config.json",
@@ -124,6 +122,9 @@ def _totalsegmentator_subtask(
 
 
 _SOURCES = {
+    "biomedclip": _HubSource(
+        "MedMLX/biomedclip-mlx", revision="4a7223bd9919964b92293152ffb939454bcb0fe2"
+    ),
     "biomedparse-v2": _HubSource(
         "MedMLX/biomedparse-v2-mlx", revision="399dc37a7b0ce73f5d72269148309d7759afad4a"
     ),
@@ -166,8 +167,15 @@ _SOURCES = {
     "mlx-segment-ctmr": _HubSource(
         "MedMLX/vista3d-ctmr-mlx", revision="f94d15a85b45c9fd4f179d21989a771f2b226d2d"
     ),
+    "multigradicon": _HubSource(
+        "MedMLX/unigradicon-mlx", filename="multigradicon.safetensors",
+        revision="d34d3c86e96ac1f2def6d3abce541fbb96f5a53a",
+    ),
     "musclemap": _HubSource(
         "MedMLX/musclemap-mlx", revision="52bb2c3c4c5c0a9eb1e130cfa36b51d103ef0ab4"
+    ),
+    "nninteractive": _HubSource(
+        "MedMLX/nninteractive-mlx", revision="e6d6188abc2d16faef94dd7ed1afc3bff1e25709"
     ),
     "nnunet-acdc": _nnunet_hub(
         "acdc", "Dataset027_ACDC", "afeaf6fc5ad480f5e14ef0c5bf53705f804f7644",
@@ -512,69 +520,39 @@ _SOURCES = {
     "synthseg": _HubSource(
         "MedMLX/synthseg-mlx", revision="107699f8aa8d069640bff56ff92de022636e2cb6"
     ),
-    "totalsegmentator": _HubSource(
-        "MedMLX/totalsegmentator-mlx", revision="f38adf6b3104510cf60040ec9f4647c277f38c2b"
-    ),
-    "totalsegmentator-abdominal-muscles": _totalsegmentator_subtask(
-        "952", "300", revision=_TOTALSEG_SUBTASK_V2
-    ),
-    "totalsegmentator-body": _totalsegmentator_subtask(
-        "299", "300", revision=_TOTALSEG_SUBTASK_V2
-    ),
-    "totalsegmentator-body-mr": _totalsegmentator_subtask(
-        "597", "598", revision=_TOTALSEG_SUBTASK_V2
-    ),
-    "totalsegmentator-breasts": _totalsegmentator_subtask(
-        "527", revision=_TOTALSEG_SUBTASK_V2
-    ),
+    "totalsegmentator": _HubSource("MedMLX/totalsegmentator-mlx", revision=_TOTALSEG_REVISION),
+    "totalsegmentator-abdominal-muscles": _totalsegmentator_subtask("952", "300"),
+    "totalsegmentator-body": _totalsegmentator_subtask("299", "300"),
+    "totalsegmentator-body-mr": _totalsegmentator_subtask("597", "598"),
+    "totalsegmentator-breasts": _totalsegmentator_subtask("527"),
     "totalsegmentator-cerebral-bleed": _totalsegmentator_subtask("150", "298"),
-    "totalsegmentator-craniofacial-structures": _totalsegmentator_subtask(
-        "115", "298", revision=_TOTALSEG_SUBTASK_V2
-    ),
-    "totalsegmentator-head-glands-cavities": _totalsegmentator_subtask(
-        "775", "298", revision=_TOTALSEG_SUBTASK_V2
-    ),
-    "totalsegmentator-head-muscles": _totalsegmentator_subtask(
-        "777", "298", revision=_TOTALSEG_SUBTASK_V2
-    ),
-    "totalsegmentator-headneck-bones-vessels": _totalsegmentator_subtask(
-        "776", "298", revision=_TOTALSEG_SUBTASK_V2
-    ),
-    "totalsegmentator-headneck-muscles": _totalsegmentator_subtask(
-        "778", "779", "298", revision=_TOTALSEG_SUBTASK_V2
-    ),
-    "totalsegmentator-hip-implant": _totalsegmentator_subtask(
-        "260", "298", revision=_TOTALSEG_SUBTASK_V2
-    ),
+    "totalsegmentator-craniofacial-structures": _totalsegmentator_subtask("115", "298"),
+    "totalsegmentator-head-glands-cavities": _totalsegmentator_subtask("775", "298"),
+    "totalsegmentator-head-muscles": _totalsegmentator_subtask("777", "298"),
+    "totalsegmentator-headneck-bones-vessels": _totalsegmentator_subtask("776", "298"),
+    "totalsegmentator-headneck-muscles": _totalsegmentator_subtask("778", "779", "298"),
+    "totalsegmentator-hip-implant": _totalsegmentator_subtask("260", "298"),
     "totalsegmentator-kidney-cysts": _totalsegmentator_subtask("789", "298"),
     "totalsegmentator-liver-lesions": _totalsegmentator_subtask("591", "297"),
     "totalsegmentator-liver-lesions-mr": _totalsegmentator_subtask("589", "852"),
     "totalsegmentator-liver-segments": _totalsegmentator_subtask("570", "298"),
     "totalsegmentator-liver-segments-mr": _totalsegmentator_subtask("576", "852"),
-    "totalsegmentator-lung-nodules": _totalsegmentator_subtask(
-        "913", "298", revision=_TOTALSEG_SUBTASK_V2
-    ),
-    "totalsegmentator-lung-vessels": _totalsegmentator_subtask(
-        "117", "297", revision=_TOTALSEG_SUBTASK_V2
-    ),
+    "totalsegmentator-lung-nodules": _totalsegmentator_subtask("913", "298"),
+    "totalsegmentator-lung-vessels": _totalsegmentator_subtask("117", "297"),
     "totalsegmentator-mr": _totalsegmentator_subtask("850", "851", "852", "853"),
-    "totalsegmentator-oculomotor-muscles": _totalsegmentator_subtask(
-        "351", "298", revision=_TOTALSEG_SUBTASK_V2
-    ),
+    "totalsegmentator-oculomotor-muscles": _totalsegmentator_subtask("351", "298"),
     "totalsegmentator-pleural-effusion": _totalsegmentator_subtask("315", "298"),
-    "totalsegmentator-teeth": _totalsegmentator_subtask(
-        "113", "115", "298", revision=_TOTALSEG_SUBTASK_V2
-    ),
+    "totalsegmentator-teeth": _totalsegmentator_subtask("113", "115", "298"),
     "totalsegmentator-trunk-cavities": _totalsegmentator_subtask("343"),
-    "totalsegmentator-ventricle-parts": _totalsegmentator_subtask(
-        "552", "298", revision=_TOTALSEG_SUBTASK_V2
-    ),
-    "totalsegmentator-vertebrae-body": _totalsegmentator_subtask(
-        "305", revision=_TOTALSEG_SUBTASK_V2
-    ),
+    "totalsegmentator-ventricle-parts": _totalsegmentator_subtask("552", "298"),
+    "totalsegmentator-vertebrae-body": _totalsegmentator_subtask("305"),
     "totalsegmentator-vertebrae-mr": _totalsegmentator_subtask("756"),
     "unest": _HubSource(
         "MedMLX/unest-renal-ct-mlx", revision="356ff220f6802d88f2ed549532077a11a45e18f4"
+    ),
+    "unigradicon": _HubSource(
+        "MedMLX/unigradicon-mlx", filename="unigradicon.safetensors",
+        revision="d34d3c86e96ac1f2def6d3abce541fbb96f5a53a",
     ),
 }
 _NO_AUTOMATIC_WEIGHTS = frozenset({"medgemma", "medgemma-2", "mrsegmentator"})

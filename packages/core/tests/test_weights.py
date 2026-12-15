@@ -740,44 +740,43 @@ def test_siam_v4_selective_allow_patterns_and_offline_reuse(
     assert weights_dir("siam-v4") == folder
 
 
-_TS_PIN_V1 = "fb1ec3f3be38ad0c0cb32250268a54de5a78d064"
-_TS_PIN_V2 = "08028519c8f6e74feb31fe029521d7a65bed0af1"
+_TS_PIN = "08028519c8f6e74feb31fe029521d7a65bed0af1"
 
 
-@pytest.mark.parametrize(("model_id", "folders", "expected_pin"), [
-    ("totalsegmentator-mr", ("850", "851", "852", "853"), _TS_PIN_V1),
-    ("totalsegmentator-liver-segments", ("570", "298"), _TS_PIN_V1),
-    ("totalsegmentator-liver-segments-mr", ("576", "852"), _TS_PIN_V1),
-    ("totalsegmentator-liver-lesions", ("591", "297"), _TS_PIN_V1),
-    ("totalsegmentator-liver-lesions-mr", ("589", "852"), _TS_PIN_V1),
-    ("totalsegmentator-cerebral-bleed", ("150", "298"), _TS_PIN_V1),
-    ("totalsegmentator-pleural-effusion", ("315", "298"), _TS_PIN_V1),
-    ("totalsegmentator-vertebrae-mr", ("756",), _TS_PIN_V1),
-    ("totalsegmentator-kidney-cysts", ("789", "298"), _TS_PIN_V1),
-    ("totalsegmentator-trunk-cavities", ("343",), _TS_PIN_V1),
-    ("totalsegmentator-body", ("299", "300"), _TS_PIN_V2),
-    ("totalsegmentator-body-mr", ("597", "598"), _TS_PIN_V2),
-    ("totalsegmentator-lung-vessels", ("117", "297"), _TS_PIN_V2),
-    ("totalsegmentator-lung-nodules", ("913", "298"), _TS_PIN_V2),
-    ("totalsegmentator-head-glands-cavities", ("775", "298"), _TS_PIN_V2),
-    ("totalsegmentator-head-muscles", ("777", "298"), _TS_PIN_V2),
-    ("totalsegmentator-headneck-bones-vessels", ("776", "298"), _TS_PIN_V2),
-    ("totalsegmentator-headneck-muscles", ("778", "779", "298"), _TS_PIN_V2),
-    ("totalsegmentator-oculomotor-muscles", ("351", "298"), _TS_PIN_V2),
-    ("totalsegmentator-craniofacial-structures", ("115", "298"), _TS_PIN_V2),
-    ("totalsegmentator-abdominal-muscles", ("952", "300"), _TS_PIN_V2),
-    ("totalsegmentator-ventricle-parts", ("552", "298"), _TS_PIN_V2),
-    ("totalsegmentator-hip-implant", ("260", "298"), _TS_PIN_V2),
-    ("totalsegmentator-breasts", ("527",), _TS_PIN_V2),
-    ("totalsegmentator-vertebrae-body", ("305",), _TS_PIN_V2),
-    ("totalsegmentator-teeth", ("113", "115", "298"), _TS_PIN_V2),
+@pytest.mark.parametrize(("model_id", "folders"), [
+    ("totalsegmentator-mr", ("850", "851", "852", "853")),
+    ("totalsegmentator-liver-segments", ("570", "298")),
+    ("totalsegmentator-liver-segments-mr", ("576", "852")),
+    ("totalsegmentator-liver-lesions", ("591", "297")),
+    ("totalsegmentator-liver-lesions-mr", ("589", "852")),
+    ("totalsegmentator-cerebral-bleed", ("150", "298")),
+    ("totalsegmentator-pleural-effusion", ("315", "298")),
+    ("totalsegmentator-vertebrae-mr", ("756",)),
+    ("totalsegmentator-kidney-cysts", ("789", "298")),
+    ("totalsegmentator-trunk-cavities", ("343",)),
+    ("totalsegmentator-body", ("299", "300")),
+    ("totalsegmentator-body-mr", ("597", "598")),
+    ("totalsegmentator-lung-vessels", ("117", "297")),
+    ("totalsegmentator-lung-nodules", ("913", "298")),
+    ("totalsegmentator-head-glands-cavities", ("775", "298")),
+    ("totalsegmentator-head-muscles", ("777", "298")),
+    ("totalsegmentator-headneck-bones-vessels", ("776", "298")),
+    ("totalsegmentator-headneck-muscles", ("778", "779", "298")),
+    ("totalsegmentator-oculomotor-muscles", ("351", "298")),
+    ("totalsegmentator-craniofacial-structures", ("115", "298")),
+    ("totalsegmentator-abdominal-muscles", ("952", "300")),
+    ("totalsegmentator-ventricle-parts", ("552", "298")),
+    ("totalsegmentator-hip-implant", ("260", "298")),
+    ("totalsegmentator-breasts", ("527",)),
+    ("totalsegmentator-vertebrae-body", ("305",)),
+    ("totalsegmentator-teeth", ("113", "115", "298")),
 ])
 def test_totalsegmentator_subtask_selects_only_its_folders(
     cache: Path, monkeypatch: pytest.MonkeyPatch,
-    model_id: str, folders: tuple[str, ...], expected_pin: str,
+    model_id: str, folders: tuple[str, ...],
 ) -> None:
-    pinned = pinned_revision(model_id)
-    assert pinned == expected_pin
+    expected_pin = _TS_PIN
+    assert pinned_revision(model_id) == expected_pin
     assert weights_repo(model_id) == "MedMLX/totalsegmentator-mlx"
     required = [*(f"{folder}/fold_0/checkpoint_final/weights.safetensors" for folder in folders)]
     unrelated = "291/fold_0/checkpoint_final/weights.safetensors"
