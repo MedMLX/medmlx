@@ -160,29 +160,63 @@ which can cause swapping or failure. The table lists each model's declared peak.
 <!-- memory-table:start -->
 | Model | Peak MLX memory |
 | :--- | ---: |
-| `siam` | 16.0 GB |
-| `nnunet-pancreas` | 14.5 GB |
+| `merlin-report` | 16.0 GB |
 | `mlx-reason-ct` | 12.5 GB |
-| `mlx-generate-ctmr-ct`, `synthseg` | 11.6 GB |
-| `mlx-segment-ctmr` | 11.0 GB |
-| `mlx-generate-ctmr-mr`, `mlx-generate-ctmr-mr-brain` | 8.7 GB |
-| `nnunet-brats2021`, `swin-unetr` | 7.5 GB |
-| `unest` | 7.3 GB |
-| `lung-nodule`, `mlx-segment-ct` | 6.0 GB |
+| `siam-v4` | 9.9 GB |
+| `nnunet-enhance-pet-1-6k-ct` | 9.2 GB |
+| `siam` | 8.7 GB |
+| `mlx-generate-ctmr-ct` | 8.6 GB |
+| `synthseg` | 7.8 GB |
+| `mlx-generate-ctmr-mr`, `nnunet-brats2021` | 7.5 GB |
+| `nnunet-pancreas` | 7.2 GB |
+| `mlx-generate-ctmr-mr-brain`, `nnunet-toothfairy3` | 7.0 GB |
+| `swin-unetr` | 6.3 GB |
+| `nninteractive` | 6.2 GB |
+| `nnunet-duke-liver` | 6.0 GB |
+| `lung-nodule` | 5.9 GB |
 | `nnunet-liver` | 5.6 GB |
-| `sam3` | 5.4 GB |
-| `lesiondiffusion` | 5.2 GB |
+| `lesiondiffusion` | 5.4 GB |
+| `mlx-segment-ctmr` | 5.2 GB |
 | `totalsegmentator` | 5.0 GB |
-| `nnunet-autopet` | 4.8 GB |
-| `segresnet-renal-cect` | 4.1 GB |
-| `biomedparse-v2` | 3.9 GB |
-| `fdg-pet-ct` | 2.8 GB |
-| `musclemap` | 2.4 GB |
-| `medsam2` | 1.3 GB |
+| `nnunet-autopet`, `nnunet-spider`, `nnunet-toothfairy2`, `nnunet-verse2020` | 4.8 GB |
+| `nnunet-mama-mia` | 4.7 GB |
+| `nnunet-ctspine1k`, `nnunet-msd-spleen` | 4.5 GB |
+| `nnunet-aortaseg2024`, `sam3` | 4.4 GB |
+| `nnunet-lld-mmri`, `nnunet-msd-colon`, `nnunet-promise12` | 4.3 GB |
+| `nnunet-amos2022`, `nnunet-crossmoda2022-cet1`, `nnunet-flare2022` | 4.2 GB |
+| `nnunet-word` | 4.1 GB |
+| `multigradicon`, `nnunet-curvas`, `nnunet-imagecas`, `nnunet-kits2023`, `nnunet-nih-pancreas-ct`, `unest`, `unigradicon` | 4.0 GB |
+| `biomedparse-v2`, `nnunet-mrbrains2018`, `nnunet-verse2019` | 3.9 GB |
+| `nnunet-adrenal-acc-ki67`, `nnunet-aiib2023`, `nnunet-cirrmri600`, `nnunet-kits2019`, `nnunet-kits2021`, `nnunet-lidc-idri`, `nnunet-nsclc-radiomics` | 3.7 GB |
+| `mlx-segment-ct` | 3.6 GB |
+| `nnunet-atm2022`, `nnunet-autopet2023`, `nnunet-brain-mets-lung-mri`, `nnunet-brats2024-men-rt`, `nnunet-fedbca`, `nnunet-mnms` | 3.5 GB |
+| `nnunet-nci-isbi2013`, `nnunet-veela` | 3.4 GB |
+| `nnunet-hepaticvessel`, `totalsegmentator-hip-implant`, `totalsegmentator-lung-nodules`, `totalsegmentator-ventricle-parts` | 3.3 GB |
+| `nnunet-atlas2023-liver`, `nnunet-atriaseg2018`, `nnunet-brats2024-goat`, `nnunet-ribfrac`, `nnunet-topcow2024`, `totalsegmentator-body-mr` | 3.2 GB |
+| `nnunet-btcv`, `nnunet-covid-19-20`, `nnunet-kipa2022`, `nnunet-mre-bowel`, `nnunet-trials2025-task3`, `totalsegmentator-abdominal-muscles` | 3.1 GB |
+| `nnunet-atlas2022-stroke`, `nnunet-brats2024-ped`, `nnunet-care2025-whs`, `nnunet-msd-prostate`, `nnunet-segthor`, `totalsegmentator-headneck-bones-vessels`, `totalsegmentator-headneck-muscles` | 3.0 GB |
+| `nnunet-tom500`, `totalsegmentator-cerebral-bleed`, `totalsegmentator-craniofacial-structures`, `totalsegmentator-oculomotor-muscles` | 2.9 GB |
+| `nnunet-aeropath`, `nnunet-brats2024-gli`, `nnunet-pddca`, `nnunet-wmh2017`, `segresnet-renal-cect`, `totalsegmentator-head-muscles`, `totalsegmentator-lung-vessels`, `totalsegmentator-teeth` | 2.8 GB |
+| `nnunet-panorama`, `totalsegmentator-liver-lesions`, `totalsegmentator-liver-segments` | 2.7 GB |
+| `nnunet-msd-braintumour`, `totalsegmentator-kidney-cysts` | 2.6 GB |
+| `totalsegmentator-head-glands-cavities`, `totalsegmentator-mr` | 2.5 GB |
+| `musclemap`, `nnunet-isles2022`, `totalsegmentator-liver-lesions-mr`, `totalsegmentator-vertebrae-mr` | 2.4 GB |
+| `nnunet-hanseg-ct`, `totalsegmentator-body`, `totalsegmentator-breasts`, `totalsegmentator-trunk-cavities`, `totalsegmentator-vertebrae-body` | 2.3 GB |
+| `nnunet-parse2022`, `totalsegmentator-pleural-effusion` | 2.2 GB |
+| `nnunet-chaos-mri`, `nnunet-emidec`, `nnunet-msd-heart` | 2.1 GB |
+| `nnunet-brats2024-met`, `nnunet-msd-lung` | 2.0 GB |
+| `merlin`, `merlin-five-year`, `nnunet-brats2024-africa`, `nnunet-mouse-tumor-ct` | 1.9 GB |
+| `totalsegmentator-liver-segments-mr` | 1.8 GB |
+| `nnunet-acdc`, `nnunet-upenn-gbm` | 1.7 GB |
+| `nnunet-cc-tumor-heterogeneity` | 1.5 GB |
+| `fdg-pet-ct`, `nnunet-soft-tissue-sarcoma` | 1.4 GB |
+| `biomedclip`, `medsam2` | 1.3 GB |
 | `flexray` | 1.2 GB |
-| `radimagenet-inceptionresnetv2` | 0.5 GB |
-| `flexible-unet` | 0.3 GB |
-| `mlxradiomics`, `radimagenet-densenet121`, `radimagenet-inceptionv3`, `radimagenet-resnet50` | 0.2 GB |
+| `nnunet-msd-hippocampus` | 0.8 GB |
+| `flexible-unet`, `merlin-text` | 0.7 GB |
+| `radimagenet-inceptionresnetv2` | 0.4 GB |
+| `mlxradiomics`, `radimagenet-inceptionv3`, `radimagenet-resnet50` | 0.2 GB |
+| `radimagenet-densenet121` | 0.1 GB |
 
 Models without a declared peak (`mrsegmentator`, `nnunet`, `reason-ct-tools`, `segment-radiomics`) record their measured peak after each run, and `medmlx describe` reports it.
 <!-- memory-table:end -->
