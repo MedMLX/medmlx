@@ -27,4 +27,3 @@ data/
 *.nii.gz
 *.dcm
 .DS_Store
-.gitnexus/
