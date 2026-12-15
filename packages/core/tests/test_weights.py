@@ -682,7 +682,7 @@ def test_merlin_and_siam_use_exact_pinned_revisions(
     cache: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     expected = [
-        ("merlin", "MedMLX/merlin", "1fc7897d1c4b7cef386a99eea06976a2eb60ce67"),
+        ("merlin", "MedMLX/merlin", "d2fbc0daf032abf4bfabeef974ddf0459b67a029"),
         ("siam", "MedMLX/siam", "43c680354278888fd96b6ba7479522a60b468f8c"),
     ]
     for model_id, repo, expected_pin in expected:

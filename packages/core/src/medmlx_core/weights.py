@@ -144,7 +144,16 @@ _SOURCES = {
         "MedMLX/medsam2-ct-lesion-mlx", revision="2ff9749e8b79f41e0ed913b38b1b9e6e6534413d"
     ),
     "merlin": _HubSource(
-        "MedMLX/merlin", revision="1fc7897d1c4b7cef386a99eea06976a2eb60ce67"
+        "MedMLX/merlin", revision="d2fbc0daf032abf4bfabeef974ddf0459b67a029"
+    ),
+    "merlin-five-year": _HubSource(
+        "MedMLX/merlin-five-year", revision="bc898552d15624941ee85c9d974ae724cde58b3a"
+    ),
+    "merlin-report": _HubSource(
+        "MedMLX/merlin-report", revision="d3573de2bdb1f566b04b78d2c9c73d61a5e892dc"
+    ),
+    "merlin-text": _HubSource(
+        "MedMLX/merlin-text", revision="421b4b200da009eb65ae9bb0a9cf63d953fdc253"
     ),
     "mlx-generate-ctmr-ct": _HubSource(
         "MedMLX/mlx-generate-ctmr", "ct", "model.safetensors",
