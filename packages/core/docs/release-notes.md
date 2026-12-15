@@ -1,5 +1,17 @@
 # medmlx-core release notes
 
+## 0.3.8
+
+Pins the weights for the new nnU-Net, TotalSegmentator, Merlin, SIAM, BiomedCLIP, uniGradICON and nnInteractive models, and caps MLX's buffer cache by default.
+
+### Highlights
+- **Weights for the new models.** Pins the 76 DKFZ nnU-Net Model Hub checkpoints, the TotalSegmentator v2 MRI model and 25 subtasks, the four Merlin models, SIAM, BiomedCLIP, uniGradICON, multiGradICON and nnInteractive, so `nnunet-mlx` 0.12.0, `totalsegmentator-mlx` 0.5.0, `merlin-mlx` 0.2.0 and the new runtimes download them on first use.
+- **Bounded MLX cache.** `import_mlx()` caps MLX's free-buffer cache according to host memory, so freed buffers no longer inflate a process's footprint between windows and cases. Set `MEDMLX_MLX_CACHE_LIMIT_MB` to a size in MiB, or to `off`, to change it.
+- **Faster NIfTI input and output.** `read_volume()` opens each file once, and large volumes are reordered and written in slabs instead of one full-size copy.
+
+### Upgrade notes
+- **Removed modules.** `medmlx_core.graph`, `medmlx_core.registration` and `volume_workspace.restored_argmax` are removed; no published MedMLX runtime uses them.
+
 ## 0.3.7
 
 Adds shared Metal primitives for 2D and 3D vision models, speeds up NIfTI streaming and sliding-window inference, registers three nnU-Net weight bundles, and removes the PyTorch conversion extra.
