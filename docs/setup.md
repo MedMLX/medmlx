@@ -1,21 +1,15 @@
 # Automatic weights and readiness
 
-## Install and run
+## Model weights
 
 This page describes the published release. See the
 [PyPI documentation](https://pypi.org/project/medmlx/) for the published package
 and the [release notes](release-notes.md) for source-only features.
 
-Install the latest published CLI and MCP server with the bundled model families:
-
-```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
-```
-
-For a Python project, use `uv add "medmlx[all,mcp]"`. Choose `segment`,
-`generate` or `vision` instead of `all` for a smaller installation.
-`medgemma` and `medgemma-2` are not included in `all` and install separately
-with [`med-vlm-mlx`](medvlm-bridge.md). No runtime repositories need to be cloned.
+Install the [CLI and MCP server](../README.md#install) or add MedMLX to a
+[Python project](../README.md#python). You can choose a smaller
+[model group](models.md#package-options). MedGemma requires a separate
+[`med-vlm-mlx` installation](medvlm-bridge.md).
 
 Most models download their weights on first use to
 `~/.cache/medmlx/<model_id>`. To use a local copy, pass its folder as

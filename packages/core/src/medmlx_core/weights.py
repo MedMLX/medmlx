@@ -90,9 +90,12 @@ class _HubSource:
     allow_patterns: tuple[str, ...] = ()
 
 
-def _nnunet_hub(task: str, dataset: str, revision: str) -> _HubSource:
+def _nnunet_hub(
+    task: str, dataset: str, revision: str,
+    *, variant: str = "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+) -> _HubSource:
     """Select the full-training-set checkpoint without downloading the CV folds."""
-    folder = f"{dataset}/nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres"
+    folder = f"{dataset}/{variant}"
     checkpoint = "fold_all/checkpoint_final.safetensors"
     return _HubSource(
         f"MIC-DKFZ/nnUNet_{task}", subfolder=folder, filename=checkpoint, revision=revision,
@@ -143,6 +146,10 @@ _SOURCES = {
     "mlx-segment-ctmr": _HubSource(
         "MedMLX/vista3d-ctmr-mlx", revision="f94d15a85b45c9fd4f179d21989a771f2b226d2d"
     ),
+    "nnunet-aortaseg2024": _nnunet_hub(
+        "aortaseg2024", "Dataset021_CTAAorta", "da6e5bf581f58bad6542421597c50d7000facb38",
+        variant="nnUNetTrainerNoMirroring__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
     "nnunet-atlas2023-liver": _nnunet_hub(
         "atlas2023-liver", "Dataset097_atlas_bourgogne", "7710a8f5ceeeabfe5025dfedc9ac6ae97a59996c",
     ),
@@ -155,11 +162,49 @@ _SOURCES = {
     "nnunet-hepaticvessel": _nnunet_hub(
         "msd-hepaticvessel", "Dataset008_HepaticVessel", "df887f3a3be3b7a3cc396cfc68556658573c2736",
     ),
+    "nnunet-imagecas": _nnunet_hub(
+        "imagecas", "Dataset175_ImageCAS", "de476001c2d4709bf2067826fd75986420788fe6",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-isles2022": _nnunet_hub(
+        "isles2022", "Dataset059_ISLES2022", "3f54edfa81d380830a0e50af999bbb2096e69648",
+        variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    "nnunet-kipa2022": _nnunet_hub(
+        "kipa2022", "Dataset104_kipa22", "e96713acbe19bc315e7ac682c96a10dcfec1b4b6",
+    ),
+    "nnunet-kits2023": _nnunet_hub(
+        "kits2023", "Dataset220_KiTS2023", "85ce6e4caf808257579ffcc7d0b1d28181b53eea",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
     "nnunet-liver": _HubSource(
         "MedMLX/nnunet-liver-mlx", revision="efdb43a4944f5e9deb7890b8a122218972685fee"
     ),
+    "nnunet-mama-mia": _nnunet_hub(
+        "mama-mia", "Dataset094_MAMA_MIA", "aec34399857bd1d7961ebe840b95179ec9495d31",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-mnms": _nnunet_hub(
+        "mnms", "Dataset101_MnMs1_SA", "56982933db7409484fec52bbfc4acf7627f7b44e",
+    ),
     "nnunet-pancreas": _HubSource(
         "MedMLX/nnunet-pancreas-mlx", revision="d343c069000c65e20bf74cb8cba3f4867cbcb557"
+    ),
+    "nnunet-panorama": _nnunet_hub(
+        "panorama", "Dataset147_PANORAMA", "d348a65ed375e28cde517514bcfc117fcc41f485",
+        variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    "nnunet-parse2022": _nnunet_hub(
+        "parse2022", "Dataset110_Parse22", "1b30394595ec0d37d52631840e2839c4867c4c47",
+        variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    "nnunet-spider": _nnunet_hub(
+        "spider", "Dataset116_spider", "866f0d7f5374b6380e45bdbb04aee13126635989",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-topcow2024": _nnunet_hub(
+        "topcow2024", "Dataset244_TopCoW24", "081fab12cb7874103edf10826ecbf3ce318366e9",
+        variant="nnUNetTrainer_onlyMirror01__nnUNetResEncUNetMPlans__3d_fullres",
     ),
     "nnunet-veela": _nnunet_hub(
         "veela", "Dataset164_VEELA2025", "552934d9fb8b694d1716f46d062b475f30f3f4a0",

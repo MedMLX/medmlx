@@ -10,16 +10,10 @@ also covers unreleased changes; see the [release notes](release-notes.md#unrelea
 
 You need macOS on Apple Silicon, Python 3.13, Metal, and
 [uv](https://docs.astral.sh/uv/getting-started/installation/). If uv is missing,
-install it with `brew install uv`. Install the released Python package with MCP
-and all model families:
+install it with `brew install uv`. [Install MedMLX with MCP](../README.md#install).
+For a smaller install, choose a [model group](models.md#package-options) and keep `mcp`.
 
-```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
-```
-
-Use `segment`, `generate`, or `vision` in place of `all` for a smaller install.
-Find the absolute path to uv's installed `medmlx` executable and check that
-environment before connecting a client:
+Find the executable and check its environment before connecting a client.
 
 ```sh
 MEDMLX="$(uv tool dir --bin)/medmlx"

@@ -62,6 +62,6 @@ clean:
 	rm -rf .pytest_cache .ruff_cache .mypy_cache htmlcov .coverage
 	find . -name .venv -prune -o -type d -name __pycache__ -prune -exec rm -rf {} +
 
-# Rebuild the README memory table from the model versions uv.lock resolves.
+# Rebuild the memory table in docs/models.md from the versions uv.lock resolves.
 readme-memory:
 	uv run --locked --isolated --extra all --extra mcp python tools/readme_memory.py

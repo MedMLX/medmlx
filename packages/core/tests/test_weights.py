@@ -340,25 +340,79 @@ def test_ct_download_includes_separate_mask_bundle_for_offline_setup(
     assert (ct.parent / "mask" / "model.safetensors").is_file()
 
 
-@pytest.mark.parametrize(("model_id", "task", "dataset"), [
-    ("nnunet-hepaticvessel", "msd-hepaticvessel", "Dataset008_HepaticVessel"),
-    ("nnunet-veela", "veela", "Dataset164_VEELA2025"),
-    ("nnunet-atlas2023-liver", "atlas2023-liver", "Dataset097_atlas_bourgogne"),
+@pytest.mark.parametrize(("model_id", "task", "dataset", "variant"), [
+    (
+        "nnunet-aortaseg2024", "aortaseg2024", "Dataset021_CTAAorta",
+        "nnUNetTrainerNoMirroring__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-hepaticvessel", "msd-hepaticvessel", "Dataset008_HepaticVessel",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-veela", "veela", "Dataset164_VEELA2025",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-atlas2023-liver", "atlas2023-liver", "Dataset097_atlas_bourgogne",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-panorama", "panorama", "Dataset147_PANORAMA",
+        "nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    (
+        "nnunet-kits2023", "kits2023", "Dataset220_KiTS2023",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-kipa2022", "kipa2022", "Dataset104_kipa22",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-topcow2024", "topcow2024", "Dataset244_TopCoW24",
+        "nnUNetTrainer_onlyMirror01__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-parse2022", "parse2022", "Dataset110_Parse22",
+        "nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    (
+        "nnunet-spider", "spider", "Dataset116_spider",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-mnms", "mnms", "Dataset101_MnMs1_SA",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-imagecas", "imagecas", "Dataset175_ImageCAS",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-isles2022", "isles2022", "Dataset059_ISLES2022",
+        "nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    (
+        "nnunet-mama-mia", "mama-mia", "Dataset094_MAMA_MIA",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
 ])
 def test_nnunet_hub_selects_only_the_named_full_training_checkpoint(
-    cache: Path, monkeypatch: pytest.MonkeyPatch, model_id: str, task: str, dataset: str,
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+    model_id: str, task: str, dataset: str, variant: str,
 ) -> None:
     pinned = pinned_revision(model_id)
     assert pinned is not None
     repo = f"MIC-DKFZ/nnUNet_{task}"
-    prefix = f"{dataset}/nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres"
+    prefix = f"{dataset}/{variant}"
     checkpoint = "fold_all/checkpoint_final.safetensors"
     required = ["plans.json", "dataset.json", checkpoint]
     calls: list[bool] = []
     hub(monkeypatch, files(
         *(f"{prefix}/{item}" for item in required),
         f"{prefix}/fold_0/checkpoint_final.safetensors",
-        f"{dataset}/nnUNetTrainer__nnUNetPlans__3d_fullres/{checkpoint}",
+        f"{dataset}/nnUNetTrainer__nnUNetResEncUNetXLPlans__3d_fullres/{checkpoint}",
         calls=calls, expected_revision=pinned,
     ), repo, revision=pinned)
     folder = weights_dir(model_id)

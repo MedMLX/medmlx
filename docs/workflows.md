@@ -1,0 +1,162 @@
+# Workflows
+
+Use the [sample CT](../README.md#segment-a-sample-ct) for the radiomics examples.
+
+## Command arguments
+
+- `KEY=VALUE` pairs take the argument names `describe` lists. Values are converted to the
+  declared types. Pass lists and other JSON values as `KEY:=JSON`, for example
+  `points:='[[120, 140, 60]]'`. `--arguments FILE` reads them from a JSON file.
+- Relative paths resolve against the current folder, or against `--root`.
+- `check` verifies Metal, arguments and input paths. A known blocker returns exit code 1.
+
+## Segment organs and extract radiomics
+
+```sh
+medmlx run segment-radiomics image_path=ct.nii.gz structure=liver output_dir=liver-radiomics
+```
+
+The new output directory contains the source-grid mask, a feature CSV and a JSON report.
+For several structures, pass a list. Each CSV row contains the case ID, structure name,
+mask label and features. The case ID defaults to the input filename stem.
+
+```sh
+medmlx run segment-radiomics image_path=ct.nii.gz 'structure:=["liver","spleen"]' case_id=case01 output_dir=organ-radiomics
+```
+
+Use `params_path=settings.yaml` to select features and extraction settings.
+
+## Train nnU-Net
+
+`medmlx train nnunet --arguments train.json` streams progress to stderr. For example,
+a dataset with cases named `case0` through `case3` can use this training file.
+
+```json
+{
+  "dataset_dir": "dataset", "model_dir": "model", "work_dir": "training",
+  "device": "mlx", "configuration": "2d", "epochs": 10,
+  "split": {
+    "mode": "explicit", "training_case_ids": ["case0", "case1", "case2"],
+    "validation_case_ids": ["case3"]
+  }
+}
+```
+
+Press Ctrl-C once to request a stop. The command waits for the trainer and reports
+the saved epochs. Run `medmlx train nnunet --arguments train.json --resume` with
+the same working directory and settings to continue from the saved checkpoint.
+
+## Inspect a result
+
+```python
+import medmlx
+
+result = medmlx.run(
+    "mlx-segment-ct",
+    image_path="ct.nii.gz",
+    output_dir="segment-ct",
+    root="/path/to/medmlx-work",
+)
+result.outputs["mask"]    # path by role
+result.artifacts["mask"]  # kind, coordinate space and labels of that file
+result.summarize("mask")  # each label's name, voxel count and volume in mL
+```
+
+`result.job` holds the full job record, including `log_tail`.
+
+## Reuse a model across cases
+
+For cases that arrive individually, open a session and submit each case to the
+same worker. The loader runs once and the worker releases its weights on exit.
+
+```python
+import medmlx
+
+with medmlx.open_session("flexible-unet") as model:
+    for frame, destination in incoming_frames:
+        case = model.submit(image_path=frame, output_dir=destination)
+        print(case.outputs if case.ok else case.error)
+```
+
+## Prepare a DICOM cohort
+
+For [a folder of studies](mcp.md#prepare-a-dicom-cohort), check which
+studies have all three renal CT phases on the same grid. Review the report
+before converting eligible studies into a new directory.
+
+```sh
+medmlx discover-cohort segresnet-renal-cect studies
+medmlx prepare-cohort segresnet-renal-cect studies prepared
+```
+
+Python and MCP expose `discover_cohort` and `prepare_cohort`. Preparation writes
+NIfTI files and a list of run arguments. Inference is a separate step.
+
+## Run a cohort
+
+Submit the full list of cases to a model with a cohort loader. MedMLX processes
+them in order and loads the model once per batch of up to 256 cases. Set
+`batch_size` to use smaller batches. A failed case leaves the rest of the run
+intact.
+
+```python
+import medmlx
+
+with medmlx.start_cohort(
+    "nnunet-liver",
+    cases=[
+        {"case_id": "CT-A", "image_path": "ct-a.nii.gz", "output_dir": "out-a"},
+        {"case_id": "CT-B", "image_path": "ct-b.nii.gz", "output_dir": "out-b"},
+    ],
+    checkpoint_dir="study-state",
+    csv_path="study.csv",
+) as cohort:
+    for event in cohort.progress():
+        print(event["percent"], event["failed"], event["eta_seconds"])
+    for case in cohort.wait().cases:
+        print(case.case_id, case.outputs if case.ok else case.error)
+```
+
+For the CLI, save the array above as `cases.json`. Progress goes to standard
+error as JSON lines. Standard output holds the final JSON result. The command
+exits with code 1 if any case failed.
+
+```sh
+medmlx cohort nnunet-liver --cases cases.json --checkpoint-dir study-state --csv study.csv --progress
+```
+
+Checkpoints and CSV export are optional. Use a separate output location for
+each case and an empty checkpoint directory for a new study. MedMLX saves each
+outcome as it finishes. Exiting the Python context early cancels the worker.
+
+- After an interruption, repeat the command with `--resume` (`resume=True`).
+  MedMLX runs unfinished cases and retains recorded failures.
+- To retry failures, correct their inputs in place and use `--retry-failed`
+  (`retry_failed=True`). This also runs any unfinished cases.
+- Keep the same case list, order and model settings. Resume checks file sizes
+  and modification times for explicit weights and completed cases' inputs and
+  outputs. Missing outputs put the case back in the queue. Detected changes
+  stop the run for review.
+
+The CSV has one row per case in input order. It includes the unique string
+`case_id` (or the zero-based index), status, attempt count, cumulative case
+time in seconds, errors, output paths and measurements the model reports.
+Nested results become columns such as `details.volume_ml`. Lists stay in JSON
+cells. A resumed run can update its own unchanged CSV. Choose another filename
+to keep an edited copy.
+
+## Review segmentation masks
+
+With the `all` extra, [check a cohort of 3D NIfTI masks](mcp.md#review-segmentation-masks)
+against their source images. Save the completed cohort job and reuse the
+same case list.
+
+```sh
+medmlx cohort nnunet-liver --cases cases.json > job.json
+medmlx qc-cohort --cases cases.json --job job.json --output-dir review
+```
+
+Python and MCP expose `qc_cohort`. The new directory contains measurements
+in `qc.csv`, the full report in `qc.json` and PNGs for flagged cases with
+compatible grids. To review existing files directly, omit `--job` and give
+each case an `image_path` and a `mask_path`.

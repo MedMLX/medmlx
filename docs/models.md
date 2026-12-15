@@ -1,0 +1,192 @@
+# Models and memory
+
+<img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/gallery.jpg" alt="Outputs across CT, simulated FDG PET, radiographs, endoscopy and MRI" width="100%">
+
+[Image credits](https://medmlx.org/assets/hero/credits.html)
+
+## Models
+
+Run `medmlx models` to see which models are installed. Entries
+marked [dev](#development-models) require the development version of nnU-Net.
+
+| Model ID | Task | Input | Extra |
+| :--- | :--- | :--- | :--- |
+| `musclemap` | 113 muscle and bone structures | MRI, CT | segment |
+| `totalsegmentator` | Whole-body CT segmentation | CT | segment |
+| `mlx-segment-ct`, `mlx-segment-ctmr` | Automatic and point-prompted segmentation (VISTA-3D) | CT, MRI | segment |
+| `nnunet-liver`, `nnunet-pancreas`, `nnunet-autopet`, `nnunet-brats2021` | Organ and tumor segmentation (nnU-Net v2) | CT, PET/CT, brain MRI | segment |
+| `nnunet-hepaticvessel` | Hepatic vessels and liver tumors | Portal venous CT | segment (dev) |
+| `nnunet-veela` | Liver, hepatic veins and portal veins | Portal venous CT | segment (dev) |
+| `nnunet-atlas2023-liver` | Liver and tumor in hepatocellular carcinoma | Contrast-enhanced T1 MRI | segment (dev) |
+| `nnunet-aortaseg2024` | 23 aortic zones and arch, visceral and iliac branches | CTA | segment (dev) |
+| `nnunet-panorama` | PDAC, peripancreatic vessels, pancreas and ducts | Contrast CT | segment (dev) |
+| `nnunet-kits2023` | Kidneys, renal tumors and cysts | Contrast CT | segment (dev) |
+| `nnunet-kipa2022` | Renal veins, kidneys, renal arteries and tumors | Renal CTA | segment (dev) |
+| `nnunet-topcow2024` | 13 Circle of Willis cerebral artery segments | Brain CTA, MRA | segment (dev) |
+| `nnunet-parse2022` | Pulmonary arterial tree | CTPA | segment (dev) |
+| `nnunet-spider` | Lumbar vertebrae, intervertebral discs and spinal canal | Sagittal spine MRI | segment (dev) |
+| `nnunet-mnms` | Left ventricle cavity, myocardium and right ventricle | Short-axis cine MRI | segment (dev) |
+| `nnunet-imagecas` | Coronary arterial tree | Coronary CTA | segment (dev) |
+| `nnunet-isles2022` | Ischemic stroke lesions | ADC and DWI brain MRI | segment (dev) |
+| `nnunet-mama-mia` | Breast tumors | Three-phase breast DCE-MRI | segment (dev) |
+| `mrsegmentator` | Multi-organ MRI segmentation | MRI | segment |
+| `siam` | Whole-head segmentation from any MRI contrast or CT | Head MRI, CT | segment |
+| `siam-v4` | Whole-head tissue cascade (1 mm → 0.5 mm) and sub-region parcellation (SIAM v0.4) | Head MRI, CT | segment (dev) |
+| `synthseg` | Brain segmentation and parcellation | Brain MRI, CT | segment |
+| `medsam2` | Box-, point- or mask-prompted masks with propagation | NIfTI slices or volumes, frames | segment |
+| `sam3` | Text-, box- or point-prompted image segmentation | 2D images, video frames | segment |
+| `biomedparse-v2` | Text-prompted segmentation | 3D volumes, 2D images | segment |
+| `swin-unetr` | 13 abdominal organs | Contrast CT | segment |
+| `segresnet-renal-cect` | Renal arteries, veins, ureters, tumors and parenchyma | Arterial, venous and excretory CT | segment |
+| `unest` | Kidney cortex, medulla and collecting system | Arterial or portal venous CT | segment |
+| `flexray` | Radiograph anatomy | Radiographs | segment |
+| `flexible-unet` | Surgical tools | Endoscopy frames | segment |
+| `lung-nodule` | Lung nodule detection | Chest CT | vision |
+| `radimagenet-*` | Radiology image features | 2D images | vision |
+| `segment-radiomics` | Extract radiomics for one or more segmented organs | CT | segment, vision |
+| `mlxradiomics` | Radiomics features and voxel maps | Image and label mask | vision |
+| `mlx-reason-ct` | CT reports and question answering | CT | generate |
+| `reason-ct-tools` | Reason-CT with nodule detection and MedSAM2 masks | Chest CT | reason-tools |
+| `mlx-generate-ctmr-ct`, `-mr`, `-mr-brain` | Synthetic CT and MRI | Label maps or anatomy | generate |
+| `lesiondiffusion` | Synthetic CT lesions | CT and organ mask | generate |
+| `fdg-pet-ct` | Synthetic FDG PET (weight-free) | CT and labels | generate |
+| `medgemma-2` | MedGemma 2 E4B and 26B-A4B image-to-text | 2D images | [med-vlm-mlx](medvlm-bridge.md#medgemma-2) |
+| `medgemma` | MedGemma 1 and 1.5 image-to-text | 2D images | [med-vlm-mlx](medvlm-bridge.md) |
+
+Find the model packages in the [MedMLX organization](https://github.com/MedMLX).
+`medgemma`, `medgemma-2` and `mrsegmentator` require local weights.
+
+### Memory
+
+MedMLX runs one model at a time by default. `medmlx check` compares the estimated
+peak for your run with available memory. A run can still start with less memory,
+which can cause swapping or failure. The table lists each model's declared peak.
+
+<!-- memory-table:start -->
+| Model | Peak MLX memory |
+| :--- | ---: |
+| `siam` | 16.0 GB |
+| `nnunet-pancreas` | 14.5 GB |
+| `mlx-reason-ct` | 12.5 GB |
+| `mlx-generate-ctmr-ct`, `synthseg` | 11.6 GB |
+| `mlx-segment-ctmr` | 11.0 GB |
+| `mlx-generate-ctmr-mr`, `mlx-generate-ctmr-mr-brain` | 8.7 GB |
+| `nnunet-brats2021`, `swin-unetr` | 7.5 GB |
+| `unest` | 7.3 GB |
+| `lung-nodule`, `mlx-segment-ct` | 6.0 GB |
+| `nnunet-liver` | 5.6 GB |
+| `sam3` | 5.4 GB |
+| `lesiondiffusion` | 5.2 GB |
+| `totalsegmentator` | 5.0 GB |
+| `nnunet-autopet` | 4.8 GB |
+| `segresnet-renal-cect` | 4.1 GB |
+| `biomedparse-v2` | 3.9 GB |
+| `fdg-pet-ct` | 2.8 GB |
+| `musclemap` | 2.4 GB |
+| `medsam2` | 1.3 GB |
+| `flexray` | 1.2 GB |
+| `radimagenet-inceptionresnetv2` | 0.5 GB |
+| `flexible-unet` | 0.3 GB |
+| `mlxradiomics`, `radimagenet-densenet121`, `radimagenet-inceptionv3`, `radimagenet-resnet50` | 0.2 GB |
+
+Models without a declared peak (`mrsegmentator`, `nnunet`, `reason-ct-tools`, `segment-radiomics`) record their measured peak after each run, and `medmlx describe` reports it.
+<!-- memory-table:end -->
+
+Installing `med-vlm-mlx>=0.5.0` adds two models to the registry. The declared
+peaks depend on the variant.
+
+| Model | Variant | Peak MLX memory |
+| :--- | :--- | ---: |
+| `medgemma` | 1.5 4B | 4.5 GB |
+| `medgemma` | 27B | 18.0 GB |
+| `medgemma-2` | E4B | 6.6 GB |
+| `medgemma-2` | 26B-A4B | 16.9 GB |
+
+#### Development models
+
+The [nnU-Net development branch](https://github.com/MedMLX/nnunet-mlx/tree/dev)
+reports these measurements for models added after `nnunet-mlx` 0.11.0.
+
+| Model | Input | Peak MLX memory |
+| :--- | :--- | ---: |
+| `siam-v4` | 192×192×160 T1 MRI with the 0.5 mm `Head` pass | 13.6 GB |
+| `nnunet-spider` | 200×200×32 lumbar MRI slab | 4.8 GB |
+| `nnunet-mama-mia` | 256×200×48 three-channel MRI | 4.7 GB |
+| `nnunet-aortaseg2024` | 512×512×99 abdominal CT | 4.4 GB |
+| `nnunet-kits2023` | 512×512×99 abdominal CT | 4.1 GB |
+| `nnunet-imagecas` | 112×100×88 cardiac CT | 4.0 GB |
+| `nnunet-mnms` | 256×256×24 short-axis MRI | 3.5 GB |
+| `nnunet-veela` | 512×512×46 portal venous CT | 3.4 GB |
+| `nnunet-hepaticvessel` | 512×512×46 portal venous CT | 3.3 GB |
+| `nnunet-atlas2023-liver` | 320×260×72 contrast-enhanced T1 MRI | 3.2 GB |
+| `nnunet-topcow2024` | 112×112×72 brain ROI MRI | 3.2 GB |
+| `nnunet-kipa2022` | 256×180×50 renal CTA crop | 3.1 GB |
+| `nnunet-panorama` | 512×512×99 abdominal CT | 2.7 GB |
+| `nnunet-isles2022` | 240×240×155 two-channel brain MRI | 2.4 GB |
+| `nnunet-parse2022` | 240×200×170 chest CT | 2.2 GB |
+
+## Find a model
+
+Find CT segmentation models that declare a liver label and support cohorts.
+Use the returned IDs with `medmlx describe` and `medmlx run`.
+
+```sh
+medmlx models --task segmentation --modality CT --output-label liver --cohort
+```
+
+In Python, call `medmlx.list_models(task="segmentation", modality="CT", output_label="liver", cohort=True)`.
+The `query` filter searches model names, IDs, packages, tasks, summaries and
+declared output labels. Use `output_label` for a complete label name. Word order,
+case and separators are ignored, so `left kidney` matches `kidney_left` and
+excludes `kidney_cyst_left`. The `matched_labels` map gives label values and
+names. It is empty for a text-only match. Models that determine labels from
+prompts or local weights may have no declared labels.
+
+`--modality CT` includes models that also need other scans. To narrow the
+search to the scans on hand, pass one description per image. For example,
+find renal models for a single arterial CT in Hounsfield units (HU).
+
+```sh
+medmlx models --query renal --available-inputs \
+  '[{"modality":"CT","contrast":"enhanced","phase":"arterial","units":"HU"}]'
+```
+
+UNesT accepts one arterial or portal venous CT. Renal SegResNet needs arterial,
+venous and excretory CT together. Each `input_requirements` entry describes one
+alternative. All its images are required. Input filters skip models without
+declared requirements.
+
+With the `dicom` extra, [match scans in a DICOM folder](mcp.md#match-a-dicom-folder)
+by study. This reads headers and suggests inputs without converting files.
+
+```sh
+medmlx models --dicom-dir scans --query renal
+```
+
+In Python, use `medmlx.list_models(dicom_series=medmlx.list_dicom_series("scans"), query="renal")`.
+Review the proposed series, then use `medmlx describe` for the full requirements
+and `medmlx check` to check the arguments and converted files.
+
+## Package options
+
+Update the installed tool with `uv tool upgrade medmlx`. For a smaller installation, replace
+`all` with a single group in the [install command](../README.md#install).
+
+| Extra | Installs |
+| :--- | :--- |
+| `all` | All bundled runtimes (`segment`, `generate`, `vision`, `dicom` and `reason-tools`) |
+| `segment` | Segmentation runtimes, including SAM 3 video |
+| `generate` | Reason-CT, NV-Generate, LesionDiffusion and FDG PET synthesis |
+| `vision` | Lung nodule detection, RadImageNet features and radiomics |
+| `reason-tools` | Reason-CT with lung nodule detection and MedSAM2 segmentation |
+| `dicom` | SimpleITK, pydicom and NiBabel for DICOM discovery, NIfTI conversion and grid checks |
+| `mcp` | The MCP server |
+
+To run MedGemma 1, 1.5 or 2, install [`med-vlm-mlx`](medvlm-bridge.md)
+separately alongside `medmlx[mcp]` and supply local weights.
+
+## Related guides
+
+- [Detect and segment lung nodules with Reason-CT](reason-ct-tools.md)
+- [Prepare a DICOM cohort](workflows.md#prepare-a-dicom-cohort) and [review segmentation masks](workflows.md#review-segmentation-masks)
+- [Declare a model](declaring-models.md), [convert checkpoints](../conversion/README.md) or [use the shared core runtime](../packages/core/docs/technical.md)
