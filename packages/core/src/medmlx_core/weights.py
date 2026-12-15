@@ -118,9 +118,6 @@ def _totalsegmentator_subtask(*folders: str) -> _HubSource:
 
 
 _SOURCES = {
-    "musclemap": _HubSource(
-        "MedMLX/musclemap-mlx", revision="52bb2c3c4c5c0a9eb1e130cfa36b51d103ef0ab4"
-    ),
     "biomedparse-v2": _HubSource(
         "MedMLX/biomedparse-v2-mlx", revision="399dc37a7b0ce73f5d72269148309d7759afad4a"
     ),
@@ -160,6 +157,12 @@ _SOURCES = {
     "mlx-segment-ctmr": _HubSource(
         "MedMLX/vista3d-ctmr-mlx", revision="f94d15a85b45c9fd4f179d21989a771f2b226d2d"
     ),
+    "musclemap": _HubSource(
+        "MedMLX/musclemap-mlx", revision="52bb2c3c4c5c0a9eb1e130cfa36b51d103ef0ab4"
+    ),
+    "nnunet-acdc": _nnunet_hub(
+        "acdc", "Dataset027_ACDC", "afeaf6fc5ad480f5e14ef0c5bf53705f804f7644",
+    ),
     "nnunet-adrenal-acc-ki67": _nnunet_hub(
         "adrenal-acc-ki67", "Dataset138_Adrenal-ACC-Ki67-Seg",
         "04b83e3af6b5a7e3803e0d40ec0fa0be5d7307ca",
@@ -168,9 +171,20 @@ _SOURCES = {
     "nnunet-aeropath": _nnunet_hub(
         "aeropath", "Dataset026_AeroPath", "c17104b531ca2d07b6c4a9f1035518137e676f49",
     ),
+    "nnunet-aiib2023": _nnunet_hub(
+        "aiib2023", "Dataset168_AIIB23", "d6f39ebe4e6c49a783512c770c2f7217e46f4d98",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-amos2022": _nnunet_hub(
+        "amos2022", "Dataset223_AMOS2022postChallenge", "69ebdbc233d5c6b1208d4a308a1645a661d5884d",
+        variant="nnUNetTrainer_onlyMirror01__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
     "nnunet-aortaseg2024": _nnunet_hub(
         "aortaseg2024", "Dataset021_CTAAorta", "da6e5bf581f58bad6542421597c50d7000facb38",
         variant="nnUNetTrainerNoMirroring__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    "nnunet-atlas2022-stroke": _nnunet_hub(
+        "atlas2022-stroke", "Dataset207_Atlas22", "3f17918b842298d913ad174272f0503ff7ef3bac",
     ),
     "nnunet-atlas2023-liver": _nnunet_hub(
         "atlas2023-liver", "Dataset097_atlas_bourgogne", "7710a8f5ceeeabfe5025dfedc9ac6ae97a59996c",
@@ -178,8 +192,15 @@ _SOURCES = {
     "nnunet-atm2022": _nnunet_hub(
         "atm2022", "Dataset095_ATM2022", "01db5062f1c7401195c41ef4da04a868a25c2a2e",
     ),
+    "nnunet-atriaseg2018": _nnunet_hub(
+        "atriaseg2018", "Dataset068_AtriaSeg2018", "5e77dc50e55a6459d605e644935a4d8dfbcf1e19",
+    ),
     "nnunet-autopet": _HubSource(
         "MedMLX/nnunet-autopet-mlx", revision="64e9347665d1a5c17b3b0a3417569f3f23cbb17c"
+    ),
+    "nnunet-autopet2023": _nnunet_hub(
+        "autopet2023", "Dataset221_AutoPETII_2023", "7bcc589f7ebf5affa4e728882e76d100b7777dc9",
+        variant="nnUNetTrainerDiceCELoss_noSmooth__nnUNetResEncUNetLPlans__3d_fullres",
     ),
     "nnunet-brain-mets-lung-mri": _nnunet_hub(
         "brain-mets-lung-mri", "Dataset326_Brain-Mets-Lung-MRI-Path-Segs",
@@ -189,9 +210,18 @@ _SOURCES = {
     "nnunet-brats2021": _HubSource(
         "MedMLX/nnunet-brats-mlx", revision="5c409d77a739d32d64fd06f15e51616fbc599212"
     ),
+    "nnunet-brats2024-africa": _nnunet_hub(
+        "brats2024-africa", "Dataset085_BraTS2024_Task02_Africa",
+        "2089efec67f01d0cc875fecb5ecd6aca4d7b1e64",
+        variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
     "nnunet-brats2024-gli": _nnunet_hub(
         "brats2024-gli", "Dataset226_BraTS2024-BraTS-GLI",
         "cda8fd13175a76a756305dd133caa46c5355ede8",
+    ),
+    "nnunet-brats2024-goat": _nnunet_hub(
+        "brats2024-goat", "Dataset089_BraTS2024_Task06_Generalizability",
+        "7de19c23498fdbda457e45ce2831cef56afb1995",
     ),
     "nnunet-brats2024-men-rt": _nnunet_hub(
         "brats2024-men-rt", "Dataset086_BraTS2024_Task03_Meningioma",
@@ -203,27 +233,69 @@ _SOURCES = {
         "9e94a8a2bf592f597f56e5fe450378081db78b18",
         variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
     ),
+    "nnunet-brats2024-ped": _nnunet_hub(
+        "brats2024-ped", "Dataset088_BraTS2024_Task05_Pediatric",
+        "e32fd4c3d2ba19674dc9143c44b7c917b08e91a1",
+    ),
+    "nnunet-btcv": _nnunet_hub(
+        "btcv", "Dataset017_AbdominalOrganSegmentation", "5b4219bb5ff037b3b1eb4533f417f7a45e1ca99a",
+    ),
+    "nnunet-care2025-whs": _nnunet_hub(
+        "care2025-whs", "Dataset173_CARE2025_WHS", "ce0d59bf5737878e33e4dc949a90e505e7ed056a",
+    ),
     "nnunet-cc-tumor-heterogeneity": _nnunet_hub(
         "cc-tumor-heterogeneity", "Dataset098_cc_tumor_heterogeneity",
         "5bec3e07d0c36fd9af061923977bcb1e0c68d2f3",
         variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
     ),
+    "nnunet-chaos-mri": _nnunet_hub(
+        "chaos-mri", "Dataset047_CHAOS_Task_3_5_Variant2_new",
+        "c151b3377b809ea077258599cc17b58b0ce0302e",
+    ),
     "nnunet-cirrmri600": _nnunet_hub(
         "cirrmri600", "Dataset197_LiverCirrMRI", "f76ca63ca85b63a783c8251e98f5b280a202dc83",
         variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-covid-19-20": _nnunet_hub(
+        "covid-19-20", "Dataset054_Covid-19-20_v2", "ba04c2cfcb80dc6151424516f04a81bf7d6620c2",
     ),
     "nnunet-crossmoda2022-cet1": _nnunet_hub(
         "crossmoda2022-cet1", "Dataset206_crossmoda22_sourceseq",
         "488e1840016a284c44cbaee521e477dbfb968d2a",
         variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
     ),
+    "nnunet-ctspine1k": _nnunet_hub(
+        "ctspine1k", "Dataset210_CTSpine1k", "8ddd0c4737ebca3252eb376a6d98d304deaee9dc",
+        variant="nnUNetTrainer_SV__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-curvas": _nnunet_hub(
+        "curvas", "Dataset100_CURVAS", "0582a63f63892877ed48a0d381cbd724d42b150d",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-duke-liver": _nnunet_hub(
+        "duke-liver", "Dataset025_DukeLiverDatasetv2", "0df9b6f1b6edf12e38e85f73ef9576f508d91f01",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
     "nnunet-emidec": _nnunet_hub(
         "emidec", "Dataset102_emidec", "19dd9f0c1da05220d31bab454a9e85ba45a4c55d",
         variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
     ),
+    "nnunet-enhance-pet-1-6k-ct": _nnunet_hub(
+        "enhance-pet-1-6k-ct", "Dataset302_Enhance-PET-1_6k_CT",
+        "dbfd090e9c64b6a7f43e5c2ceaf8419c6e7847eb",
+        variant="nnUNetTrainer__nnUNetPlans_torchres__3d_fullres",
+    ),
     "nnunet-fedbca": _nnunet_hub(
         "fedbca", "Dataset277_BladderCancerMRI_semantic",
         "aeb2b6743a636458372a0dc3e59cd167d6581ba3",
+    ),
+    "nnunet-flare2022": _nnunet_hub(
+        "flare2022", "Dataset650_FLARE2022", "7660aeaa2e7dcdcc42f8d8b8e766d194449161a8",
+        variant="nnUNetTrainer_onlyMirror01__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-hanseg-ct": _nnunet_hub(
+        "hanseg-ct", "Dataset702_HanSeg_ct", "175545f58ebb904e3adff54f8bc18c660ca2f7e3",
+        variant="nnUNetTrainer_onlyMirror01_SV__nnUNetPlans__3d_fullres",
     ),
     "nnunet-hepaticvessel": _nnunet_hub(
         "msd-hepaticvessel", "Dataset008_HepaticVessel", "df887f3a3be3b7a3cc396cfc68556658573c2736",
@@ -238,6 +310,14 @@ _SOURCES = {
     ),
     "nnunet-kipa2022": _nnunet_hub(
         "kipa2022", "Dataset104_kipa22", "e96713acbe19bc315e7ac682c96a10dcfec1b4b6",
+    ),
+    "nnunet-kits2019": _nnunet_hub(
+        "kits2019", "Dataset064_KiTS_labelsFixed", "ed32588556da7e6f96e340ded65352f25c266b71",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-kits2021": _nnunet_hub(
+        "kits2021", "Dataset135_KiTS2021", "f47875527029c2ae1616a89847ccff590204ff41",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
     ),
     "nnunet-kits2023": _nnunet_hub(
         "kits2023", "Dataset220_KiTS2023", "85ce6e4caf808257579ffcc7d0b1d28181b53eea",
@@ -261,13 +341,28 @@ _SOURCES = {
     "nnunet-mnms": _nnunet_hub(
         "mnms", "Dataset101_MnMs1_SA", "56982933db7409484fec52bbfc4acf7627f7b44e",
     ),
+    "nnunet-mouse-tumor-ct": _nnunet_hub(
+        "mouse-tumor-ct", "Dataset081_MouseTumorCT", "2b801043342c8e265a8b48bdb881977afb1ae793",
+        variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    "nnunet-mrbrains2018": _nnunet_hub(
+        "mrbrains2018", "Dataset105_mrbrains18", "7244ee82d840fa8df382624e35ec181a9db90e01",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
     "nnunet-mre-bowel": _nnunet_hub(
         "mre-bowel", "Dataset146_MRE_Bowel", "2ecc2a528412d38db795d4a3007ed253305be1bf",
         variant="nnUNetTrainer_onlyMirror01__nnUNetResEncUNetMPlans__3d_fullres",
     ),
+    "nnunet-msd-braintumour": _nnunet_hub(
+        "msd-braintumour", "Dataset001_BrainTumour", "b95a4b294635f2b586e86d2a6d3ed77be26ad363",
+        variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
     "nnunet-msd-colon": _nnunet_hub(
         "msd-colon", "Dataset010_Colon", "99587ff9d151b943062b6fa783aa494b0f1fdbbd",
         variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-msd-heart": _nnunet_hub(
+        "msd-heart", "Dataset002_Heart", "d4cbdf8c1b3fea2339b2647673994458ca11ffe5",
     ),
     "nnunet-msd-hippocampus": _nnunet_hub(
         "msd-hippocampus", "Dataset004_Hippocampus", "8ae0a40d04264b3f47acb769506a0a6d7ad4b79b",
@@ -280,8 +375,20 @@ _SOURCES = {
     "nnunet-msd-prostate": _nnunet_hub(
         "msd-prostate", "Dataset005_Prostate", "f7159ca1f3ee756fe75a05c07f4b7731d9ab233c",
     ),
+    "nnunet-msd-spleen": _nnunet_hub(
+        "msd-spleen", "Dataset009_Spleen", "56074c79848f6ae4b3b4fbacea7acb2f7bf5b23e",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
     "nnunet-nci-isbi2013": _nnunet_hub(
         "nci-isbi2013", "Dataset083_NCI-ISBI_prostate", "9bf5989c2c3dd9fa6f173dad3e8561bbc8c99ef1",
+    ),
+    "nnunet-nih-pancreas-ct": _nnunet_hub(
+        "nih-pancreas-ct", "Dataset062_NIHPancreas", "246acb8c543f46504d7c0acf677e8ab59e84766e",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-nsclc-radiomics": _nnunet_hub(
+        "nsclc-radiomics", "Dataset874_NSCLC_Radiomics", "aa4d4bfa982ba5e5a4b63ddc05143093f84c86c0",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
     ),
     "nnunet-pancreas": _HubSource(
         "MedMLX/nnunet-pancreas-mlx", revision="d343c069000c65e20bf74cb8cba3f4867cbcb557"
@@ -298,9 +405,16 @@ _SOURCES = {
         "pddca", "Dataset111_PDDCA", "5ae9d7916a1557bfdec2c67cbbd306a44b28ecfe",
         variant="nnUNetTrainer_onlyMirror01__nnUNetResEncUNetMPlans__3d_fullres",
     ),
+    "nnunet-promise12": _nnunet_hub(
+        "promise12", "Dataset024_Promise", "8e6f9aa59728997acb83f1969b4cb1d3dbd0b061",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
     "nnunet-ribfrac": _nnunet_hub(
         "ribfrac", "Dataset015_RibFrac", "326bc0f7edd730b705014c50e1165ae05c5e54ef",
         variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-segthor": _nnunet_hub(
+        "segthor", "Dataset055_SegTHOR", "62fe12ada2848bf66b2d67bfa4c01d46f876fd7c",
     ),
     "nnunet-soft-tissue-sarcoma": _nnunet_hub(
         "soft-tissue-sarcoma", "Dataset115_soft-tissue-sarcoma-mr",
@@ -319,6 +433,10 @@ _SOURCES = {
         "toothfairy2", "Dataset119_ToothFairy2_All", "78415961a2670ca3fd8e9942d50b084994dab6e0",
         variant="nnUNetTrainer_onlyMirror01_DASegOrd0__nnUNetResEncUNetLPlans__3d_fullres",
     ),
+    "nnunet-toothfairy3": _nnunet_hub(
+        "toothfairy3", "Dataset192_ToothFairy3", "1273774e49babf0779c6c4ca9a0b4a5593052edd",
+        variant="nnUNetTrainer_onlyMirror01_DASegOrd0__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
     "nnunet-topcow2024": _nnunet_hub(
         "topcow2024", "Dataset244_TopCoW24", "081fab12cb7874103edf10826ecbf3ce318366e9",
         variant="nnUNetTrainer_onlyMirror01__nnUNetResEncUNetMPlans__3d_fullres",
@@ -327,11 +445,27 @@ _SOURCES = {
         "trials2025-task3", "Dataset372_TriALS_Task3_all_phases",
         "a4f5af61ed889a1400e5dc7632a47433a06a2bbb",
     ),
+    "nnunet-upenn-gbm": _nnunet_hub(
+        "upenn-gbm", "Dataset122_UPENN-GBM_unstripped", "1e3613c77b5ec2ba578619891e9f32d8762ec8e1",
+        variant="nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
     "nnunet-veela": _nnunet_hub(
         "veela", "Dataset164_VEELA2025", "552934d9fb8b694d1716f46d062b475f30f3f4a0",
     ),
+    "nnunet-verse2019": _nnunet_hub(
+        "verse2019", "Dataset078_VerSe2019", "11ef6c263c129458965151cceb18017aa1286577",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    "nnunet-verse2020": _nnunet_hub(
+        "verse2020", "Dataset079_VerSe2020", "3103cc739400250f1b047fe5ddb6e562855a4567",
+        variant="nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
     "nnunet-wmh2017": _nnunet_hub(
         "wmh2017", "Dataset080_WMHSegChallenge", "39304d450d63fb1269e177edb3ebe322e9f87e3d",
+    ),
+    "nnunet-word": _nnunet_hub(
+        "word", "Dataset654_word", "e160b9f812e88d8c052678beae7526394f5c33d1",
+        variant="nnUNetTrainer_onlyMirror01__nnUNetResEncUNetLPlans__3d_fullres",
     ),
     "radimagenet-densenet121": _HubSource(
         "MedMLX/radimagenet-mlx", filename="RadImageNet-DenseNet121_notop.safetensors",

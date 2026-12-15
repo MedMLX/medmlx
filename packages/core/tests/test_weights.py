@@ -507,6 +507,146 @@ def test_ct_download_includes_separate_mask_bundle_for_offline_setup(
         "nnunet-wmh2017", "wmh2017", "Dataset080_WMHSegChallenge",
         "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
     ),
+    (
+        "nnunet-acdc", "acdc", "Dataset027_ACDC",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-aiib2023", "aiib2023", "Dataset168_AIIB23",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-amos2022", "amos2022", "Dataset223_AMOS2022postChallenge",
+        "nnUNetTrainer_onlyMirror01__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-atlas2022-stroke", "atlas2022-stroke", "Dataset207_Atlas22",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-atriaseg2018", "atriaseg2018", "Dataset068_AtriaSeg2018",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-autopet2023", "autopet2023", "Dataset221_AutoPETII_2023",
+        "nnUNetTrainerDiceCELoss_noSmooth__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-brats2024-africa", "brats2024-africa", "Dataset085_BraTS2024_Task02_Africa",
+        "nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    (
+        "nnunet-brats2024-goat", "brats2024-goat", "Dataset089_BraTS2024_Task06_Generalizability",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-brats2024-ped", "brats2024-ped", "Dataset088_BraTS2024_Task05_Pediatric",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-btcv", "btcv", "Dataset017_AbdominalOrganSegmentation",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-care2025-whs", "care2025-whs", "Dataset173_CARE2025_WHS",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-chaos-mri", "chaos-mri", "Dataset047_CHAOS_Task_3_5_Variant2_new",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-covid-19-20", "covid-19-20", "Dataset054_Covid-19-20_v2",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-ctspine1k", "ctspine1k", "Dataset210_CTSpine1k",
+        "nnUNetTrainer_SV__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-curvas", "curvas", "Dataset100_CURVAS",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-duke-liver", "duke-liver", "Dataset025_DukeLiverDatasetv2",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-enhance-pet-1-6k-ct", "enhance-pet-1-6k-ct", "Dataset302_Enhance-PET-1_6k_CT",
+        "nnUNetTrainer__nnUNetPlans_torchres__3d_fullres",
+    ),
+    (
+        "nnunet-flare2022", "flare2022", "Dataset650_FLARE2022",
+        "nnUNetTrainer_onlyMirror01__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-hanseg-ct", "hanseg-ct", "Dataset702_HanSeg_ct",
+        "nnUNetTrainer_onlyMirror01_SV__nnUNetPlans__3d_fullres",
+    ),
+    (
+        "nnunet-kits2019", "kits2019", "Dataset064_KiTS_labelsFixed",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-kits2021", "kits2021", "Dataset135_KiTS2021",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-mouse-tumor-ct", "mouse-tumor-ct", "Dataset081_MouseTumorCT",
+        "nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    (
+        "nnunet-mrbrains2018", "mrbrains2018", "Dataset105_mrbrains18",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-msd-braintumour", "msd-braintumour", "Dataset001_BrainTumour",
+        "nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    (
+        "nnunet-msd-heart", "msd-heart", "Dataset002_Heart",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-msd-spleen", "msd-spleen", "Dataset009_Spleen",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-nih-pancreas-ct", "nih-pancreas-ct", "Dataset062_NIHPancreas",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-nsclc-radiomics", "nsclc-radiomics", "Dataset874_NSCLC_Radiomics",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-promise12", "promise12", "Dataset024_Promise",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-segthor", "segthor", "Dataset055_SegTHOR",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
+        "nnunet-toothfairy3", "toothfairy3", "Dataset192_ToothFairy3",
+        "nnUNetTrainer_onlyMirror01_DASegOrd0__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-upenn-gbm", "upenn-gbm", "Dataset122_UPENN-GBM_unstripped",
+        "nnUNetTrainer__nnUNetPlans__3d_fullres",
+    ),
+    (
+        "nnunet-verse2019", "verse2019", "Dataset078_VerSe2019",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-verse2020", "verse2020", "Dataset079_VerSe2020",
+        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
+    (
+        "nnunet-word", "word", "Dataset654_word",
+        "nnUNetTrainer_onlyMirror01__nnUNetResEncUNetLPlans__3d_fullres",
+    ),
 ])
 def test_nnunet_hub_selects_only_the_named_full_training_checkpoint(
     cache: Path, monkeypatch: pytest.MonkeyPatch,

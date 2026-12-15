@@ -335,6 +335,251 @@ CHECKPOINTS = (
         "Weights use CC BY-SA 4.0.",
     ),
     Checkpoint(
+        "acdc", "ACDC cine cardiac MRI", "nnunet-acdc",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_acdc", "Dataset027_ACDC",
+        ("Short-axis cine cardiac MRI",), "named_adapter",
+        "Automatic fold_all download. Right ventricle, left ventricle myocardium and cavity on "
+        "cine MRI. Weights use CC BY-NC-SA 4.0.",
+    ),
+    Checkpoint(
+        "aiib2023", "AIIB23 fibrotic airways CT", "nnunet-aiib2023",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_aiib2023", "Dataset168_AIIB23",
+        ("Chest CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Pulmonary airway tree in fibrotic lung disease on chest "
+        "CT. Weights use CC BY-NC-ND 4.0.",
+    ),
+    Checkpoint(
+        "amos2022", "AMOS 2022 abdominal organs CT/MRI", "nnunet-amos2022",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_amos2022", "Dataset223_AMOS2022postChallenge",
+        ("Abdominal CT (HU) or MRI",), "named_adapter",
+        "Automatic fold_all download. 15 abdominal organs on CT or MRI "
+        "(SimpleITKIOWithReorient). Weights use CC BY 4.0.",
+    ),
+    Checkpoint(
+        "atlas2022-stroke", "ATLAS 2022 chronic stroke T1 MRI", "nnunet-atlas2022-stroke",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_atlas2022-stroke", "Dataset207_Atlas22",
+        ("T1-weighted brain MRI",), "named_adapter",
+        "Automatic fold_all download. Chronic stroke lesion segmentation on T1-weighted brain "
+        "MRI. Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "atriaseg2018", "AtriaSeg 2018 left atrium MRI", "nnunet-atriaseg2018",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_atriaseg2018", "Dataset068_AtriaSeg2018",
+        ("Cardiac LGE MRI",), "named_adapter",
+        "Automatic fold_all download. Left atrial endocardium and wall on cardiac LGE MRI. "
+        "Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "autopet2023", "AutoPET II 2023 FDG PET/CT", "nnunet-autopet2023",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_autopet2023", "Dataset221_AutoPETII_2023",
+        ("CT (HU)", "FDG PET (SUV)"), "named_adapter",
+        "Automatic fold_all download. FDG-avid tumors on co-registered CT and PET using "
+        "ResEnc-L. Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "brats2024-africa", "BraTS 2024 Africa glioma MRI", "nnunet-brats2024-africa",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-africa",
+        "Dataset085_BraTS2024_Task02_Africa", ("T1", "T1ce", "T2", "FLAIR"), "named_adapter",
+        "Automatic fold_all download. Glioma necrosis, edema and enhancing tumor on "
+        "four-sequence brain MRI. Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "brats2024-goat", "BraTS 2024 GoAT brain tumors MRI", "nnunet-brats2024-goat",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-goat",
+        "Dataset089_BraTS2024_Task06_Generalizability", ("T1", "T1ce", "T2", "FLAIR"),
+        "named_adapter",
+        "Automatic fold_all download. Generalizable brain tumor subregions on four-sequence "
+        "MRI. Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "brats2024-ped", "BraTS 2024 pediatric brain tumors MRI", "nnunet-brats2024-ped",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-ped",
+        "Dataset088_BraTS2024_Task05_Pediatric", ("T1", "T1ce", "T2", "FLAIR"), "named_adapter",
+        "Automatic fold_all download. Pediatric brain tumor enhancing, non-enhancing, cystic "
+        "and edema regions on MRI. Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "btcv", "BTCV abdominal organs CT", "nnunet-btcv",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_btcv", "Dataset017_AbdominalOrganSegmentation",
+        ("Abdominal CT (HU)",), "named_adapter",
+        "Automatic fold_all download. 13 abdominal organs and vessels on CT. "
+        "Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "care2025-whs", "CARE 2025 whole-heart CT/MRI", "nnunet-care2025-whs",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_care2025-whs", "Dataset173_CARE2025_WHS",
+        ("Cardiac CT (HU) or MRI",), "named_adapter",
+        "Automatic fold_all download. Seven whole-heart structures (LV, RV, LA, RA, myocardium, "
+        "aorta, PA) on CT or MRI. Weights use CC BY-NC-ND 4.0.",
+    ),
+    Checkpoint(
+        "chaos-mri", "CHAOS abdominal organs MRI", "nnunet-chaos-mri",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_chaos-mri",
+        "Dataset047_CHAOS_Task_3_5_Variant2_new", ("Abdominal MRI",), "named_adapter",
+        "Automatic fold_all download. Liver, kidneys and spleen on abdominal MRI. "
+        "Weights use CC BY-NC-SA 4.0.",
+    ),
+    Checkpoint(
+        "covid-19-20", "COVID-19-20 pulmonary abnormalities CT", "nnunet-covid-19-20",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_covid-19-20", "Dataset054_Covid-19-20_v2",
+        ("Chest CT (HU)",), "named_adapter",
+        "Automatic fold_all download. COVID-19 pulmonary abnormalities on chest CT. "
+        "Weights use CC BY 4.0.",
+    ),
+    Checkpoint(
+        "ctspine1k", "CTSpine1K vertebrae CT", "nnunet-ctspine1k",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_ctspine1k", "Dataset210_CTSpine1k",
+        ("Spine or trunk CT (HU)",), "named_adapter",
+        "Automatic fold_all download. 25 individual cervical, thoracic and lumbar vertebrae on "
+        "CT. Weights use CC BY-NC-SA 4.0.",
+    ),
+    Checkpoint(
+        "curvas", "CURVAS pancreas, kidneys and liver CT", "nnunet-curvas",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_curvas", "Dataset100_CURVAS",
+        ("Abdominal CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Pancreas, kidneys and liver on abdominal CT. "
+        "Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "duke-liver", "Duke Liver abdominal MRI", "nnunet-duke-liver",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_duke-liver", "Dataset025_DukeLiverDatasetv2",
+        ("Abdominal MRI",), "named_adapter",
+        "Automatic fold_all download. Liver segmentation across abdominal MRI contrasts. "
+        "Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "enhance-pet-1-6k-ct", "Enhance-PET 1.6k whole-body CT", "nnunet-enhance-pet-1-6k-ct",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_enhance-pet-1-6k-ct",
+        "Dataset302_Enhance-PET-1_6k_CT", ("Whole-body CT (HU)",), "named_adapter",
+        "Automatic fold_all download. 127 whole-body anatomical structures on CT "
+        "(SimpleITKIOWithReorient). Weights use CC BY 4.0.",
+    ),
+    Checkpoint(
+        "flare2022", "FLARE 2022 abdominal organs CT", "nnunet-flare2022",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_flare2022", "Dataset650_FLARE2022",
+        ("Abdominal CT (HU)",), "named_adapter",
+        "Automatic fold_all download. 13 abdominal organs on CT. Weights use CC BY-NC-SA 4.0.",
+    ),
+    Checkpoint(
+        "hanseg-ct", "HaN-Seg head and neck OARs CT", "nnunet-hanseg-ct",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_hanseg-ct", "Dataset702_HanSeg_ct",
+        ("Head and neck CT (HU)",), "named_adapter",
+        "Automatic fold_all download. 30 head and neck organs at risk on CT. "
+        "Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "kits2019", "KiTS19 kidney and tumor CT", "nnunet-kits2019",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_kits2019", "Dataset064_KiTS_labelsFixed",
+        ("Contrast abdominal CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Kidneys and renal tumors on abdominal CT. "
+        "Weights use CC BY-NC-SA 4.0.",
+    ),
+    Checkpoint(
+        "kits2021", "KiTS21 kidney, tumor and cyst CT", "nnunet-kits2021",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_kits2021", "Dataset135_KiTS2021",
+        ("Contrast abdominal CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Kidneys, renal tumors and cysts on abdominal CT. "
+        "Weights use CC BY-NC-SA 4.0.",
+    ),
+    Checkpoint(
+        "mouse-tumor-ct", "MouseTumorCT preclinical micro-CT", "nnunet-mouse-tumor-ct",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_mouse-tumor-ct", "Dataset081_MouseTumorCT",
+        ("Preclinical micro-CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Preclinical mouse tumor segmentation on micro-CT. "
+        "Weights use CC BY 4.0.",
+    ),
+    Checkpoint(
+        "mrbrains2018", "MRBrainS18 brain tissue MRI", "nnunet-mrbrains2018",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_mrbrains2018", "Dataset105_mrbrains18",
+        ("FLAIR", "IR", "T1"), "named_adapter",
+        "Automatic fold_all download. 10 brain tissue, white matter lesion and infarction "
+        "classes on MRI. Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "msd-braintumour", "MSD BrainTumour MRI", "nnunet-msd-braintumour",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_msd-braintumour", "Dataset001_BrainTumour",
+        ("FLAIR", "T1", "T1ce", "T2"), "named_adapter",
+        "Automatic fold_all download. Edema, non-enhancing and enhancing brain tumor on "
+        "four-sequence MRI. Weights use CC BY-SA 4.0.",
+    ),
+    Checkpoint(
+        "msd-heart", "MSD Heart left atrium MRI", "nnunet-msd-heart",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_msd-heart", "Dataset002_Heart",
+        ("Cardiac MRI",), "named_adapter",
+        "Automatic fold_all download. Left atrium segmentation on cardiac MRI. "
+        "Weights use CC BY-SA 4.0.",
+    ),
+    Checkpoint(
+        "msd-spleen", "MSD Spleen CT", "nnunet-msd-spleen",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_msd-spleen", "Dataset009_Spleen",
+        ("Abdominal CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Spleen segmentation on abdominal CT. "
+        "Weights use CC BY-SA 4.0.",
+    ),
+    Checkpoint(
+        "nih-pancreas-ct", "NIH Pancreas CT", "nnunet-nih-pancreas-ct",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_nih-pancreas-ct", "Dataset062_NIHPancreas",
+        ("Abdominal CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Pancreas segmentation on abdominal CT. "
+        "Weights use CC BY 3.0.",
+    ),
+    Checkpoint(
+        "nsclc-radiomics", "NSCLC-Radiomics lung cancer CT", "nnunet-nsclc-radiomics",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_nsclc-radiomics", "Dataset874_NSCLC_Radiomics",
+        ("Chest CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Non-small cell lung cancer tumor segmentation on chest "
+        "CT. Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "promise12", "PROMISE12 prostate T2 MRI", "nnunet-promise12",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_promise12", "Dataset024_Promise",
+        ("T2-weighted prostate MRI",), "named_adapter",
+        "Automatic fold_all download. Prostate gland segmentation on T2-weighted pelvic MRI. "
+        "Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "segthor", "SegTHOR thoracic OARs CT", "nnunet-segthor",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_segthor", "Dataset055_SegTHOR",
+        ("Chest CT (HU)",), "named_adapter",
+        "Automatic fold_all download. Esophagus, heart, trachea and aorta organs at risk on "
+        "chest CT. Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
+        "toothfairy3", "ToothFairy3 dental CBCT", "nnunet-toothfairy3",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_toothfairy3", "Dataset192_ToothFairy3",
+        ("Dental cone-beam CT (HU)",), "named_adapter",
+        "Automatic fold_all download. 77 maxillofacial, tooth and dental pulp structures on "
+        "CBCT. Weights use CC BY-NC-SA 4.0.",
+    ),
+    Checkpoint(
+        "upenn-gbm", "UPENN-GBM glioblastoma MRI", "nnunet-upenn-gbm",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_upenn-gbm", "Dataset122_UPENN-GBM_unstripped",
+        ("FLAIR", "T1", "T1GD", "T2"), "named_adapter",
+        "Automatic fold_all download. Glioblastoma necrotic, edema and enhancing subregions on "
+        "unstripped MRI. Weights use CC BY 4.0.",
+    ),
+    Checkpoint(
+        "verse2019", "VerSe 2019 vertebrae CT", "nnunet-verse2019",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_verse2019", "Dataset078_VerSe2019",
+        ("Spine CT (HU)",), "named_adapter",
+        "Automatic fold_all download. 25 individual vertebrae (C1-L6) on spine CT. "
+        "Weights use CC BY-SA 4.0.",
+    ),
+    Checkpoint(
+        "verse2020", "VerSe 2020 vertebrae CT", "nnunet-verse2020",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_verse2020", "Dataset079_VerSe2020",
+        ("Spine CT (HU)",), "named_adapter",
+        "Automatic fold_all download. 28 vertebrae, sacrum, coccyx and T13 on spine CT. "
+        "Weights use CC BY-NC-SA 4.0.",
+    ),
+    Checkpoint(
+        "word", "WORD abdominal organs CT", "nnunet-word",
+        "https://huggingface.co/MIC-DKFZ/nnUNet_word", "Dataset654_word",
+        ("Abdominal CT (HU)",), "named_adapter",
+        "Automatic fold_all download. 16 abdominal and pelvic organs on CT. "
+        "Weights use CC BY-NC 4.0.",
+    ),
+    Checkpoint(
         "autopet-ii-zenodo-8362371", "AutoPET II PET/CT tumor", "nnunet-autopet",
         "https://zenodo.org/records/8362371", "Dataset221_AutoPETII_2023",
         ("CT (HU)", "FDG PET (SUV)"), "named_adapter",
