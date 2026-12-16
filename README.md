@@ -6,11 +6,20 @@ Run medical imaging models on Apple Silicon with Python, the command line or an 
 
 <a href="https://medmlx.org/models/siam/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/siam.png" width="25%" alt="SIAM"></a><a href="https://medmlx.org/models/totalsegmentator-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/totalsegmentator-mlx.png" width="25%" alt="TotalSegmentator"></a><a href="https://medmlx.org/models/mlxradiomics/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/mlxradiomics.png" width="25%" alt="Radiomics"></a><a href="https://medmlx.org/models/synthseg-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/synthseg-mlx.png" width="25%" alt="SynthSeg"></a>
 
-[Browse models](https://medmlx.org/models/) · [MCP guide](https://medmlx.org/mcp/) · [Python API](https://medmlx.org/python/) · [Paper](https://www.medrxiv.org/content/10.64898/2026.10.28.26366762v1)
+[Browse models](https://medmlx.org/models/) · [Get started](https://medmlx.org/get-started/) · [Python API](https://medmlx.org/python/) · [MCP guide](https://medmlx.org/mcp/) · [Weights](https://huggingface.co/MedMLX) · [Paper](https://www.medrxiv.org/content/10.64898/2026.10.28.26366762v1)
 
 </div>
 
 <!-- mcp-name: org.medmlx/medmlx -->
+
+| Task | Model or workflow |
+| :--- | :--- |
+| Extract radiomic features and generate voxel maps | [MLX Radiomics](https://github.com/MedMLX/mlx-radiomics) · `mlxradiomics` |
+| Segment head tissues on MRI or CT | [SIAM v4](https://github.com/MedMLX/nnunet-mlx/blob/main/docs/technical.md#siam-v4) · `siam-v4` |
+| Detect and measure lung nodules on chest CT | [Reason-CT tools](https://github.com/MedMLX/medmlx/blob/main/docs/reason-ct-tools.md) · `reason-ct-tools` |
+| Ask questions about medical images | [MedGemma 2](https://github.com/MedMLX/medmlx/blob/main/docs/medvlm-bridge.md) · `medgemma-2` (separate install) |
+
+[Full catalog with inputs and peak memory](https://github.com/MedMLX/medmlx/blob/main/docs/models.md) · Run `medmlx models` to see what’s installed.
 
 ## Install
 
@@ -20,7 +29,8 @@ Use [uv](https://docs.astral.sh/uv/) to install MedMLX with Python 3.13. Inferen
 uv tool install --python 3.13 "medmlx[all,mcp]"
 ```
 
-## Segment a sample CT
+<details>
+<summary><a name="segment-a-sample-ct"></a>Segment a sample abdominal CT</summary>
 
 ```sh
 work=$(mktemp -d "$HOME/medmlx-work.XXXXXX") && cd "$work" && pwd &&
@@ -33,15 +43,12 @@ medmlx run mlx-segment-ct image_path=ct.nii.gz output_dir=segment-ct
 The first run downloads the `MedMLX/vista3d-ct-mlx` weights and writes the mask to
 `segment-ct/mask.nii.gz`. Later runs reuse the cached weights.
 
-## Use with an agent
+</details>
 
-Connect [Codex](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md#codex), [Claude Code](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md#claude-code) or [another MCP client](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md#json-configured-clients) to list models, check inputs and run jobs.
-Set the server command to `medmlx serve --root /path/to/work`. Add
-`--restrict-root` to reject path arguments outside that folder.
+<details>
+<summary><a name="python"></a>Run the sample CT in Python</summary>
 
-## Python
-
-Run `uv add "medmlx[all,mcp]"` in your project. Set `root` to the folder printed above. If you ran the CLI example, change `output_dir` to `segment-ct-python`.
+Run `uv add "medmlx[all,mcp]"` in your project. Set `root` to the folder printed by the sample CT command.
 
 ```python
 import medmlx
@@ -49,15 +56,25 @@ import medmlx
 result = medmlx.run(
     "mlx-segment-ct",
     image_path="ct.nii.gz",
-    output_dir="segment-ct",
+    output_dir="segment-ct-python",
     root="/path/to/medmlx-work",
 )
 print(result.outputs["mask"])
 ```
 
+</details>
+
+<details>
+<summary><a name="use-with-an-agent"></a>Connect Codex, Claude Code or another MCP client</summary>
+
+Connect [Codex](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md#codex), [Claude Code](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md#claude-code) or [another MCP client](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md#json-configured-clients) to list models, check inputs and run jobs.
+Set the server command to `medmlx serve --root /path/to/work`. Add
+`--restrict-root` to reject path arguments outside that folder.
+
+</details>
+
 ## Guides
 
-- [Models and memory](https://github.com/MedMLX/medmlx/blob/main/docs/models.md) · Run `medmlx models` to see what’s installed.
 - [Weights and setup](https://github.com/MedMLX/medmlx/blob/main/docs/setup.md) · Download weights in advance with `medmlx setup --all --progress`.
 - [Workflows](https://github.com/MedMLX/medmlx/blob/main/docs/workflows.md) · Extract radiomics, train nnU-Net, prepare DICOM studies or review masks.
 
