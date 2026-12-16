@@ -62,6 +62,70 @@ def test_publish_replaces_targets_and_removes_stale_outputs(tmp_path: Path) -> N
     assert sorted(path.name for path in mask.parent.iterdir()) == ["mask.nii.gz"]
 
 
+def test_publish_keeps_a_new_output_named_again_through_its_directory(
+    tmp_path: Path,
+) -> None:
+    directory = tmp_path / "out"
+    directory.mkdir()
+    alias = tmp_path / "link"
+    alias.symlink_to(directory, target_is_directory=True)
+    mask = directory / "mask.nii.gz"
+    mask.write_text("old")
+    stale = directory / "stale"
+    stale.symlink_to(mask)
+    publish({mask: lambda path: path.write_text("new")}, remove=(alias / mask.name, stale))
+    assert mask.read_text() == "new"
+    assert not stale.is_symlink()
+
+
+def test_output_targets_distinguishes_hard_links_and_unwritten_outputs(tmp_path: Path) -> None:
+    scan = tmp_path / "scan.nii.gz"
+    scan.write_bytes(b"scan")
+    hard_link = tmp_path / "copy.nii.gz"
+    hard_link.hardlink_to(scan)
+    link = tmp_path / "pending"
+    link.symlink_to(tmp_path / "new.nii.gz")
+    with pytest.raises(InvalidInputError, match="would replace input"):
+        output_targets(tmp_path, {"mask": hard_link.name}, overwrite=True, inputs=iter([scan]))
+    for names in ((scan.name, hard_link.name), ("new.nii.gz", link.name)):
+        with pytest.raises(InvalidInputError, match="same file"):
+            output_targets(tmp_path, {"image": names[0], "mask": names[1]}, overwrite=True)
+    with pytest.raises(InvalidInputError, match="overwrite=True"):
+        output_targets(tmp_path, {"mask": link.name}, overwrite=False)
+
+
+def test_output_targets_allows_replacing_a_circular_leaf_only(tmp_path: Path) -> None:
+    leaf = tmp_path / "mask"
+    leaf.symlink_to(leaf)
+    targets = output_targets(tmp_path, {"mask": "mask"}, overwrite=True)
+    publish({targets["mask"]: lambda path: path.write_text("new")})
+    assert leaf.read_text() == "new"
+
+
+def test_output_targets_checks_nested_destinations_before_writing(tmp_path: Path) -> None:
+    root = tmp_path / "run"
+    root.mkdir()
+    (root / "outside").symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(InvalidInputError, match="inside output_dir"):
+        output_targets(root, {"mask": "outside/mask.nii.gz"}, overwrite=True)
+    for names in (("mask", "mask/sub"), ("mask/sub", "mask")):
+        with pytest.raises(InvalidInputError, match="directory"):
+            output_targets(root, {"a": names[0], "b": names[1]}, overwrite=True)
+    (root / "dangling").symlink_to(root / "missing", target_is_directory=True)
+    (root / "circular").symlink_to(root / "circular", target_is_directory=True)
+    for parent in ("dangling", "circular"):
+        with pytest.raises(InvalidInputError, match="directory"):
+            output_targets(root, {"mask": f"{parent}/sub/mask.nii.gz"}, overwrite=True)
+        with pytest.raises(InvalidInputError, match="directory"):
+            output_targets(root / parent, {"mask": "mask.nii.gz"}, overwrite=True)
+    (root / "record").write_text("existing file")
+    with pytest.raises(InvalidInputError, match="directory"):
+        output_targets(root, {"mask": "record/mask.nii.gz"}, overwrite=True)
+    assert output_targets(root, {"ok": "nested/result.nii.gz"}, overwrite=True) == {
+        "ok": root / "nested" / "result.nii.gz",
+    }
+
+
 def test_output_targets_refuses_existing_outputs_and_input_aliases(tmp_path: Path) -> None:
     image = tmp_path / "ct.nii.gz"
     image.write_text("ct")

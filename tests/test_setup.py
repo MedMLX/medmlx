@@ -43,6 +43,7 @@ def test_setup_plans_report_the_local_cache_in_the_api_and_cli(
     if marker is not None:
         folder.mkdir(parents=True)
         (folder / ".medmlx-revision").write_text(marker)
+        (folder / "network.safetensors").write_bytes(b"model")
     model = spec("lung-nodule")
 
     def get_model(_model_id: str) -> registry.ModelSpec:
@@ -250,6 +251,7 @@ def test_batch_refresh_shares_downloads_and_retries_failures(
         if repo == lung and requested.count(lung) == 1:
             raise OSError("download interrupted")
         local_dir.mkdir(parents=True, exist_ok=True)
+        (local_dir / "network.safetensors").write_bytes(b"model")
         return str(local_dir)
 
     monkeypatch.setattr(huggingface_hub, "snapshot_download", download)

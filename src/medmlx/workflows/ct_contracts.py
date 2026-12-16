@@ -50,7 +50,7 @@ class Segment(Contract):
 
 
 class Finish(Contract):
-    """End tool use; interpretation is generated separately after this action."""
+    """End tool use so the host can publish the tool results."""
 
     action: Literal["finish"]
 

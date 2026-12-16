@@ -1,4 +1,4 @@
-"""A self-contained local review page rendered from CT voxels and real masks."""
+"""Local CT nodule review and reports rendered from tool results."""
 
 from __future__ import annotations
 
@@ -18,6 +18,42 @@ from PIL import Image, ImageDraw
 
 from medmlx.workflows.ct_contracts import RESOURCE_LIMITS, Candidate, Measurement
 from medmlx.workflows.ct_geometry import Scan, display_plane, read_nifti
+
+_NO_CANDIDATES = "No candidates were offered for segmentation. This does not rule out disease."
+
+
+def write_tool_report(
+    candidates: list[Candidate],
+    measurements: list[Measurement],
+    output: Path,
+    *,
+    score_threshold: float,
+) -> Path:
+    """Publish the workflow's actual detections and mask measurements, not model prose."""
+    lines = [
+        "CT nodule candidate detection and segmentation",
+        f"Detector score cutoff: {score_threshold}. "
+        f"Candidates offered: {len(candidates)}. Segmented: {len(measurements)}.",
+        "",
+    ]
+    measured = {m.candidate_id: m for m in measurements}
+    for candidate in candidates:
+        measurement = measured.get(candidate.candidate_id)
+        prefix = f"{candidate.candidate_id} (detector score {candidate.score:.3f})"
+        if measurement is None:
+            lines.append(f"{prefix}: not segmented.")
+        else:
+            lines.append(
+                f"{prefix}: {measurement.voxel_count} voxels; "
+                f"mask volume {measurement.volume_mm3:.2f} mm³; "
+                f"volume-equivalent diameter {measurement.equivalent_sphere_diameter_mm:.2f} mm."
+            )
+    if not candidates:
+        lines.append(_NO_CANDIDATES)
+    lines.extend(("", "Requires human review. Candidate detections and masks are not a diagnosis."))
+    path = output / "report.txt"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
 
 
 @dataclass
@@ -100,7 +136,6 @@ def write_review(
     scan: Scan,
     candidates: list[Candidate],
     measurements: list[Measurement],
-    report: str,
     output: Path,
     window: tuple[float, float],
     *,
@@ -186,7 +221,7 @@ def write_review(
         cards.append(
             f'<section class="candidate" data-id="{identifier}" data-start="{start}">'
             f'<h2>{identifier}</h2><p class="measurements">'
-            f"{measurement.volume_mm3:.1f} mm³ · "
+            f"{measurement.voxel_count} voxels · {measurement.volume_mm3:.2f} mm³ · "
             f"{measurement.equivalent_sphere_diameter_mm:.2f} mm volume-equivalent diameter · "
             f"detector score {candidate.score:.3f}</p>"
             '<p class="muted">Mask centroid (RAS mm): '
@@ -200,8 +235,8 @@ def write_review(
             f'<a href="{identifier}/mask.nii.gz" download>Download source-grid mask</a>'
             "</div></section>"
         )
-    if not measurements:
-        cards.append('<p class="empty">No candidate masks were produced for this run.</p>')
+    if not candidates:
+        cards.append(f'<p class="empty">{_NO_CANDIDATES}</p>')
     payload = json.dumps(frames).replace("<", "\\u003c").replace(">", "\\u003e")
     template = (Path(__file__).with_name("ct_review.html")).read_text()
     context = (
@@ -214,7 +249,6 @@ def write_review(
         )
     )
     substitutions = {
-        "__REPORT__": html.escape(report),
         "__SOURCE__": html.escape(scan.source.name),
         "__CARDS__": "".join(cards),
         "__FRAMES__": payload,

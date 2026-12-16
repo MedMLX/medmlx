@@ -38,7 +38,6 @@ CT_REVISION = CTMR_REVISION
 FLEXIBLE_UNET_REVISION = pinned_revision("flexible-unet") or ""
 
 REPRESENTATIVE_BUNDLES = [
-    ("totalsegmentator", "MedMLX/totalsegmentator-mlx"),
     ("mlx-segment-ct", "MedMLX/vista3d-ct-mlx"),
     ("mlx-generate-ctmr-ct", "MedMLX/mlx-generate-ctmr"),
     ("radimagenet-resnet50", "MedMLX/radimagenet-mlx"),
@@ -744,6 +743,7 @@ _TS_PIN = "08028519c8f6e74feb31fe029521d7a65bed0af1"
 
 
 @pytest.mark.parametrize(("model_id", "folders"), [
+    ("totalsegmentator", ("291", "292", "293", "294", "295", "297", "298", "300")),
     ("totalsegmentator-mr", ("850", "851", "852", "853")),
     ("totalsegmentator-liver-segments", ("570", "298")),
     ("totalsegmentator-liver-segments-mr", ("576", "852")),
@@ -779,7 +779,8 @@ def test_totalsegmentator_subtask_selects_only_its_folders(
     assert pinned_revision(model_id) == expected_pin
     assert weights_repo(model_id) == "MedMLX/totalsegmentator-mlx"
     required = [*(f"{folder}/fold_0/checkpoint_final/weights.safetensors" for folder in folders)]
-    unrelated = "291/fold_0/checkpoint_final/weights.safetensors"
+    other = "850" if model_id == "totalsegmentator" else "291"
+    unrelated = f"{other}/fold_0/checkpoint_final/weights.safetensors"
     calls: list[bool] = []
     hub(
         monkeypatch,
@@ -793,6 +794,11 @@ def test_totalsegmentator_subtask_selects_only_its_folders(
     assert not (folder / unrelated).exists()
     assert weights_revision(folder) == expected_pin
     assert calls == [False]
+    assert cached_weights(model_id) == folder
+    (folder / required[-1]).write_bytes(b"")
+    assert cached_weights(model_id) is None
+    (folder / required[-1]).unlink()
+    assert cached_weights(model_id) is None
 
 
 def test_missing_selected_variant_is_not_marked_complete(
@@ -1073,7 +1079,9 @@ def test_cached_weights_reads_the_model_folder_in_the_custom_cache(
     folder.mkdir(parents=True)
     (folder / ".medmlx-revision").write_text(revision + "\n")
     if model_id in BUNDLE_LAYOUTS:
-        (folder / BUNDLE_LAYOUTS[model_id][1]).touch()
+        (folder / BUNDLE_LAYOUTS[model_id][1]).write_bytes(b'weights')
+    else:
+        (folder / "model.safetensors").write_bytes(b"weights")
     assert cached_weights(model_id) == folder
 
 
@@ -1084,8 +1092,23 @@ def test_cached_weights_requires_the_runtime_pinned_revision(
     pinned = "b72a14d8127e17e6f2a3d2e075bbbf4307ba146e"
     folder = cache / "sam3" / "mlx-community--sam3-image"
     folder.mkdir(parents=True)
+    (folder / "model.safetensors").write_bytes(b"weights")
     (folder / ".medmlx-revision").write_text(pinned if matches_pin else REVISION)
     assert cached_weights("sam3") == (folder if matches_pin else None)
+
+
+def test_pinned_bundle_needs_weight_data(cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Metadata alone must neither trigger an offline hit nor certify a repair."""
+    folder = cache / "merlin"
+    folder.mkdir()
+    pin = pinned_revision("merlin")
+    assert pin is not None
+    (folder / ".medmlx-revision").write_text(pin)
+    assert cached_weights("merlin") is None
+    hub(monkeypatch, files("config.json", expected_revision=pin), "MedMLX/merlin", revision=pin)
+    with pytest.raises(AssetNotReadyError, match="Missing safetensors"):
+        weights_dir("merlin")
+    assert weights_revision(folder) is None
 
 
 def test_cached_weights_requires_the_companion_file(cache: Path) -> None:
@@ -1093,12 +1116,12 @@ def test_cached_weights_requires_the_companion_file(cache: Path) -> None:
     folder = target / "ct"
     folder.mkdir(parents=True)
     (folder / ".medmlx-revision").write_text(CT_REVISION)
-    (folder / "model.safetensors").touch()
+    (folder / "model.safetensors").write_bytes(b"weights")
     assert cached_weights("mlx-generate-ctmr-ct") is None
 
     companion = target / "mask" / "model.safetensors"
     companion.parent.mkdir()
-    companion.touch()
+    companion.write_bytes(b"weights")
     assert cached_weights("mlx-generate-ctmr-ct") == folder
 
 

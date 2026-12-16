@@ -109,6 +109,69 @@ def raw_datatype(path: Path) -> int:
     return int(struct.unpack_from("<h", path.read_bytes(), 70)[0])
 
 
+@pytest.mark.parametrize(("version", "compressed"), [(1, False), (1, True), (2, False), (2, True)])
+def test_zero_offset_starts_after_single_file_header(
+    tmp_path: Path, version: int, compressed: bool,
+) -> None:
+    values = np.arange(24, dtype=np.int16).reshape(2, 3, 4) + 14
+    file = tmp_path / "image.nii"
+    if version == 1:
+        write_nifti(file, values)
+        position, field, minimum = 108, "<f", 352
+    else:
+        _NIB.save(nib.Nifti2Image(values, np.eye(4)), file)
+        position, field, minimum = 168, "<q", 544
+    raw = bytearray(file.read_bytes())
+    struct.pack_into(field, raw, position, 0)
+    if compressed:
+        file = tmp_path / "image.nii.gz"
+    file.write_bytes(gzip.compress(raw) if compressed else raw)
+    volume = read_volume(file, dtype=None)
+    np.testing.assert_array_equal(volume.data, values, strict=True)
+    assert volume.header.get_data_offset() == minimum
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_extended_header_round_trip_keeps_comment_and_voxel_boundary(
+    tmp_path: Path, compressed: bool,
+) -> None:
+    values = np.arange(24, dtype=np.int16).reshape(2, 3, 4) + 14
+    source = tmp_path / "image.nii"
+    write_nifti(source, values)
+    raw = bytearray(source.read_bytes())
+    # An ecode 6 comment occupies exactly one 16-byte extension record.
+    extension = struct.pack("<ii8s", 16, 6, b"comment")
+    raw[348] = 1
+    raw[352:352] = extension
+    struct.pack_into("<f", raw, 108, 368)
+    if compressed:
+        source = tmp_path / "image.nii.gz"
+    source.write_bytes(gzip.compress(raw) if compressed else raw)
+    volume = read_volume(source, dtype=None)
+    assert volume.header.get_data_offset() == 368
+    np.testing.assert_array_equal(volume.data, values, strict=True)
+
+    output = tmp_path / "labels.nii"
+    mask = np.asarray(values > 24, dtype=np.uint8)
+    write_like(output, mask, volume, dtype=np.uint8)
+    assert output.read_bytes()[352:368] == extension
+    np.testing.assert_array_equal(np.asarray(_NIB.load(output).dataobj), mask, strict=True)
+
+
+@pytest.mark.parametrize(("offset", "extended"), [(352.5, 0), (100, 0), (0, 1), (352, 1)])
+def test_read_rejects_invalid_voxel_offset(
+    tmp_path: Path, offset: float, extended: int,
+) -> None:
+    file = tmp_path / "image.nii"
+    write_nifti(file, np.arange(24, dtype=np.int16).reshape(2, 3, 4))
+    raw = bytearray(file.read_bytes())
+    struct.pack_into("<f", raw, 108, offset)
+    raw[348] = extended
+    file.write_bytes(raw)
+    with pytest.raises(InvalidInputError, match=r"^scan .*offset"):
+        read_volume(file, role="scan")
+
+
 @pytest.mark.parametrize("damage", ["truncated", "checksum"])
 @pytest.mark.parametrize("members", ["single", "split", "after_voxels"])
 def test_read_rejects_damaged_gzip_after_the_last_voxel(
@@ -506,21 +569,24 @@ def test_write_volume_and_write_like_produce_single_gzip_member(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("native", [False, True])
-def test_read_volume_rejects_short_voxel_payload_even_with_valid_gzip(
-    tmp_path: Path, native: bool,
+@pytest.mark.parametrize("compressed", [False, True])
+def test_read_volume_rejects_short_voxel_payload(
+    tmp_path: Path, native: bool, compressed: bool,
 ) -> None:
-    file = tmp_path / "incomplete.nii.gz"
+    file = tmp_path / ("incomplete.nii.gz" if compressed else "incomplete.nii")
     write_nifti(file, np.zeros((257, 257, 33), dtype=np.int16))
-    file.write_bytes(gzip.compress(file.read_bytes()[:-1], compresslevel=1))
+    partial = file.read_bytes()[:-1]
+    file.write_bytes(gzip.compress(partial, compresslevel=1) if compressed else partial)
     with pytest.raises(InvalidInputError, match=r"^scan"):
         read_volume(file, role="scan", dtype=None if native else np.float32)
 
 
 @pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("slab_bytes", [96, 512])
 def test_fractional_scaling_across_slabs_matches_proxy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compressed: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compressed: bool, slab_bytes: int,
 ) -> None:
-    monkeypatch.setattr("medmlx_core.volumes._READ_SLAB_BYTES", 512)
+    monkeypatch.setattr("medmlx_core.volumes._READ_SLAB_BYTES", slab_bytes)
     monkeypatch.setattr("medmlx_core.volumes._READ_CHUNK_BYTES", 17)
     stored = np.arange(-175, 175, dtype=np.int16).reshape(5, 7, 10)
     path = tmp_path / ("scaled.nii.gz" if compressed else "scaled.nii")

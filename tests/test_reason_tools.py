@@ -32,11 +32,14 @@ from medmlx.workflows.reason_ct import run
 from tests._medical_images import ct_crop
 
 
-def image_fixture(directory: Path, orientation: str = "ras") -> tuple[Path, NDArray[np.uint8]]:
-    """Place a real CT crop and a controlled ROI on the requested physical grid."""
+def image_fixture(
+    directory: Path, orientation: str = "ras", *, data: NDArray[np.float32] | None = None,
+) -> tuple[Path, NDArray[np.uint8]]:
+    """Place a CT-like volume and a controlled ROI on the requested physical grid."""
     labels = np.zeros((11, 13, 9), dtype=np.uint8)
     labels[2:5, 7:9, 3:6] = 1
-    data = ct_crop((11, 13, 9))
+    if data is None:
+        data = ct_crop((11, 13, 9))
     affine = np.diag([2.0, 3.0, 4.0, 1.0])
     affine[:3, 3] = [-50, -80, -100]
     units = "mm"
@@ -72,7 +75,12 @@ def test_scan_enforces_the_source_voxel_budget(
         prepare_scan(source, tmp_path / "working.nii.gz")
 
 
-def detection_file(directory: Path, source: Path, *, box: list[float] | None = None) -> Path:
+def detection_file(
+    directory: Path, source: Path, *,
+    box: list[float] | None = None,
+    scores: tuple[float, ...] = (0.9,),
+) -> Path:
+    centre_and_size = box or [-44.0, -57.5, -84.0, 6.0, 6.0, 12.0]
     record = {
         "schema_version": "medmlx.detections.v1",
         "model_id": "lung_nodule_ct_detection",
@@ -86,11 +94,12 @@ def detection_file(directory: Path, source: Path, *, box: list[float] | None = N
         "source_output": "bundle_detections.json",
         "detections": [
             {
-                "box": box or [-44.0, -57.5, -84.0, 6.0, 6.0, 12.0],
+                "box": [centre_and_size[0] + index * 8.0, *centre_and_size[1:]],
                 "label": 0,
-                "score": 0.9,
+                "score": score,
                 "source_image": str(source.resolve()),
             }
+            for index, score in enumerate(scores)
         ],
     }
     path = directory / "detections.json"
@@ -289,7 +298,16 @@ class ReasonSession:
         self.closed = True
 
 
-def providers(monkeypatch: pytest.MonkeyPatch, responses: list[str]) -> list[ReasonSession]:
+UNRELATED_MODEL_REPORT = "A description unrelated to the requested tool results."
+
+
+def providers(
+    monkeypatch: pytest.MonkeyPatch,
+    responses: list[str],
+    *,
+    detector_scores: tuple[float, ...] = (0.9,),
+    mask_label: int = 1,
+) -> list[ReasonSession]:
     """Replace external inference only; geometry, dispatch policy and artifacts stay real.
 
     Returns the Reason-CT sessions the workflow opens, in order.
@@ -306,8 +324,7 @@ def providers(monkeypatch: pytest.MonkeyPatch, responses: list[str]) -> list[Rea
     ) -> object:
         output_dir.mkdir(parents=True)
         if response_choices is None:
-            report = "Candidate-001 was segmented. <script>alert('unsafe')</script>"
-            return {"details": {"report": report}}
+            return {"details": {"report": UNRELATED_MODEL_REPORT}}
         return {"details": answer(responses.pop(0))}
 
     def detect(
@@ -316,13 +333,13 @@ def providers(monkeypatch: pytest.MonkeyPatch, responses: list[str]) -> list[Rea
         """Exercise the current detector's explicit runner arguments."""
         assert resample_raw_input
         output_dir.mkdir(parents=True)
-        detection_file(output_dir, image_path)
+        detection_file(output_dir, image_path, scores=detector_scores)
         return {}
 
     def segment(*, image_path: Path, output_dir: Path, **arguments: object) -> object:
         image = read_nifti(image_path)
         labels = np.zeros(image.shape, dtype=np.uint8)
-        labels[2:5, 7:9, 3:6] = 1
+        labels[2:5, 7:9, 3:6] = mask_label
         output_dir.mkdir(parents=True, exist_ok=False)
         nib.save(
             nib.Nifti1Image(labels, image.affine, image.header), output_dir / "mask.nii.gz"
@@ -347,7 +364,9 @@ def providers(monkeypatch: pytest.MonkeyPatch, responses: list[str]) -> list[Rea
 
 
 def run_fixture(tmp_path: Path, *, max_steps: int = 8) -> dict[str, object]:
-    source, _ = image_fixture(tmp_path, "lps")
+    data = np.linspace(-1000.0, 100.0, 11 * 13 * 9, dtype=np.float32).reshape(11, 13, 9)
+    source, _ = image_fixture(tmp_path, "lps", data=data)
+    source = source.rename(tmp_path / "ct<review>.nii.gz")
     return run(
         image_path=source,
         reason_weights_path=tmp_path,
@@ -372,22 +391,70 @@ def test_workflow_rejects_bad_actions_and_persists_grounded_results(
             tool_choice("segment_candidate", "candidate-001"),
             tool_choice("finish"),
         ],
+        detector_scores=(0.9, 0.8),
     )
     result = run_fixture(tmp_path)
     details = cast(dict[str, object], result["details"])
     assert details["status"] == "completed"
     saved: dict[str, object] = json.loads((tmp_path / "out/run.json").read_text())
     assert saved == details
+    assert saved["requires_human_review"] is True
     measurements = cast(list[dict[str, object]], saved["measurements"])
     assert measurements[0]["volume_mm3"] == pytest.approx(432.0)
     assert measurements[0]["centroid_ras_mm"] == [-44.0, -57.5, -84.0]
     events = cast(list[dict[str, object]], saved["events"])
     assert sum(event["event"] == "request_rejected" for event in events) == 2
-    page = (tmp_path / "out/review.html").read_text()
-    assert "&lt;script&gt;alert" in page and "<script>alert" not in page
+    outputs = cast(dict[str, str], result["outputs"])
+    report = Path(outputs["report"]).read_text()
+    page = Path(outputs["review"]).read_text()
+    assert "candidate-001" in report
+    assert "18 voxels" in report and "432.00 mm³" in report and "9.38 mm" in report
+    assert "candidate-002" in report and "not segmented" in report
+    assert "human review" in report.casefold()
+    assert "432.00 mm³" in page and "18 voxels" in page
+    assert UNRELATED_MODEL_REPORT not in report and UNRELATED_MODEL_REPORT not in page
+    assert "ct&lt;review&gt;.nii.gz" in page and "ct<review>.nii.gz" not in page
     assert (tmp_path / "out/candidate-001/mask.nii.gz").is_file()
     assert not (tmp_path / "escape").exists()
-    # Every decision and the interpretation share one session, released at the end.
+    # Every decision shares one session, released at the end.
+    assert [session.closed for session in sessions] == [True]
+
+
+def test_workflow_reports_no_candidates_without_ruling_out_disease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    providers(
+        monkeypatch,
+        [tool_choice("detect_nodules"), tool_choice("finish")],
+        detector_scores=(0.1,),
+    )
+    result = run_fixture(tmp_path)
+    details = cast(dict[str, object], result["details"])
+    assert details["status"] == "completed"
+    assert details["candidates"] == [] and details["measurements"] == []
+    outputs = cast(dict[str, str], result["outputs"])
+    report = Path(outputs["report"]).read_text()
+    page = Path(outputs["review"]).read_text()
+    assert "score cutoff: 0.25" in report.casefold()
+    assert "no candidates were offered" in report.casefold()
+    assert "does not rule out disease" in report and "does not rule out disease" in page
+    assert UNRELATED_MODEL_REPORT not in report and UNRELATED_MODEL_REPORT not in page
+
+
+def test_invalid_workflow_measurement_does_not_publish_completed_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions = providers(
+        monkeypatch,
+        [tool_choice("detect_nodules"), tool_choice("segment_candidate", "candidate-001")],
+        mask_label=2,
+    )
+    with pytest.raises(ValueError, match="binary"):
+        run_fixture(tmp_path)
+    output = tmp_path / "out"
+    record = json.loads((output / "run.json").read_text())
+    assert record["status"] == "incomplete"
+    assert not (output / "report.txt").exists() and not (output / "review.html").exists()
     assert [session.closed for session in sessions] == [True]
 
 

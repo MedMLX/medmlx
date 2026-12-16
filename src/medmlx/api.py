@@ -136,6 +136,10 @@ _SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"tumor", "tumors", "tumour", "tumours"}),
     frozenset({"lesion", "lesions"}),
     frozenset({"nodule", "nodules"}),
+    frozenset({"rib", "ribs"}),
+    frozenset({"muscle", "muscles"}),
+    frozenset({"report", "reports", "reporting"}),
+    frozenset({"register", "registration", "align", "alignment"}),
     frozenset({"vessel", "vessels", "vascular"}),
     frozenset({"cyst", "cysts"}),
     frozenset({"bleed", "hemorrhage", "haemorrhage"}),
@@ -172,6 +176,10 @@ _TASK_HINTS: dict[str, str] = {
     "segmentation": "segmentation",
     "mask": "segmentation",
     "parcellation": "segmentation",
+    "register": "correspondence",
+    "registration": "correspondence",
+    "align": "correspondence",
+    "alignment": "correspondence",
     "detect": "detection",
     "detection": "detection",
     "report": "report-generation",
@@ -192,7 +200,8 @@ _TASK_HINTS: dict[str, str] = {
 _GOAL_STOPWORDS = frozenset({
     "a", "an", "and", "best", "clinical", "find", "for", "from", "i", "image", "images", "in",
     "into", "me", "model", "models", "my", "need", "of", "on", "or", "run", "scan", "scans",
-    "show", "that", "the", "to", "use", "volume", "volumes", "want", "which", "with", "3d", "2d",
+    "show", "that", "the", "to", "two", "use", "volume", "volumes", "want", "which", "with",
+    "3d", "2d",
 })
 _REGION_MODIFIERS = frozenset({
     "abdomen", "abdominal", "body", "chest", "head", "neck", "pelvic", "pelvis", "thoracic",
@@ -487,14 +496,23 @@ def recommend_models(
     # Separate clinical content terms from natural-language filler words.
     # Keep radiograph/xray/cxr in clinical terms because radiograph models declare no CT/MRI reqs.
     hinted_tasks = {_TASK_HINTS[w] for w in goal_words if w in _TASK_HINTS}
+    # A generated report is text, and a mask can be an input to feature extraction.
+    if "report-generation" in hinted_tasks:
+        hinted_tasks.discard("generation")
+    if "radiomics" in goal_words and not goal_words & {"segment", "segmentation"}:
+        hinted_tasks.discard("segmentation")
+    # General registration models can align scans without naming the anatomy in their labels.
+    registration = hinted_tasks == {"correspondence"}
     hinted_modalities = {_MODALITY_HINTS[w] for w in goal_words if w in _MODALITY_HINTS}
     radiograph_words = _MODALITY_SYNONYMS["radiograph"]
     clinical_terms = {
         w for w in goal_words
         if w not in _GOAL_STOPWORDS
-        and w not in _TASK_HINTS
+        and (w not in _TASK_HINTS or w in {"report", "reports", "radiomics"})
         and (w not in _MODALITY_HINTS or w in radiograph_words)
     }
+    if {"radiomics", "mask"} <= goal_words:
+        clinical_terms.add("mask")
     search_terms = (
         clinical_terms or {w for w in goal_words if w not in _GOAL_STOPWORDS} or goal_words
     )
@@ -520,6 +538,11 @@ def recommend_models(
     for spec in discovery.models.values():
         if task is not None and spec.task != task:
             continue
+        if (
+            task is None and hinted_tasks and spec.task not in hinted_tasks
+            and (registration or not clinical_terms)
+        ):
+            continue
         is_cached = _is_cached(spec)
         if cached_only and not is_cached:
             continue
@@ -528,21 +551,19 @@ def recommend_models(
         if fits_memory and model_fits is False:
             continue
 
-        payload = spec.to_payload()
+        options = spec.to_payload().get("input_requirements", [])
         dicom_plans = None
         if norm_modality is not None or available is not None or groups is not None:
-            options = [option for option in payload.get("input_requirements", [])
-                       if inputs.matches(option, norm_modality, None)]
+            options = [option for option in options if inputs.matches(option, norm_modality, None)]
             if not options:
                 continue
             if groups is not None:
-                accepted, plans = inputs.dicom_matches(options, groups)
-                if not accepted:
+                options, dicom_plans = inputs.dicom_matches(options, groups)
+                if not options:
                     continue
-                dicom_plans = plans
             elif available is not None:
-                accepted = [option for option in options if inputs.matches(option, None, available)]
-                if not accepted:
+                options = [option for option in options if inputs.matches(option, None, available)]
+                if not options:
                     continue
 
         meta_words = _words(
@@ -561,9 +582,7 @@ def recommend_models(
                 if all(_satisfies_token(name_words, t) for t in (specific_terms or search_terms)):
                     matched_labels[str(value)] = name
         covered = set(hit_terms) | label_hits
-        if clinical_terms and not covered:
-            continue
-        if not covered and not (hinted_tasks and spec.task in hinted_tasks):
+        if not covered and (spec.task not in hinted_tasks or (clinical_terms and not registration)):
             continue
 
         reasons: list[str] = []
@@ -581,7 +600,15 @@ def recommend_models(
             else:
                 score += 4.0 * w
         if matched_labels:
-            score += 20.0
+            # A numbered or sided rib is a rib. A rib fracture is a different target.
+            exact = any(
+                all(word.isdigit() or word in {"left", "right"} or _word_matches(search_terms, word)
+                    for word in _words(name))
+                for name in matched_labels.values()
+            )
+            score += 20.0 if exact else 5.0
+            if exact and len(spec.labels) <= 10:
+                score += 5.0
             sample = ", ".join(list(matched_labels.values())[:3])
             reasons.append(f"declares matching labels ({sample})")
         elif hit_terms:
@@ -590,28 +617,28 @@ def recommend_models(
             if spec.task in hinted_tasks:
                 score += 22.0
                 reasons.append(f"task is {spec.task}")
-            elif spec.task == "generation":
+            else:
                 score -= 35.0
         elif spec.task == "generation" and not (goal_words & _GENERATION_INTENT):
             score -= 35.0
         if hinted_modalities:
-            req_modalities = {
-                img["modality"].casefold()
-                for opt in payload.get("input_requirements", [])
-                for img in opt["images"].values()
-            }
-            if req_modalities & hinted_modalities or any(
+            # Both modalities have to occur in one alternative for CT-to-MRI registration.
+            matches_scan = any(
+                hinted_modalities <= {img["modality"].casefold() for img in opt["images"].values()}
+                for opt in options
+            ) if options else all(
                 meta_words & _MODALITY_SYNONYMS[mod] for mod in hinted_modalities
-            ):
+            )
+            if matches_scan:
                 score += 18.0
                 reasons.append("matches modality")
-            elif req_modalities or any(
+            elif registration and options:
+                continue
+            elif options or any(
                 meta_words & words
                 for mod, words in _MODALITY_SYNONYMS.items() if mod not in hinted_modalities
             ):
                 score -= 30.0
-        if 0 < len(spec.labels) <= 10 and matched_labels:
-            score += 5.0
         if model_fits is True:
             score += 5.0
             reasons.append("fits available memory")
@@ -1977,10 +2004,10 @@ class ModelSession:
         self._cancel_idle_timer()
         if self._idle_timeout is None or self._channel.closed or self._in_flight:
             return
-        timer = Timer(self._idle_timeout, self._on_idle_timeout)
+        timer = Timer(self._idle_timeout, lambda: self._on_idle_timeout(timer))
         timer.daemon = True
-        timer.start()
         self._idle_timer = timer
+        timer.start()
 
     def _notify_closed(self) -> None:
         callback = self._on_close
@@ -1989,9 +2016,11 @@ class ModelSession:
             with suppress(Exception):
                 callback()
 
-    def _on_idle_timeout(self) -> None:
+    def _on_idle_timeout(self, timer: Timer) -> None:
         with self._lock:
-            if self._in_flight or self._channel.closed:
+            # A canceled callback may already be waiting for step() to release
+            # the lock. Only the timer for the current idle period may unload.
+            if timer is not self._idle_timer or self._in_flight or self._channel.closed:
                 return
             self._idle_timer = None
             self.closed_reason = "idle timeout"

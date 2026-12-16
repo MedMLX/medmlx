@@ -10,16 +10,16 @@ behind. These helpers hold that contract so runtimes don't each copy it:
   target, then replaces the targets together and restores the earlier files if
   any step fails.
 
-Paths are expanded (``~``) but explicit symlinks are not resolved, except to
-detect an output that is the same file as an input. No file contents are read.
+Returned paths preserve explicit symlinks. Checks resolve them to detect aliases
+and keep output folders within the requested directory. No file contents are read.
 """
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from itertools import combinations
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from tempfile import mkdtemp, mkstemp
 from typing import cast
@@ -88,14 +88,15 @@ def output_targets(
     Raises:
         InvalidInputError: ``overwrite`` is not a bool; ``output_dir`` or one of its
             parents is not a directory; a name is empty, absolute or contains
-            a parent traversal; a target is a directory, or exists (a
+            a parent traversal; a nested folder leaves the output directory or
+            conflicts with a file; a target is a directory, or exists (a
             dangling symlink counts) without ``overwrite``; or a target is the same
             path or file as an input or another target.
     """
     if not isinstance(cast(object, overwrite), bool):
         raise InvalidInputError("overwrite must be true or false")
     root = _path("output_dir", output_dir).absolute()
-    if any(path.exists() and not path.is_dir() for path in (root, *root.parents)):
+    if any(_invalid_folder(path) for path in (root, *root.parents)):
         raise InvalidInputError(f"output_dir is not a directory: {root}")
     targets: dict[str, Path] = {}
     for role, name in files.items():
@@ -108,14 +109,19 @@ def output_targets(
             raise InvalidInputError(f"Output path is a directory: {path}")
         if (path.exists() or path.is_symlink()) and not overwrite:
             raise InvalidInputError(f"Output exists: {path}; pass overwrite=True to replace it")
-    sources = [Path(source).expanduser() for source in inputs]
+    _check_output_folders(root, targets.values())
+    # Index each file once. Repeated comparisons otherwise resolve the same paths
+    # for every input/output combination in a run.
+    occupied: dict[Path | tuple[int, int], Path] = {}
     for path in targets.values():
-        for source in sources:
-            if _same(path, source):
-                raise InvalidInputError(f"Output {path} would replace input {source}")
-    for first, second in combinations(targets.values(), 2):
-        if _same(first, second):
-            raise InvalidInputError(f"Outputs {first} and {second} are the same file")
+        key = _file_key(path)
+        if key in occupied:
+            raise InvalidInputError(f"Outputs {occupied[key]} and {path} are the same file")
+        occupied[key] = path
+    for value in inputs:
+        source = Path(value).expanduser()
+        if (target := occupied.get(_file_key(source))) is not None:
+            raise InvalidInputError(f"Output {target} would replace input {source}")
     return targets
 
 
@@ -150,7 +156,14 @@ def publish(
                 staging[folder] = Path(mkdtemp(prefix=".medmlx-staging-", dir=folder))
             partial[target] = staging[folder] / f"{index}-{target.name}"
             write(partial[target])
+        # Renaming or unlinking affects the directory entry, not the file a
+        # final symlink points to. A parent alias can name the new output itself.
         stale = [path for path in remove if path not in writes]
+        if stale:
+            destinations = {target.parent.resolve() / target.name for target in writes}
+            stale = [
+                path for path in stale if path.parent.resolve() / path.name not in destinations
+            ]
         backups: dict[Path, Path] = {}
         for index, path in enumerate((*writes, *stale)):
             if path.exists() or path.is_symlink():
@@ -218,11 +231,41 @@ def _path(name: str, value: object) -> Path:
     return Path(text).expanduser()
 
 
-def _same(first: Path, second: Path) -> bool:
-    """Whether two paths name one file, by resolved path or by existing inode."""
-    if first.resolve() == second.resolve():
-        return True
-    return first.exists() and second.exists() and first.samefile(second)
+def _file_key(path: Path) -> Path | tuple[int, int]:
+    """Use the inode for existing files and the resolved name for future files."""
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return path.resolve()
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            # A circular leaf symlink can still be replaced as a directory entry.
+            return path.parent.resolve() / path.name
+        raise
+    return info.st_dev, info.st_ino
+
+
+def _invalid_folder(path: Path) -> bool:
+    """A directory may be created, but a broken link cannot become one."""
+    return not path.is_dir() and (path.exists() or path.is_symlink())
+
+
+def _check_output_folders(root: Path, targets: Collection[Path]) -> None:
+    """Reject nested outputs that escape the root or need a file as a parent."""
+    folders = {path.parent for path in targets if path.parent != root}
+    if not folders:
+        return
+    base = root.resolve()
+    names = {path.parent.resolve() / path.name for path in targets}
+    for folder in folders:
+        resolved = folder.resolve()
+        if not resolved.is_relative_to(base):
+            raise InvalidInputError(f"Output folder must be inside output_dir: {folder}")
+        for parent in (folder, *folder.parents):
+            if parent == root:
+                break
+            if _invalid_folder(parent) or parent.resolve() in names:
+                raise InvalidInputError(f"Output parent is not a directory: {parent}")
 
 
 __all__ = [

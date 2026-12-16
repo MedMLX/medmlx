@@ -351,25 +351,29 @@ A failed job's `error` has the exception's `type` and `message`. It adds
 | --- | --- | --- |
 | `runtime_info` | None | Report server root, platform, package versions, and MLX/Metal status. |
 | `list_packages` | None | Show model families, runtime packages, installed versions, and discovery errors. |
-| `list_models` | Optional `task`, `family`, `query`, `output_label`, `cohort`, `modality`, `available_inputs`, `dicom_dir` | Search metadata and labels with `query`. Require a full label name with `output_label`. [Filter by available scans](#match-available-scans) or [match a DICOM folder](#match-a-dicom-folder). |
-| `list_checkpoints` | Optional `model_id` | List cataloged source references and channel order; this neither downloads nor qualifies assets. |
+| `list_models` | Optional `task`, `family`, `query`, `output_label`, `cohort`, `modality`, `available_inputs`, `dicom_dir`, `fits_memory`, `cached`, `trainable`, `limit`, `offset`, `verbose` | Search metadata and labels with `query`. Require a full label name with `output_label`. [Filter by available scans](#match-available-scans) or [match a DICOM folder](#match-a-dicom-folder). |
+| `recommend_models` | `goal`, optional `modality`, `available_inputs`, `dicom_dir`, `task`, `fits_memory`, `cached_only`, `limit` | Rank installed models by goal, available scans and resource requirements. Supply either `available_inputs` or `dicom_dir`. |
+| `list_checkpoints` | Optional `model_id` | List checkpoint sources and channel order without downloading weights. |
 | `describe_model` | `model_id` | Show the runner's parameters, instructions, all declared `input_requirements`, `labels`, `example_arguments` and peak memory. |
 | `model_readiness` | Optional `model_ids` | Check that models are installed and that Metal works. |
 | `check_run` | `model_id`, `arguments` | Check one run's argument binding, input and weight paths, weights and NIfTI headers without running it. |
 | `setup_model` | `model_id` | Download a model's pinned weights as a job; the result gives the `weights_path` folder. |
 | `run_model` | `model_id`, `arguments` | Start a supervised worker and return its job record. |
 | `run_cohort` | `model_id`, `cases`, optional `preparation`, `batch_size`, `checkpoint_dir`, `resume`, `retry_failed`, `csv_path` | Run ordered batches of 1 to 256 cases per model load and return the job record. |
+| `open_session` | `model_id`, optional `preparation`, `idle_timeout_seconds` | Load a model for repeated calls and return a session ID. The idle timeout defaults to 300 seconds. |
+| `session_step` | `session_id`, optional `method`, `arguments` | Call a method on the loaded model. The default method is `run`. |
+| `close_session` | `session_id` | Unload the model and free its GPU memory. |
 | `get_job` | `job_id`, optional `wait_seconds` | Get a job's state, log tail, and eventual result or error. |
 | `list_jobs` | None | List jobs in the current server session. |
 | `cancel_job` | `job_id` | Stop a running job and its child processes. |
 | `memory_status` | None | Report total and available memory and every MedMLX model run holding memory on this Mac, including the declared, measured and effective peaks used at admission. |
 | `list_dicom_series` | `directory` | List series with modality, description, file count, acquisition metadata and review notes. |
-| `convert_dicom` | `directory`, `output_path`, optional `series_uid` | Write one DICOM image series as NIfTI for model input; never replaces a file. |
+| `convert_dicom` | `directory`, `output_path`, optional `series_uid` | Convert one DICOM image series to a new NIfTI file. |
 | `discover_cohort` | `model_id`, `directory` | Check nested DICOM studies for missing scans, ambiguous series and grid mismatches. |
 | `prepare_cohort` | `model_id`, `directory`, `output_dir` | Convert eligible studies and write [run arguments](#prepare-a-dicom-cohort) in a new directory. |
 | `qc_cohort` | `cases`, `output_dir`, optional `job_id`, `role`, `channel`, `rules`, `allow_empty` | [Review 3D segmentations](#review-segmentation-masks) and export measurements and flagged overlays. |
-| `summarize_output` | `path`, optional `job_id`, `model_id`, `frame` | Report NIfTI geometry, intensities or label volumes, or PNG mask pixel counts. Names come from matching run outputs, then the explicit model declaration. Report `names_from`. |
-| `preview_output` | `path`, optional `image_path`, `job_id`, `model_id`, `frame` | Return a PNG with a label legend and the same structured summary as `summarize_output`. |
+| `summarize_output` | `path`, optional `model_id`, `job_id`, `frame`, `image_path` | Report geometry, intensities or label volumes for NIfTI files and pixel counts for PNG masks. |
+| `preview_output` | `path`, optional `image_path`, `model_id`, `job_id`, `frame`, `axis`, `slice_index`, `montage`, `window`, `focus_label`, `grid_overlay` | Return a PNG and the output summary. Select a slice, a montage or a label to inspect. |
 
 If models are missing, check the installed family and `discovery_errors`. If a
 run is blocked, inspect `runtime_info`, the `check_run` reason and setup hint, and

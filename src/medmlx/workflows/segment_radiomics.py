@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import csv
 import json
+from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal, cast
 
 from medmlx_core.declarations import ModelDeclaration
+from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.outputs import CheckedOutputs, artifact
 
 from medmlx.cohort_files import csv_cell
@@ -59,24 +61,74 @@ def _names(structure: object) -> list[str]:
 
 def _multi_region_features(
     case: LoadedCase, labels: dict[str, int], case_id: str, params_path: str | Path | None,
-    stage: Path, scratch: Path,
+    stage: Path,
 ) -> CheckedOutputs:
-    """Extract each label from the same loaded CT and retain its full provider report."""
-    from mlxradiomics.medmlx import extract_case
+    """Share source-grid preparation and collect ROI reports without per-label files."""
+    import numpy as np
+    from mlxradiomics import extract
+    from mlxradiomics.config.parameters import ExtractionParameters, load_params, parse_params
+    from mlxradiomics.config.settings import Settings
+    from mlxradiomics.config.spatial import ImageSettings
+    from mlxradiomics.config.transforms import TransformSettings
+    from mlxradiomics.contracts.json import json_safe
+    from mlxradiomics.contracts.metadata import file_metadata, report_details
+    from mlxradiomics.imaging.spatial import prepare_image_pair
+
+    try:
+        ndim = case.dimension()
+        params = (
+            parse_params(load_params(Path(params_path).expanduser()), ndim=ndim)
+            if params_path
+            else ExtractionParameters(Settings(), ImageSettings(), TransformSettings())
+        )
+        image, mask = case.volumes()
+    except (ValueError, RuntimeError, OSError, EOFError) as error:
+        raise InvalidInputError(str(error)) from error
 
     rows: list[dict[str, str]] = []
     reports: list[dict[str, object]] = []
+    pair = None
     for name, label in labels.items():
-        measured = extract_case(case, output_dir=scratch / str(label), params_path=params_path,
-                                label=label)
-        report = json.loads(Path(measured["outputs"]["features"]).read_text(encoding="utf-8"))
+        settings = replace(params.settings, label=label)
+        try:
+            # Only the source-grid path returns the original mask. Crops and
+            # resampling depend on each label's bounds and must run separately.
+            if pair is None:
+                pair = prepare_image_pair(
+                    image, mask, settings=settings, image_settings=params.image_settings,
+                )
+            elif not np.any(mask.array == label):
+                raise ValueError("selected label is absent from mask")
+        except (ValueError, RuntimeError, OSError, EOFError) as error:
+            raise InvalidInputError(str(error)) from error
+        try:
+            result = extract(
+                pair.image.array, pair.mask.array, spacing=pair.image.spacing,
+                settings=replace(settings, normalize=False, remove_outliers=None),
+                transforms=params.transforms, mode="roi",
+            )
+        except ValueError as error:
+            raise InvalidInputError(str(error)) from error
+        except (RuntimeError, ImportError, MemoryError) as error:
+            raise ModelExecutionError(f"mlxradiomics extraction failed: {error}") from error
+        metadata = file_metadata(
+            result.metadata, pair.image, settings=settings, source_geometry=pair.source_geometry,
+            image_settings=params.image_settings,
+        )
+        if pair.mask is not mask:
+            pair = None
+        features = {key: json_safe(result.features[key]) for key in sorted(result.features)}
+        report = {
+            "details": json_safe(report_details(metadata, count=len(features))),
+            "features": features, "mode": "roi", "schema_version": 2,
+        }
         key = {"case_id": case_id, "structure": name, "label": label}
         reports.append({**key, "report": report})
         csv_row = {
             item_key: csv_cell(cast(JsonValue, item_value))
             for item_key, item_value in {
                 **key,
-                **cast(dict[str, object], report["features"]),
+                **features,
             }.items()
         }
         rows.append(csv_row)
@@ -151,7 +203,7 @@ def run(
                                           "mode": mode}
         else:
             paths, artifacts = _multi_region_features(
-                case, labels, identifier, params_path, stage, Path(temporary),
+                case, labels, identifier, params_path, stage,
             )
             details = {"case_id": identifier, "structures": names, "mode": mode}
         paths = {"mask": mask_path, **paths}

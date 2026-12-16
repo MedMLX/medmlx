@@ -88,6 +88,7 @@ class _HubSource:
     revision: str | None = None
     companion_subfolder: str = ""
     allow_patterns: tuple[str, ...] = ()
+    required_files: tuple[str, ...] = ()
 
 
 def _nnunet_hub(
@@ -112,11 +113,9 @@ def _totalsegmentator_subtask(*folders: str) -> _HubSource:
     return _HubSource(
         "MedMLX/totalsegmentator-mlx",
         revision=_TOTALSEG_REVISION,
-        allow_patterns=(
-            *(f"{folder}/**" for folder in folders),
-            "config.json",
-            "LICENSE",
-            "NOTICE",
+        allow_patterns=tuple(f"{folder}/**" for folder in folders),
+        required_files=tuple(
+            f"{folder}/fold_0/checkpoint_final/weights.safetensors" for folder in folders
         ),
     )
 
@@ -529,7 +528,9 @@ _SOURCES = {
     "synthseg": _HubSource(
         "MedMLX/synthseg-mlx", revision="107699f8aa8d069640bff56ff92de022636e2cb6"
     ),
-    "totalsegmentator": _HubSource("MedMLX/totalsegmentator-mlx", revision=_TOTALSEG_REVISION),
+    # Standard parts, fast/coarse tiers and the optional body crop.
+    "totalsegmentator": _totalsegmentator_subtask("291", "292", "293", "294", "295",
+                                                 "297", "298", "300"),
     "totalsegmentator-abdominal-muscles": _totalsegmentator_subtask("952", "300"),
     "totalsegmentator-body": _totalsegmentator_subtask("299", "300"),
     "totalsegmentator-body-mr": _totalsegmentator_subtask("597", "598"),
@@ -696,15 +697,8 @@ def weights_dir(
                         repo, revision=revision, local_dir=target, force_download=refresh,
                         allow_patterns=patterns, tqdm_class=tqdm_class,
                     )
-            if source.filename and not (folder / source.filename).is_file():
-                raise FileNotFoundError(f"Missing {source.filename} in the downloaded model folder")
-            if source.companion_subfolder and not (
-                target / source.companion_subfolder / source.filename
-            ).is_file():
-                raise FileNotFoundError(
-                    f"Missing {source.companion_subfolder}/{source.filename} "
-                    "in the downloaded model bundle"
-                )
+            if missing := _missing_weights(source, target, folder):
+                raise FileNotFoundError(f"Missing {missing} in the downloaded model bundle")
         except AssetNotReadyError:
             raise
         except (HTTPError, OSError) as error:
@@ -1050,21 +1044,47 @@ def _owned_tree(path: Path, uid: int, *, lock_folder: Path, directory: bool = Fa
     return all(_owned_tree(child, uid, lock_folder=lock_folder) for child in path.iterdir())
 
 
+def _missing_weights(source: _HubSource, target: Path, folder: Path) -> str | None:
+    """Apply the same payload check before writing and when trusting a revision."""
+    def present(path: Path) -> bool:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return False
+        return stat.S_ISREG(info.st_mode) and info.st_size > 0
+
+    if source.filename and not present(folder / source.filename):
+        return source.filename
+    if source.companion_subfolder:
+        companion = f"{source.companion_subfolder}/{source.filename}"
+        if not present(target / companion):
+            return companion
+    for name in source.required_files:
+        if not present(target / name):
+            return name
+    # Whole repositories can have multiple shards or folds. A revision and
+    # metadata alone cannot serve a model, even after a successful download.
+    if (
+        source.revision and not source.filename and not source.required_files
+        and not any(
+            present(path)
+            for path in folder.rglob("*.safetensors")
+            if ".cache" not in path.relative_to(folder).parts
+        )
+    ):
+        return "safetensors weights"
+    return None
+
+
 def _complete(source: _HubSource, cache: Path, target: Path, folder: Path) -> bool:
     """Whether a managed folder finished downloading the selected revision."""
     if not _managed_tree_is_private(cache, target):
         return False
     cached_revision = weights_revision(folder)
-    primary_ready = not source.filename or (folder / source.filename).is_file()
-    companion_ready = (
-        not source.companion_subfolder
-        or (target / source.companion_subfolder / source.filename).is_file()
-    )
     return (
         cached_revision is not None
         and (source.revision is None or cached_revision == source.revision)
-        and primary_ready
-        and companion_ready
+        and _missing_weights(source, target, folder) is None
     )
 
 

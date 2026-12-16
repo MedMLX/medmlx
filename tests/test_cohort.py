@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import csv
 import json
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Timer
 from time import monotonic, sleep
 
 import pytest
@@ -461,8 +463,15 @@ def test_cohort_prevalidates_typed_case_signatures_before_loading_weights(
 
 
 def test_session_dispatches_named_methods_and_auto_unloads_on_idle(
-    model_site: Path, tmp_path: Path,
+    model_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    callbacks: list[Callable[[], None]] = []
+
+    def record_timer(interval: float, callback: Callable[[], None]) -> Timer:
+        callbacks.append(callback)
+        return Timer(interval, callback)
+
+    monkeypatch.setattr("medmlx.api.Timer", record_timer)
     closed_marker = tmp_path / "idle_closed"
     path = model_site / "fakemlx" / "__init__.py"
     path.write_text(
@@ -507,6 +516,9 @@ def test_session_dispatches_named_methods_and_auto_unloads_on_idle(
             "add_prompt", "chat", "propagate", "refine", "reset", "run", "set_image",
         }
         assert session.step("set_image", image_path="ct.nii.gz").result == {"image": "ct.nii.gz"}
+        # Simulate a timer that started firing before the step acquired its lock.
+        callbacks[0]()
+        assert not session.closed
         assert session.step("add_prompt", point=[1, 2, 3]).result == {
             "count": 1, "image": "ct.nii.gz",
         }

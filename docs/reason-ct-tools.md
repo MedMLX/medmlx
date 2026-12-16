@@ -45,13 +45,15 @@ with Python `medmlx.run` and MCP `run_model`. Poll MCP jobs with `get_job`.
 2. Reason-CT chooses which returned candidates to segment with MedSAM2.
 3. After one segmentation, it can finish or continue up to `max_segments`.
    It finishes immediately if no candidate passes the cutoff.
-4. Reason-CT generates an interpretation from the CT and measured results.
+4. MedMLX writes the tool results to the report and review page.
 
 The controller requires detection first and at least one segmentation when
 candidates exist. `max_segments` sets an upper limit. Tool calls are constrained
 to the allowed actions and returned candidate IDs; the model cannot supply
 coordinates, paths or executable code. Calls and results feed into its next
-decision. This uses the checkpoint's chat template and LLGuidance.
+decision. This uses the checkpoint's chat template and LLGuidance. An optional
+`prompt` guides the choice of candidates; the workflow does not generate a
+free-text interpretation of the scan.
 
 ## Inputs and geometry
 
@@ -78,10 +80,13 @@ the affine in millimeters, including anisotropy and shear.
 ## Results
 
 `review.html` shows CT slices, masks, detector scores and measurements, with
-slice browsing and NIfTI downloads. It works offline. `run.json` records the
-steps, grids, resampling and tool conversation. Provider failures stop the run
-and leave partial results. After cancellation, check the job state:
-`run.json` may still show the interrupted step as running.
+slice browsing and NIfTI downloads. It works offline. `report.txt` lists the
+candidate IDs, scores and source-grid mask measurements. No candidates offered
+at the configured cutoff does not rule out disease. Detections and masks
+require human review. `run.json` records the steps, grids, resampling and tool
+conversation. Provider failures stop the run and leave partial results. After
+cancellation, check the job state: `run.json` may still show the interrupted
+step as running.
 
 Scores express detector confidence. The cutoff defaults to 0.25. Diameter is
 calculated from mask volume as an equivalent sphere. Tied detector scores

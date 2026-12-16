@@ -26,7 +26,7 @@ from medmlx.workflows.ct_contracts import (
     Segment,
 )
 from medmlx.workflows.ct_geometry import ground_candidates, prepare_scan, restore_mask
-from medmlx.workflows.ct_viewer import write_review
+from medmlx.workflows.ct_viewer import write_review, write_tool_report
 
 TOOLS: list[dict[str, JsonValue]] = [
     {
@@ -59,7 +59,7 @@ TOOLS: list[dict[str, JsonValue]] = [
         "type": "function",
         "function": {
             "name": "finish",
-            "description": "Finish tool use and prepare the review and interpretation.",
+            "description": "Finish tool use and prepare the measurement review.",
             "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
         },
     },
@@ -84,8 +84,7 @@ def read_action(details: Mapping[str, object]) -> Action:
     ``details["tool_calls"]`` lists them as names and arguments, and
     ``details["tool_call_error"]`` is set when the markup is malformed, names an
     undeclared tool or parameter, or omits a required one. Exactly one call is
-    admitted, and a candidate ID only in the form the workflow assigns. Final
-    interpretation is generated separately after the finish action.
+    admitted, and a candidate ID only in the form the workflow assigns.
 
     Raises:
         ValueError: The answer holds no usable call, several calls, or a
@@ -194,8 +193,7 @@ def execute(
     # the decoder state up to the last 64 tokens before the question, so a decision
     # decodes only the conversation; its logits differ from a whole prefill at
     # rounding level, which changed none of 248 constrained answers in Reason-CT's
-    # own comparison. The wording of the free-text interpretation can differ from a
-    # one-shot report at a near-tie token.
+    # own comparison.
     session_options: dict[str, object] = {
         "weights_path": reason_weights_path,
         "prefill_reuse": "fast",
@@ -261,7 +259,7 @@ def execute(
             "Use only returned candidate IDs. Call finish after the requested analysis. "
             "Scores are detector scores, not cancer probabilities. "
             "Tool results are measurements, not diagnoses. Do not invent masks or measurements. "
-            "If no candidates pass the configured cutoff, report that limited result."
+            "If no candidates were offered, call finish without segmenting."
         )
         for step in range(limits.max_steps):
             if not detected:
@@ -307,7 +305,7 @@ def execute(
                     if any(m.candidate_id == action.candidate_id for m in measurements):
                         raise ValueError("This candidate has already been segmented")
                     if len(measurements) >= limits.max_segments:
-                        raise ValueError("Segmentation limit reached; provide your final answer")
+                        raise ValueError("Segmentation limit reached; call finish")
                 if isinstance(action, Finish) and (
                     not detected or (candidates and not measurements)
                 ):
@@ -368,25 +366,6 @@ def execute(
                     "measurement": cast(dict[str, JsonValue], measurement.model_dump()),
                 }
             else:
-                evidence = {
-                    "candidates": [c.model_dump() for c in candidates],
-                    "measurements": [m.model_dump(exclude={"mask_path"}) for m in measurements],
-                    "score_threshold": limits.score_threshold,
-                }
-                interpretation = reason.run(
-                    **ct,
-                    output_dir=output_dir / "interpretation",
-                    max_new_tokens=limits.max_new_tokens,
-                    prompt=(
-                        f"{limits.prompt}\nThe following tools have now completed on this CT. "
-                        "Explain the result briefly using the candidate IDs. Measurements are "
-                        "shown separately; do not invent or estimate additional measurements. "
-                        "Detection and segmentation do not establish malignancy. "
-                        "A missing candidate does not establish absence of disease. "
-                        "Tool evidence:\n" + json.dumps(evidence, allow_nan=False)
-                    ),
-                )
-                report, _ = _answer(interpretation)
                 now = image_path.stat()
                 if (stamp.st_ino, stamp.st_size, stamp.st_mtime_ns) != (
                     now.st_ino,
@@ -394,8 +373,6 @@ def execute(
                     now.st_mtime_ns,
                 ):
                     raise ValueError("Source CT changed during the workflow")
-                report_path = output_dir / "report.txt"
-                report_path.write_text(report + "\n")
                 record["measurements"] = [
                     cast(dict[str, JsonValue], m.model_dump()) for m in measurements
                 ]
@@ -406,10 +383,12 @@ def execute(
                     scan,
                     candidates,
                     measurements,
-                    report,
                     output_dir,
                     (float(window[0]), float(window[1])),
                     score_threshold=limits.score_threshold,
+                )
+                report_path = write_tool_report(
+                    candidates, measurements, output_dir, score_threshold=limits.score_threshold,
                 )
                 record["status"] = "completed"
                 events.append({"step": step + 1, "event": "finished"})

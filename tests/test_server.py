@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Awaitable, Callable, Sequence
@@ -103,6 +104,18 @@ def test_stdio_server_discovers_models_and_reports_the_runtime(
         async with Client(server) as client:
             listed_tools = (await client.list_tools()).tools
             assert {tool.name for tool in listed_tools} == _TOOLS
+            guide = (Path(__file__).parents[1] / "docs/mcp.md").read_text(encoding="utf-8")
+            table = guide.split("## Tool reference", 1)[1].strip().split("\n\n", 1)[0]
+            documented = re.findall(r"^\| `([a-z_]+)` \| ([^|]+) \|", table, re.MULTILINE)
+            assert sorted(name for name, _ in documented) == sorted(_TOOLS)
+            for tool in listed_tools:
+                args = dict(documented)[tool.name].lower()
+                required, _, optional = args.partition("optional")
+                properties = cast(dict[str, object], tool.input_schema["properties"])
+                expected = set(cast(list[str], tool.input_schema.get("required", [])))
+                assert set(re.findall(r"`(\w+)`", required)) == expected, tool.name
+                others = properties.keys() - expected
+                assert set(re.findall(r"`(\w+)`", optional)) == others, tool.name
             assert all(tool.output_schema is None for tool in listed_tools)
             listed = await _call(
                 client, "list_models", {"verbose": True, "limit": 200}, ModelListPagePayload,
@@ -623,6 +636,71 @@ def test_checkpoint_catalog_does_not_register_or_qualify_research_sources(tmp_pa
         assert list(tmp_path.iterdir()) == []
 
     _with_client(tmp_path, body)
+
+
+def test_recommendations_distinguish_requested_outputs_from_inputs(model_site: Path) -> None:
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+THRESHOLD.update(summary="Abdominal CT mask", labels={"1": "rib_left_1", "2": "lung_nodule"})
+SLEEPER.update(task="report-generation", run="fakemlx:run", summary="CT reporting")
+FAILING.update(task="feature-extraction", run="fakemlx:run", summary="Radiomics on a mask")
+CRASHING.update(task="detection", run="fakemlx:run", summary="Lung nodule detections on CT")
+""")
+
+    def ranked(goal: str) -> list[str]:
+        rows = api.recommend_models(goal, limit=25)["recommendations"]
+        return [row["id"] for row in rows if row["id"] in _SERVED]
+
+    assert ranked("generate an abdominal CT report")[0] == "sleeper"
+    assert ranked("extract radiomics from a mask")[0] == "failing"
+    assert ranked("detect lung nodules on CT")[0] == "crashing"
+    assert ranked("segment the ribs") == ["threshold"]
+
+
+def test_label_and_mask_specificity_in_recommendations(model_site: Path) -> None:
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+THRESHOLD.update(labels={str(i): f"rib_right_{i}" for i in range(1, 13)})
+SLEEPER.update(task="segmentation", run="fakemlx:run", label="Rib fracture",
+               labels={"1": "rib fracture"}, requires_weights=False)
+FAILING.update(task="feature-extraction", run="fakemlx:run", summary="Whole-image radiomics")
+CRASHING.update(task="feature-extraction", run="fakemlx:run", summary="Radiomics on a mask")
+""")
+    for goal, first, second in (
+        ("segment the ribs", "threshold", "sleeper"),
+        ("extract radiomics from a mask", "crashing", "failing"),
+    ):
+        rows = api.recommend_models(goal, limit=25)["recommendations"]
+        ids = [row["id"] for row in rows]
+        assert ids.index(first) < ids.index(second)
+
+
+def test_registration_recommendations_require_distinct_scans(model_site: Path) -> None:
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+SLEEPER.update(task="correspondence", run="fakemlx:run", summary="CT registration",
+               input_requirements=[
+    {"images": {"moving_path": {"modality": m}, "fixed_path": {"modality": m}}}
+    for m in ("CT", "MRI")
+])
+FAILING.update(task="correspondence", run="fakemlx:run", summary="CT registration",
+               input_requirements=[
+    {"images": {"moving_path": {"modality": "CT"}, "fixed_path": {"modality": "MRI"}}}
+])
+""")
+    mixed = api.recommend_models("register CT to MRI")
+    ids = [row["id"] for row in mixed["recommendations"] if row["id"] in _SERVED]
+    assert ids == ["failing"]
+    brain = api.recommend_models(
+        "register brain MRI", available_inputs=[{"modality": "MRI"}, {"modality": "MRI"}],
+    )
+    assert [row["id"] for row in brain["recommendations"] if row["id"] in _SERVED] == ["sleeper"]
+    for count in (1, 2):
+        result = api.recommend_models(
+            "register two CT scans", available_inputs=[{"modality": "CT"} for _ in range(count)],
+        )
+        ids = {row["id"] for row in result["recommendations"]}
+        assert ("sleeper" in ids) == (count == 2)
 
 
 def test_mcp_list_models_pagination_compact_synonyms_filters_and_recommend(

@@ -112,7 +112,7 @@ def run(
             Omit to use the ``lung-nodule`` automatic download.
         medsam_weights_path: MedSAM2 model folder.
             Omit to use the ``medsam2`` automatic download.
-        prompt: Task for Reason-CT, from 1 to 8192 characters.
+        prompt: Instructions to Reason-CT for candidate selection, from 1 to 8192 characters.
         score_threshold: Minimum detector score from 0 to 1. Scores are uncalibrated.
         max_candidates: Number of top-scoring candidates to offer, from 1 to 20.
         max_segments: Limit on distinct candidates to segment, from 1 to 20.
@@ -124,9 +124,10 @@ def run(
         assume_mm: Explicitly interpret unknown NIfTI spatial units as millimeters.
 
     Returns:
-        Output paths for ``review.html``, ``report.txt`` and ``run.json``. The run
-        record contains actions, tool results, source geometry and mask-derived
-        measurements. Each candidate has a binary NIfTI mask on the original grid.
+        Output paths for ``review.html``, ``report.txt`` and ``run.json``. The
+        report summarizes detections and mask measurements, not model prose.
+        The run record contains actions, tool results and source geometry. Each
+        segmented candidate has a binary NIfTI mask on the original grid.
 
     Raises:
         ValueError: Inputs, geometry, masks or limits violate the workflow contract.
