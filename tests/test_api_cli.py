@@ -29,6 +29,7 @@ def test_python_and_cli_execute_the_same_runner_and_report_failures(
     arguments: dict[str, JsonValue] = {"image_path": "image.json", "output_path": "mask.json"}
     result = medmlx.run("threshold", **arguments, root=tmp_path)
     assert result.job["state"] == "completed"
+    assert result.job["log_tail"] == ""  # This runner emits no diagnostics.
     assert result.result == {"output_path": "mask.json", "foreground": 2}
     assert json.loads((tmp_path / "mask.json").read_text()) == [False, True, True]
     (tmp_path / "arguments.json").write_text(json.dumps({**arguments, "level": 0.75}))

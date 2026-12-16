@@ -16,7 +16,7 @@ from typing import cast
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.timing import collect_stages, measure_stage
 
-from medmlx._json import require_string_keys
+from medmlx._json import require_string_keys, worker_error
 from medmlx.cohort_files import (
     Checkpoints,
     Record,
@@ -29,7 +29,6 @@ from medmlx.cohort_files import (
 from medmlx.payloads import MAX_COHORT_BATCH_SIZE, CohortProgress, JsonValue
 from medmlx.registry import operation_signature, resolve
 from medmlx.restricted import relative_values
-from medmlx.worker import worker_error
 
 SESSION_METHODS = frozenset({
     "run", "refine", "set_image", "add_prompt", "propagate", "chat", "reset",

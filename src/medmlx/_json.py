@@ -1,6 +1,43 @@
-"""JSON key contracts shared by single-case and cohort workers."""
+"""JSON response contracts shared by single-case and cohort workers."""
 
 from typing import cast
+
+from medmlx_core.errors import (
+    AssetNotReadyError,
+    InvalidInputError,
+    MissingDependencyError,
+    ModelExecutionError,
+)
+
+from medmlx.payloads import ErrorCategory, WorkerError
+
+# Providers may subclass these; the category names the shared base so callers
+# can branch on it without knowing each provider's exception classes.
+_CATEGORIES: tuple[tuple[type[Exception], ErrorCategory], ...] = (
+    (AssetNotReadyError, "AssetNotReadyError"),
+    (MissingDependencyError, "MissingDependencyError"),
+    (InvalidInputError, "InvalidInputError"),
+    (ModelExecutionError, "ModelExecutionError"),
+)
+
+
+def worker_error(error: Exception) -> WorkerError:
+    """Describe a runner exception for the response packet.
+
+    ``type`` is the raised class name. ``category`` is added when the class
+    derives from a shared ``medmlx_core`` error, and ``hint`` when the
+    exception carries a non-empty ``hint`` string.
+    """
+    name = type(error).__name__
+    packet: WorkerError = {"type": name, "message": str(error) or name}
+    for base, category in _CATEGORIES:
+        if isinstance(error, base):
+            packet["category"] = category
+            break
+    hint = cast(object, getattr(error, "hint", None))
+    if isinstance(hint, str) and hint.strip():
+        packet["hint"] = hint
+    return packet
 
 
 def require_string_keys(value: object) -> None:
