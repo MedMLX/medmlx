@@ -9,7 +9,7 @@ reproduce those roundings in float64 NumPy.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from fractions import Fraction
+from math import fma as _fma
 from typing import cast
 
 import numpy as np
@@ -172,31 +172,38 @@ def unfused_bmm(left: Float64Array, right: Float64Array) -> Float64Array:
     return result
 
 
-def _fma(left: float, right: float, addend: float) -> float:
-    """Correctly rounded ``left * right + addend``."""
-    return float(Fraction(left) * Fraction(right) + Fraction(addend))
-
-
 def fma(left: npt.ArrayLike, right: npt.ArrayLike, addend: npt.ArrayLike) -> Float64Array:
     """Elementwise float64 ``left * right + addend`` rounded once to nearest even.
 
     Dekker's exact product and Knuth's two-sum carry the exact value; Boldo and
     Melquiond's rounding to odd (IEEE Trans. Computers 57(4), 2008) makes the final
-    addition round correctly. Exact for finite operands whose partial products
-    neither overflow nor fall into the subnormal range.
+    addition round correctly. If an intermediate overflows or underflows, use
+    scalar fused operations so the product is never rounded separately.
     """
     # Split each operand at its own shape. The products broadcast those halves
     # across voxels without repeating the split for every copy of a coordinate.
     a = np.asarray(left, dtype=np.float64)
     b = np.asarray(right, dtype=np.float64)
     c = np.asarray(addend, dtype=np.float64)
-    product = a * b
-    a_high, a_low = _split(a)
-    b_high, b_low = _split(b)
-    product_error = ((a_high * b_high - product) + a_high * b_low + a_low * b_high) + a_low * b_low
-    total, total_error = _two_sum(c, product)
-    tail, tail_error = _two_sum(total_error, product_error)
-    return total + _round_to_odd(tail, tail_error)
+    try:
+        with np.errstate(over="raise", under="raise"):
+            product = a * b
+            a_high, a_low = _split(a)
+            b_high, b_low = _split(b)
+            product_error = (
+                (a_high * b_high - product) + a_high * b_low + a_low * b_high
+            ) + a_low * b_low
+            total, total_error = _two_sum(c, product)
+            tail, tail_error = _two_sum(total_error, product_error)
+            correction = _round_to_odd(tail, tail_error)
+            # Adding a zero correction can turn an exact negative zero positive.
+            result = np.asarray(total)
+            np.add(total, correction, out=result, where=correction != 0)
+            return result
+    except FloatingPointError:
+        x, y, z = np.broadcast_arrays(a, b, c)
+        values = map(_fma, x.flat, y.flat, z.flat)
+        return np.fromiter(values, dtype=np.float64, count=x.size).reshape(x.shape)
 
 
 def _split(value: Float64Array) -> tuple[Float64Array, Float64Array]:

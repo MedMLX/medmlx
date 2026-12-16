@@ -259,6 +259,82 @@ def test_read_rejects_inputs_a_model_cannot_use(tmp_path: Path, case: str) -> No
     assert str(raised.value).startswith("mask_path")
 
 
+@pytest.mark.parametrize("active", [True, False])
+def test_meter_translation_on_active_and_unused_grids(tmp_path: Path, active: bool) -> None:
+    path = tmp_path / "scan.nii"
+    _NIB.save(nib.Nifti2Image(np.ones((2, 2, 2)), np.eye(4)), path)
+    # NIfTI-2 stores xyzt_units at 500, the srow_x offset at 424 and qoffset_x at 376.
+    with path.open("r+b") as stream:
+        stream.seek(500)
+        stream.write(struct.pack("<i", 1))
+        stream.seek(424 if active else 376)
+        stream.write(struct.pack("<d", 1e308))
+    if active:
+        with pytest.raises(InvalidInputError, match=r"scan.*millimeter"):
+            read_volume(path, role="scan")
+    else:
+        with pytest.warns(RuntimeWarning, match="overflow"):
+            volume = read_volume(path, role="scan")
+        assert volume.qform_code == 0
+        np.testing.assert_array_equal(volume.affine, np.diag([1000.0, 1000.0, 1000.0, 1.0]))
+
+
+def test_invertible_grid_can_have_unequal_axis_scales(tmp_path: Path) -> None:
+    path = tmp_path / "thin.nii"
+    affine = np.diag([1e-16, 1.0, 1.0, 1.0])
+    write_volume(path, np.ones((2, 2, 2)), affine, dtype=np.uint8)
+    np.testing.assert_allclose(read_volume(path).affine, affine, rtol=1e-6, atol=0.0)
+
+
+@pytest.mark.parametrize(
+    ("value", "dtype"),
+    [
+        (-1, np.uint8), (256, np.uint8), (1.75, np.uint8), (np.nan, np.uint16),
+        (1e45, np.float32), (np.inf, np.float64), (float(2**63), np.int64),
+        (2**63 + 1, np.int64), (1 + 2j, np.float32),
+    ],
+)
+def test_unsafe_voxels_are_rejected_before_writing(
+    tmp_path: Path, value: int | float | complex, dtype: type[np.generic],
+) -> None:
+    path = tmp_path / "output.nii"
+    write_nifti(path, np.zeros((2, 3, 4), dtype=np.int16))
+    reference = read_volume(path)
+    before = path.read_bytes()
+    data = np.full(reference.data.shape, value)
+    with pytest.raises(InvalidInputError, match="Output"):
+        write_volume(path, data, np.eye(4), dtype=dtype)
+    with pytest.raises(InvalidInputError, match="Output"):
+        write_like(path, data, reference, dtype=dtype)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("case", ["last-row", "singular", "overflow", "empty"])
+def test_write_rejects_grid_that_cannot_round_trip(tmp_path: Path, case: str) -> None:
+    affine = np.eye(4)
+    data = np.ones((2, 2, 2), dtype=np.uint8)
+    if case == "last-row":
+        affine[3, 1] = 1.0
+    elif case == "singular":
+        affine[0, 0] = 0.0
+    elif case == "overflow":
+        affine[1, 3] = 1e60
+    else:
+        data = data[:, :0]
+    with pytest.raises(InvalidInputError, match="Output"):
+        write_volume(tmp_path / "invalid.nii", data, affine, dtype=np.uint8)
+
+
+def test_integer_output_preserves_exact_boundaries(tmp_path: Path) -> None:
+    path = tmp_path / "labels.nii"
+    labels = np.array([0.0, 1.0, 255.0]).reshape(1, 1, 3)
+    write_volume(path, labels, np.eye(4), dtype=np.uint8)
+    np.testing.assert_array_equal(read_volume(path, dtype=None).data, labels)
+    large = np.array([2**63 + 1, 2**64 - 1], dtype=np.uint64).reshape(1, 1, 2)
+    write_volume(path, large, np.eye(4), dtype=np.uint64)
+    np.testing.assert_array_equal(read_volume(path, dtype=None).data, large, strict=True)
+
+
 def test_write_volume_reads_back_with_the_same_voxels_and_millimeter_grid(
     tmp_path: Path,
 ) -> None:
