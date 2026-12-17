@@ -87,15 +87,14 @@ The default reference profile requests FP32 and declares per-output tolerances.
 The explicit mixed FP16 profile has separate admission criteria below. Runtime selection is
 explicit: Core ML defaults to `ALL`, Core AI uses default specialization.
 `--coreml-profile coreml-gpu` selects `CPU_AND_GPU` for both conversion and saved
-package loading; the final numerical receipt records that choice. These settings allow the framework to schedule work; profile the device to
-identify where operations run. Recheck outputs after changing precision.
+package loading; the final numerical receipt records that choice. These settings
+let the framework schedule work, so profile the device to see where operations run.
+Recheck outputs after changing precision.
 
-The FP16 Swin UNETR `ALL` attempt crashed inside Apple's ANECompiler. SegResNet
-was sampled in ANE validation after more than 30 minutes; its attempt, AutoPET
-and SynthSeg were deliberately interrupted. Their partial assets and logs are
-retained. Remaining network checks use a new, explicitly selected `CPU_AND_GPU`
-attempt. Select each compute policy explicitly; failed attempts are recorded with their
-crash or interruption details.
+Select each compute policy explicitly. The FP16 Swin UNETR `ALL` attempt crashed
+inside Apple's ANECompiler, and the SegResNet, AutoPET and SynthSeg attempts were
+interrupted after prolonged ANE compilation. Their partial assets and logs are
+retained; the remaining FP16 network checks use an explicit `CPU_AND_GPU` attempt.
 
 ## Op coverage for MedMLX networks
 

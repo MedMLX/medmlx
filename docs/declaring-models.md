@@ -223,24 +223,6 @@ global caches.
 - Keep declarations and package imports light so discovery can report a model even
   when its runtime is unavailable.
 
-## Models declared by runtimes
-
-Each runtime registers its own models. `nnunet-mlx` declares `nnunet-pancreas`,
-`nnunet-brats2021`, `mrsegmentator`, `nnunet-liver` and `nnunet-autopet`;
-`totalsegmentator-mlx` declares `totalsegmentator`; `fdg-pet-ct-mlx` declares
-`fdg-pet-ct`. Their READMEs document weights, inputs and options. `medmlx describe
-<model>` shows the arguments of any installed model.
-
-## Checkpoint discovery
-
-`list_checkpoints` (CLI: `medmlx checkpoints`) lists source references and
-channel order. `runner_installed` reports whether a runner was discovered;
-`qualification=not_assessed_by_catalog` is the catalog's status.
-
-Liver (Zenodo 18807203) and AutoPET II (Zenodo 8362371) correspond to
-`nnunet-liver` and `nnunet-autopet`. AutoPET takes `image_paths={"ct": ..., "pet": ...}`.
-Use `setup` to download supported assets.
-
 ### Warm sessions and stage timings
 
 A provider that declares a cohort loader also supports incremental submissions in Python.
@@ -285,3 +267,21 @@ assert_provider_outputs(result, roles={"mask"}, masks={
 The assertion opens each mask, checks its values and compares its pixel dimensions
 or NIfTI dimensions and voxel-to-world affine with the reference. Providers with
 non-image outputs can pass just the expected roles to check the files.
+
+## Models declared by runtimes
+
+Each runtime registers its own models. `nnunet-mlx` declares `nnunet-pancreas`,
+`nnunet-brats2021`, `mrsegmentator`, `nnunet-liver` and `nnunet-autopet`;
+`totalsegmentator-mlx` declares `totalsegmentator`; `fdg-pet-ct-mlx` declares
+`fdg-pet-ct`. Their READMEs document weights, inputs and options. `medmlx describe
+<model>` shows the arguments of any installed model.
+
+## Checkpoint discovery
+
+`list_checkpoints` (CLI: `medmlx checkpoints`) lists source references and
+channel order. `runner_installed` reports whether a runner was discovered;
+`qualification=not_assessed_by_catalog` is the catalog's status.
+
+Liver (Zenodo 18807203) and AutoPET II (Zenodo 8362371) correspond to
+`nnunet-liver` and `nnunet-autopet`. AutoPET takes `image_paths={"ct": ..., "pet": ...}`.
+Use `setup` to download supported assets.

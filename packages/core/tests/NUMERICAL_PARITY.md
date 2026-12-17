@@ -5,17 +5,23 @@ These tests compare Torch, MONAI and NumPy on CPU with MLX on Metal using
 reduction order, FMA and transcendental functions; layout and discrete
 operations compare exactly. The table lists the criteria for each operation.
 
-Observed Metal differences in these helper tests include absolute errors of
+Metal differences observed in these helper tests include absolute errors of
 1.1920929e-7, 4.7683716e-7 and 3.8146973e-6, and a relative maximum of
 0.00015369, so a relative-only tolerance cannot be used near zero. The budgets
-preserve exact shape/dtype checks and reject all non-finite results. They apply to the seeded helper cases.
+keep exact shape and dtype checks, reject all non-finite results and apply to
+the seeded helper cases.
 
-A host check recalculated 66 recorded outputs using the same pinned upstream
-operations in float64 and rounded them to FP32. All satisfied their declared
-budgets. Maximum absolute differences were 4.76837158e-6 for dot products,
-4.76837158e-7 for normalization, 2.38418579e-7 for pointwise operations,
-1.19209290e-7 for interpolation and 3.81469727e-6 across channel-last graphs.
-This measures upstream FP32 rounding; it does not substitute for Metal testing.
+A host check recalculated 66 recorded outputs with the same pinned upstream
+operations in float64 and rounded them to FP32. This measures upstream FP32
+rounding and does not substitute for Metal testing. Maximum absolute differences:
+
+| Operation | Maximum absolute difference |
+| --- | ---: |
+| Dot products | 4.76837158e-6 |
+| Normalization | 4.76837158e-7 |
+| Pointwise operations | 2.38418579e-7 |
+| Interpolation | 1.19209290e-7 |
+| Channel-last graphs | 3.81469727e-6 |
 
 | Test (relative to `tests/`) | Comparison and reason for a numerical budget |
 | --- | --- |

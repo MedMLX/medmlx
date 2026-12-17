@@ -16,21 +16,11 @@ Recipes declare checkpoint, configuration and source revisions at their loaders,
 and select ensemble members explicitly. Historical exploratory passes do not
 qualify a changed implementation; the LesionDiffusion VQ probe presently skips
 its historically passing encoder.
-An earlier 2026-10-16 full gate passed 64 tests in 55 minutes 5 seconds: all 35
-checkpoint/component builds across 17 recipes passed in both native formats,
-with 35 fresh guidance and source reports and 70 native artifacts. The gate also
-covers input admission, graph-stage rejection, rewrite/native round trips and
-every-call runtime qualification. It reported 106 Core ML deprecation warnings;
-the generic manifest validator remains unconfigured.
-That run predates the current compact numerical reports and explicit Core ML GPU policy. The
-earlier full gate passed all 84 tests in 58 minutes 28 seconds, including all
-35 FP32 checkpoint/component builds in both native formats. Lint and strict
-Pyright passed; 151 Core ML deprecation warnings remain. FP16 network checks run
-separately and remain pending until their current receipts are complete.
-The Python 3.13 refresh now passes all 85 tests and 17 recipes in 45 minutes
-16 seconds, with all 35 checkpoint/component builds passing both native formats.
-Lint and strict Pyright passed with the original FP32 tolerances and converter
-pins.
+The current gate (`make qualify`) passes all 17 recipes, covering 35
+checkpoint/component builds in both native formats. It also covers input
+admission, graph-stage rejection, rewrite/native round trips and every-call
+runtime qualification. FP16 network checks run separately and remain pending
+until their current receipts are complete.
 
 The mixed FP16 profile is implemented in every maintained recipe as
 `--profile macos-fp16-network`, with explicit MPS or CPU source selection.
@@ -182,12 +172,10 @@ medmlx.org (website), mlxradiomics (radiomics features).
   `box_regression_0` error of 0.24204. See
   [the investigation](validation/coreai-overlap.md#lung-detector-follow-up)
   and [export comparison](validation/lung-nodule-tiled-norms.verification.json).
-- The historical 2026-10-13 closeout rerun passed all six outputs in both formats, with
-  maximum error 6.58e-5. Receipt:
-  `docs/validation/lung-nodule-closeout.verification.json`.
-  The earlier Core AI `classification_0` error of 0.764 against 0.01 remains
-  recorded in `docs/validation/lung-nodule-failure.verification.json`;
-  its cause is unverified.
+- Earlier receipts: the 2026-10-13 closeout rerun passed all six outputs in both
+  formats (maximum error 6.58e-5; `docs/validation/lung-nodule-closeout.verification.json`).
+  An earlier Core AI `classification_0` error of 0.764 against 0.01 is recorded in
+  `docs/validation/lung-nodule-failure.verification.json`; its cause is unverified.
 - Recipe: `recipes/lung_nodule` exports the six head maps at a 256×256×128 window.
   Core AI uses the max-pool rewrite; Core ML decomposes the FPN's functional
   nearest upsample. Both formats now use tiled GroupNorm reductions.
@@ -228,10 +216,9 @@ medmlx.org (website), mlxradiomics (radiomics features).
 
 ### sam3-mlx: Core ML and Core AI verified
 
-- The 2026-10-13 closeout receipt reports numerical agreement for five outputs,
-  but does not record a checkpoint loading report. With transformers 5.10.1,
-  loading this video checkpoint directly as an image model leaves detector weights
-  missing. The prior receipts cannot establish a fully loaded source model.
+- The 2026-10-13 closeout receipt does not record a checkpoint loading report, and
+  with transformers 5.10.1 loading this video checkpoint directly as an image model
+  leaves detector weights missing. It cannot establish a fully loaded source model.
 - The 2026-10-27 text-only Transformers rerun loaded all 1,797 tensors from the pinned video checkpoint,
   then extracted the detector. All five outputs passed for both runtimes.
   Maximum mask-logit errors were 0.04086 (Core AI) and 0.01643 (Core ML);
@@ -266,11 +253,9 @@ medmlx.org (website), mlxradiomics (radiomics features).
   decomposition and exact separable 2D max pooling. Core ML rejected the
   rank-six repeat-interleave intermediate; nearest 3D interpolation preserves
   the upsampling values. Both runtime errors were 3.91e-5 at tolerance 1e-3.
-- The 2026-10-13 source-fetch run received HTTP 403 from the registry's
-  SharePoint URL and HTTP 404 from the upstream README's folder URL. The original
-  2.0, parcellation and QC H5 files are now available locally.
-  Export and independent source-reference checks remain pending; no 2.0,
-  robust, parcellation or QC export is claimed. References and regeneration
+- The original 2.0, parcellation and QC H5 files are available locally. Their
+  exports and independent source-reference checks are pending, so no 2.0, robust,
+  parcellation or QC export is claimed. References and regeneration
   instructions are in `tests/fixtures/README.md`.
 - Host: normalization, resampling, flips, smoothing, topology cleanup and QC.
 

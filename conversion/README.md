@@ -81,15 +81,13 @@ Full-volume pipelines and device placement need separate comparisons.
 | med-vlm-mlx: MedGemma vision + projector | Numerical gate failed | Component probe passed | Language/cache/generation pending |
 
 **Verified** means both saved native exports met the recipe's tolerance.
-The Python 3.13 migration passed 85 tests and 17 recipes, covering 35
-checkpoint/component builds in both formats. Earlier Lung Nodule and SAM3
-failures and subsequent passing runs are recorded in
-[validation](docs/validation/). Their original cause remains unresolved.
+Validation records, including the Lung Nodule and SAM3 failures, are in
+[validation](docs/validation/).
 
 The native MLX pilot uses graph schema 2 from `medmlx-core`; regenerate older
 bundles with the current recipes. It includes a BraTS fold-0 recipe and
 TensorFlow comparisons for SynthMorph geometry. Full SynthMorph and catalog-wide
-conversion remain unfinished. Runtime loading and execution live in
+conversion are not covered. Runtime loading and execution live in
 `packages/core`; converters are separate from inference dependencies.
 
 ## Adding a recipe

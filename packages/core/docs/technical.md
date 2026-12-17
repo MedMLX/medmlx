@@ -173,32 +173,31 @@ and FP16/FP32 inputs.
 ## 3D convolution depth slabs
 
 `nax_conv3d` runs an input whose packed planes exceed 512 MiB in depth slabs and
-writes each slab into one output array. `mx.slice_update` reuses that array's
-buffer only while nothing else refers to it. `mx.eval` can return while the
-completion handler of the last command buffer still holds a reference, and an
-update encoded in that window copies the whole output. `nax_conv3d` calls
-`mx.synchronize` after each slab to close the window.
+writes each slab into one output array. It calls `mx.synchronize` after each slab.
+This removes an occasional whole-output copy under CPU load and leaves outputs
+and run time unchanged.
 
-On an M5 Max with MLX 0.32.5, a 32-channel FP16 convolution of a
-`(1, 32, 256, 512, 512)` volume runs in nine slabs and writes a 4.29 GB output.
-Its MLX peak above the input was 5.31 GB. With every CPU core busy, 6 of 130
-calls without the wait peaked between 9.43 and 10.09 GB; with the wait, none of
-130 did. A 32-channel FP32 convolution of a `(1, 192, 256, 256, 32)` volume
-(four slabs, 1.61 GB output) peaked at 4.78 GB instead of 2.66 GB in 1 of 230
-loaded calls without the wait and in none of 230 with it. On an idle machine
-the copy did not occur in 40 and 160 calls without the wait.
+**Why the wait is needed.** `mx.slice_update` reuses the output buffer only
+while nothing else refers to it. `mx.eval` can return while the completion
+handler of the last command buffer still holds a reference, and an update
+encoded in that window copies the whole output.
 
-Outputs are bit-identical. Eight alternating fresh-process pairs on the idle
-machine measured the FP16 call at 114.1 ms with the wait and 114.5 ms without
-it (paired ratio interval 0.97-1.04), and the FP32 call at 52.1 ms and 51.6 ms
-(0.96-1.05).
+Measurements on an M5 Max with MLX 0.32.5:
 
-## Development
+| Convolution | Slabs, output | Without the wait (loaded) | With the wait (loaded) |
+| --- | --- | --- | --- |
+| 32-channel FP16, `(1, 32, 256, 512, 512)` | 9, 4.29 GB | 6 of 130 calls peaked at 9.43-10.09 GB (normal peak 5.31 GB above the input) | 0 of 130 |
+| 32-channel FP32, `(1, 192, 256, 256, 32)` | 4, 1.61 GB | 1 of 230 calls peaked at 4.78 GB (normal 2.66 GB) | 0 of 230 |
 
-Source lives in `packages/core` of the unified MedMLX repository. Static checks
-run with `make qa-core` at the repository root. Select affected tests with
-`make test-core CORE_TESTS=packages/core/tests/path.py`; `make test-core` runs the
-full core suite.
+"Loaded" means every CPU core busy. On an idle machine the copy did not occur in
+40 and 160 calls without the wait.
+
+| Convolution | With the wait | Without the wait | Paired ratio interval |
+| --- | ---: | ---: | ---: |
+| FP16 | 114.1 ms | 114.5 ms | 0.97-1.04 |
+| FP32 | 52.1 ms | 51.6 ms | 0.96-1.05 |
+
+Timings come from eight alternating fresh-process pairs on the idle machine.
 
 ## Streaming volume workspace (opt-in)
 
@@ -245,12 +244,18 @@ Window order, predictor-dtype multiplication, accumulator dtype and workspace
 behavior are preserved. It requires an MLX predictor whose returned arrays stay
 immutable across calls. The default remains synchronous.
 
-On an M5 Max with MLX 0.32.5, twelve alternating fresh-process pairs measured this
-synthetic case: float32 input `(1, 1, 80, 96, 96)`, `48³` windows, 50% overlap,
-Gaussian weighting and two `3³` convolutions (channels `1→8→8`, ReLU between).
-Each process discarded 0.1 seconds of warm-up and measured five warm calls.
-Outputs were bit-identical for every batch size; negative strides, final partial
-batches, mixed precision and workspace results also match the MONAI regressions.
+Overlap shortens the warm call by 14-20% at window batches 2 and 4 and does
+not help at batch 1. Outputs are bit-identical for every batch size; negative
+strides, final partial batches, mixed precision and workspace results also match
+the MONAI regressions.
+
+Measurement setup:
+
+- **Machine:** M5 Max, MLX 0.32.5; twelve alternating fresh-process pairs.
+- **Case:** float32 input `(1, 1, 80, 96, 96)`, `48³` windows, 50% overlap,
+  Gaussian weighting and two `3³` convolutions (channels `1→8→8`, ReLU between).
+- **Timing:** each process discards 0.1 seconds of warm-up and measures five
+  warm calls.
 
 | Window batch | Synchronous warm median | Overlapped warm median | MLX peak, both paths | Worker peak RSS, synchronous / overlap |
 | --- | ---: | ---: | ---: | ---: |
@@ -258,9 +263,15 @@ batches, mixed precision and workspace results also match the MONAI regressions.
 | 2 | 89.54 ms | 74.62 ms | 61.66 MiB | 219.6 / 219.6 MiB |
 | 4 | 85.26 ms | 69.12 ms | 123.26 MiB | 325.9 / 325.9 MiB |
 
-Overlap shortens the warm call by 14-20% at window batches 2 and 4 (paired ratio
-intervals 0.79-0.86 and 0.77-0.96) and does not help at batch 1 (1.01-1.12).
+Paired ratio intervals: 0.79-0.86 at batch 2, 0.77-0.96 at batch 4 and 1.01-1.12 at batch 1.
 
 RSS is the process-lifetime kernel peak; MLX tracks its own allocations. They
 overlap and are not added. These measurements cover this synthetic predictor;
 the opt-in path can require another live batch for other networks.
+
+## Development
+
+Source lives in `packages/core` of the unified MedMLX repository. Static checks
+run with `make qa-core` at the repository root. Select affected tests with
+`make test-core CORE_TESTS=packages/core/tests/path.py`; `make test-core` runs the
+full core suite.
