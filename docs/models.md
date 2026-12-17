@@ -1,6 +1,6 @@
 # Models and memory
 
-<img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/gallery.jpg" alt="Outputs across CT, simulated FDG PET, radiographs, endoscopy and MRI" width="100%">
+<img src="https://huggingface.co/spaces/MedMLX/README/resolve/main/showcase/medmlx.jpg" alt="Outputs across CT, simulated FDG PET, radiographs, endoscopy and MRI" width="100%">
 
 [Image credits](https://medmlx.org/assets/hero/credits.html)
 
