@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from typing import Literal, cast
 
 from medmlx_core.declarations import ModelDeclaration
-from medmlx_core.errors import ModelExecutionError
+from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.outputs import Artifact, OutputLabel, artifact, validate_outputs
 
 from medmlx import provenance, registry
@@ -152,7 +152,7 @@ def _default_case_id(
 ) -> str:
     source: str | Path | None = mask_path if mask_path is not None else image_path
     if source is None and image_paths:
-        source = next(iter(image_paths.values()))
+        source = image_paths[min(image_paths)]
     if source is None:
         return "case"
     return Path(source).name.removesuffix(".gz").removesuffix(".nii") or "case"
@@ -220,15 +220,15 @@ def _resolve_segmentation_call(
         else call_args
     )
     try:
+        if resident_runner is None:
+            return registry.ProviderCall.bind(spec, runner, bound_args)
         bound = sig.bind(**bound_args)
+        bound.apply_defaults()
+        return registry.ProviderCall(spec, bound_args, dict(bound.arguments))
     except TypeError as error:
         raise ValueError(
             f"Invalid segmentation arguments for {target_model_id}: {error}"
         ) from error
-    if resident_runner is None and spec.validate_arguments is not None:
-        bound.apply_defaults()
-        registry.resolve(spec.validate_arguments)(**bound.arguments)
-    return registry.ProviderCall(spec, bound_args)
 
 
 def _require_nonempty_path(name: str, value: object) -> None:
@@ -241,6 +241,8 @@ def validate_arguments(
     output_dir: str | Path,
     image_path: str | Path | None = None,
     image_paths: dict[str, str | Path] | None = None,
+    intensity_channel: str | None = None,
+    seg_channel: str | None = None,
     mask_path: str | Path | None = None,
     preset: Literal[
         "prostate", "kidneys", "hemorrhage", "effusion", "spleen", "liver"
@@ -262,6 +264,8 @@ def validate_arguments(
         output_dir=output_dir,
         image_path=image_path,
         image_paths=image_paths,
+        intensity_channel=intensity_channel,
+        seg_channel=seg_channel,
         mask_path=mask_path,
         preset=preset,
         model_id=model_id,
@@ -284,6 +288,8 @@ def _validate_invocation(
     output_dir: str | Path,
     image_path: str | Path | None,
     image_paths: dict[str, str | Path] | None,
+    intensity_channel: str | None,
+    seg_channel: str | None,
     mask_path: str | Path | None,
     preset: MeasurePreset | None,
     model_id: str | None,
@@ -300,6 +306,9 @@ def _validate_invocation(
     resident_runner: tuple[registry.ModelSpec, Callable[..., object]] | None,
 ) -> registry.ProviderCall | None:
     _require_nonempty_path("output_dir", output_dir)
+    for key, channel in (("intensity_channel", intensity_channel), ("seg_channel", seg_channel)):
+        if channel is not None and (not image_paths or channel not in image_paths):
+            raise InvalidInputError(f"{key} must name a supplied image_paths channel")
     parsed_preset = _parse_preset(preset)
     if model_id is not None and (
         not isinstance(cast(object, model_id), str) or not model_id.strip()
@@ -392,6 +401,7 @@ def _extract_mask_output(
     spec: registry.ModelSpec,
     image_path: str | Path | None,
     image_paths: Mapping[str, str | Path] | None,
+    *, intensity_channel: str | None = None, seg_channel: str | None = None,
 ) -> tuple[Path, Artifact, dict[int, str], Path | None]:
     if not isinstance(seg_result, Mapping):
         raise ModelExecutionError(f"{spec.id} did not return a result mapping")
@@ -420,16 +430,39 @@ def _extract_mask_output(
         label_names = {row["value"]: row["name"] for row in assigned}
 
     ref_image: Path | None = None
-    if image_path is not None:
+    grid = mask_artifact.get("grid_of")
+    if image_paths:
+        channel = None
+        if grid and grid.startswith("image_paths."):
+            channel = grid.removeprefix("image_paths.")
+        elif grid and grid != "image_paths" and grid in image_paths:
+            channel = grid
+        if channel is not None and channel not in image_paths:
+            raise InvalidInputError(f"Missing declared grid channel {channel!r}")
+        if seg_channel is not None and channel is not None and seg_channel != channel:
+            raise InvalidInputError(f"seg_channel conflicts with the declared grid {grid!r}")
+        if len(image_paths) == 1 and channel is None:
+            channel = next(iter(image_paths))
+        source = intensity_channel or channel
+        reference = seg_channel or channel
+        if not source or source not in image_paths or reference not in image_paths:
+            raise InvalidInputError(
+                "A shared grid does not select a series. Specify intensity_channel and seg_channel"
+            )
+        ref_image = Path(image_paths[source]).expanduser()
+        mask_artifact = mask_artifact.copy()
+        mask_artifact["grid_of"] = f"image_paths.{reference}"
+    elif image_path is not None:
         ref_image = Path(image_path).expanduser()
-    elif image_paths:
-        grid_of = mask_artifact.get("grid_of") or ""
-        channel = grid_of.removeprefix("image_paths.") if grid_of.startswith("image_paths.") else ""
-        chosen = image_paths.get(channel) if channel in image_paths else next(
-            iter(image_paths.values())
-        )
-        if chosen is not None:
-            ref_image = Path(chosen).expanduser()
+        if not grid:
+            registered = [
+                name for name, entry in artifacts.items()
+                if entry["kind"] == "registered_image" and not entry.get("grid_of")
+            ]
+            if len(registered) > 1:
+                raise InvalidInputError("Multiple registered images for the measurement mask")
+            if registered:
+                ref_image = Path(paths[registered[0]]).expanduser()
     return mask_path, mask_artifact, label_names, ref_image
 
 
@@ -438,6 +471,8 @@ def _execute(
     output_dir: str | Path,
     image_path: str | Path | None,
     image_paths: dict[str, str | Path] | None,
+    intensity_channel: str | None,
+    seg_channel: str | None,
     mask_path: str | Path | None,
     preset: MeasurePreset | None,
     model_id: str | None,
@@ -459,6 +494,8 @@ def _execute(
         output_dir=output_dir,
         image_path=image_path,
         image_paths=image_paths,
+        intensity_channel=intensity_channel,
+        seg_channel=seg_channel,
         mask_path=mask_path,
         preset=preset,
         model_id=model_id,
@@ -481,6 +518,19 @@ def _execute(
     identifier = (
         case_id if case_id is not None else _default_case_id(image_path, image_paths, mask_path)
     )
+
+    if mask_path is None:
+        # Reject known rank and decoded-size failures before starting the segmenter.
+        from medmlx.outputs import open_nifti
+
+        scans = [image_path] if image_path is not None else list((image_paths or {}).values())
+        for scan_path in scans:
+            path = Path(scan_path).expanduser()
+            if path.is_file() and path.name.lower().endswith((".nii", ".nii.gz")):
+                try:
+                    open_nifti(path, measurement=True)
+                except ValueError as error:
+                    raise InvalidInputError(str(error)) from error
 
     destination = Path(output_dir).expanduser().absolute()
     if destination.exists() or destination.is_symlink():
@@ -517,6 +567,8 @@ def _execute(
 
         assert call is not None
         spec = call.spec
+        if loaded_runner is not None:
+            registry.validate_prepared(spec, preparation or {}, call.arguments)
         bound_args = {**call.arguments, "output_dir": str(stage / "_seg")}
         runner = (
             loaded_runner[1] if loaded_runner and loaded_runner[0].id == spec.id
@@ -527,7 +579,17 @@ def _execute(
 
         seg_mask_path, mask_artifact, label_names, ref_image = _extract_mask_output(
             seg_result, spec, image_path, image_paths,
+            intensity_channel=intensity_channel, seg_channel=seg_channel,
         )
+        source_image = Path(image_path).expanduser() if image_path is not None else ref_image
+        registered_role: str | None = None
+        if ref_image is not None and ref_image != source_image:
+            paths, _ = validate_outputs(cast(Mapping[str, object], seg_result))
+            registered_role = next(k for k, v in paths.items() if Path(v).expanduser() == ref_image)
+        grid = mask_artifact.get("grid_of")
+        if image_paths and grid:
+            seg_channel = grid.removeprefix("image_paths.")
+            intensity_channel = intensity_channel or seg_channel
         if parsed_labels is not None:
             label_names.update(parsed_labels)
         out_labels: list[OutputLabel] = [
@@ -553,6 +615,9 @@ def _execute(
             model_id=spec.id,
             mask_path=seg_mask_path,
             image_path=ref_image,
+            source_image=source_image, registered_role=registered_role,
+            intensity_channel=intensity_channel, seg_channel=seg_channel,
+            seg_image=Path(image_paths[seg_channel]) if image_paths and seg_channel else None,
             label_names=label_names,
             segmented_mask=(seg_mask_path, mask_artifact),
             providers={spec.id: provenance.provider(
@@ -573,6 +638,8 @@ def run(
     output_dir: str | Path,
     image_path: str | Path | None = None,
     image_paths: dict[str, str | Path] | None = None,
+    intensity_channel: str | None = None,
+    seg_channel: str | None = None,
     mask_path: str | Path | None = None,
     preset: Literal[
         "prostate", "kidneys", "hemorrhage", "effusion", "spleen", "liver"
@@ -609,6 +676,8 @@ def run(
             ``report.txt``, optional ``preview.png`` and segmented ``mask.nii.gz``.
         image_path: 3D NIfTI scan to segment, or matching scan for ``mask_path`` intensity stats.
         image_paths: Named 3D NIfTI scan channels for multi-channel segmentation models.
+        intensity_channel: Channel to use for intensity statistics and previews.
+        seg_channel: Channel to reference when exporting a DICOM SEG on a shared grid.
         mask_path: Existing 3D NIfTI integer label mask to measure without running segmentation.
         preset: Clinical measurement preset (``prostate``, ``kidneys``, ``hemorrhage``,
             ``effusion``, ``spleen`` or ``liver``).
@@ -630,6 +699,8 @@ def run(
         output_dir=output_dir,
         image_path=image_path,
         image_paths=image_paths,
+        intensity_channel=intensity_channel,
+        seg_channel=seg_channel,
         mask_path=mask_path,
         preset=preset,
         model_id=model_id,
@@ -709,6 +780,8 @@ class MeasureSession:
         output_dir: str | Path,
         image_path: str | Path | None = None,
         image_paths: dict[str, str | Path] | None = None,
+        intensity_channel: str | None = None,
+        seg_channel: str | None = None,
         mask_path: str | Path | None = None,
         preset: Literal[
             "prostate", "kidneys", "hemorrhage", "effusion", "spleen", "liver"
@@ -748,6 +821,8 @@ class MeasureSession:
             output_dir=output_dir,
             image_path=image_path,
             image_paths=image_paths,
+            intensity_channel=intensity_channel,
+            seg_channel=seg_channel,
             mask_path=mask_path,
             preset=effective_preset,
             model_id=effective_model_id,

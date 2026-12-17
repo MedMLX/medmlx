@@ -10,13 +10,16 @@ from contextlib import contextmanager
 from itertools import batched
 from multiprocessing.connection import Connection
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import cast
 
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.timing import collect_stages, measure_stage
 
+from medmlx import registry
 from medmlx._json import require_string_keys, worker_error
+from medmlx._worker_memory import capture_case_peak
 from medmlx.cohort_files import (
     Checkpoints,
     Record,
@@ -24,6 +27,8 @@ from medmlx.cohort_files import (
     check_table,
     export_csv,
     input_state,
+    measure_recovery,
+    restore_measurement,
     validate_destinations,
 )
 from medmlx.dicom_run import extract_series_uid, run_with_dicom
@@ -49,6 +54,7 @@ def _attempt(
     store: Checkpoints | None, *, portable: bool, model_id: str = "",
 ) -> Record:
     """Include failed and missing-output attempts in this case's cumulative time."""
+    recovery = model_id == "measure" and previous is not None and previous.missing_output
     inputs: list[JsonValue] = []
     elapsed = 0.0
     try:
@@ -58,13 +64,30 @@ def _attempt(
         entry: Row = {"index": index, "ok": False, "error": cast(JsonValue, worker_error(error))}
     else:
         before = perf_counter()
-        entry = _run_case(index, call, case, model_id=model_id)
+        if recovery and previous is not None:
+            try:
+                folder = Path(str(case["output_dir"])).expanduser().absolute()
+                if not folder.exists() and not folder.is_symlink():
+                    entry = _run_case(index, call, case, model_id=model_id)
+                else:
+                    missing = measure_recovery(case, previous)
+                    with TemporaryDirectory(dir=folder.parent, prefix=".recover-") as temp:
+                        stage = Path(temp).resolve() / "output"
+                        staged: Row = {**case, "output_dir": str(stage)}
+                        entry = _run_case(index, call, staged, model_id=model_id)
+                        if entry["ok"]:
+                            restore_measurement(case, previous, missing, stage, entry)
+                            entry = previous.entry
+            except (OSError, ValueError) as error:
+                entry = {"index": index, "ok": False, "error": cast(JsonValue, worker_error(error))}
+        else:
+            entry = _run_case(index, call, case, model_id=model_id)
         elapsed = perf_counter() - before
     if portable:
         entry = relative_values(entry)
     record = Record(entry, 1 + (previous.attempts if previous else 0),
                     elapsed + (previous.seconds if previous else 0))
-    if store is not None:
+    if store is not None and (not recovery or entry["ok"]):
         store.save(index, case, inputs, record)
     return record
 
@@ -188,6 +211,7 @@ def _prepared_model(
     """Own one loaded provider model until its session or batch leaves scope."""
     with measure_stage("loading"):
         prepared = resolve(prepare)(**preparation)
+        capture_case_peak()
     close = cast(object, getattr(prepared, "close", None))
     if not callable(close):
         raise TypeError("Cohort preparation must return an object with close()")
@@ -277,6 +301,7 @@ def serve(
                         result = _run_case(
                             index, target, cast(dict[str, JsonValue], raw_args),
                             allow_none=(method != operation),
+                            preparation=preparation if method == operation else None,
                             model_id=model_id,
                         )
                 channel.send_bytes(json.dumps(result, allow_nan=False).encode())
@@ -286,7 +311,7 @@ def serve(
 
 def _run_case(
     index: int, runner: Callable[..., object], case: dict[str, JsonValue],
-    *, allow_none: bool = False, model_id: str = "",
+    *, allow_none: bool = False, model_id: str = "", preparation: Row | None = None,
 ) -> dict[str, JsonValue]:
     """Return detached JSON, letting failed-case arrays and tracebacks leave scope."""
     try:
@@ -297,6 +322,8 @@ def _run_case(
         runner_case, case_series_uid = extract_series_uid(
             case, declared_params=declared_params,
         )
+        if preparation is not None and model_id:
+            registry.validate_prepared(registry.get_model(model_id), preparation, runner_case)
         with collect_stages() as stages:
             result = run_with_dicom(
                 runner, runner_case, model_id=model_id, series_uid=case_series_uid,
@@ -312,7 +339,12 @@ def _run_case(
         if stages:
             item["stage_seconds"] = dict(stages)
         try:
-            validate_outputs(value)
+            paths, _ = validate_outputs(value)
+            if not allow_none:
+                for role, raw_path in paths.items():
+                    path = Path(raw_path).expanduser()
+                    if not path.is_file():
+                        raise ValueError(f"Cohort output is missing or not a file: {role} ({path})")
         except ValueError as error:
             item["ok"] = False
             item["outputs_error"] = str(error)
@@ -321,3 +353,5 @@ def _run_case(
         return item
     except Exception as error:
         return {"index": index, "ok": False, "error": cast(JsonValue, worker_error(error))}
+    finally:
+        capture_case_peak()

@@ -409,6 +409,7 @@ def test_measure_workflow_one_command_on_dicom_folder(
     measurements = json.loads((out_dir / "measurements.json").read_text())
     assert measurements["case_id"] == "patient_abdomen_ct"
     assert measurements["source"]["image_path"] == dicom_dir.resolve().as_posix()
+    assert measurements["source"]["series_uid"] == series_uid
     assert len(measurements["structures"]) == 2
 
     seg = _read_seg(out_dir / "seg.dcm")
@@ -416,6 +417,51 @@ def test_measure_workflow_one_command_on_dicom_folder(
     assert str(seg.ReferencedSeriesSequence[0].SeriesInstanceUID) == series_uid
     assert str(seg.ManufacturerModelName) == "dicom-seg"
     assert [s.SegmentLabel for s in seg.SegmentSequence] == ["liver", "spleen"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_measure_series_selection_is_independent_of_input_order(
+    dicom_model_site: Path, tmp_path: Path, reverse: bool,
+) -> None:
+    from medmlx_core.errors import InvalidInputError
+
+    from medmlx.dicom_run import run_with_dicom
+    from medmlx.workflows import measure
+
+    art, ven = tmp_path / "arterial", tmp_path / "venous"
+    study, arterial, frame, _ = _write_ct_series(art, hu_value=120)
+    _, venous, _, _ = _write_ct_series(ven, hu_value=50, study_uid=study, for_uid=frame)
+    channels: dict[str, JsonValue] = {
+        p.name: str(p) for p in ((ven, art) if reverse else (art, ven))
+    }
+
+    def submit(name: str, grid: str, **options: str) -> Path:
+        out = tmp_path / name
+        args: dict[str, JsonValue] = {
+            "model_id": "dicom-multi", "image_paths": channels, "preview": False,
+            "output_dir": str(out), "model_arguments": {"grid_of": grid}, **options,
+        }
+        run_with_dicom(measure.run, args, model_id="measure")
+        return out
+
+    with pytest.raises(InvalidInputError, match="intensity_channel"):
+        submit("ambiguous", "image_paths")
+    with pytest.raises(InvalidInputError, match="conflicts"):
+        submit("conflict", "image_paths.arterial", seg_channel="venous")
+    with pytest.raises(InvalidInputError, match="Missing declared grid channel"):
+        submit("missing", "image_paths.unknown")
+    for name in ("ambiguous", "conflict", "missing"):
+        assert not (tmp_path / name / "mask.nii.gz").exists()
+
+    same = submit("same", "arterial")
+    mixed = submit("mixed", "image_paths", intensity_channel="venous", seg_channel="arterial")
+    for folder, mean, series_uid in ((same, 120, arterial), (mixed, 50, venous)):
+        doc = json.loads((folder / "measurements.json").read_text())
+        assert doc["structures"][0]["intensity"]["mean"] == mean
+        assert doc["source"]["series_uid"] == series_uid
+        assert doc["source"]["seg_series_uid"] == arterial
+        seg = _read_seg(folder / "seg.dcm")
+        assert str(seg.ReferencedSeriesSequence[0].SeriesInstanceUID) == arterial
 
 
 def test_multi_series_disambiguation_check_and_validation(
@@ -888,3 +934,48 @@ def test_review_regressions_source_matching_stale_seg_and_atomicity(
         "region_csf is not on the source DICOM image grid"
     )
 
+
+
+def test_dicom_automatic_modes_and_prompts_reach_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from medmlx import dicom_run, inputs, registry
+
+    ct = tmp_path / "series"
+    _write_ct_series(ct, hu_value=120)
+    modes = [
+        {"images": {"image_path": {"modality": kind}}, "arguments": {"modality": mode}}
+        for kind, mode in [("CT", "CT_BODY"), ("MRI", "MRI_BODY"), ("MRI", "MRI_BRAIN")]
+    ]
+    flags = [
+        {"images": {"image_path": {"modality": kind}}, "arguments": {"ct": kind == "CT"}}
+        for kind in ("CT", "MRI")
+    ]
+
+    def lookup(model_id: str) -> registry.ModelSpec:
+        return registry.ModelSpec(
+            id=model_id, label="test", task="segmentation", run="test:run", readiness=None,
+            summary=None, package=None, version=None, entry_point="test",
+            input_requirements=json.dumps(modes if model_id == "automatic" else flags),
+        )
+
+    monkeypatch.setattr(registry, "get_model", lookup)
+
+    def run(**options: JsonValue) -> object:
+        return options.get("modality", options.get("ct"))
+
+    args: dict[str, JsonValue] = {"image_path": str(ct)}
+    assert dicom_run.run_with_dicom(run, args, model_id="automatic") == "CT_BODY"
+    assert dicom_run.run_with_dicom(run, args, model_id="brain") is True
+    prompts: list[dict[str, JsonValue]] = [{"classes": "liver"}, {"points": [[3, 2, 1]]}]
+    for prompt in prompts:
+        assert dicom_run.run_with_dicom(
+            run, {**args, **prompt}, model_id="automatic",
+        ) is None
+    with pytest.raises(ValueError, match="conflict"):
+        dicom_run.run_with_dicom(run, {**args, "modality": "MRI_BODY"}, model_id="automatic")
+    with pytest.raises(ValueError, match="explicit modality"):
+        inputs.dicom_mode(json.loads(json.dumps(modes)), "MR", {})
+    assert inputs.dicom_mode(json.loads(json.dumps(modes)), "MR", {"modality": "MRI_BRAIN"}) == {
+        "modality": "MRI_BRAIN",
+    }

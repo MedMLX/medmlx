@@ -29,6 +29,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
 
+from medmlx_core.files import publish_new
+
 from medmlx import outputs
 from medmlx.payloads import (
     ExportedDicomSeg,
@@ -1261,7 +1263,7 @@ def export_dicom_seg(
                 f"{outputs.MAX_OUTPUT_BYTES} bytes"
             )
         target.parent.mkdir(parents=True, exist_ok=True)
-        os.link(temporary, target, follow_symlinks=False)
+        publish_new(temporary, target)
 
     return {
         "output_path": target.as_posix(),

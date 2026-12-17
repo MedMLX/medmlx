@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -75,12 +76,95 @@ def _matching_ids(
     return ids
 
 
+def _require_target(
+    preset: MeasurePreset,
+    structures: Sequence[StructureMeasurement],
+    all_labels: Mapping[int, str],
+    target_ids: set[int],
+) -> None:
+    """Reject a mask whose labels cannot be tied to the preset's target structure.
+
+    A target label declared by ``labels``, the model or its output but without voxels
+    is a true zero, as is an empty mask with no label names. Voxels or declared names
+    that never match the target (an unnamed label, a different organ or an unrecognized
+    synonym) leave the target unidentified, and a 0 mL result would read as a measurement.
+    """
+    if not target_ids and (structures or any(value > 0 for value in all_labels)):
+        raise InvalidInputError(
+            f"No label in the mask matches preset={preset!r}; pass labels= or model_id= "
+            "so the target structure can be identified"
+        )
+
+
+_GENERIC_PROMPT_NAME = re.compile(r"^(?:object|label)[ _-]?\d+$")
+# Whole-word lesion vocabulary that keeps lesion labels out of organ volumes.
+_LESION_WORDS = frozenset({
+    "tumor", "tumour", "tumors", "tumours",
+    "lesion", "lesions", "mass", "masses",
+    "cancer", "cancers", "carcinoma", "carcinomas", "neoplasm", "neoplasms",
+    "metastasis", "metastases", "mets", "nodule", "nodules",
+    "hcc",
+})
+_LIVER_LESION_HOSTS = frozenset({"liver", "hepatic", "hepatocellular", "hcc"})
+_PROSTATE_ZONE_WORDS = frozenset({"pz", "tz", "cg", "peripheral", "transition"})
+_KIDNEY_PARENCHYMA_WORDS = frozenset({"kidney", "kidneys", "renal"})
+_KIDNEY_EXCLUDED_WORDS = _LESION_WORDS | frozenset({
+    "cyst", "cysts",
+    "artery", "arteries", "vein", "veins", "vessel", "vessels",
+    "pelvis", "ureter", "ureters", "calyx", "calyces",
+    "stone", "stones", "calculus", "calculi",
+    "hilum", "sinus", "capsule", "fat", "perirenal", "pararenal", "adrenal",
+})
+
+
+def _has_lesion_word(norm_text: str) -> bool:
+    return not _LESION_WORDS.isdisjoint(norm_text.split())
+
+
+def _is_liver_lesion(norm_text: str, *, allow_bare: bool = False) -> bool:
+    """Match a hepatic lesion name, or a bare lesion name when liver is declared."""
+    tokens = set(norm_text.split())
+    return _has_lesion_word(norm_text) and (
+        not tokens.isdisjoint(_LIVER_LESION_HOSTS)
+        or (allow_bare and tokens <= _LESION_WORDS)
+    )
+
+
+def _is_prostate_lesion(norm_text: str) -> bool:
+    """Match a prostate or prostatic-zone lesion without matching other organs."""
+    if not _has_lesion_word(norm_text):
+        return False
+    if {"prostate", "prostatic"}.intersection(norm_text.split()):
+        return True
+    zone_tokens = set(norm_text.split()) - _LESION_WORDS - {"zone"}
+    return bool(zone_tokens) and zone_tokens <= _PROSTATE_ZONE_WORDS
+
+
+def _is_kidney_parenchyma(norm_text: str) -> bool:
+    tokens = set(norm_text.split())
+    return bool(tokens & _KIDNEY_PARENCHYMA_WORDS) and not bool(tokens & _KIDNEY_EXCLUDED_WORDS)
+
+
+def _is_kidney_cyst(norm_text: str) -> bool:
+    tokens = set(norm_text.split())
+    return bool(tokens & _KIDNEY_PARENCHYMA_WORDS) and bool(tokens & {"cyst", "cysts"})
+
+
+def _is_generic_prompt_name(name: str | None) -> bool:
+    if name is None:
+        return True
+    norm = _norm(name)
+    return norm in {"target", "foreground", "object", "label"} or bool(
+        _GENERIC_PROMPT_NAME.match(norm)
+    )
+
+
 def _single_fallback_ids(
     structures: Sequence[StructureMeasurement], matched: set[int], preset: MeasurePreset,
 ) -> set[int]:
     if matched or not PRESETS[preset].single_structure_fallback:
         return matched
-    if len(structures) == 1 and structures[0]["name"] is None:
+    if len(structures) == 1 and _is_generic_prompt_name(structures[0]["name"]):
         return {structures[0]["label"]}
     return matched
 
@@ -116,10 +200,16 @@ def build_clinical_summary(
         ids = _single_fallback_ids(
             structures,
             _matching_ids(
-                structures, all_labels, lambda text: "prostate" in text or text in zone_names,
+                structures,
+                all_labels,
+                lambda text: (
+                    ("prostate" in text.split() or text in zone_names)
+                    and not _has_lesion_word(text)
+                ),
             ),
             preset,
         )
+        _require_target(preset, structures, all_labels, ids)
         present = {label for label in ids if label in by_label}
         if not present:
             summary: dict[str, JsonValue] = {"prostate_volume_ml": 0.0}
@@ -127,6 +217,12 @@ def build_clinical_summary(
                 summary["psa_ng_ml"] = psa
                 summary["psa_density_ng_ml2"] = None
             return summary
+        # Lesion labels lie inside the gland, so they join its volume only when a gland
+        # or zone label is present; a lesion alone never yields a gland volume.
+        present |= {
+            label for label in _matching_ids(structures, all_labels, _is_prostate_lesion)
+            if label in by_label
+        }
         if len(present) == 1:
             gland = by_label[next(iter(present))]
             exact_vol = gland["voxels"] * voxel_ml
@@ -168,71 +264,74 @@ def build_clinical_summary(
                 "Unnamed label(s) with preset='kidneys' require model_id or labels to identify "
                 "all structures"
             )
-        r_par = _matching_ids(
-            structures, all_labels, lambda t: "kidney" in t and "right" in t and "cyst" not in t,
-        )
-        l_par = _matching_ids(
-            structures, all_labels, lambda t: "kidney" in t and "left" in t and "cyst" not in t,
-        )
-        r_cyst = _matching_ids(
-            structures, all_labels, lambda t: "kidney" in t and "right" in t and "cyst" in t,
-        )
-        l_cyst = _matching_ids(
-            structures, all_labels, lambda t: "kidney" in t and "left" in t and "cyst" in t,
-        )
-
-        def _side(
-            par_ids: set[int], cyst_ids: set[int],
-        ) -> tuple[float, float, float, float | None, float | None]:
-            par_exact = _exact_ml(par_ids)
-            cyst_exact = _exact_ml(cyst_ids)
-            present = {v for v in (par_ids | cyst_ids) if v in by_label}
-            if not present:
-                return 0.0, par_exact, cyst_exact, None, None
-            if len(present) == 1:
-                row = by_label[next(iter(present))]
-                return (
-                    row["voxels"] * voxel_ml, par_exact, cyst_exact,
-                    row["extent_si_mm"], row["max_3d_diameter_mm"],
-                )
-            union = measure_label_union(loaded, present)
-            assert union is not None
-            whole = union[0]
-            return (
-                whole["voxels"] * voxel_ml, par_exact, cyst_exact,
-                whole["extent_si_mm"], whole["max_3d_diameter_mm"],
-            )
-
-        r_exact, r_par_exact, r_cyst_exact, r_cc, r_max3d = _side(r_par, r_cyst)
-        l_exact, l_par_exact, l_cyst_exact, l_cc, l_max3d = _side(l_par, l_cyst)
-        tkv_exact = r_exact + l_exact
-        summary = {
-            "right_kidney_ml": round(r_exact, 3),
-            "left_kidney_ml": round(l_exact, 3),
-            "total_kidney_volume_ml": round(tkv_exact, 3),
-            "right_kidney_cc_length_mm": r_cc,
-            "right_kidney_max_diameter_mm": r_max3d,
-            "left_kidney_cc_length_mm": l_cc,
-            "left_kidney_max_diameter_mm": l_max3d,
+        par = _matching_ids(structures, all_labels, _is_kidney_parenchyma)
+        cysts = _matching_ids(structures, all_labels, _is_kidney_cyst)
+        if not (par or cysts) and len(structures) == 1 and _is_generic_prompt_name(
+            structures[0]["name"],
+        ):
+            par = {structures[0]["label"]}
+        _require_target(preset, structures, all_labels, par | cysts)
+        sides = {
+            side: _matching_ids(
+                structures, all_labels, lambda t, key=side: key in t.split(),
+            ) & (par | cysts)
+            for side in ("right", "left")
         }
-        if r_cyst or l_cyst:
-            summary["right_kidney_parenchyma_ml"] = round(r_par_exact, 3)
-            summary["left_kidney_parenchyma_ml"] = round(l_par_exact, 3)
-            summary["right_kidney_cyst_ml"] = round(r_cyst_exact, 3)
-            summary["left_kidney_cyst_ml"] = round(l_cyst_exact, 3)
-            summary["total_cyst_volume_ml"] = round(r_cyst_exact + l_cyst_exact, 3)
-        if height_cm is not None:
+        if sides["right"] & sides["left"]:
+            raise InvalidInputError("A kidney label cannot identify both right and left")
+        # A fragmented unilateral kidney can have two widely separated components.
+        # Only explicit labels establish laterality. Include each voxel just once.
+        unsided = (par | cysts) - sides["right"] - sides["left"]
+        any_unsided = bool(unsided & by_label.keys())
+        tkv = _exact_ml(par | cysts) if par else None
+        summary = {"total_kidney_volume_ml": None if tkv is None else round(tkv, 3)}
+        if unsided:
+            summary["lateralization_method"] = "unavailable"
+        if cysts:
+            summary["total_cyst_volume_ml"] = round(_exact_ml(cysts), 3)
+        for side, side_labels in sides.items():
+            side_par, side_cysts = side_labels & par, side_labels & cysts
+            complete = bool(side_par) and not any_unsided
+            prefix = f"{side}_kidney"
+            summary[f"{prefix}_ml"] = round(_exact_ml(side_labels), 3) if complete else None
+            if cysts:
+                summary[f"{prefix}_parenchyma_ml"] = (
+                    round(_exact_ml(side_par), 3)
+                    if side_par and not (unsided & par & by_label.keys()) else None
+                )
+                summary[f"{prefix}_cyst_ml"] = (
+                    round(_exact_ml(side_cysts), 3)
+                    if side_cysts and not (unsided & cysts & by_label.keys()) else None
+                )
+            present = side_labels & by_label.keys()
+            cc = diameter = None
+            if complete and present:
+                if len(present) == 1:
+                    row = by_label[next(iter(present))]
+                    cc, diameter = row["extent_si_mm"], row["max_3d_diameter_mm"]
+                else:
+                    union = measure_label_union(loaded, present)
+                    assert union is not None
+                    cc, diameter = union[0]["extent_si_mm"], union[0]["max_3d_diameter_mm"]
+            summary[f"{prefix}_cc_length_mm"] = cc
+            summary[f"{prefix}_max_diameter_mm"] = diameter
+        if height_cm is not None and tkv is not None:
             summary["height_cm"] = height_cm
-            summary["height_adjusted_tkv_ml_per_m"] = round(tkv_exact / (height_cm / 100.0), 2)
+            summary["height_adjusted_tkv_ml_per_m"] = round(tkv / (height_cm / 100.0), 2)
         return summary
 
     if preset == "hemorrhage":
-        tokens = ("hemorrhage", "haemorrhage", "bleed", "hematoma", "ich")
+        tokens = ("hemorrhage", "haemorrhage", "bleed", "hematoma", "haematoma")
         ids = _single_fallback_ids(
             structures,
-            _matching_ids(structures, all_labels, lambda t: any(tok in t for tok in tokens)),
+            _matching_ids(
+                structures,
+                all_labels,
+                lambda t: "ich" in t.split() or any(tok in t for tok in tokens),
+            ),
             preset,
         )
+        _require_target(preset, structures, all_labels, ids)
         present = {v for v in ids if v in by_label}
         if not present:
             return {
@@ -242,7 +341,6 @@ def build_clinical_summary(
                 "abc2_volume_ml": 0.0,
                 "abc2_vs_mask_diff_ml": 0.0,
             }
-        # Measure every focus without capping so aggregate ABC/2 is never truncated.
         union = measure_label_union(loaded, present, per_component=True, max_components=None)
         assert union is not None
         whole, foci_count, largest_ml, foci = union
@@ -285,23 +383,27 @@ def build_clinical_summary(
         lung_ids = _matching_ids(
             structures, all_labels, lambda t: "lung" in t and "effusion" not in t,
         )
+        _require_target(preset, structures, all_labels, pleural_ids | pericardial_ids)
         right_ml, left_ml, midline_source = split_right_left_ml(loaded, pleural_ids, lung_ids)
-        pleural_total = round(_exact_ml(pleural_ids), 3)
-        pericardial_ml = round(_exact_ml(pericardial_ids), 3)
         return {
-            "pleural_effusion_total_ml": pleural_total,
-            "right_pleural_effusion_ml": right_ml,
-            "left_pleural_effusion_ml": left_ml,
-            "midline_source": midline_source,
-            "pericardial_effusion_ml": pericardial_ml,
+            "pleural_effusion_total_ml": round(_exact_ml(pleural_ids), 3) if pleural_ids else None,
+            "right_pleural_effusion_ml": right_ml if pleural_ids else None,
+            "left_pleural_effusion_ml": left_ml if pleural_ids else None,
+            "midline_source": midline_source if pleural_ids else None,
+            "pericardial_effusion_ml": (
+                round(_exact_ml(pericardial_ids), 3) if pericardial_ids else None
+            ),
         }
 
     if preset == "spleen":
         ids = _single_fallback_ids(
             structures,
-            _matching_ids(structures, all_labels, lambda t: "spleen" in t),
+            _matching_ids(structures, all_labels, lambda t: t in {
+                "spleen", "splenic parenchyma", "spleen upper", "spleen lower",
+            }),
             preset,
         )
+        _require_target(preset, structures, all_labels, ids)
         present = {v for v in ids if v in by_label}
         if not present:
             return {"spleen_volume_ml": 0.0}
@@ -327,34 +429,38 @@ def build_clinical_summary(
         }
 
     # preset == "liver"
-    lesion_tokens = ("lesion", "tumor", "tumour", "cancer")
-    generic_lesions = frozenset({"cancer", "tumor", "tumour", "lesion", "lesions"})
-    hepatic_tokens = ("liver", "hepatic", "hcc")
     liver_ids = _single_fallback_ids(
         structures,
         _matching_ids(
             structures, all_labels,
-            lambda t: "liver" in t and not any(tok in t for tok in (*lesion_tokens, "vessel")),
+            lambda t: t in {"liver", "liver parenchyma", "hepatic parenchyma", "whole liver"},
         ),
         preset,
     )
+    # Bare lesion names ("cancer", "tumor") only bind to liver when a liver
+    # parenchyma label is declared; other organ vocabularies must never match.
     lesion_ids = _matching_ids(
         structures, all_labels,
-        lambda t: (
-            t in generic_lesions
-            or (any(h in t for h in hepatic_tokens) and any(tok in t for tok in lesion_tokens))
-        ),
+        lambda t: _is_liver_lesion(t, allow_bare=bool(liver_ids)),
     )
+    _require_target(preset, structures, all_labels, liver_ids | lesion_ids)
     present_liver = {v for v in liver_ids if v in by_label}
     present_lesion = {v for v in lesion_ids if v in by_label}
     parenchyma_exact = _exact_ml(present_liver)
     lesion_exact = _exact_ml(present_lesion)
     all_present = present_liver | present_lesion
+    if (lesion_ids and not liver_ids) or (present_lesion and not present_liver):
+        return {
+            "liver_volume_ml": None,
+            "liver_parenchyma_ml": None,
+            "lesion_volume_ml": round(lesion_exact, 3),
+            "tumor_burden_percent": None,
+        }
     if not all_present:
         summary = {"liver_volume_ml": 0.0}
         if lesion_ids:
             summary["lesion_volume_ml"] = 0.0
-            summary["tumor_burden_percent"] = 0.0
+            summary["tumor_burden_percent"] = None
         return summary
     if len(all_present) == 1:
         only = by_label[next(iter(all_present))]
@@ -374,6 +480,6 @@ def build_clinical_summary(
         summary["liver_parenchyma_ml"] = round(parenchyma_exact, 3)
         summary["lesion_volume_ml"] = round(lesion_exact, 3)
         summary["tumor_burden_percent"] = (
-            round(100.0 * lesion_exact / total_exact, 2) if total_exact > 0 else 0.0
+            round(100.0 * lesion_exact / total_exact, 2) if total_exact > 0 else None
         )
     return summary

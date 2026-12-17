@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import NotRequired, TypedDict
 
@@ -12,6 +13,17 @@ class EstimateImage(TypedDict):
     parameter: str
     shape: list[int]
     spacing_mm: list[float] | None
+
+
+def physical_extent_mm(image: EstimateImage) -> list[float] | None:
+    """Return finite, positive 3D extents suitable for estimating network allocations."""
+    shape, spacing = image["shape"], image["spacing_mm"]
+    if len(shape) != 3 or not spacing or len(spacing) != 3:
+        return None
+    if any(n <= 0 or not 0 < mm < math.inf for n, mm in zip(shape, spacing, strict=True)):
+        return None
+    extent = [n * mm for n, mm in zip(shape, spacing, strict=True)]
+    return extent if all(0 < x < 2**31 for x in extent) else None
 
 
 class ImageInput(TypedDict):
@@ -58,6 +70,8 @@ class ModelDeclaration(TypedDict):
     train: NotRequired[str | None]
     # Pure keyword validator on bound runner arguments, including defaults.
     validate_arguments: NotRequired[str | None]
+    # Optional read-only check for the exact files required by a bound request.
+    missing_cached_files: NotRequired[str | None]
     requires_weights: NotRequired[bool]
     setup_supported: NotRequired[bool]
     labels: NotRequired[Mapping[int, str] | Mapping[str, str] | None]
@@ -67,4 +81,4 @@ class ModelDeclaration(TypedDict):
     weights_from: NotRequired[Mapping[str, str] | None]
 
 
-__all__ = ["EstimateImage", "ImageInput", "InputOption", "ModelDeclaration"]
+__all__ = ["EstimateImage", "ImageInput", "InputOption", "ModelDeclaration", "physical_extent_mm"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import struct
 from contextlib import nullcontext
 from importlib import import_module
 from pathlib import Path
@@ -34,6 +35,28 @@ def _save_nifti(
     image.header.set_xyzt_units(units)
     nib.save(image, path)
     return path
+
+
+def test_measurement_rejects_flat_and_oversize_scaled_inputs(
+    measure_site: Path, tmp_path: Path,
+) -> None:
+    flat = _save_nifti(tmp_path / "slice.nii", np.ones((10, 10), dtype=np.uint8), np.eye(4))
+    with pytest.raises(InvalidInputError, match="3D"):
+        run(mask_path=flat, preset="prostate", output_dir=tmp_path / "flat", preview=False)
+
+    # Change just the NIfTI-1 dimensions and scale. A header check must not
+    # allocate the 1 GiB implied by this scaled byte image.
+    scaled = _save_nifti(tmp_path / "scaled.nii", np.ones((2, 2, 2), dtype=np.uint8), np.eye(4))
+    with scaled.open("r+b") as stream:
+        stream.seek(42)
+        stream.write(struct.pack("<3h", 512, 512, 513))
+        stream.seek(112)
+        stream.write(struct.pack("<f", 2))
+    for path, reason in ((flat, "3D"), (scaled, "decoded data")):
+        check = medmlx.check_run(
+            "measure", mask_path=str(path), preset="prostate", output_dir="out", preview=False,
+        )
+        assert check["run_ready"] is False and reason in str(check["reason"])
 
 
 def test_geometry_exact_on_anisotropic_oblique_coplanar_and_meter_grids(tmp_path: Path) -> None:
@@ -465,6 +488,38 @@ def measure_site(model_site: Path) -> Path:
     return model_site
 
 
+def test_measure_registered_grid_uses_aligned_image_and_keeps_original_source(
+    measure_site: Path, tmp_path: Path,
+) -> None:
+    module = measure_site / "fakemlx" / "__init__.py"
+    with module.open("a") as stream:
+        stream.write("""
+def registered(*, image_path, output_dir):
+    aligned = Path(output_dir) / "aligned.nii.gz"
+    aligned.parent.mkdir(parents=True, exist_ok=True)
+    nib.save(nib.Nifti1Image(np.full((16, 16, 8), 75, np.float32), np.eye(4)), aligned)
+    result = _write_mask(aligned, output_dir)
+    del result["artifacts"]["mask"]["grid_of"]
+    result["outputs"]["aligned"] = str(aligned)
+    result["artifacts"]["aligned"] = {
+        "kind": "registered_image", "coordinate_space": "image_physical",
+    }
+    return result
+
+fake_seg.run = registered
+""")
+    source = _save_nifti(
+        tmp_path / "source.nii.gz", np.ones((8, 8, 4), dtype=np.float32), np.eye(4),
+    )
+    out = tmp_path / "registered"
+    run(image_path=source, model_id="fake-seg", output_dir=out, preview=False)
+    report = json.loads((out / "measurements.json").read_text())
+    assert report["structures"][0]["intensity"]["mean"] == 75
+    assert report["source"]["registered_image"] == "aligned"
+    assert Path(report["source"]["image_path"]) == source.resolve()
+    assert "_seg/" not in json.dumps(report)
+
+
 def test_volume_exchange_reuses_images_and_checks_grid(
     measure_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -504,7 +559,9 @@ def test_volume_exchange_reuses_images_and_checks_grid(
         import_module("fakemlx"), "capture_volumes", lambda: nullcontext(volumes), raising=False,
     )
     result = run(image_path=source, model_id="fake-seg", output_dir=destination)
-    assert reads == [source]
+    # Admission opens only the header. The provider loads the scan once, and both
+    # quantitative measurements and the preview reuse the provider volumes.
+    assert reads == [source, source]
     for role, expected in reference_files.items():
         memory = Path(cast(dict[str, str], result["outputs"])[role])
         assert memory.read_bytes() == expected
@@ -762,9 +819,339 @@ def test_check_run_validation_and_restricted_mcp(
             job = tool_json(done, JobPayload)
             assert job["state"] == "completed", job["log_tail"]
             assert "outputs_error" not in job
-            assert (tmp_path / "mcp-out" / "measurements.json").is_file()
+            document = json.loads((tmp_path / "mcp-out" / "measurements.json").read_text())
+            assert document["source"]["image_path"] == "scan.nii.gz"
+            assert (tmp_path / document["source"]["mask_path"]).is_file()
             assert (tmp_path / "mcp-out" / "measurements.csv").is_file()
             assert (tmp_path / "mcp-out" / "report.txt").is_file()
             assert (tmp_path / "mcp-out" / "preview.png").is_file()
 
     anyio.run(run_mcp)
+
+
+def test_prostate_ignores_non_prostate_peripheral_lesion(tmp_path: Path) -> None:
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    mask = np.zeros((20, 20, 20), dtype=np.uint8)
+    mask[5:10, 6:11, 5:10] = 1  # 125 voxels = 1.0 mL
+    mask[10:15, 6:11, 5:10] = 2  # 125 voxels = 1.0 mL
+    path = _save_nifti(tmp_path / "prostate_lung.nii.gz", mask, affine)
+
+    res = run(
+        mask_path=path,
+        preset="prostate",
+        labels={"1": "prostate", "2": "peripheral lung nodule"},
+        psa=4.0,
+        preview=False,
+        output_dir=tmp_path / "out-lung-nodule",
+    )
+    summary = cast(dict[str, JsonValue], cast(dict[str, object], res["details"])["summary"])
+    assert summary["prostate_volume_ml"] == pytest.approx(1.0, abs=1e-3)
+    assert summary["psa_density_ng_ml2"] == pytest.approx(4.0, abs=1e-4)
+
+    zone_res = run(
+        mask_path=path,
+        preset="prostate",
+        labels={"1": "prostate", "2": "peripheral zone tumor"},
+        psa=4.0,
+        preview=False,
+        output_dir=tmp_path / "out-pz-tumor",
+    )
+    zone_summary = cast(
+        dict[str, JsonValue], cast(dict[str, object], zone_res["details"])["summary"],
+    )
+    assert zone_summary["prostate_volume_ml"] == pytest.approx(2.0, abs=1e-3)
+    assert zone_summary["psa_density_ng_ml2"] == pytest.approx(2.0, abs=1e-4)
+
+
+def test_solitary_unsided_kidney_laterality_unavailable_and_padding_invariant(
+    tmp_path: Path,
+) -> None:
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    mask = np.zeros((30, 6, 4), dtype=np.uint8)
+    mask[14:19, 1:5, 1:3] = 1  # 40 voxels
+    mask[19:26, 2:3, 1:2] = 1  # 7 connected voxels -> 47 voxels = 0.376 mL
+    # Pad only on the +X side so image center shifts past the solitary kidney.
+    padded = np.zeros((50, 6, 4), dtype=np.uint8)
+    padded[:30] = mask
+
+    for tag, volume in (("base", mask), ("padded", padded)):
+        path = _save_nifti(tmp_path / f"solitary_{tag}.nii.gz", volume, affine)
+        res = run(
+            mask_path=path,
+            preset="kidneys",
+            labels={"1": "kidney"},
+            height_cm=175.0,
+            preview=False,
+            output_dir=tmp_path / f"out-solitary-{tag}",
+        )
+        summary = cast(dict[str, JsonValue], cast(dict[str, object], res["details"])["summary"])
+        assert summary["right_kidney_ml"] is None
+        assert summary["left_kidney_ml"] is None
+        assert summary["right_kidney_cc_length_mm"] is None
+        assert summary["left_kidney_cc_length_mm"] is None
+        assert summary["total_kidney_volume_ml"] == pytest.approx(0.376, abs=1e-3)
+        assert summary["height_adjusted_tkv_ml_per_m"] == pytest.approx(0.376 / 1.75, abs=1e-2)
+        assert summary["lateralization_method"] == "unavailable"
+        report = Path(cast(dict[str, str], res["outputs"])["report"]).read_text(encoding="utf-8")
+        assert "laterality unavailable" in report
+        assert "None mL" not in report
+
+    # Explicit unilateral kidney keeps exact side-specific measures; empty kidney mask is zero.
+    explicit_res = run(
+        mask_path=tmp_path / "solitary_base.nii.gz",
+        preset="kidneys",
+        labels={"1": "right kidney"},
+        preview=False,
+        output_dir=tmp_path / "out-solitary-explicit",
+    )
+    explicit_sum = cast(
+        dict[str, JsonValue], cast(dict[str, object], explicit_res["details"])["summary"],
+    )
+    assert explicit_sum["right_kidney_ml"] == pytest.approx(0.376, abs=1e-3)
+    assert explicit_sum["left_kidney_ml"] is None
+    assert "lateralization_method" not in explicit_sum
+
+    empty_kid = _save_nifti(
+        tmp_path / "empty_kid.nii.gz", np.zeros((8, 6, 4), dtype=np.uint8), affine,
+    )
+    empty_res = run(
+        mask_path=empty_kid,
+        preset="kidneys",
+        labels={"1": "kidney"},
+        preview=False,
+        output_dir=tmp_path / "out-empty-kid",
+    )
+    empty_sum = cast(dict[str, JsonValue], cast(dict[str, object], empty_res["details"])["summary"])
+    assert empty_sum["total_kidney_volume_ml"] == 0.0
+    assert empty_sum["right_kidney_ml"] is None
+    assert empty_sum["left_kidney_ml"] is None
+
+
+def test_unsided_kidney_cysts_alone_do_not_lateralize(tmp_path: Path) -> None:
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+
+    # Two separated cysts without parenchyma must not establish a kidney midline.
+    cysts_only = np.zeros((20, 6, 4), dtype=np.uint8)
+    cysts_only[2:5, 1:4, 1:3] = 1  # 18 voxels = 0.144 mL
+    cysts_only[12:15, 1:4, 1:3] = 1  # 18 voxels = 0.144 mL
+    co_res = run(
+        mask_path=_save_nifti(tmp_path / "cysts_only.nii.gz", cysts_only, affine),
+        preset="kidneys",
+        labels={"1": "kidney cyst"},
+        preview=False,
+        output_dir=tmp_path / "out-cysts-only",
+    )
+    co_sum = cast(dict[str, JsonValue], cast(dict[str, object], co_res["details"])["summary"])
+    assert co_sum["right_kidney_ml"] is None and co_sum["left_kidney_ml"] is None
+    assert co_sum["right_kidney_parenchyma_ml"] is None
+    assert co_sum["left_kidney_parenchyma_ml"] is None
+    assert co_sum["right_kidney_cyst_ml"] is None and co_sum["left_kidney_cyst_ml"] is None
+    assert co_sum["total_cyst_volume_ml"] == pytest.approx(0.288, abs=1e-3)
+    assert co_sum["total_kidney_volume_ml"] is None
+    assert co_sum["lateralization_method"] == "unavailable"
+    co_report = Path(cast(dict[str, str], co_res["outputs"])["report"]).read_text(encoding="utf-8")
+    assert "laterality unavailable" in co_report
+    assert "None mL" not in co_report
+
+    # One parenchyma component plus a detached cyst also lacks bilateral parenchyma evidence.
+    one_par_cyst = np.zeros((20, 6, 4), dtype=np.uint8)
+    one_par_cyst[2:6, 1:5, 1:3] = 1  # 32 voxels = 0.256 mL
+    one_par_cyst[12:15, 1:5, 1:3] = 2  # 24 voxels = 0.192 mL
+    opc_res = run(
+        mask_path=_save_nifti(tmp_path / "one_par_cyst.nii.gz", one_par_cyst, affine),
+        preset="kidneys",
+        labels={"1": "kidney", "2": "kidney cyst"},
+        preview=False,
+        output_dir=tmp_path / "out-one-par-cyst",
+    )
+    opc_sum = cast(dict[str, JsonValue], cast(dict[str, object], opc_res["details"])["summary"])
+    assert opc_sum["right_kidney_ml"] is None and opc_sum["left_kidney_ml"] is None
+    assert opc_sum["right_kidney_parenchyma_ml"] is None
+    assert opc_sum["left_kidney_parenchyma_ml"] is None
+    assert opc_sum["right_kidney_cyst_ml"] is None and opc_sum["left_kidney_cyst_ml"] is None
+    assert opc_sum["total_cyst_volume_ml"] == pytest.approx(0.192, abs=1e-3)
+    assert opc_sum["total_kidney_volume_ml"] == pytest.approx(0.448, abs=1e-3)
+    assert opc_sum["lateralization_method"] == "unavailable"
+
+
+def test_unsided_fragments_with_a_cyst_only_report_combined_volume(tmp_path: Path) -> None:
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    mask = np.zeros((30, 6, 4), dtype=np.uint8)  # image_center_x = 29.0 mm
+    mask[2:6, 1:5, 1:3] = 1  # left kidney, X=4..10 mm: 32 voxels = 0.256 mL
+    mask[10:14, 1:5, 1:3] = 1  # right kidney, X=20..26 mm: 32 voxels = 0.256 mL
+    mask[14:29, 1:5, 1:3] = 2  # lateral right cyst, X=28..56 mm: 120 voxels = 0.960 mL
+    path = _save_nifti(tmp_path / "kidneys_cyst.nii.gz", mask, affine)
+
+    res = run(
+        mask_path=path,
+        preset="kidneys",
+        labels={"1": "kidney", "2": "kidney cyst"},
+        preview=False,
+        output_dir=tmp_path / "out-kidneys-cyst",
+    )
+    summary = cast(dict[str, JsonValue], cast(dict[str, object], res["details"])["summary"])
+    assert summary["total_kidney_volume_ml"] == pytest.approx(1.472)
+    assert summary["total_cyst_volume_ml"] == pytest.approx(0.96)
+    assert summary["right_kidney_ml"] is summary["left_kidney_ml"] is None
+    assert summary["lateralization_method"] == "unavailable"
+
+
+def test_liver_plural_cancers_counts_as_lesion(tmp_path: Path) -> None:
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    mask = np.zeros((20, 20, 20), dtype=np.uint8)
+    mask[5:10, 6:11, 5:10] = 1  # 125 voxels = 1.0 mL
+    mask[10:15, 6:11, 5:10] = 2  # 125 voxels = 1.0 mL
+    path = _save_nifti(tmp_path / "liver_cancers.nii.gz", mask, affine)
+
+    res = run(
+        mask_path=path,
+        preset="liver",
+        labels={"1": "liver", "2": "liver cancers"},
+        preview=False,
+        output_dir=tmp_path / "out-liver-cancers",
+    )
+    summary = cast(dict[str, JsonValue], cast(dict[str, object], res["details"])["summary"])
+    assert summary["liver_volume_ml"] == pytest.approx(2.0, abs=1e-3)
+    assert summary["liver_parenchyma_ml"] == pytest.approx(1.0, abs=1e-3)
+    assert summary["lesion_volume_ml"] == pytest.approx(1.0, abs=1e-3)
+    assert summary["tumor_burden_percent"] == pytest.approx(50.0, abs=1e-2)
+
+
+def test_liver_rejects_bound_pancreas_vocab_and_empty_lesion_only_stays_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from medmlx import registry
+
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    cancer_only = np.zeros((8, 8, 4), dtype=np.uint8)
+    cancer_only[2:4, 2:4, 1:3] = 2  # 8 voxels = 0.064 mL
+    cancer_only_path = _save_nifti(tmp_path / "cancer_only.nii.gz", cancer_only, affine)
+    empty_path = _save_nifti(
+        tmp_path / "empty_lv.nii.gz", np.zeros((8, 8, 4), dtype=np.uint8), affine,
+    )
+
+    pancreas_spec = registry.ModelSpec(
+        id="nnunet-pancreas",
+        label="Pancreas Fake",
+        task="segmentation",
+        run="fakemlx:fake_seg.run",
+        readiness=None,
+        summary=None,
+        package="pancreas-fake-mlx",
+        version="0.0",
+        entry_point="nnunet-pancreas = fakemlx:PANCREAS_FAKE",
+        requires_weights=False,
+        labels=((1, "pancreas"), (2, "cancer")),
+    )
+    orig_get_model = registry.get_model
+
+    def fake_get_model(name: str) -> registry.ModelSpec:
+        return pancreas_spec if name == "nnunet-pancreas" else orig_get_model(name)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, "get_model", fake_get_model)
+        with pytest.raises(InvalidInputError, match="preset='liver'"):
+            run(
+                mask_path=cancer_only_path,
+                preset="liver",
+                model_id="nnunet-pancreas",
+                preview=False,
+                output_dir=tmp_path / "out-pancreas-model-cancer",
+            )
+
+    for tag, path in (("cancer-only", cancer_only_path), ("empty", empty_path)):
+        with pytest.raises(InvalidInputError, match="preset='liver'"):
+            run(
+                mask_path=path,
+                preset="liver",
+                labels={"1": "pancreas", "2": "cancer"},
+                preview=False,
+                output_dir=tmp_path / f"out-pancreas-{tag}",
+            )
+
+    # Bound liver+cancer vocabulary with cancer alone still measures lesion-only cleanly.
+    liver_cancer_only = run(
+        mask_path=cancer_only_path,
+        preset="liver",
+        labels={"1": "liver", "2": "cancer"},
+        preview=False,
+        output_dir=tmp_path / "out-liver-cancer-only",
+    )
+    lco = cast(
+        dict[str, JsonValue], cast(dict[str, object], liver_cancer_only["details"])["summary"],
+    )
+    assert lco["lesion_volume_ml"] == pytest.approx(0.064, abs=1e-3)
+    assert lco["liver_volume_ml"] is None and lco["tumor_burden_percent"] is None
+
+    # Empty liver lesion-only declarations report 0 mL lesion but unavailable liver and burden.
+    for tag, label_name in (("lesions", "liver_lesions"), ("hcc", "HCC")):
+        res = run(
+            mask_path=empty_path,
+            preset="liver",
+            labels={"1": label_name},
+            preview=False,
+            output_dir=tmp_path / f"out-empty-{tag}",
+        )
+        summary = cast(dict[str, JsonValue], cast(dict[str, object], res["details"])["summary"])
+        assert summary["lesion_volume_ml"] == 0.0
+        assert summary["liver_volume_ml"] is None
+        assert summary["liver_parenchyma_ml"] is None
+        assert summary["tumor_burden_percent"] is None
+        report = Path(cast(dict[str, str], res["outputs"])["report"]).read_text(encoding="utf-8")
+        assert "Liver: n/a" in report
+        assert "lesions 0.0 mL (n/a)" in report
+
+    # Legitimate empty whole-organ liver declarations keep exact zero liver volume.
+    empty_whole = run(
+        mask_path=empty_path,
+        preset="liver",
+        labels={"1": "liver"},
+        preview=False,
+        output_dir=tmp_path / "out-empty-whole-liver",
+    )
+    ew_sum = cast(dict[str, JsonValue], cast(dict[str, object], empty_whole["details"])["summary"])
+    assert ew_sum["liver_volume_ml"] == 0.0
+    assert "lesion_volume_ml" not in ew_sum
+
+    empty_pair = run(
+        mask_path=empty_path,
+        preset="liver",
+        labels={"1": "liver", "2": "cancer"},
+        preview=False,
+        output_dir=tmp_path / "out-empty-liver-pair",
+    )
+    ep_sum = cast(dict[str, JsonValue], cast(dict[str, object], empty_pair["details"])["summary"])
+    assert ep_sum["liver_volume_ml"] == 0.0
+    assert ep_sum["lesion_volume_ml"] == 0.0
+    assert ep_sum["tumor_burden_percent"] is None
+
+
+def test_resume_restores_only_missing_measurements(measure_site: Path, tmp_path: Path) -> None:
+    _save_nifti(tmp_path / "scan.nii", np.ones((16, 16, 8), dtype=np.float32), np.eye(4))
+
+    def batch(*, resume: bool) -> int:
+        with medmlx.start_cohort(
+            "measure", root=tmp_path, checkpoint_dir="receipts", resume=resume,
+            preparation={"model_id": "fake-seg"},
+            cases=[{"case_id": key, "image_path": "scan.nii", "output_dir": key, "preview": False}
+                   for key in ("a", "b")],
+        ) as job:
+            return sum(case.ok for case in job.wait().cases)
+
+    assert batch(resume=False) == 2
+    mask = tmp_path / "a/mask.nii.gz"
+    before = mask.stat().st_mtime_ns
+    report = tmp_path / "a/report.txt"
+    report.unlink()
+    unrelated = tmp_path / "a/notes"
+    unrelated.write_text("retain")
+    assert batch(resume=True) == 1
+    assert not report.exists() and unrelated.read_text() == "retain"
+    unrelated.unlink()
+    assert batch(resume=True) == 2
+    assert report.is_file() and mask.stat().st_mtime_ns == before
+    document = tmp_path / "a/measurements.json"
+    document.unlink()
+    assert batch(resume=True) == 2
+    assert (tmp_path / json.loads(document.read_text())["source"]["mask_path"]) == mask
+    assert batch(resume=True) == 2

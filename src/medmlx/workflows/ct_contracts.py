@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
+
+
+def checked_window(hu_window: Sequence[float]) -> np.ndarray[tuple[int], np.dtype[np.float64]]:
+    """Check display and propagation bounds before loading any model."""
+    window = np.asarray(hu_window, dtype=np.float64)
+    if window.shape != (2,) or not np.isfinite(window).all() or window[0] >= window[1]:
+        raise ValueError("hu_window must contain finite increasing lower/upper HU bounds")
+    return window
 
 
 class Contract(BaseModel):

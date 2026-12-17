@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import stat
 import subprocess
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +16,14 @@ from typing import cast
 import pytest
 
 from medmlx_core.errors import InvalidInputError
-from medmlx_core.files import input_channels, output_targets, publish, write_atomic
+from medmlx_core.files import (
+    input_channels,
+    output_targets,
+    publish,
+    publish_new,
+    publish_new_files,
+    write_atomic,
+)
 
 
 @pytest.fixture(scope="module")
@@ -191,6 +199,48 @@ def test_write_atomic_removes_a_partial_copy_when_the_disk_fills(exfat_volume: P
     assert _names(exfat_volume) == []
 
 
+def test_publish_new_copies_on_volumes_without_hard_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_hard_links(*_args: object, follow_symlinks: bool = True) -> None:
+        assert not follow_symlinks
+        raise OSError(errno.ENOTSUP, "Operation not supported")
+
+    monkeypatch.setattr(os, "link", no_hard_links)
+    first, second, target = tmp_path / "first", tmp_path / "second", tmp_path / "target"
+    first.write_text("first")
+    second.write_text("second")
+
+    publish_new(first, target)
+    assert target.read_text() == "first"
+
+    with pytest.raises(FileExistsError):
+        publish_new(second, target)
+    assert target.read_text() == "first"
+
+
+def test_write_atomic_copy_fallback_preserves_writer_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_hard_links(*_args: object, follow_symlinks: bool = True) -> None:
+        assert not follow_symlinks
+        raise OSError(errno.ENOTSUP, "Operation not supported")
+
+    def write(path: Path) -> None:
+        path.write_text("receipt")
+        path.chmod(0o644)
+
+    monkeypatch.setattr(os, "link", no_hard_links)
+    target = tmp_path / "receipt.json"
+    previous_umask = os.umask(0o077)
+    try:
+        write_atomic(target, write, overwrite=False)
+    finally:
+        os.umask(previous_umask)
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
 def test_publish_replaces_removes_and_restores_on_each_volume(volume: Path) -> None:
     mask, record, stale = (volume / name for name in ("mask.nii.gz", "record.json", "old.npy"))
     for path in (mask, record, stale):
@@ -318,3 +368,27 @@ def test_input_channels_requires_the_model_channels_by_name(tmp_path: Path) -> N
     assert list(input_channels({"pet": pet, "ct": ct}, ("ct", "pet"))) == ["ct", "pet"]
     with pytest.raises(InvalidInputError, match="missing pet; unexpected suv"):
         input_channels({"ct": ct, "suv": pet}, ("ct", "pet"))
+
+
+def test_failed_batch_preserves_a_concurrent_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    staged = tmp_path / "staged"
+    staged.write_text("ours")
+    target = tmp_path / "target"
+    other = tmp_path / "other"
+    other.write_text("competing output")
+    occupied = tmp_path / "occupied"
+    occupied.write_text("existing")
+    link = os.link
+
+    def replace_after_link(source: Path, dest: Path, *, follow_symlinks: bool) -> None:
+        link(source, dest, follow_symlinks=follow_symlinks)
+        if dest == target:
+            os.replace(other, dest)
+
+    monkeypatch.setattr(os, "link", replace_after_link)
+    with pytest.raises(FileExistsError):
+        publish_new_files({target: staged, occupied: staged})
+    assert target.read_text() == "competing output"
+    assert occupied.read_text() == "existing"

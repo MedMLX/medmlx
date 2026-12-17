@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import cast
 
 from medmlx_core.declarations import ImageInput, InputOption
@@ -211,4 +212,47 @@ def dicom_matches(
                 },
                 "review": review,
             })
+    # Multiple modes can use the very same MRI series. A series match alone
+    # cannot establish whether the body or brain class vocabulary is intended.
+    for plan in plans:
+        choices = {
+            accepted[other["option_index"]].get("arguments", {}).get("modality")
+            for other in plans if other["study_uid"] == plan["study_uid"]
+            and other["candidates"] == plan["candidates"]
+        }
+        if len(choices) > 1:
+            plan["review"].append("Choose the segmentation modality for this acquisition")
+            plan["input_arguments"] = None
     return accepted, plans
+
+
+def dicom_mode(
+    options: list[InputOption], modality: str | None, arguments: Mapping[str, object],
+) -> dict[str, JsonValue]:
+    """Select automatic runner options from the acquired single image."""
+    modes = [
+        (option["images"]["image_path"]["modality"], defaults)
+        for option in options
+        if set(option["images"]) == {"image_path"} and (defaults := option.get("arguments"))
+        and {"ct", "modality"}.intersection(defaults)
+    ]
+    if not modes:
+        return {}
+    acquired = "MRI" if modality == "MR" else modality
+    candidates = [values for kind, values in modes if kind == acquired]
+    if not candidates:
+        raise ValueError(f"No automatic input mode for DICOM modality {modality!r}")
+    if any(arguments.get(key) is not None for key in (
+        "classes", "points", "point_labels", "previous_logits_path",
+    )) or arguments.get("interactive"):
+        # Prompted CTMR requests prohibit an all-class modality.
+        candidates = [{k: v for k, v in values.items() if k != "modality"} for values in candidates]
+    compatible = [
+        values for values in candidates
+        if all(arguments.get(key) in (None, value) for key, value in values.items())
+    ]
+    if not compatible:
+        raise ValueError(f"Runner options conflict with DICOM modality {modality!r}")
+    if any(values != compatible[0] for values in compatible[1:]):
+        raise ValueError("Choose an explicit modality for this MRI acquisition")
+    return dict(compatible[0])

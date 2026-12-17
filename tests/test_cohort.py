@@ -34,6 +34,8 @@ class Prepared:
             raise RuntimeError("Failed case is still retained")
         if image_path == "crash":
             os._exit(3)
+        if image_path == "missing-output":
+            return {"outputs": {"mask": output_path}}
         if image_path == "bad-outputs":
             return {"outputs": {"mask": 42}}
         if image_path == "invalid-result":
@@ -565,3 +567,21 @@ def test_invalid_metadata_fails_case_with_or_without_checkpoint(
         assert not case.ok and case.error and case.error["type"] == "InvalidOutput"
         assert case.outputs_error and "outputs.mask" in case.outputs_error
         assert case.outputs == {} and case.case_id == "a"
+
+
+@pytest.mark.parametrize("checkpoint", [True, False])
+def test_missing_output_is_invalid_with_or_without_checkpoint(
+    model_site: Path, tmp_path: Path, checkpoint: bool,
+) -> None:
+    _provider(model_site)
+    weights = tmp_path / "weights"
+    weights.write_text("0.1")
+    result = medmlx.start_cohort(
+        "threshold", root=tmp_path,
+        preparation={"close_path": str(tmp_path / "closed"), "weights_path": str(weights)},
+        cases=[{"image_path": "missing-output", "output_path": "absent.json", "case_id": "a"}],
+        checkpoint_dir=tmp_path / "receipts" if checkpoint else None,
+    ).wait()
+    assert not result.cases[0].ok
+    error = result.cases[0].error
+    assert error and error["type"] == "InvalidOutput"

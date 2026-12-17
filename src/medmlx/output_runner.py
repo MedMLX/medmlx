@@ -18,6 +18,7 @@ from tempfile import TemporaryDirectory
 from typing import Never, cast
 
 import psutil
+from medmlx_core.files import publish_new
 
 from medmlx import dicom_seg, jobs, outputs
 from medmlx.payloads import (
@@ -273,7 +274,7 @@ def convert_dicom(
         size = staged.stat().st_size
         if size > outputs.MAX_OUTPUT_BYTES:
             raise RuntimeError("Medical output worker returned an oversized NIfTI")
-        os.link(staged, target)
+        publish_new(staged, target)
     result["output_path"] = target.as_posix()
     return cast(ConvertedSeries, result)
 
@@ -337,6 +338,6 @@ def export_dicom_seg(
         finally:
             os.close(descriptor)
         target.parent.mkdir(parents=True, exist_ok=True)
-        os.link(staged, target, follow_symlinks=False)
+        publish_new(staged, target)
     result["output_path"] = target.as_posix()
     return cast(ExportedDicomSeg, result)

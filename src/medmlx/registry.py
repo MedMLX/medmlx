@@ -62,8 +62,8 @@ import os
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from importlib.metadata import EntryPoint, entry_points
 from typing import cast, get_origin
@@ -99,6 +99,7 @@ WORKFLOW_TASK = "workflow"
 MODEL_ARGUMENT = "model"
 _OPTIONAL = (
     "run", "readiness", "summary", "cohort", "train", "validate_arguments", "estimate_peak_bytes",
+    "missing_cached_files",
 )
 
 
@@ -128,6 +129,7 @@ class ModelSpec:
     train: str | None = None
     validate_arguments: str | None = None
     estimate_peak_bytes: str | None = None
+    missing_cached_files: str | None = None
     input_requirements: str | None = None
 
     def label_names(self) -> dict[int, str]:
@@ -169,6 +171,52 @@ class ProviderCall:
 
     spec: ModelSpec
     arguments: dict[str, JsonValue]
+    effective: dict[str, object]
+    nested: ProviderCall | None = None
+
+    @classmethod
+    def bind(
+        cls, spec: ModelSpec, runner: Callable[..., object], arguments: dict[str, JsonValue],
+    ) -> ProviderCall:
+        """Check one bound request and retain defaults without sending them to the worker."""
+        from medmlx.arguments import validate_options
+
+        bound = inspect.signature(runner).bind(**arguments)
+        validate_options(runner, bound)
+        bound.apply_defaults()
+        values = dict(bound.arguments)
+        nested = None
+        if spec.validate_arguments:
+            checked = resolve(spec.validate_arguments)(**values)
+            if isinstance(checked, ProviderCall):
+                nested = checked
+        return cls(spec, arguments, values, nested)
+
+
+def validate_prepared(
+    spec: ModelSpec, preparation: Mapping[str, JsonValue], case: Mapping[str, JsonValue],
+) -> None:
+    """Apply a provider's pure check to the matching preparation and case options."""
+    if not spec.validate_arguments:
+        return
+    runner = resolve(spec.run)
+    params = inspect.signature(runner).parameters
+    combined = {
+        k: v for k, v in {**preparation, **case}.items()
+        if k in params and k != MODEL_ARGUMENT
+    }
+    if spec.id == "measure" and case.get("mask_path") is not None:
+        combined.pop("weights_path", None)
+    arguments = bound_arguments(spec, runner, combined)
+    # Some prepared adapters replace a required one-shot input with resident state.
+    # In that case the adapter owns the operation's validation.
+    if any(
+        param.default is inspect.Parameter.empty and name not in arguments
+        and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        for name, param in params.items()
+    ):
+        return
+    ProviderCall.bind(spec, runner, arguments)
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,9 +240,15 @@ class Discovery:
         return self.models[model_id]
 
 
-type _DiscoveryKey = tuple[tuple[str, tuple[int, int, int] | None], ...]
+type _FileStamp = tuple[int, int, int]
+type _DistStamp = tuple[str, _FileStamp, _FileStamp | None]
+type _DiscoveryKey = tuple[_DistStamp, ...]
+type _DeclarationEntry = tuple[str, str, str | None, str | None]
+
 _DISCOVERY_CACHE: dict[_DiscoveryKey, Discovery] = {}
 _DISCOVERY_CACHE_LIMIT = 16
+_PROBE_TIMEOUT_SECONDS = 60.0
+_MAX_ISOLATION_PROBES = 32
 
 
 def clear_cache() -> None:
@@ -202,24 +256,106 @@ def clear_cache() -> None:
     _DISCOVERY_CACHE.clear()
 
 
-def _path_stamp(path: str) -> tuple[int, int, int] | None:
-    target = path or os.getcwd()
+def _file_stamp(path: str) -> _FileStamp | None:
     try:
-        dir_mtime = os.stat(target).st_mtime_ns
-        meta_mtime = 0
-        dist_count = 0
-        with os.scandir(target) as entries:
-            for entry in entries:
-                if entry.name.endswith((".dist-info", ".egg-info")):
-                    dist_count += 1
-                    meta_mtime = max(meta_mtime, entry.stat().st_mtime_ns)
-                    for meta_name in ("entry_points.txt", "METADATA"):
-                        with suppress(OSError):
-                            meta_path = os.path.join(entry.path, meta_name)
-                            meta_mtime = max(meta_mtime, os.stat(meta_path).st_mtime_ns)
+        info = os.stat(path)
     except OSError:
         return None
-    return (dir_mtime, meta_mtime, dist_count)
+    return (info.st_mtime_ns, info.st_size, info.st_ino)
+
+
+def _discovery_cache_key() -> _DiscoveryKey:
+    """Fingerprint distribution entry-point metadata across ``sys.path``.
+
+    Ignores directory mtimes and path entries without entry-point metadata so
+    unrelated directories created in or added to ``sys.path`` do not retrigger
+    subprocess discovery, while adding, removing, or editing entry-point
+    metadata invalidates the cache.
+    """
+    stamps: list[_DistStamp] = []
+    seen_targets: set[str] = set()
+    for path in sys.path:
+        target = os.path.abspath(path or os.getcwd())
+        if target in seen_targets:
+            continue
+        seen_targets.add(target)
+        dir_stamps: list[_DistStamp] = []
+        try:
+            with os.scandir(target) as entries:
+                for entry in entries:
+                    if not entry.name.endswith((".dist-info", ".egg-info")):
+                        continue
+                    ep_stamp = _file_stamp(os.path.join(entry.path, "entry_points.txt"))
+                    if ep_stamp is None:
+                        continue
+                    meta_stamp = (
+                        _file_stamp(os.path.join(entry.path, "METADATA"))
+                        or _file_stamp(os.path.join(entry.path, "PKG-INFO"))
+                    )
+                    dir_stamps.append((entry.path, ep_stamp, meta_stamp))
+        except OSError:
+            continue
+        dir_stamps.sort(key=lambda stamp: stamp[0])
+        stamps.extend(dir_stamps)
+    return tuple(stamps)
+
+
+def _probe(entries: list[_DeclarationEntry], timeout: float) -> str:
+    response = subprocess.run(
+        [sys.executable, "-I", "-m", "medmlx._declarations"],
+        input=json.dumps([sys.path, entries]), capture_output=True, text=True, timeout=timeout,
+        check=True,
+    )
+    if not response.stdout.strip():
+        raise subprocess.CalledProcessError(0, response.args)
+    return response.stdout
+
+
+def _isolated_declarations(
+    entries: list[_DeclarationEntry],
+) -> tuple[str, list[DiscoveryError]]:
+    """Bisect an abnormal exit, then check all survivors together for duplicate IDs."""
+    deadline = time.monotonic() + _PROBE_TIMEOUT_SECONDS
+    remaining = _MAX_ISOLATION_PROBES
+    failures: list[DiscoveryError] = []
+    survivors: list[_DeclarationEntry] = []
+
+    def probe(batch: list[_DeclarationEntry]) -> str | None:
+        nonlocal remaining
+        timeout = deadline - time.monotonic()
+        if remaining <= 0 or timeout <= 0:
+            reason = "Declaration probe isolation budget exhausted"
+        else:
+            remaining -= 1
+            try:
+                payload = _probe(batch, timeout)
+                json.loads(payload)
+            except subprocess.TimeoutExpired:
+                reason = "Declaration probe timed out"
+            except subprocess.CalledProcessError as error:
+                reason = f"Declaration probe exited with code {error.returncode}"
+            except json.JSONDecodeError:
+                reason = "Invalid declaration probe response"
+            else:
+                survivors.extend(batch)
+                return payload
+            if len(batch) > 1:
+                middle = len(batch) // 2
+                probe(batch[:middle])
+                probe(batch[middle:])
+                return None
+        for name, value, _, _ in batch:
+            failures.append({"entry_point": f"{name} = {value}", "error": reason})
+        return None
+
+    result = probe(entries)
+    if result is None:
+        # Do not merge independently validated declarations: an ID collision
+        # across the split must disable every provider of that ID.
+        if not survivors:
+            return json.dumps(asdict(Discovery({}, []))), failures
+        result = _probe(survivors, _PROBE_TIMEOUT_SECONDS)
+    return result, failures
 
 
 def discover() -> Discovery:
@@ -233,7 +369,7 @@ def discover() -> Discovery:
     point name.
     """
 
-    cache_key = tuple((path, _path_stamp(path)) for path in sys.path)
+    cache_key = _discovery_cache_key()
     cached = _DISCOVERY_CACHE.get(cache_key)
     if cached is not None:
         return cached.copy()
@@ -242,12 +378,9 @@ def discover() -> Discovery:
     # Even a third-party declaration can import a native runtime at module scope.
     # Only the child loads provider modules. One probe covers the entire cache miss.
     request = [(entry.name, entry.value, *_distribution(entry)) for entry in entries]
-    response = subprocess.run(
-        [sys.executable, "-I", "-m", "medmlx._declarations"],
-        input=json.dumps([sys.path, request]), capture_output=True, text=True, timeout=60,
-        check=True,
-    )
-    payload = json.loads(response.stdout)
+    decoded, failures = _isolated_declarations(request)
+    payload = json.loads(decoded)
+    payload["errors"].extend(failures)
     models: dict[str, ModelSpec] = {}
     for name, fields in payload["models"].items():
         # Restore the frozen tuple fields across the JSON boundary.
@@ -277,7 +410,7 @@ def load_declarations(entries: list[tuple[str, str, str | None, str | None]]) ->
         label = _entry_point_label(entry_point)
         try:
             spec, unknown = _spec(entry_point, package, version)
-        except Exception as error:
+        except (Exception, SystemExit) as error:
             errors.append({"entry_point": label, "error": f"{type(error).__name__}: {error}"})
             continue
         if unknown:
@@ -498,7 +631,9 @@ def _spec(
     model_id = cast(str, fields["id"])
     if not _ID.match(model_id):
         raise ValueError(f"id {model_id!r} must be lowercase letters, digits, '.', '_', or '-'")
-    for key in ("run", "readiness", "cohort", "train", "validate_arguments", "estimate_peak_bytes"):
+    for key in _OPTIONAL:
+        if key == "summary":
+            continue
         reference = fields[key]
         if reference is not None and not _REFERENCE.match(reference):
             raise ValueError(f"field {key!r} must be a 'module:attribute' reference")
@@ -533,6 +668,7 @@ def _spec(
         train=fields["train"],
         validate_arguments=fields["validate_arguments"],
         estimate_peak_bytes=fields["estimate_peak_bytes"],
+        missing_cached_files=fields["missing_cached_files"],
     )
     return spec, unknown
 

@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from medmlx_core.files import write_atomic
+from medmlx_core.files import publish_new_files, write_atomic
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.weights import pinned_revision
 
+from medmlx import provenance, registry
 from medmlx.payloads import JsonValue
 from medmlx.restricted import path_arguments
 
@@ -88,6 +90,104 @@ class Record:
     attempts: int
     seconds: float
     missing_output: bool = False
+    saved_outputs: list[JsonValue] | None = None
+
+
+def measure_recovery(case: Row, record: Record) -> dict[str, Path]:
+    """Reject changed siblings and unrelated files before restoring any lost roles."""
+    result = record.entry["result"]
+    folder = case.get("output_dir")
+    saved = record.saved_outputs
+    if not isinstance(result, dict) or not isinstance(folder, str) or saved is None:
+        raise ValueError("Invalid measurement checkpoint")
+    root = Path(folder).expanduser().absolute()
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("Invalid measurement directory")
+    paths, _ = validate_outputs(result)
+    targets = {role: Path(path).expanduser().absolute() for role, path in paths.items()}
+    if any(target.parent != root for target in targets.values()):
+        raise ValueError("Measurement checkpoint references an unexpected directory")
+    for child in root.iterdir():
+        if child.is_symlink() or not child.is_file() or child not in targets.values():
+            raise ValueError(f"Unexpected file in completed measurement directory: {child}")
+    missing: dict[str, Path] = {}
+    for role, state in zip(sorted(targets), saved, strict=True):
+        path = targets[role]
+        if not path.exists():
+            missing[role] = path
+        elif _file_state(path) != state:
+            raise ValueError(f"Completed measurement changed: {path}")
+    return missing
+
+
+def _same_content(old: Path, new: Path) -> bool:
+    """Compare surviving results in bounded chunks, ignoring gzip wrapper timestamps."""
+    opener = gzip.open if old.name.endswith(".gz") else open
+    with opener(old, "rb") as left, opener(new, "rb") as right:
+        while chunk := left.read(1024 * 1024):
+            if chunk != right.read(len(chunk)):
+                return False
+        return not right.read(1)
+
+
+def restore_measurement(
+    case: Row, record: Record, missing: dict[str, Path], stage: Path, staged: Row,
+) -> None:
+    """Restore exactly the missing roles, with durable identifiers in the JSON report."""
+    result = staged["result"]
+    original = record.entry["result"]
+    if not isinstance(result, dict) or not isinstance(original, dict):
+        raise ValueError("Invalid recovery result")
+    paths, artifacts = validate_outputs(result)
+    previous, expected = validate_outputs(original)
+    if paths.keys() != previous.keys() or artifacts != expected:
+        raise ValueError("Measurement roles changed during recovery")
+    if result.get("details") != original.get("details"):
+        raise ValueError("Measurement result changed during recovery")
+    writes: dict[Path, Path] = {}
+    for role, raw_target in previous.items():
+        target = Path(raw_target).absolute()
+        source = Path(paths[role]).absolute()
+        if source != stage / target.name or source.is_symlink() or not source.is_file():
+            raise ValueError(f"Unexpected recovery output for {role}")
+        if role == "measurements" and "mask" in previous:
+            document = json.loads(source.read_text(encoding="utf-8"))
+            mask = Path(previous["mask"]).resolve()
+            if mask.is_relative_to(Path.cwd()):
+                mask = mask.relative_to(Path.cwd())
+            document["source"]["mask_path"] = mask.as_posix()
+            source.write_text(json.dumps(document, allow_nan=False, indent=2), encoding="utf-8")
+        if role in missing:
+            writes[target] = source
+        elif role == "measurements":
+            if _read(target) != _read(source):
+                raise ValueError("Measurement report changed during recovery")
+        elif role != "dicom_seg" and not _same_content(target, source):
+            raise ValueError(f"Measurement output changed during recovery: {role}")
+    if measure_recovery(case, record) != missing:
+        raise ValueError("Measurement directory changed during recovery")
+    publish_new_files(writes)
+
+
+def _measure_dependencies(preparation: Row, cases: list[Row]) -> Row:
+    """Record all segmenters that supply predictions or a mask label vocabulary."""
+    from medmlx.workflows.measure_presets import PRESETS
+
+    dependencies: Row = {}
+    for case in cases:
+        target = case.get("model_id") or preparation.get("model_id")
+        if target is None and case.get("mask_path") is None:
+            preset = case.get("preset") or preparation.get("preset")
+            target = next((v.default_model for key, v in PRESETS.items() if key == preset), None)
+        if not isinstance(target, str) or target in dependencies:
+            continue
+        spec = registry.get_model(target)
+        dependencies[target] = {
+            "package": spec.package, "version": spec.version,
+            "revision": pinned_revision(target) if not preparation.get("weights_path") else None,
+            "run": spec.run, "cohort": spec.cohort,
+        }
+    return dependencies
 
 
 class Checkpoints:
@@ -100,8 +200,10 @@ class Checkpoints:
         self.directory = directory
         weights = {key: value for key, value in preparation.items() if key.endswith("weights_path")}
         self.identity: Row = {
-            "format": 1, "model": model, "version": version, "prepare": prepare,
+            "format": 2, "model": model, "version": version, "prepare": prepare,
             "operation": operation, "revision": pinned_revision(model),
+            "core": provenance.installed("medmlx-core"),
+            "dependencies": _measure_dependencies(preparation, cases) if model == "measure" else {},
             "preparation": _argument_key(preparation), "weights": input_state(weights),
             "cases": _argument_key([ids, cases]),
         }
@@ -160,6 +262,7 @@ class Checkpoints:
             for before, now in zip(saved, current, strict=True):
                 if now is None:
                     record.missing_output = True
+                    record.saved_outputs = saved
                 elif before != now:
                     raise ValueError(f"Outputs changed for completed case {index}. Check files.")
         return record

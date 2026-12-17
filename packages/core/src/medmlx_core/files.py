@@ -229,6 +229,46 @@ def publish(
                 shutil.rmtree(folder)
 
 
+def publish_new(source: PathLike, target: PathLike) -> None:
+    """Publish ``source`` at ``target`` without replacing an existing file.
+
+    Links ``source`` to ``target`` without following symlinks, so an existing
+    target, including a dangling symlink or one another process creates first,
+    raises ``FileExistsError`` and is kept. On volumes without hard links,
+    copies ``source`` into an exclusively created target with its mode and
+    modification time; readers can see a partial file while the copy fallback
+    runs, and a failed copy is removed.
+    """
+    source_path, target_path = Path(source), Path(target)
+    _publish_exclusive(source_path, target_path)
+
+
+def _publish_exclusive(source_path: Path, target_path: Path) -> os.stat_result:
+    # Never determine ownership by looking up the target after publication.
+    info = source_path.lstat()
+    try:
+        os.link(source_path, target_path, follow_symlinks=False)
+    except OSError as error:
+        if error.errno not in _NO_HARD_LINKS:
+            raise
+        return _copy_to_new_file(source_path, target_path)
+    return info
+
+
+def publish_new_files(files: Mapping[Path, Path]) -> None:
+    """Publish staged files keyed by destination, rolling back only our own writes."""
+    created: dict[Path, os.stat_result] = {}
+    try:
+        for target, staged in files.items():
+            created[target] = _publish_exclusive(staged, target)
+    except OSError:
+        for target, before in created.items():
+            with suppress(FileNotFoundError):
+                if os.path.samestat(before, target.lstat()):
+                    target.unlink()
+        raise
+
+
 def write_atomic(
     path: PathLike,
     write: Callable[[Path], object],
@@ -259,12 +299,7 @@ def write_atomic(
         if overwrite:
             os.replace(staged, target)
             return
-        try:
-            os.link(staged, target)
-        except OSError as error:
-            if error.errno not in _NO_HARD_LINKS:
-                raise
-            _copy_to_new_file(staged, target)
+        publish_new(staged, target)
     finally:
         staged.unlink(missing_ok=True)
 
@@ -279,18 +314,29 @@ def _back_up(path: Path, backup: Path) -> None:
         os.replace(path, backup)
 
 
-def _copy_to_new_file(source: Path, target: Path) -> None:
-    """Copy data, times and mode (less the umask) into a file that must not exist yet."""
+def _copy_to_new_file(source: Path, target: Path) -> os.stat_result:
+    """Copy data, times and mode into a file that must not exist yet."""
     info = source.stat()
-    descriptor = os.open(target, _EXCLUSIVE, stat.S_IMODE(info.st_mode))
+    mode = stat.S_IMODE(info.st_mode)
+    descriptor = os.open(target, _EXCLUSIVE, mode)
     try:
-        with open(descriptor, "wb") as stream, source.open("rb") as staged:
+        with open(descriptor, "wb", closefd=False) as stream, source.open("rb") as staged:
+            # os.open applies the process umask; match the source mode explicitly.
+            os.fchmod(descriptor, mode)
             shutil.copyfileobj(staged, stream)
-        # Completion receipts record size and modification time.
-        os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+            # Completion receipts record size and modification time. Keep metadata
+            # updates on our open descriptor even if a competing writer renames it.
+            stream.flush()
+            os.utime(descriptor, ns=(info.st_atime_ns, info.st_mtime_ns))
+            return os.fstat(descriptor)
     except BaseException:
-        target.unlink(missing_ok=True)
+        with suppress(FileNotFoundError):
+            # exFAT may assign the final file number only after the first write.
+            if os.path.samestat(os.fstat(descriptor), target.lstat()):
+                target.unlink()
         raise
+    finally:
+        os.close(descriptor)
 
 
 def _path(name: str, value: object) -> Path:
@@ -346,5 +392,7 @@ __all__ = [
     "input_file",
     "output_targets",
     "publish",
+    "publish_new",
+    "publish_new_files",
     "write_atomic",
 ]

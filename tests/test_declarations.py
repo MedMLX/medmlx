@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from medmlx_core.declarations import ImageInput
 
 import medmlx
-from medmlx import api
+from medmlx import api, registry
 from tests.conftest import add_distribution
 
 _MODELS = '''
@@ -138,3 +141,149 @@ def test_optional_train_reference_is_discovered_without_warnings(model_site: Pat
         "field 'train' must be a 'module:attribute' reference" in error["error"]
         for error in listed["discovery_errors"]
     )
+
+
+def _count_probe_runs(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    real_run = subprocess.run
+    counts = [0]
+
+    def counted_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        counts[0] += 1
+        payload = kwargs["input"]
+        timeout = kwargs["timeout"]
+        assert isinstance(payload, str) and isinstance(timeout, float)
+        assert kwargs["text"] is True
+        return real_run(
+            args,
+            input=payload,
+            capture_output=bool(kwargs["capture_output"]),
+            text=True,
+            timeout=timeout,
+            check=bool(kwargs["check"]),
+        )
+
+    monkeypatch.setattr(registry.subprocess, "run", counted_run)
+    return counts
+
+
+def test_system_exit_declaration_is_isolated_in_single_probe(
+    model_site: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (model_site / "exit_import.py").write_text("import sys\nsys.exit(2)\n")
+    (model_site / "exit_callable.py").write_text("import sys\ndef model():\n    sys.exit(0)\n")
+    add_distribution(
+        model_site,
+        "exit-mlx",
+        "[medmlx.models]\nexit-import = exit_import:MODEL\nexit-callable = exit_callable:model\n",
+    )
+    counts = _count_probe_runs(monkeypatch)
+    registry.clear_cache()
+    discovery = registry.discover()
+    assert counts[0] == 1
+    assert {"threshold", "sleeper"} <= set(discovery.models)
+    errors = {row["entry_point"]: row["error"] for row in discovery.errors}
+    assert errors["exit-import = exit_import:MODEL"] == "SystemExit: 2"
+    assert errors["exit-callable = exit_callable:model"] == "SystemExit: 0"
+    assert "exit_import" not in sys.modules
+    assert "exit_callable" not in sys.modules
+
+
+def test_os_exit_declaration_is_isolated_without_importing_in_parent(model_site: Path) -> None:
+    (model_site / "crash_nonzero.py").write_text(
+        'import os, sys\nsys.stderr.write("native abort\\n")\nsys.stderr.flush()\nos._exit(3)\n'
+    )
+    (model_site / "crash_zero.py").write_text("import os\nos._exit(0)\n")
+    (model_site / "good_extra.py").write_text(
+        'MODEL = {"id": "good-extra", "label": "Good", "task": "workflow",'
+        ' "run": "fakemlx:sleep"}\n'
+    )
+    add_distribution(
+        model_site,
+        "crash-mlx",
+        "[medmlx.models]\ncrash-nonzero = crash_nonzero:MODEL\ncrash-zero = crash_zero:MODEL\n",
+    )
+    add_distribution(
+        model_site, "good-extra-mlx", "[medmlx.models]\ngood-extra = good_extra:MODEL\n",
+    )
+    registry.clear_cache()
+    discovery = registry.discover()
+    assert {"threshold", "sleeper", "good-extra"} <= set(discovery.models)
+    errors = {row["entry_point"]: row["error"] for row in discovery.errors}
+    assert "code 3" in errors["crash-nonzero = crash_nonzero:MODEL"]
+    assert "code 0" in errors["crash-zero = crash_zero:MODEL"]
+    assert "crash_nonzero" not in sys.modules
+    assert "crash_zero" not in sys.modules
+    assert "good_extra" not in sys.modules
+
+
+def test_bisection_preserves_duplicate_id_conflicts(model_site: Path) -> None:
+    (model_site / "dup_a.py").write_text(
+        'MODEL = {"id": "dup-model", "label": "A", "task": "workflow", "run": "fakemlx:sleep"}\n'
+    )
+    (model_site / "dup_b.py").write_text(
+        'MODEL = {"id": "dup-model", "label": "B", "task": "workflow", "run": "fakemlx:sleep"}\n'
+    )
+    (model_site / "crash_mid.py").write_text("import os\nos._exit(4)\n")
+    add_distribution(model_site, "a-dup", "[medmlx.models]\ndup-a = dup_a:MODEL\n")
+    add_distribution(model_site, "b-crash", "[medmlx.models]\ncrash-mid = crash_mid:MODEL\n")
+    add_distribution(model_site, "z-dup", "[medmlx.models]\ndup-b = dup_b:MODEL\n")
+    registry.clear_cache()
+    discovery = registry.discover()
+    assert "dup-model" not in discovery.models
+    assert "threshold" in discovery.models
+    errors = {row["entry_point"]: row["error"] for row in discovery.errors}
+    assert errors["dup-a = dup_a:MODEL"] == "Model id 'dup-model' is declared more than once"
+    assert errors["dup-b = dup_b:MODEL"] == "Model id 'dup-model' is declared more than once"
+    assert "code 4" in errors["crash-mid = crash_mid:MODEL"]
+
+
+def test_cache_key_ignores_unrelated_directories_and_invalidates_on_entry_point_metadata(
+    model_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_distribution(model_site, "removable-mlx", "[medmlx.models]\nfuture = fakemlx:FUTURE\n")
+    (model_site / "added_mod.py").write_text(
+        'ONE = {"id": "added-one", "label": "One", "task": "workflow", "run": "fakemlx:sleep"}\n'
+        'TWO = {"id": "added-two", "label": "Two", "task": "workflow", "run": "fakemlx:sleep"}\n'
+    )
+    counts = _count_probe_runs(monkeypatch)
+    registry.clear_cache()
+
+    first = registry.discover()
+    assert counts[0] == 1
+    assert "future" in first.models
+    assert "future" in registry.discover().models
+    assert counts[0] == 1
+
+    # Unrelated directories inside or added to sys.path must not retrigger discovery.
+    (model_site / "unrelated_dir").mkdir()
+    assert "future" in registry.discover().models
+    assert counts[0] == 1
+
+    extra_path = tmp_path / "extra_import_dir"
+    extra_path.mkdir()
+    monkeypatch.setattr(sys, "path", [str(extra_path), *sys.path])
+    assert "future" in registry.discover().models
+    assert counts[0] == 1
+
+    # Adding, editing, or removing distribution entry-point metadata invalidates the cache.
+    add_distribution(model_site, "added-mlx", "[medmlx.models]\none = added_mod:ONE\n")
+    second = registry.discover()
+    assert counts[0] == 2
+    assert "added-one" in second.models
+
+    entry_points_file = model_site / "added_mlx-1.2.3.dist-info" / "entry_points.txt"
+    entry_points_file.write_text("[medmlx.models]\ntwo-model = added_mod:TWO\n")
+    third = registry.discover()
+    assert counts[0] == 3
+    assert "added-two" in third.models
+    assert "added-one" not in third.models
+
+    shutil.rmtree(model_site / "removable_mlx-1.2.3.dist-info")
+    fourth = registry.discover()
+    assert counts[0] == 4
+    assert "future" not in fourth.models
+    assert "added-two" in fourth.models
+
+    registry.clear_cache()
+    registry.discover()
+    assert counts[0] == 5

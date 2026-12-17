@@ -47,8 +47,8 @@ def start_model(
 ) -> JobPayload:
     """Bind a runner's arguments and check Metal before starting a worker.
 
-    The arguments are only bound to the runner's signature (names and arity);
-    their values are validated by the runner itself in the worker. Any image
+    Apply the same pure provider option checks as preflight. The worker checks
+    mutable files and runtime resources again during execution. Any image
     argument pointing to a DICOM series folder is converted in a worker-owned
     temporary directory and, when the run produces a 3D NIfTI mask, exported as
     ``seg.dcm`` beside it.
@@ -70,7 +70,10 @@ def start_model(
     )
     bound_args = registry.bound_arguments(spec, runner, runner_args)
     try:
-        inspect.signature(runner).bind(**bound_args)
+        if spec.validate_arguments:
+            registry.ProviderCall.bind(spec, runner, bound_args)
+        else:
+            inspect.signature(runner).bind(**bound_args)
     except TypeError as error:
         raise ValueError(f"Invalid arguments for {model_id}: {error}") from error
     mlx = runtime_info()["mlx"]
@@ -308,6 +311,7 @@ def start_cohort_job(
         if case_sig is not None:
             try:
                 case_sig.bind(**case_args)
+                registry.validate_prepared(spec, preparation, case_args)
             except TypeError as error:
                 raise ValueError(
                     f"Invalid arguments for {model_id} case {index}: {error}"

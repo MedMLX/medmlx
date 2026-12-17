@@ -223,8 +223,21 @@ class ReadinessMemory:
         self._peaks = _read_peaks(_peaks_path())
 
     def apply_estimate(self, row: MemoryCheck, peak_bytes: int) -> None:
-        """Compare predicted MLX allocations with this request's original memory snapshot."""
-        row["effective_peak_memory_gb"] = peak_bytes / _GB
+        """Compare predicted MLX allocations with this request's original memory snapshot.
+
+        Exposes the input estimate separately while keeping any larger measured
+        MLX peak for this model/version as the effective floor.
+        """
+        estimate_gb = peak_bytes / _GB
+        row["estimated_peak_memory_gb"] = estimate_gb
+        row["estimate_kind"] = "heuristic"
+        measured = row["measured_peak_memory_gb"]
+        if measured is not None and measured >= estimate_gb:
+            row["effective_peak_memory_gb"] = measured
+            row["peak_memory_source"] = "measured"
+            row["fits"] = _fits(measured, self._available)
+            return
+        row["effective_peak_memory_gb"] = estimate_gb
         row["peak_memory_source"] = "input_estimate"
         row["fits"] = None if self._available is None else peak_bytes <= self._available
 

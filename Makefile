@@ -19,7 +19,7 @@ check-env:
 	@command -v "$(PYTHON)" >/dev/null || { echo "Missing project Python: run make env explicitly, or set PYTHON to its existing interpreter" >&2; exit 1; }
 
 lint: check-env
-	$(RUN) -m ruff check src tests tools/check_compatibility.py tools/extraction/tests
+	$(RUN) -m ruff check src tests tools/check_compatibility.py tools/readme_memory.py tools/extraction/tests
 
 typecheck: check-env
 	@command -v node >/dev/null || { echo "Maintained host Node is required for Pyright" >&2; exit 1; }
@@ -67,12 +67,19 @@ readme-memory:
 	uv run --locked --isolated --extra all --extra mcp python tools/readme_memory.py
 
 # Install wheels outside the workspace. The published check gates the minimum core.
-.PHONY: test-published test-candidate
+.PHONY: test-published test-candidate test-all-candidates
 test-published: check-env
 	$(RUN) tools/check_compatibility.py
 
 test-candidate: check-env
 	$(RUN) tools/check_compatibility.py --local-core
+
+LOCAL_PROVIDERS ?= nnunet-mlx totalsegmentator-mlx musclemap-mlx synthseg-mlx \
+	segresnet-mlx unest-mlx swin-unetr-mlx mlx-segment-ct
+
+test-all-candidates: check-env
+	@test -n "$(strip $(LOCAL_PROVIDERS))" || { echo "Set LOCAL_PROVIDERS to sibling provider repo names or paths" >&2; exit 1; }
+	$(RUN) tools/check_compatibility.py --local-providers $(LOCAL_PROVIDERS)
 
 .PHONY: test-providers
 test-providers: check-env

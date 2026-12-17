@@ -10,7 +10,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol, cast
 
-import numpy as np
 from medmlx_core.files import write_atomic
 from medmlx_core.outputs import artifact
 
@@ -24,6 +23,7 @@ from medmlx.workflows.ct_contracts import (
     Limits,
     Measurement,
     Segment,
+    checked_window,
 )
 from medmlx.workflows.ct_geometry import ground_candidates, prepare_scan, restore_mask
 from medmlx.workflows.ct_viewer import write_review, write_tool_report
@@ -133,14 +133,6 @@ class _ReasonSession(Protocol):
 def _write_record(path: Path, record: dict[str, JsonValue]) -> None:
     payload = json.dumps(record, indent=2, allow_nan=False)
     write_atomic(path, lambda temporary: temporary.write_text(payload, encoding="utf-8"))
-
-
-def checked_window(hu_window: Sequence[float]) -> np.ndarray[tuple[int], np.dtype[np.float64]]:
-    """Check display and propagation bounds before loading any model."""
-    window = np.asarray(hu_window, dtype=np.float64)
-    if window.shape != (2,) or not np.isfinite(window).all() or window[0] >= window[1]:
-        raise ValueError("hu_window must contain finite increasing lower/upper HU bounds")
-    return window
 
 
 def execute(

@@ -32,6 +32,62 @@ def _mlx_memory_bytes(name: str) -> int | None:
         return None
 
 
+def _max_optional(first: int | None, second: int | None) -> int | None:
+    if first is None:
+        return second
+    if second is None:
+        return first
+    return max(first, second)
+
+
+class _PeakTracker:
+    """Process-scoped MLX peak high-water mark bound to the active WorkerMemory."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._owner: WorkerMemory | None = None
+        self._peak_bytes: int | None = None
+
+    def attach(self, owner: WorkerMemory) -> None:
+        with self._lock:
+            self._owner = owner
+            self._peak_bytes = None
+
+    def observe(self, peak_bytes: int) -> None:
+        with self._lock:
+            if self._owner is None:
+                return
+            if self._peak_bytes is None or peak_bytes > self._peak_bytes:
+                self._peak_bytes = peak_bytes
+
+    def detach(self, owner: WorkerMemory) -> int | None:
+        with self._lock:
+            if self._owner is not owner:
+                return None
+            peak = self._peak_bytes
+            self._owner = None
+            self._peak_bytes = None
+            return peak
+
+
+_PEAK_TRACKER = _PeakTracker()
+
+
+def capture_case_peak() -> int | None:
+    """Fold the current MLX peak into the active worker's high-water mark.
+
+    Providers commonly call ``mx.reset_peak_memory()`` per case, so cohort and
+    session runners call this after loading a model and in each case's
+    ``finally`` block to retain earlier peaks without importing or patching MLX.
+    Returns the observed peak in bytes, or ``None`` when MLX is not loaded or
+    its peak counter is unavailable.
+    """
+    peak = _mlx_memory_bytes("get_peak_memory")
+    if peak is not None:
+        _PEAK_TRACKER.observe(peak)
+    return peak
+
+
 class WorkerMemory:
     """Keep only RSS maxima while sampling this worker and recursive descendants."""
 
@@ -51,12 +107,16 @@ class WorkerMemory:
         self._started_at = time.monotonic()
         self._sample()
         self._thread.start()
+        _PEAK_TRACKER.attach(self)
 
     def finish(self) -> RunMemory:
         """Stop the sampler and return independent RSS and MLX counters."""
-        self._stop.set()
-        self._thread.join()
-        self._sample()
+        try:
+            self._stop.set()
+            self._thread.join()
+            self._sample()
+        finally:
+            captured_peak = _PEAK_TRACKER.detach(self)
         # Darwin's ru_maxrss is bytes; Linux reports KiB. The shipped target is
         # macOS, with Linux retained for portable host-side validation.
         peak_rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
@@ -74,7 +134,7 @@ class WorkerMemory:
             "sampled_process_count_peak": self._process_count_peak,
         }
         active = _mlx_memory_bytes("get_active_memory")
-        peak = _mlx_memory_bytes("get_peak_memory")
+        peak = _max_optional(captured_peak, _mlx_memory_bytes("get_peak_memory"))
         cache = _mlx_memory_bytes("get_cache_memory")
         if active is not None:
             metrics["mlx_active_bytes"] = active

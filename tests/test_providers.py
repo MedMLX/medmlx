@@ -2,11 +2,13 @@
 
 Use MEDMLX_PROVIDER_CASES to supply a JSON object keyed by model ID. Each value
 has "arguments" (without output_dir), expected "roles" and optional "masks"
-keyed by role, containing reference, labels and grid_of. A list of cases for
-one model exercises distinct inputs in a single prepared worker. Input paths are
-relative to the manifest. Outputs and worker state stay in pytest's tmp_path.
-Set MEDMLX_REQUIRED_CASES to a comma-separated list of model IDs to fail instead
-of skipping when the manifest or any required case is missing.
+keyed by role, containing reference, labels, grid_of, and optional foreground
+(bool), min_voxels and max_voxels (mapping label ID strings to voxel counts).
+A list of cases for one model exercises distinct inputs in a single prepared
+worker. Input paths are relative to the manifest. Outputs and worker state stay
+in pytest's tmp_path. Set MEDMLX_REQUIRED_CASES to a comma-separated list of
+model IDs to fail instead of skipping when the manifest or any required case is
+missing.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
@@ -27,7 +30,7 @@ from medmlx_core.volumes import read_volume
 from numpy.typing import NDArray
 
 import medmlx
-from medmlx import inputs, registry, validation
+from medmlx import inputs, provenance, registry, validation
 from medmlx.arguments import validate_options
 from medmlx.payloads import JsonValue
 
@@ -151,6 +154,9 @@ class _Mask(TypedDict):
     reference: str
     labels: dict[str, str]
     grid_of: str | None
+    foreground: NotRequired[bool]
+    min_voxels: NotRequired[dict[str, int]]
+    max_voxels: NotRequired[dict[str, int]]
 
 
 class _Case(TypedDict):
@@ -170,6 +176,182 @@ def _read_mask(path: Path) -> NDArray[np.generic]:
     with Image.open(path) as raster:
         assert getattr(raster, "n_frames", 1) == 1, "Use NumPy for mask stacks"
         return np.asarray(raster)
+
+
+def _parse_voxel_bounds(
+    raw: Mapping[str, int], *, allowed: set[int], field: str, context: str, role: str,
+) -> dict[int, int]:
+    """Validate per-label voxel count bounds from a JSON provider case manifest."""
+    bounds: dict[int, int] = {}
+    for key, limit in raw.items():
+        label_id = int(key)
+        assert label_id in allowed, (
+            f"{context}: {role} {field} label {label_id} not in {sorted(allowed)}"
+        )
+        raw_limit: object = limit
+        assert not isinstance(raw_limit, bool) and isinstance(raw_limit, int) and raw_limit >= 0, (
+            f"{context}: {role} {field}[{key!r}] must be a non-negative int, got {raw_limit!r}"
+        )
+        bounds[label_id] = raw_limit
+    return bounds
+
+
+def _assert_mask_expectations(
+    specs: Mapping[str, _Mask],
+    paths: Mapping[str, Path],
+    *,
+    context: str,
+) -> None:
+    """Assert optional per-mask foreground presence and per-label voxel bounds."""
+    for role, spec in specs.items():
+        min_raw = spec.get("min_voxels")
+        max_raw = spec.get("max_voxels")
+        if "foreground" not in spec and min_raw is None and max_raw is None:
+            continue
+        parsed_labels = {int(k) for k in spec["labels"]}
+        allowed = {0, *parsed_labels} if parsed_labels else {0, 1}
+        min_bounds = (
+            _parse_voxel_bounds(
+                min_raw, allowed=allowed, field="min_voxels", context=context, role=role,
+            )
+            if min_raw is not None
+            else {}
+        )
+        max_bounds = (
+            _parse_voxel_bounds(
+                max_raw, allowed=allowed, field="max_voxels", context=context, role=role,
+            )
+            if max_raw is not None
+            else {}
+        )
+        for label_id in min_bounds.keys() & max_bounds.keys():
+            assert min_bounds[label_id] <= max_bounds[label_id], (
+                f"{context}: {role} label {label_id} min_voxels {min_bounds[label_id]} "
+                f"> max_voxels {max_bounds[label_id]}"
+            )
+        array = _read_mask(paths[role])
+        if "foreground" in spec:
+            raw_foreground: object = spec["foreground"]
+            assert isinstance(raw_foreground, bool), (
+                f"{context}: {role} foreground must be a bool, got {raw_foreground!r}"
+            )
+            foreground_voxels = int(np.count_nonzero(array))
+            if raw_foreground:
+                assert foreground_voxels > 0, (
+                    f"{context}: {role} expected foreground voxels, got empty mask"
+                )
+            else:
+                assert foreground_voxels == 0, (
+                    f"{context}: {role} expected empty mask, got {foreground_voxels} foreground"
+                )
+        for label_id, minimum in min_bounds.items():
+            count = int(np.count_nonzero(array == label_id))
+            assert count >= minimum, (
+                f"{context}: {role} label {label_id} had {count} voxels < min {minimum}"
+            )
+        for label_id, maximum in max_bounds.items():
+            count = int(np.count_nonzero(array == label_id))
+            assert count <= maximum, (
+                f"{context}: {role} label {label_id} had {count} voxels > max {maximum}"
+            )
+
+
+def test_mask_expectations(tmp_path: Path) -> None:
+    """Positive, negative and legacy mask specs should enforce foreground and voxel bounds."""
+    positive_path = tmp_path / "positive.npy"
+    negative_path = tmp_path / "negative.npy"
+    binary_path = tmp_path / "binary.npy"
+    positive = np.zeros((4, 4, 4), dtype=np.uint8)
+    positive[0:2, 0:2, 0:2] = 1
+    positive[2:4, 0:1, 0:2] = 2
+    binary = (positive == 1).astype(np.uint8)
+    np.save(positive_path, positive)
+    np.save(negative_path, np.zeros((4, 4, 4), dtype=np.uint8))
+    np.save(binary_path, binary)
+
+    def mask_spec(
+        *,
+        labels: dict[str, str] | None = None,
+        foreground: bool | None = None,
+        min_voxels: dict[str, int] | None = None,
+        max_voxels: dict[str, int] | None = None,
+    ) -> _Mask:
+        spec: _Mask = {
+            "reference": "image.nii.gz",
+            "labels": {"1": "organ", "2": "lesion"} if labels is None else labels,
+            "grid_of": "image_path",
+        }
+        if foreground is not None:
+            spec["foreground"] = foreground
+        if min_voxels is not None:
+            spec["min_voxels"] = min_voxels
+        if max_voxels is not None:
+            spec["max_voxels"] = max_voxels
+        return spec
+
+    # Legacy manifests without foreground or voxel bounds remain valid.
+    legacy = mask_spec()
+    _assert_mask_expectations({"mask": legacy}, {"mask": positive_path}, context="legacy-pos")
+    _assert_mask_expectations({"mask": legacy}, {"mask": negative_path}, context="legacy-neg")
+
+    positive_spec = mask_spec(
+        foreground=True, min_voxels={"1": 8, "2": 4}, max_voxels={"1": 8, "2": 4},
+    )
+    _assert_mask_expectations({"mask": positive_spec}, {"mask": positive_path}, context="pos-ok")
+    with pytest.raises(AssertionError, match="expected foreground"):
+        _assert_mask_expectations(
+            {"mask": positive_spec}, {"mask": negative_path}, context="pos-empty",
+        )
+    with pytest.raises(AssertionError, match="label 2 had 4 voxels < min 5"):
+        _assert_mask_expectations(
+            {"mask": mask_spec(min_voxels={"2": 5})},
+            {"mask": positive_path},
+            context="pos-below-min",
+        )
+    with pytest.raises(AssertionError, match="label 1 had 8 voxels > max 7"):
+        _assert_mask_expectations(
+            {"mask": mask_spec(max_voxels={"1": 7})},
+            {"mask": positive_path},
+            context="pos-above-max",
+        )
+
+    negative_spec = mask_spec(foreground=False, max_voxels={"1": 0, "2": 0})
+    _assert_mask_expectations({"mask": negative_spec}, {"mask": negative_path}, context="neg-ok")
+    with pytest.raises(AssertionError, match="expected empty mask"):
+        _assert_mask_expectations(
+            {"mask": negative_spec}, {"mask": positive_path}, context="neg-nonempty",
+        )
+
+    binary_spec = mask_spec(labels={}, foreground=True, min_voxels={"1": 8}, max_voxels={"1": 8})
+    _assert_mask_expectations({"mask": binary_spec}, {"mask": binary_path}, context="binary-ok")
+
+    with pytest.raises(AssertionError, match="not in"):
+        _assert_mask_expectations(
+            {"mask": mask_spec(max_voxels={"9": 0})},
+            {"mask": negative_path},
+            context="unknown-label",
+        )
+    with pytest.raises(AssertionError, match="min_voxels 5 > max_voxels 4"):
+        _assert_mask_expectations(
+            {"mask": mask_spec(min_voxels={"1": 5}, max_voxels={"1": 4})},
+            {"mask": positive_path},
+            context="inverted-bounds",
+        )
+
+
+def _run_identity(
+    spec: registry.ModelSpec, result: Mapping[str, object],
+) -> dict[str, object]:
+    """Compare semantic outputs and loaded model identity, excluding paths and timing."""
+    details = result.get("details")
+    return {
+        "artifacts": result.get("artifacts"),
+        "provider": provenance.provider(spec.package, spec.version, {}, result=result),
+        "workflow": (
+            cast(Mapping[str, object], details).get("provenance")
+            if isinstance(details, Mapping) else None
+        ),
+    }
 
 
 def test_provider_cases(tmp_path: Path) -> None:
@@ -192,7 +374,9 @@ def test_provider_cases(tmp_path: Path) -> None:
         fixtures = entry if isinstance(entry, list) else [entry]
         assert fixtures, f"No input for {name}"
         root = manifest.parent
-        checks: list[tuple[_Case, dict[str, MaskFixture], dict[str, Path]]] = []
+        checks: list[tuple[
+            _Case, dict[str, MaskFixture], dict[str, Path], dict[str, object],
+        ]] = []
         for index, fixture in enumerate(fixtures):
             masks = {
                 role: MaskFixture(
@@ -210,12 +394,15 @@ def test_provider_cases(tmp_path: Path) -> None:
                 result.result, roles=fixture["roles"], masks=masks, root=root,
             )
             paths = {role: root / path for role, path in cold.paths.items()}
-            checks.append((fixture, masks, paths))
+            _assert_mask_expectations(
+                fixture.get("masks", {}), paths, context=f"{name} cold run {index}",
+            )
+            checks.append((fixture, masks, paths, _run_identity(spec, result.result)))
         if not spec.cohort:
             continue
         preparation, _ = _split(spec, fixtures[0]["arguments"])
         with medmlx.open_session(name, root=root, preparation=preparation) as session:
-            for index, (fixture, masks, paths) in enumerate([*checks, checks[0]]):
+            for index, (fixture, masks, paths, identity) in enumerate([*checks, checks[0]]):
                 setup, case = _split(spec, fixture["arguments"])
                 assert setup == preparation, f"{name} needs the same weights and loader options"
                 submitted = session.submit(output_dir=str(tmp_path / name / str(index)), **case)
@@ -223,8 +410,15 @@ def test_provider_cases(tmp_path: Path) -> None:
                 warm = assert_provider_outputs(
                     submitted.result, roles=fixture["roles"], masks=masks, root=root,
                 )
+                assert _run_identity(spec, submitted.result) == identity, (
+                    f"{name} warm run {index} changed artifacts or provenance"
+                )
+                warm_paths = {role: root / path for role, path in warm.paths.items()}
+                _assert_mask_expectations(
+                    fixture.get("masks", {}), warm_paths, context=f"{name} warm run {index}",
+                )
                 for role, path in paths.items():
-                    candidate = root / warm.paths[role]
+                    candidate = warm_paths[role]
                     assert not path.samefile(candidate), f"{name} reused the cold {role} file"
                     if role in masks:
                         expected, actual = _read_mask(path), _read_mask(candidate)
@@ -239,6 +433,7 @@ def test_provider_cases(tmp_path: Path) -> None:
                             rtol=1e-5, atol=1e-6, equal_nan=False,
                         )
         assert session.closed
+
 
 @pytest.mark.parametrize(("model", "invalid"), [
     ("biomedclip", {"texts": [""]}),
@@ -309,10 +504,34 @@ def test_series_directory_preflight(model: str, key: str) -> None:
     """Directory conversion occurs after provider argument checks."""
     if not os.environ.get("MEDMLX_CHECK_DECLARATIONS"):
         pytest.skip("Requires current local runtime candidates")
-    spec = registry.get_model(model)
+    spec = registry.discover().models.get(model)
+    if spec is None:
+        pytest.skip(f"{model} is not installed")
     assert spec.validate_arguments
     example = {**(spec.example() or {}), key: "dicom/series"}
     registry.resolve(spec.validate_arguments)(**example)
+
+
+def test_siam_requires_the_requested_subset_in_an_explicit_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A local weights path must not fall back to downloading missing region files."""
+    if "siam-v4" not in registry.discover().models:
+        pytest.skip("SIAM v4 is not installed")
+    import nibabel as nib
+
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    (tmp_path / "weights").mkdir()
+    nib.save(nib.Nifti1Image(np.ones((8, 8, 8), np.float32), np.eye(4)), tmp_path / "head.nii")
+    check = medmlx.check_run(
+        "siam-v4", root=tmp_path, image_path="head.nii", weights_path="weights",
+        regions="Head", output_dir="out",
+    )
+    assert check["weights"]["source"] == "argument"
+    assert check["weights"]["path"] == str((tmp_path / "weights").resolve())
+    assert check["weights"].get("missing_files")
+    assert check["run_ready"] is False
+    assert "incomplete" in (check["reason"] or "")
 
 
 def test_estimator_controls() -> None:
@@ -320,8 +539,10 @@ def test_estimator_controls() -> None:
     if not os.environ.get("MEDMLX_CHECK_DECLARATIONS"):
         pytest.skip("Requires current local runtime candidates")
 
+    installed = registry.discover().models
+
     def budget(model: str, *, mm: float = 1.0, **overrides: JsonValue) -> int:
-        spec = registry.get_model(model)
+        spec = installed[model]
         runner = registry.resolve(spec.run)
         arguments = {**(spec.example() or {}), **overrides}
         bound = inspect.signature(runner).bind(**registry.bound_arguments(spec, runner, arguments))
@@ -333,16 +554,31 @@ def test_estimator_controls() -> None:
         assert value is not None
         return value
 
+    checked = 0
     for model in ("totalsegmentator-body", "totalsegmentator-vertebrae-body"):
-        assert budget(model) >= 2_650_000_000 + 8 * 512 * 512 * 320
-        assert budget(model, mm=2.0) > budget(model)
-    liver = budget("totalsegmentator", mm=0.8, mode="coarse", classes=["liver"])
-    assert liver < 1_200_000_000
-    assert budget("totalsegmentator", mm=0.8, mode="coarse") > 5_000_000_000
-    assert budget("totalsegmentator", mode="coarse", classes=["liver"]) > 5_000_000_000
-    assert budget("musclemap", chunk_size=64) > budget("musclemap")
-    assert budget("unest", sw_batch_size=8) > budget("unest", sw_batch_size=4)
-    assert budget("synthseg") > budget("synthseg", crop=[128, 128, 128])
-    assert budget("totalsegmentator", mm=2.0) > budget("totalsegmentator")
-    assert budget("totalsegmentator") > budget("totalsegmentator", mode="coarse")
-    assert budget("swin-unetr", mm=2.0) > budget("swin-unetr", mm=2.0, streaming=True)
+        if model in installed:
+            assert budget(model) >= 2_650_000_000 + 8 * 512 * 512 * 320
+            assert budget(model, mm=2.0) > budget(model)
+            checked += 1
+    if "totalsegmentator" in installed:
+        liver = budget("totalsegmentator", mm=0.8, mode="coarse", classes=["liver"])
+        assert liver < 1_200_000_000
+        assert budget("totalsegmentator", mm=0.8, mode="coarse") > 5_000_000_000
+        assert budget("totalsegmentator", mode="coarse", classes=["liver"]) > 5_000_000_000
+        assert budget("totalsegmentator", mm=2.0) > budget("totalsegmentator")
+        assert budget("totalsegmentator") > budget("totalsegmentator", mode="coarse")
+        checked += 1
+    if "musclemap" in installed:
+        assert budget("musclemap", chunk_size=64) > budget("musclemap")
+        checked += 1
+    if "unest" in installed:
+        assert budget("unest", sw_batch_size=8) > budget("unest", sw_batch_size=4)
+        checked += 1
+    if "synthseg" in installed:
+        assert budget("synthseg") > budget("synthseg", crop=[128, 128, 128])
+        checked += 1
+    if "swin-unetr" in installed:
+        assert budget("swin-unetr", mm=2.0) > budget("swin-unetr", mm=2.0, streaming=True)
+        checked += 1
+    if not checked:
+        pytest.skip("None of the estimator control providers are installed")

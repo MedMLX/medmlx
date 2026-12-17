@@ -6,16 +6,16 @@ import gzip
 import inspect
 import json
 import math
+import os
 import struct
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
-from medmlx_core.declarations import EstimateImage
+from medmlx_core.declarations import EstimateImage, physical_extent_mm
 from medmlx_core.weights import cached_weights, weights_repo
 
 from medmlx import dicom_run, inputs, memory, registry
-from medmlx.arguments import validate_options
 from medmlx.payloads import (
     ImageCheck,
     JsonValue,
@@ -160,30 +160,21 @@ def check_run_arguments(
         runner_args, resolved_series_uid = dicom_run.extract_series_uid(
             arguments, series_uid, declared_params=declared_params,
         )
-        bound = inspect.signature(runner).bind(
-            **registry.bound_arguments(spec, runner, runner_args),
+        plan = registry.ProviderCall.bind(
+            spec, runner, registry.bound_arguments(spec, runner, runner_args),
         )
-        validate_options(runner, bound)
-        bound.apply_defaults()
-        values = dict(bound.arguments)
-        if spec.validate_arguments is not None:
-            nested = registry.resolve(spec.validate_arguments)(**values)
-            if isinstance(nested, registry.ProviderCall):
-                # A mask-only call needs no weights. A segmentation call inherits
-                # the selected provider's readiness, channel, weight and memory checks.
-                spec = nested.spec
-                child = _install_check(spec, mlx, snapshot)
-                if not child["runtime_ready"]:
-                    check["runtime_ready"] = False
-                    check["run_ready"] = False
-                    check["setup_hint"] = child["setup_hint"] or check["setup_hint"]
-                    reasons.append(f"{spec.id}: {child['reason']}")
-                check["memory"] = child["memory"]
-                runner = registry.resolve(spec.run)
-                bound = inspect.signature(runner).bind(**nested.arguments)
-                validate_options(runner, bound)
-                bound.apply_defaults()
-                values = dict(bound.arguments)
+        if plan.nested is not None:
+            plan = plan.nested
+            spec = plan.spec
+            runner_args = plan.arguments
+            child = _install_check(spec, mlx, snapshot)
+            if not child["runtime_ready"]:
+                check["runtime_ready"] = False
+                check["run_ready"] = False
+                check["setup_hint"] = child["setup_hint"] or check["setup_hint"]
+                reasons.append(f"{spec.id}: {child['reason']}")
+            check["memory"] = child["memory"]
+        values = plan.effective
         same_grid = False
         if spec.input_requirements is not None and "image_paths" in values:
             same_grid = inputs.check_channels(
@@ -191,10 +182,13 @@ def check_run_arguments(
             )
         check["path_checks"] = _check_paths(values, directory)
         check["weights"] = weights_check(spec, values, directory)
-        check["image_checks"] = _check_images(check["path_checks"])
+        check["image_checks"] = _check_images(
+            check["path_checks"], measurement=model_id == "measure",
+        )
         if _inspect_dicom:
             dicom_checks, dicom_reasons = dicom_run.check_dicom_inputs(
                 values, directory, series_uid=resolved_series_uid, same_grid=same_grid,
+                model_id=spec.id, supplied=runner_args,
             )
             check["image_checks"].extend(dicom_checks)
             if dicom_reasons:
@@ -222,6 +216,10 @@ def check_run_arguments(
             predicted = estimate_peak_bytes(spec, values, images, mlx.get("device_info", {}))
             if predicted is not None:
                 snapshot.apply_estimate(check["memory"], predicted)
+            elif images and check["memory"]["fits"] is True:
+                # An uncalibrated option (for example posterior export) cannot
+                # be admitted on the strength of a smaller reference request.
+                check["memory"]["fits"] = None
         check["arguments_valid"] = True
         _judge(check, reasons, {"weights_path", *(name for name, _ in spec.weights_from)})
     except (TypeError, ValueError, ImportError, AttributeError, LookupError) as error:
@@ -241,6 +239,8 @@ def estimate_peak_bytes(
     peaks. The reference is independent of prior jobs on the machine.
     """
     if spec.estimate_peak_bytes is None:
+        return None
+    if spec.task == "segmentation" and any(physical_extent_mm(img) is None for img in images):
         return None
     estimate = registry.resolve(spec.estimate_peak_bytes)
     options: dict[str, object] = {}
@@ -305,6 +305,15 @@ def _judge(row: RunCheck, reasons: list[str], weight_arguments: set[str]) -> Non
     missing = [item["path"] for item in row["path_checks"] if not item["available"]]
     if missing:
         blockers.append("Unavailable input/weight paths: " + ", ".join(missing))
+    missing_files = row["weights"].get("missing_files")
+    if missing_files:
+        reasons.append(
+            f"Missing {len(missing_files)} required weight files: " + ", ".join(missing_files)
+        )
+        if row["weights"]["source"] == "argument":
+            blockers.append("The supplied weights_path is incomplete")
+        elif os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}:
+            blockers.append("HF_HUB_OFFLINE prevents downloading the missing weights")
     if row["weights"]["source"] == "manual":
         blockers.append("This model needs a local weights_path folder")
     unreadable_nifti = [
@@ -371,25 +380,49 @@ def weights_check(
             source = "cache" if omitted else "argument"
         return {"required": True, "source": source, "path": None}
     supplied = (arguments or {}).get("weights_path")
+    path: Path | None = None
     if isinstance(supplied, str | Path) and str(supplied).strip():
-        path = Path(supplied).expanduser()
-        path = path.resolve() if path.is_absolute() else (root / path).resolve()
-        return {"required": True, "source": "argument", "path": path.as_posix()}
-    if not spec.setup_supported or weights_repo(spec.id) is None:
+        path = (root / Path(supplied).expanduser()).resolve()
+    elif not spec.setup_supported or weights_repo(spec.id) is None:
         return {"required": True, "source": "manual", "path": None}
+    if spec.missing_cached_files and arguments is not None:
+        options = arguments if path is None else {**arguments, "weights_path": path}
+        try:
+            missing = registry.resolve(spec.missing_cached_files)(arguments=options)
+        except OSError as error:
+            raise ValueError(f"Cannot inspect weights for {spec.id}: {error}") from error
+        if not isinstance(missing, tuple) or not all(
+            isinstance(item, str) for item in cast(tuple[object, ...], missing)
+        ):
+            raise ValueError("missing_cached_files must return a tuple of file names")
+        if missing:
+            return {"required": True, "source": "download" if path is None else "argument",
+                    "path": None if path is None else path.as_posix(),
+                    "missing_files": list(cast(tuple[str, ...], missing))}
+        if path is None:
+            # A selected subset may be complete without the default setup bundle.
+            cached = cached_weights(spec.id)
+            return {"required": True, "source": "cache",
+                    "path": None if cached is None else cached.as_posix()}
+    if path is not None:
+        return {"required": True, "source": "argument", "path": path.as_posix()}
     folder = cached_weights(spec.id)
     if folder is None:
         return {"required": True, "source": "download", "path": None}
     return {"required": True, "source": "cache", "path": folder.as_posix()}
 
 
-def _check_images(paths: list[PathCheck]) -> list[ImageCheck]:
+def _check_images(paths: list[PathCheck], *, measurement: bool = False) -> list[ImageCheck]:
     """Read the header of every available NIfTI input; other formats are left unchecked."""
     checks: list[ImageCheck] = []
     for item in paths:
         if not item["available"] or not item["path"].lower().endswith(_NIFTI_SUFFIXES):
             continue
         try:
+            if measurement:
+                from medmlx.outputs import open_nifti
+
+                open_nifti(Path(item["path"]), measurement=True)
             shape, spacing = _nifti_dimensions(item["path"])
         except (OSError, ValueError, EOFError, struct.error) as error:
             checks.append({"parameter": item["parameter"], "path": item["path"],

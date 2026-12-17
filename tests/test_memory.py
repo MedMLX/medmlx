@@ -6,11 +6,13 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
 import medmlx
 from medmlx import memory
+from medmlx._worker_memory import WorkerMemory, capture_case_peak
 from tests.conftest import add_distribution
 
 _HUGE = '''
@@ -282,3 +284,236 @@ for pid in range(2000):
                 writer.kill()
                 writer.communicate(timeout=5)
         assert memory.active_runs()[0]["pid"] == 1999
+
+
+_MULTICASE = '''
+MULTICASE = {"id": "multicase", "label": "Multicase", "task": "workflow",
+             "run": "fakemlx:multicase", "requires_weights": False}
+
+
+def multicase(
+    peaks: list[int], *, loader_peak: int = 0, fail_index: int | None = None,
+) -> dict[str, object]:
+    import mlx.core as mx
+    from medmlx._worker_memory import capture_case_peak
+    mx.peak_bytes = loader_peak
+    capture_case_peak()
+    for idx, peak in enumerate(peaks):
+        mx.peak_bytes = 0
+        try:
+            mx.peak_bytes = peak
+            if idx == fail_index:
+                raise ValueError("case failed")
+        except ValueError:
+            pass
+        finally:
+            capture_case_peak()
+    return {"cases": len(peaks)}
+'''
+
+
+class _FakeMlx(ModuleType):
+    def __init__(self) -> None:
+        super().__init__("mlx.core")
+        self.peak = 0
+        self.active = 0
+        self.cache = 0
+
+    def get_peak_memory(self) -> int:
+        return self.peak
+
+    def get_active_memory(self) -> int:
+        return self.active
+
+    def get_cache_memory(self) -> int:
+        return self.cache
+
+    def reset_peak_memory(self) -> None:
+        self.peak = 0
+
+
+@pytest.mark.parametrize(
+    ("loader_peak", "case_peaks", "expected_peak"),
+    [
+        (1_000_000_000, (8_000_000_000, 2_000_000_000), 8_000_000_000),
+        (1_000_000_000, (2_000_000_000, 8_000_000_000), 8_000_000_000),
+        (7_000_000_000, (2_000_000_000, 3_000_000_000), 7_000_000_000),
+        (1_000_000_000, (5_000_000_000, 0), 5_000_000_000),
+    ],
+)
+def test_worker_memory_high_water_mark_is_order_independent_across_case_resets(
+    monkeypatch: pytest.MonkeyPatch,
+    loader_peak: int,
+    case_peaks: tuple[int, ...],
+    expected_peak: int,
+) -> None:
+    fake_mlx = _FakeMlx()
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mlx)
+    measurements = WorkerMemory()
+    measurements.start()
+    try:
+        fake_mlx.peak = loader_peak
+        assert capture_case_peak() == loader_peak
+        for case_peak in case_peaks:
+            fake_mlx.reset_peak_memory()
+            fake_mlx.peak = case_peak
+            fake_mlx.active = case_peak // 2
+            fake_mlx.cache = case_peak // 4
+            assert capture_case_peak() == case_peak
+    finally:
+        metrics = measurements.finish()
+    assert metrics.get("mlx_peak_bytes") == expected_peak
+    assert metrics.get("mlx_active_bytes") == case_peaks[-1] // 2
+    assert metrics.get("mlx_cache_bytes") == case_peaks[-1] // 4
+    assert metrics["worker_peak_rss_bytes"] > 0
+
+
+def test_worker_memory_does_not_leak_peaks_or_import_mlx_across_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delitem(sys.modules, "mlx.core", raising=False)
+    assert capture_case_peak() is None
+    assert "mlx.core" not in sys.modules
+
+    no_mlx = WorkerMemory()
+    no_mlx.start()
+    try:
+        assert capture_case_peak() is None
+    finally:
+        no_mlx_metrics = no_mlx.finish()
+    assert "mlx.core" not in sys.modules
+    assert "mlx_peak_bytes" not in no_mlx_metrics
+    assert no_mlx_metrics["worker_peak_rss_bytes"] > 0
+    assert no_mlx_metrics["sampled_worker_rss_peak_bytes"] is not None
+
+    fake_mlx = _FakeMlx()
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mlx)
+    # Capturing outside an active worker must not seed a later run.
+    fake_mlx.peak = 9_000_000_000
+    assert capture_case_peak() == 9_000_000_000
+
+    first = WorkerMemory()
+    first.start()
+    try:
+        fake_mlx.peak = 6_000_000_000
+        assert capture_case_peak() == 6_000_000_000
+        fake_mlx.reset_peak_memory()
+        fake_mlx.peak = 1_000_000_000
+        assert capture_case_peak() == 1_000_000_000
+    finally:
+        first_metrics = first.finish()
+    assert first_metrics.get("mlx_peak_bytes") == 6_000_000_000
+
+    second = WorkerMemory()
+    second.start()
+    try:
+        fake_mlx.reset_peak_memory()
+        fake_mlx.peak = 1_500_000_000
+        assert capture_case_peak() == 1_500_000_000
+    finally:
+        second_metrics = second.finish()
+    assert second_metrics.get("mlx_peak_bytes") == 1_500_000_000
+
+    monkeypatch.delitem(sys.modules, "mlx.core")
+    third = WorkerMemory()
+    third.start()
+    try:
+        assert capture_case_peak() is None
+    finally:
+        third_metrics = third.finish()
+    assert "mlx_peak_bytes" not in third_metrics
+
+
+def test_fresh_worker_reports_order_independent_mlx_high_water_mark(
+    model_site: Path, tmp_path: Path, peak_store: Path,
+) -> None:
+    add_distribution(
+        model_site, "multicase-mlx", "[medmlx.models]\nmulticase = fakemlx:MULTICASE\n",
+    )
+    module = model_site / "fakemlx" / "__init__.py"
+    module.write_text(module.read_text() + _MULTICASE)
+
+    high_first = medmlx.run(
+        "multicase", peaks=[6_000_000_000, 1_500_000_000], fail_index=0, root=tmp_path,
+    ).job
+    low_first = medmlx.run(
+        "multicase", peaks=[1_500_000_000, 6_000_000_000], fail_index=1, root=tmp_path,
+    ).job
+    smaller_run = medmlx.run(
+        "multicase", peaks=[1_000_000_000], loader_peak=2_000_000_000, root=tmp_path,
+    ).job
+
+    for job in (high_first, low_first):
+        assert job.get("measured_peak_memory_gb") == 6.0
+        metrics = job.get("memory_metrics")
+        assert metrics is not None
+        assert metrics.get("mlx_peak_bytes") == 6_000_000_000
+    assert smaller_run.get("measured_peak_memory_gb") == 2.0
+    smaller_metrics = smaller_run.get("memory_metrics")
+    assert smaller_metrics is not None
+    assert smaller_metrics.get("mlx_peak_bytes") == 2_000_000_000
+    assert json.loads(peak_store.read_text()) == {"multicase": {"1.2.3": 6.0}}
+
+
+def test_readiness_apply_estimate_respects_measured_peak_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    memory.record_peak("high-measured", "1.0", 9.0)
+    memory.record_peak("mid-measured", "1.0", 6.0)
+    memory.record_peak("low-measured", "1.0", 4.0)
+    monkeypatch.setattr(memory, "available_bytes", lambda: 8_500_000_000)
+    readiness = memory.ReadinessMemory()
+
+    # Measured MLX peak (9.0 GB) exceeds estimate (3.0 GB) and available (8.5 GB).
+    high_row = readiness.check("high-measured", "1.0", declared=8.0)
+    readiness.apply_estimate(high_row, 3_000_000_000)
+    assert high_row.get("estimated_peak_memory_gb") == 3.0
+    assert high_row["measured_peak_memory_gb"] == 9.0
+    assert high_row["effective_peak_memory_gb"] == 9.0
+    assert high_row["peak_memory_source"] == "measured"
+    assert high_row["fits"] is False
+
+    # Measured floor still beats a smaller estimate even when declared is higher.
+    monkeypatch.setattr(memory, "available_bytes", lambda: 5_000_000_000)
+    tight_readiness = memory.ReadinessMemory()
+    mid_row = tight_readiness.check("mid-measured", "1.0", declared=8.0)
+    tight_readiness.apply_estimate(mid_row, 3_000_000_000)
+    assert mid_row.get("estimated_peak_memory_gb") == 3.0
+    assert mid_row["effective_peak_memory_gb"] == 6.0
+    assert mid_row["peak_memory_source"] == "measured"
+    assert mid_row["fits"] is False
+
+    # Estimate strictly above measured peak wins and sets input_estimate source.
+    low_row = readiness.check("low-measured", "1.0", declared=8.0)
+    readiness.apply_estimate(low_row, 9_500_000_000)
+    assert low_row.get("estimated_peak_memory_gb") == 9.5
+    assert low_row["effective_peak_memory_gb"] == 9.5
+    assert low_row["peak_memory_source"] == "input_estimate"
+    assert low_row["fits"] is False
+
+    # Equal estimate and measured peak keeps the measured source.
+    tied_row = readiness.check("mid-measured", "1.0", declared=8.0)
+    readiness.apply_estimate(tied_row, 6_000_000_000)
+    assert tied_row.get("estimated_peak_memory_gb") == 6.0
+    assert tied_row["effective_peak_memory_gb"] == 6.0
+    assert tied_row["peak_memory_source"] == "measured"
+    assert tied_row["fits"] is True
+
+    # Without a measured peak, a smaller input estimate can lower declared peak.
+    unmeasured_row = tight_readiness.check("unmeasured", "1.0", declared=8.0)
+    tight_readiness.apply_estimate(unmeasured_row, 3_000_000_000)
+    assert unmeasured_row.get("estimated_peak_memory_gb") == 3.0
+    assert unmeasured_row["measured_peak_memory_gb"] is None
+    assert unmeasured_row["effective_peak_memory_gb"] == 3.0
+    assert unmeasured_row["peak_memory_source"] == "input_estimate"
+    assert unmeasured_row["fits"] is True
+
+    # Unknown host availability preserves fits=None while still exposing both peaks.
+    monkeypatch.setattr(memory, "available_bytes", lambda: None)
+    unknown_readiness = memory.ReadinessMemory()
+    unknown_row = unknown_readiness.check("high-measured", "1.0", declared=8.0)
+    unknown_readiness.apply_estimate(unknown_row, 3_000_000_000)
+    assert unknown_row.get("estimated_peak_memory_gb") == 3.0
+    assert unknown_row["effective_peak_memory_gb"] == 9.0
+    assert unknown_row["peak_memory_source"] == "measured"
+    assert unknown_row["fits"] is None

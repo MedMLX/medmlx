@@ -28,6 +28,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
+from medmlx_core.files import publish_new
+
 from medmlx.payloads import (
     ConvertedSeries,
     DicomHeader,
@@ -61,6 +63,11 @@ class _SitkArrayImage(Protocol):
 
 class _SitkArrayModule(Protocol):
     def GetArrayViewFromImage(self, image: SimpleITK.Image) -> NDArray[np.generic]: ...
+
+
+class _ScaledProxy(Protocol):
+    slope: float
+    inter: float
 
 
 class _Nifti4DHeader(Protocol):
@@ -141,7 +148,7 @@ _resolve = resolve_path
 
 
 def open_nifti(
-    path: Path, *, loaded: nibabel.Nifti1Image | None = None,
+    path: Path, *, loaded: nibabel.Nifti1Image | None = None, measurement: bool = False,
 ) -> nibabel.Nifti1Image:
     """Admit a file or its provider-owned image under the same grid and size limits."""
     import numpy as np
@@ -165,6 +172,8 @@ def open_nifti(
         raise ValueError(f"{path} is not a NIfTI image") from error
     if not isinstance(image, nib.Nifti1Image):
         raise ValueError(f"{path} is not a NIfTI image")
+    if measurement and len(image.shape) != 3:
+        raise ValueError(f"3D measurement requires a 3D volume; got shape {list(image.shape)}")
     if len(image.shape) < 2:
         raise ValueError(f"Expected at least a 2D NIfTI volume; got {len(image.shape)}D")
     if len(image.shape) > _MAX_NIFTI_AXES:
@@ -179,12 +188,15 @@ def open_nifti(
             f"NIfTI spatial axes are limited to {_MAX_SPATIAL_AXIS}; got {spatial_shape}"
         )
     voxels = math.prod(spatial_shape)
-    # Scaling an integer proxy may promote it to float64. This conservative
-    # estimate also covers orientation copies before a full array is requested.
-    itemsize = max(8, int(image.get_data_dtype().itemsize))
+    # nibabel consumes header scaling when it constructs the proxy. Only scaled
+    # proxies need the float64 allowance, regardless of whether a preview is requested.
+    proxy = cast(_ScaledProxy, image.dataobj)
+    itemsize = int(image.get_data_dtype().itemsize)
     data = cast(object, image.dataobj)
     if isinstance(data, np.ndarray):
         itemsize = max(itemsize, cast("NDArray[np.generic]", data).dtype.itemsize)
+    elif (proxy.slope, proxy.inter) != (1.0, 0.0):
+        itemsize = max(8, itemsize)
     decoded_bytes = voxels * itemsize
     if decoded_bytes > _MAX_DECODED_BYTES:
         raise ValueError(
@@ -1661,7 +1673,7 @@ def convert_dicom(
                 f"Converted NIfTI is {size} bytes; outputs are limited to "
                 f"{MAX_OUTPUT_BYTES} bytes"
             )
-        os.link(temporary, target)
+        publish_new(temporary, target)
     return {
         "output_path": target.as_posix(), "series_uid": series_uid,
         "modality": modality, "description": info["description"],

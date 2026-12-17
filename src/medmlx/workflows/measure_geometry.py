@@ -192,14 +192,11 @@ def load_canonical_volumes(
 
     try:
         raw_mask = open_nifti(
-            mask_path, loaded=volumes.get(mask_path.resolve()) if volumes else None,
+            mask_path, measurement=True,
+            loaded=volumes.get(mask_path.resolve()) if volumes else None,
         )
     except (ValueError, HeaderDataError, EOFError, KeyError) as error:
         raise InvalidInputError(str(error)) from error
-    if len(raw_mask.shape) != 3:
-        raise InvalidInputError(
-            f"3D measurement requires a 3D NIfTI mask; got shape {list(raw_mask.shape)}"
-        )
 
     canonical = nib.as_closest_canonical(raw_mask)
     affine = canonical.affine
@@ -239,12 +236,9 @@ def load_canonical_volumes(
     if image_path is not None:
         try:
             raw_scan = open_nifti(
-                image_path, loaded=volumes.get(image_path.resolve()) if volumes else None,
+                image_path, measurement=True,
+                loaded=volumes.get(image_path.resolve()) if volumes else None,
             )
-            if len(raw_scan.shape) != 3:
-                raise ValueError(
-                    f"Matching scan must be a 3D NIfTI volume; got shape {list(raw_scan.shape)}"
-                )
             scan_data = canonical_scan_volume(image_path, canonical, data.shape, 0, scan=raw_scan)
         except (ValueError, HeaderDataError, EOFError, KeyError) as error:
             raise InvalidInputError(str(error)) from error

@@ -97,6 +97,10 @@ def _write_csv(
         writer.writerows(rows)
 
 
+def _ml(value: object) -> str:
+    return "n/a" if value is None else f"{value} mL"
+
+
 def _format_report(
     case_id: str,
     preset: MeasurePreset | None,
@@ -131,16 +135,16 @@ def _format_report(
             lines.append(f"PSA: {summary['psa_ng_ml']} ng/mL | PSA density: {psad_text}")
         lines.append("")
     elif preset == "kidneys":
-        lines.append(
-            f"Total kidney volume: {summary['total_kidney_volume_ml']} mL "
-            f"(right {summary['right_kidney_ml']} mL, left {summary['left_kidney_ml']} mL)"
-        )
+        def _kidney_line(title: str, total: str, suffix: str) -> str:
+            right, left = (summary.get(f"{side}_kidney{suffix}_ml") for side in ("right", "left"))
+            sides = "laterality unavailable"
+            if right is not None or left is not None:
+                sides = f"right {_ml(right)}, left {_ml(left)}"
+            return f"{title}: {_ml(summary[total])} ({sides})"
+
+        lines.append(_kidney_line("Total kidney volume", "total_kidney_volume_ml", ""))
         if "total_cyst_volume_ml" in summary:
-            lines.append(
-                f"Kidney cysts: {summary['total_cyst_volume_ml']} mL "
-                f"(right {summary['right_kidney_cyst_ml']} mL, "
-                f"left {summary['left_kidney_cyst_ml']} mL)"
-            )
+            lines.append(_kidney_line("Kidney cysts", "total_cyst_volume_ml", "_cyst"))
         if "height_adjusted_tkv_ml_per_m" in summary:
             lines.append(
                 f"Height-adjusted TKV: {summary['height_adjusted_tkv_ml_per_m']} mL/m "
@@ -166,13 +170,16 @@ def _format_report(
             )
         lines.append("")
     elif preset == "effusion":
-        lines.append(
-            f"Pleural effusion: {summary['pleural_effusion_total_ml']} mL total "
-            f"(right {summary['right_pleural_effusion_ml']} mL, "
-            f"left {summary['left_pleural_effusion_ml']} mL; "
-            f"midline from {summary['midline_source']})"
-        )
-        lines.append(f"Pericardial effusion: {summary['pericardial_effusion_ml']} mL")
+        if summary["pleural_effusion_total_ml"] is None:
+            lines.append("Pleural effusion: n/a")
+        else:
+            lines.append(
+                f"Pleural effusion: {summary['pleural_effusion_total_ml']} mL total "
+                f"(right {summary['right_pleural_effusion_ml']} mL, "
+                f"left {summary['left_pleural_effusion_ml']} mL; "
+                f"midline from {summary['midline_source']})"
+            )
+        lines.append(f"Pericardial effusion: {_ml(summary['pericardial_effusion_ml'])}")
         lines.append("")
     elif preset == "spleen":
         if "craniocaudal_length_mm" in summary:
@@ -186,14 +193,18 @@ def _format_report(
             lines.append(f"Spleen: {summary['spleen_volume_ml']} mL")
         lines.append("")
     elif preset == "liver":
-        line = f"Liver: {summary['liver_volume_ml']} mL"
-        if "craniocaudal_length_mm" in summary:
+        liver_vol = summary.get("liver_volume_ml")
+        line = (
+            "Liver: n/a (parenchyma not segmented)"
+            if liver_vol is None
+            else f"Liver: {liver_vol} mL"
+        )
+        if summary.get("craniocaudal_length_mm") is not None:
             line += f" | CC length {summary['craniocaudal_length_mm']} mm"
         if "lesion_volume_ml" in summary:
-            line += (
-                f" | lesions {summary['lesion_volume_ml']} mL "
-                f"({summary['tumor_burden_percent']}%)"
-            )
+            burden = summary.get("tumor_burden_percent")
+            burden_text = "n/a" if burden is None else f"{burden}%"
+            line += f" | lesions {summary['lesion_volume_ml']} mL ({burden_text})"
         lines.append(line)
         lines.append("")
 
@@ -236,6 +247,13 @@ def _select_preview_window(
     return None
 
 
+def _source_path(path: Path) -> str:
+    """Keep paths under a run root valid after its private mirror is removed."""
+    resolved = path.expanduser().resolve()
+    root = Path.cwd()
+    return (resolved.relative_to(root) if resolved.is_relative_to(root) else resolved).as_posix()
+
+
 def publish_measurements(
     *,
     stage: Path,
@@ -247,6 +265,11 @@ def publish_measurements(
     image_path: Path | None,
     label_names: Mapping[int, str],
     segmented_mask: tuple[Path, Artifact] | None,
+    source_image: Path | None = None,
+    registered_role: str | None = None,
+    intensity_channel: str | None = None,
+    seg_channel: str | None = None,
+    seg_image: Path | None = None,
     providers: dict[str, JsonValue] | None = None,
     volumes: Mapping[Path, nibabel.Nifti1Image] | None = None,
     psa: float | None,
@@ -281,16 +304,17 @@ def publish_measurements(
         stage_paths["mask"] = staged_mask
         artifacts["mask"] = mask_artifact
         effective_mask = staged_mask
-        published_mask_path = (destination / staged_mask.name).as_posix()
+        published_mask_path = _source_path(destination / staged_mask.name)
     else:
         effective_mask = mask_path
-        published_mask_path = mask_path.resolve().as_posix()
+        published_mask_path = _source_path(mask_path)
 
     json_path = stage / "measurements.json"
     csv_path = stage / "measurements.csv"
     report_path = stage / "report.txt"
 
-    recorded_image = dicom_run.active_dicom_source(image_path) or image_path
+    original = source_image or image_path
+    recorded_image = dicom_run.active_dicom_source(original) or original
     history = provenance.workflow(
         providers or {},
         provenance.parameters({
@@ -298,7 +322,8 @@ def publish_measurements(
             "preview": preview, "psa": psa, "height_cm": height_cm,
         }),
         {"orientation": "closest canonical RAS", "affine_mm": loaded.affine_mm.tolist(),
-         "resampled": False},
+         "resampled": registered_role is not None, "registered_image": registered_role,
+         "intensity_channel": intensity_channel, "seg_channel": seg_channel},
     )
     document: dict[str, object] = {
         "schema_version": 1,
@@ -309,7 +334,11 @@ def publish_measurements(
             "preset": preset,
             "model_id": model_id,
             "mask_path": published_mask_path,
-            "image_path": None if recorded_image is None else recorded_image.resolve().as_posix(),
+            "image_path": None if recorded_image is None else _source_path(recorded_image),
+            "series_uid": dicom_run.active_series_uid(original),
+            "seg_series_uid": dicom_run.active_series_uid(seg_image or original),
+            "intensity_channel": intensity_channel, "seg_channel": seg_channel,
+            "registered_image": registered_role,
         },
         "geometry": loaded.geometry,
         "structures": structures,

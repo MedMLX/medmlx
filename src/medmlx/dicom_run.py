@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -9,14 +10,16 @@ import stat
 from collections.abc import Callable, Collection, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 
+from medmlx_core.files import publish, publish_new_files
 from medmlx_core.outputs import Artifact, OutputLabel, artifact, validate_outputs
 from medmlx_core.timing import measure_stage
 
-from medmlx import dicom_seg, outputs, registry
+from medmlx import dicom_seg, inputs, outputs, registry
 from medmlx.payloads import ImageCheck, ImageGrid, JsonValue, OutputNamesFrom
 
 type SeriesUid = str | dict[str, str] | None
@@ -33,7 +36,7 @@ _RASTER_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", 
 _NIFTI_SUFFIXES = (".nii", ".nii.gz")
 _MAGIC_PROBE_LIMIT = 16
 
-_ACTIVE_DICOM_SOURCES: ContextVar[Mapping[Path, Path] | None] = ContextVar(
+_ACTIVE_DICOM_SOURCES: ContextVar[Mapping[Path, _ConvertedInput] | None] = ContextVar(
     "_ACTIVE_DICOM_SOURCES", default=None,
 )
 
@@ -66,7 +69,15 @@ def active_dicom_source(path: str | Path | None) -> Path | None:
     if not active:
         return None
     resolved = Path(path).expanduser().resolve()
-    return active.get(resolved)
+    item = active.get(resolved)
+    return item.dicom_dir if item else None
+
+
+def active_series_uid(path: Path | None) -> str | None:
+    """Identify the selected series even when a source directory contains several."""
+    active = _ACTIVE_DICOM_SOURCES.get()
+    item = active.get(path.resolve()) if active and path else None
+    return item.series_uid if item else None
 
 
 def validate_series_uid(value: object) -> SeriesUid:
@@ -328,11 +339,7 @@ def _match_dicom_source(
         for item in converted:
             if grid_of in item.uid_keys:
                 return item
-        if (
-            grid_of == "image_paths"
-            and len(converted) == total_image_inputs
-            and all(item.param == "image_paths" for item in converted)
-        ):
+        if grid_of == "image_paths" and total_image_inputs == len(converted) == 1:
             return converted[0]
         return None
     if len(converted) == 1 and total_image_inputs == 1:
@@ -559,17 +566,25 @@ def _export_run_segs(
                     (staged_target, seg_target, seg_role, returned_path, seg_artifact),
                 )
 
-            for staged_target, seg_target, seg_role, returned_path, seg_artifact in staged_exports:
-                if overwrite:
-                    os.replace(staged_target, seg_target)
-                else:
-                    os.link(staged_target, seg_target, follow_symlinks=False)
+            if overwrite and staged_exports:
+                publish(
+                    {target: partial(os.replace, staged) for staged, target, *_ in staged_exports},
+                    remove=stale_targets,
+                )
+            elif overwrite:
+                for stale in stale_targets:
+                    if not stale.is_symlink():
+                        stale.unlink(missing_ok=True)
+            else:
+                publish_new_files({target: staged for staged, target, *_ in staged_exports})
+            for _, _, seg_role, returned_path, seg_artifact in staged_exports:
                 updated_outputs[seg_role] = returned_path
                 updated_artifacts[seg_role] = seg_artifact
-
-            for stale in stale_targets:
-                if stale.exists() and not stale.is_symlink():
-                    stale.unlink()
+        except OSError as error:
+            roles = ", ".join(role for role, *_ in nifti_masks)
+            if error.strerror:
+                error.strerror += f" (DICOM SEG export failed; provider masks retained: {roles})"
+            raise
         finally:
             for temp in staging_dirs:
                 temp.cleanup()
@@ -595,6 +610,35 @@ def _export_run_segs(
     return updated
 
 
+def _apply_dicom_mode(
+    model_id: str, modality: str | None, arguments: dict[str, JsonValue],
+) -> None:
+    nested = model_id == "measure" and arguments.get("mask_path") is None
+    target = arguments.get("model_id") if nested else model_id
+    if nested and target is None:
+        from medmlx.workflows.measure_presets import PRESETS
+
+        preset = arguments.get("preset")
+        target = next((v.default_model for key, v in PRESETS.items() if key == preset), None)
+    if not isinstance(target, str) or not target:
+        return
+    try:
+        spec = registry.get_model(target)
+    except LookupError:
+        return
+    if spec.input_requirements is None:
+        return
+    options = json.loads(spec.input_requirements)
+    if nested:
+        extra = arguments.get("model_arguments") or {}
+        if isinstance(extra, dict):
+            resolved = inputs.dicom_mode(options, modality, {**arguments, **extra})
+            if resolved:
+                arguments["model_arguments"] = {**extra, **resolved}
+    else:
+        arguments.update(inputs.dicom_mode(options, modality, arguments))
+
+
 def run_with_dicom(
     runner: Callable[..., object],
     arguments: Mapping[str, JsonValue],
@@ -611,7 +655,7 @@ def run_with_dicom(
     total_image_inputs = _count_image_inputs(arguments)
     call_arguments = dict(arguments)
     converted: list[_ConvertedInput] = []
-    source_map: dict[Path, Path] = {}
+    source_map: dict[Path, _ConvertedInput] = {}
 
     with TemporaryDirectory(prefix="medmlx-dicom-in-", dir=_scratch_parent()) as scratch:
         scratch_root = Path(scratch)
@@ -632,7 +676,9 @@ def run_with_dicom(
                     series_uid=info["series_uid"],
                 )
                 converted.append(converted_input)
-                source_map[converted_input.nifti_path] = slot.folder
+                source_map[converted_input.nifti_path] = converted_input
+                if slot.param == "image_path":
+                    _apply_dicom_mode(model_id, info["modality"], call_arguments)
 
         token = _ACTIVE_DICOM_SOURCES.set(source_map)
         try:
@@ -668,6 +714,8 @@ def check_dicom_inputs(
     *,
     series_uid: SeriesUid,
     same_grid: bool = False,
+    model_id: str = "",
+    supplied: Mapping[str, object] | None = None,
 ) -> tuple[list[ImageCheck], list[str]]:
     """Inspect DICOM directory image inputs header-only for ``check_run``."""
     selected = _select_dicom_slots(arguments, root, series_uid)
@@ -698,6 +746,12 @@ def check_dicom_inputs(
             from medmlx.dicom_inputs import inspect_series
 
             row = inspect_series(info, files, ordered.index(uid) + 1)
+            if slot.param == "image_path" and model_id:
+                spec = registry.get_model(model_id)
+                if spec.input_requirements:
+                    inputs.dicom_mode(
+                        json.loads(spec.input_requirements), info["modality"], supplied or {},
+                    )
             grid_error = row.get("grid_error")
             grid = row.get("grid")
             if grid is not None:

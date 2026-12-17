@@ -343,12 +343,14 @@ class MemoryPeak(TypedDict):
     """Declared peak and the current version's highest measured MLX allocation peak.
 
     ``effective_peak_memory_gb`` is the figure compared with available memory. A run check
-    uses the provider's input estimate when available, otherwise the larger of the two
-    model-wide peaks. ``peak_memory_source`` identifies the value used.
+    uses the larger of the provider's input estimate and the measured peak, or the
+    larger model-wide peak without an estimate. ``peak_memory_source`` identifies the value used.
     """
 
     peak_memory_gb: float | None
     measured_peak_memory_gb: float | None
+    estimated_peak_memory_gb: NotRequired[float]
+    estimate_kind: NotRequired[Literal["heuristic"]]
     effective_peak_memory_gb: float | None
     peak_memory_source: Literal["declared", "measured", "input_estimate"] | None
 
@@ -639,6 +641,7 @@ class WeightsCheck(TypedDict):
     required: bool
     source: str | None
     path: str | None
+    missing_files: NotRequired[list[str]]
 
 
 class ImageCheck(TypedDict):

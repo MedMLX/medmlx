@@ -77,8 +77,7 @@ def readiness() -> dict[str, object]:
 
 def validate_arguments(*, hu_window: Sequence[float], **arguments: object) -> None:
     """Validate workflow limits before resolving model folders or reading a scan."""
-    from medmlx.workflows.ct_agent import checked_window
-    from medmlx.workflows.ct_contracts import Limits
+    from medmlx.workflows.ct_contracts import Limits, checked_window
 
     checked_window(hu_window)
     Limits.model_validate({key: arguments[key] for key in Limits.model_fields})
@@ -144,8 +143,7 @@ def run(
         RuntimeError: A provider fails or the model cannot complete within max_steps.
         FileExistsError: output_dir already exists.
     """
-    from medmlx.workflows.ct_agent import checked_window, execute
-    from medmlx.workflows.ct_contracts import Limits
+    from medmlx.workflows.ct_contracts import Limits, checked_window
 
     checked_window(hu_window)
     limits = Limits(
@@ -158,6 +156,8 @@ def run(
         padding_mm=padding_mm,
         assume_mm=assume_mm,
     )
+    from medmlx.workflows.ct_agent import execute
+
     return execute(
         image_path=Path(image_path),
         reason_weights_path=_weights("reason_weights_path", reason_weights_path),
