@@ -572,6 +572,45 @@ class ConvertedSeries(TypedDict):
     spacing_mm: list[float]
 
 
+type SegmentAlgorithmType = Literal["AUTOMATIC", "SEMIAUTOMATIC", "MANUAL"]
+
+
+class ExportedSegment(TypedDict):
+    """One non-empty mask label written into a DICOM Segmentation object."""
+
+    segment_number: int
+    source_label: int
+    name: str
+    voxels: int
+    volume_ml: float
+    category_code: str
+    category_meaning: str
+    type_code: str
+    type_meaning: str
+    laterality: str | None
+
+
+class ExportedDicomSeg(TypedDict):
+    """A 3D NIfTI label mask exported as a DICOM Segmentation (.dcm) object."""
+
+    output_path: str
+    source_series_uid: str
+    study_uid: str
+    seg_series_uid: str
+    seg_sop_instance_uid: str
+    frame_of_reference_uid: str
+    series_description: str
+    modality: Literal["SEG"]
+    segmentation_type: Literal["BINARY"]
+    algorithm_type: SegmentAlgorithmType
+    shape_zyx: list[int]
+    referenced_instances: int
+    source_frames: int
+    seg_frames: int
+    segments: list[ExportedSegment]
+    names_from: OutputNamesFrom
+
+
 class Readiness(TypedDict):
     """A provider readiness report; ``reason`` and ``setup_hint`` are passed through as given."""
 

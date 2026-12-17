@@ -41,7 +41,8 @@ _TOOLS = {
     "cancel_job", "check_run", "close_session", "describe_model", "get_job", "list_jobs",
     "list_models", "list_checkpoints", "list_packages", "model_readiness", "open_session",
     "recommend_models", "setup_model", "session_step", "run_model", "run_cohort", "runtime_info",
-    "list_dicom_series", "convert_dicom", "summarize_output", "preview_output", "memory_status",
+    "list_dicom_series", "convert_dicom", "export_dicom_seg", "summarize_output",
+    "preview_output", "memory_status",
     "discover_cohort", "prepare_cohort", "qc_cohort",
 }
 _SERVED = ["crashing", "failing", "sleeper", "threshold"]

@@ -201,7 +201,8 @@ behalf. A typical sequence is:
 4. Call `run_model`, retain its `job_id`, and call `get_job` until the state is
    terminal. Inspect the result or error and the provider's output files.
 5. Call `summarize_output` and `preview_output` on output masks with that `job_id`
-   to report named label volumes and show a slice.
+   to report named label volumes and show a slice, or `export_dicom_seg` to write a
+   DICOM Segmentation (`.dcm`) aligned to the source DICOM series.
 
 A DICOM folder is converted first with `convert_dicom` (see Inputs and outputs).
 
@@ -264,8 +265,14 @@ DICOM is converted before a run: `list_dicom_series` shows the series in a
 folder, and `convert_dicom` writes one image series as NIfTI with its geometry and
 rescaled values (Hounsfield units for CT). Non-image objects such as SEG, RTSTRUCT
 and SR are refused. Each slice in a stack needs a patient position within 0.001 mm of its output grid point.
-DICOM conversion uses SimpleITK and pydicom, installed with `medmlx[all]`
-or `medmlx[dicom]`.
+DICOM conversion uses SimpleITK and pydicom, and DICOM SEG export adds highdicom;
+all three install with `medmlx[all]` or `medmlx[dicom]`.
+
+After a segmentation run, `export_dicom_seg` writes a 3D NIfTI mask as a bit-packed
+`BINARY` DICOM Segmentation (`.dcm`) file referencing the source DICOM series. It
+verifies exact voxel-to-world alignment without resampling (permuting or flipping axes
+losslessly when needed), maps label names from `job_id` or `model_id` to SNOMED CT
+category, type and laterality codes, and refuses to replace an existing file.
 
 For multiframe NIfTIs, `frame` selects the zero-based frame to measure or preview.
 The summary includes the full canonical shape and the selected frame.
@@ -369,6 +376,7 @@ A failed job's `error` has the exception's `type` and `message`. It adds
 | `memory_status` | None | Report total and available memory and every MedMLX model run holding memory on this Mac, including the declared, measured and effective peaks used at admission. |
 | `list_dicom_series` | `directory` | List series with modality, description, file count, acquisition metadata and review notes. |
 | `convert_dicom` | `directory`, `output_path`, optional `series_uid` | Convert one DICOM image series to a new NIfTI file. |
+| `export_dicom_seg` | `mask_path`, `dicom_dir`, `output_path`, optional `series_uid`, `model_id`, `job_id`, `series_description`, `algorithm_type` | Export a 3D NIfTI mask as a new bit-packed `BINARY` DICOM SEG (`.dcm`) file. |
 | `discover_cohort` | `model_id`, `directory` | Check nested DICOM studies for missing scans, ambiguous series and grid mismatches. |
 | `prepare_cohort` | `model_id`, `directory`, `output_dir` | Convert eligible studies and write [run arguments](#prepare-a-dicom-cohort) in a new directory. |
 | `qc_cohort` | `cases`, `output_dir`, optional `job_id`, `role`, `channel`, `rules`, `allow_empty` | [Review 3D segmentations](#review-segmentation-masks) and export measurements and flagged overlays. |

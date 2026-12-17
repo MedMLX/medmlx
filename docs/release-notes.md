@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **DICOM SEG export (`export-dicom-seg`).** Exports 3D NIfTI segmentation masks as bit-packed `BINARY` DICOM Segmentation (`.dcm`) files via `highdicom` across Python (`medmlx.export_dicom_seg`, `RunResult.export_dicom_seg`, `CaseResult.export_dicom_seg`), CLI (`medmlx export-dicom-seg`), and MCP (`export_dicom_seg`). Verifies exact physical voxel alignment across every slice's corners against classic single-frame or enhanced multi-frame source DICOM series without resampling, preserves display colors, assigns SNOMED CT category/type/laterality codes and explicit `MANUAL`/`SEMIAUTOMATIC`/`AUTOMATIC` provenance, and publishes atomically without overwriting existing files.
 - **3D organ and lesion volumetry (`measure`).** Segments and measures exact 3D volume, linear diameters (RL x AP x SI, axial long and short axes, 3D maximum diameter), connected components and optional intensity statistics from a scan or an existing NIfTI mask. Presets cover prostate (with PSA density), kidneys (TKV and height-adjusted TKV), intracerebral hemorrhage (with per-focus ABC/2 reference), pleural and pericardial effusion (with right/left split), spleen and liver, with cohort and warm-session support.
 
 ## 0.14.0

@@ -10,8 +10,8 @@ import traceback
 from pathlib import Path
 from typing import cast
 
-from medmlx import outputs
-from medmlx.payloads import DicomSeries, JsonValue, OutputNamesFrom
+from medmlx import dicom_seg, outputs
+from medmlx.payloads import DicomSeries, JsonValue, OutputNamesFrom, SegmentAlgorithmType
 
 _PROTOCOL = 1
 _CPU_SECONDS = 120
@@ -112,6 +112,22 @@ def _run(request: dict[str, JsonValue]) -> object:
             _string(request, "directory"), _string(request, "output_path"),
             series_uid=_optional_string(request, "series_uid"), root=root,
             expected_series=cast(DicomSeries | None, request.get("expected_series")),
+        )
+    if action == "export_dicom_seg":
+        return dicom_seg.export_dicom_seg(
+            _string(request, "mask_path"),
+            _string(request, "dicom_dir"),
+            _string(request, "output_path"),
+            series_uid=_optional_string(request, "series_uid"),
+            labels=_labels(request.get("labels")),
+            names_from=cast(OutputNamesFrom, request.get("names_from")),
+            artifact_kind=_optional_string(request, "artifact_kind"),
+            series_description=_optional_string(request, "series_description"),
+            algorithm_name=_optional_string(request, "algorithm_name"),
+            algorithm_type=cast(
+                SegmentAlgorithmType | None, _optional_string(request, "algorithm_type"),
+            ),
+            root=root,
         )
     raise ValueError(f"Unknown medical output action {action!r}")
 

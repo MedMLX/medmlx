@@ -82,8 +82,10 @@ _DECODE_TAGS = [
 ]
 
 # Integer masks with more distinct values than this are treated as images.
-_MAX_LABELS = 512
-_MASK_KINDS = {"binary_mask", "label_map"}
+MAX_LABELS = 512
+_MAX_LABELS = MAX_LABELS
+MASK_KINDS = frozenset({"binary_mask", "label_map"})
+_MASK_KINDS = MASK_KINDS
 # Bound temporary arrays used to classify and count labels on strided volumes.
 _SUMMARY_BLOCK_VOXELS = 262_144
 _PREVIEW_SIZE = 512
@@ -101,21 +103,25 @@ _GRID_STEPS_MM: tuple[int, ...] = (1, 2, 5, 10, 20, 25, 50, 100)
 _MIB = 1024 * 1024
 # Admission policy for medical data parsed on behalf of API and MCP callers.
 _MAX_INPUT_BYTES = 1024 * _MIB
-_MAX_DECODED_BYTES = 1024 * _MIB
+MAX_DECODED_BYTES = 1024 * _MIB
+_MAX_DECODED_BYTES = MAX_DECODED_BYTES
 MAX_OUTPUT_BYTES = 1024 * _MIB
-_MAX_SPATIAL_AXIS = 16_384
+MAX_SPATIAL_AXIS = 16_384
+_MAX_SPATIAL_AXIS = MAX_SPATIAL_AXIS
 _MAX_NIFTI_AXES = 7
-_MAX_DICOM_FILES = 4096
+MAX_DICOM_FILES = 4096
+_MAX_DICOM_FILES = MAX_DICOM_FILES
 _MAX_DICOM_SERIES = 256
 _MAX_LEGEND_CHARACTERS = 32_768
 _MAX_LEGEND_LINES = 512
 MAX_PREVIEW_BYTES = 16 * _MIB
 # Distinct, muted colors that read on a gray scan; label n uses entry n % len.
-_PALETTE = (
+PALETTE = (
     (230, 97, 92), (93, 165, 218), (250, 164, 58), (96, 189, 104), (241, 124, 176),
     (178, 145, 47), (178, 118, 178), (222, 207, 63), (77, 201, 201), (241, 88, 84),
     (140, 140, 220), (160, 200, 120),
 )
+_PALETTE = PALETTE
 _MISSING = "{name} is required; install medmlx[{extra}]"
 # DICOM objects that are not images: segmentations, structure sets, reports, plans.
 _NOT_IMAGES = frozenset(
@@ -123,12 +129,15 @@ _NOT_IMAGES = frozenset(
 )
 
 
-def _resolve(path: str | Path, root: str | Path | None) -> Path:
+def resolve_path(path: str | Path, root: str | Path | None) -> Path:
     """Resolve ``path`` against ``root``, expanding ``~`` in both as readiness does."""
     candidate = Path(path).expanduser()
     if not candidate.is_absolute() and root is not None:
         candidate = Path(root).expanduser() / candidate
     return candidate.resolve()
+
+
+_resolve = resolve_path
 
 
 def open_nifti(path: Path) -> nibabel.Nifti1Image:
@@ -1537,6 +1546,41 @@ def list_dicom_series(
     return result
 
 
+def select_dicom_series(
+    folder: Path, series_uid: str | None = None,
+) -> tuple[str, tuple[str, ...], DicomHeader, list[str]]:
+    """Admit ``folder`` and select one bounded DICOM image series via GDCM."""
+    if not folder.is_dir():
+        raise NotADirectoryError(folder)
+    _admit_dicom_directory(folder)
+    reader = _series_reader()
+    series = reader.GetGDCMSeriesIDs(str(folder))
+    if len(series) > _MAX_DICOM_SERIES:
+        raise ValueError(f"DICOM folders are limited to {_MAX_DICOM_SERIES} series")
+    if not series:
+        raise ValueError(f"No DICOM series in {folder}")
+    ordered_series = sorted(series)
+    if series_uid is None:
+        if len(ordered_series) > 1:
+            raise ValueError(
+                f"{len(ordered_series)} series in {folder}; choose one series_uid: "
+                + ", ".join(ordered_series)
+            )
+        series_uid = ordered_series[0]
+    if series_uid not in series:
+        raise ValueError(f"Unknown series_uid {series_uid}")
+    files = reader.GetGDCMSeriesFileNames(str(folder), series_uid)
+    _admit_dicom_files(files)
+    info = _series_info(series_uid, files)
+    modality = info["modality"]
+    if modality in _NOT_IMAGES:
+        raise ValueError(
+            f"Series {series_uid} is a {modality} object, not an image; "
+            "choose an image series from list_dicom_series"
+        )
+    return series_uid, files, info, ordered_series
+
+
 def convert_dicom(
     directory: str | Path, output_path: str | Path, *, series_uid: str | None = None,
     root: str | Path | None = None, expected_series: DicomSeries | None = None,
@@ -1562,40 +1606,21 @@ def convert_dicom(
     folder = _resolve(directory, root)
     if not folder.is_dir():
         raise NotADirectoryError(folder)
-    _admit_dicom_directory(folder)
     target = _resolve(output_path, root)
     if not target.name.lower().endswith((".nii", ".nii.gz")):
         raise ValueError("output_path must end in .nii or .nii.gz")
     if target.exists():
         raise FileExistsError(target)
-    reader = _series_reader()
-    series = reader.GetGDCMSeriesIDs(str(folder))
-    if len(series) > _MAX_DICOM_SERIES:
-        raise ValueError(f"DICOM folders are limited to {_MAX_DICOM_SERIES} series")
-    if not series:
-        raise ValueError(f"No DICOM series in {folder}")
-    if series_uid is None:
-        if len(series) > 1:
-            raise ValueError(f"{len(series)} series in {folder}; choose one series_uid: "
-                             + ", ".join(sorted(series)))
-        series_uid = next(iter(series))
-    if series_uid not in series:
-        raise ValueError(f"Unknown series_uid {series_uid}")
-
-    files = reader.GetGDCMSeriesFileNames(str(folder), series_uid)
-    _admit_dicom_files(files)
-    info = _series_info(series_uid, files)
+    series_uid, files, info, ordered_series = select_dicom_series(folder, series_uid)
     if expected_series is not None:
         from medmlx.dicom_inputs import inspect_series
 
-        current = inspect_series(info, files, sorted(series).index(series_uid) + 1)
+        current = inspect_series(info, files, ordered_series.index(series_uid) + 1)
         if current != expected_series:
             raise ValueError(f"Series {series_uid} changed after discovery")
     modality = info["modality"]
-    if modality in _NOT_IMAGES:
-        raise ValueError(f"Series {series_uid} is a {modality} object, not an image; "
-                         "choose an image series from list_dicom_series")
     positions = _admit_dicom_decode(files)
+    reader = _series_reader()
     reader.SetFileNames(files)
     image = reader.Execute()
     _check_slice_positions(image, positions)

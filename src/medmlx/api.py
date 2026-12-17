@@ -28,7 +28,17 @@ from medmlx_core.outputs import Artifact, validate_outputs
 from medmlx_core.weights import cached_weights, weights_repo
 from packaging.utils import canonicalize_name
 
-from medmlx import catalog, cohort, families, inputs, memory, output_runner, outputs, registry
+from medmlx import (
+    catalog,
+    cohort,
+    dicom_seg,
+    families,
+    inputs,
+    memory,
+    output_runner,
+    outputs,
+    registry,
+)
 from medmlx.cohort_qc import qc_cohort as qc_cohort
 from medmlx.dicom_cohort import plan as plan_dicom_cohort
 from medmlx.jobs import Jobs
@@ -38,6 +48,7 @@ from medmlx.payloads import (
     CohortPlan,
     CohortProgress,
     DicomSeries,
+    ExportedDicomSeg,
     ImageCheck,
     JobPayload,
     JsonValue,
@@ -55,6 +66,7 @@ from medmlx.payloads import (
     ReadinessPayload,
     RecommendationPayload,
     RunCheck,
+    SegmentAlgorithmType,
     UnmatchedInputs,
     WeightsCheck,
     WorkerError,
@@ -1048,6 +1060,88 @@ def preview_with_summary(
     )
 
 
+def export_dicom_seg(
+    mask_path: str | Path,
+    dicom_dir: str | Path,
+    output_path: str | Path,
+    *,
+    series_uid: str | None = None,
+    model_id: str | None = None,
+    labels: Mapping[int, str] | None = None,
+    series_description: str | None = None,
+    algorithm_type: SegmentAlgorithmType | None = None,
+    root: str | Path | None = None,
+) -> ExportedDicomSeg:
+    """Export a 3D NIfTI segmentation mask as a bit-packed ``BINARY`` DICOM SEG file.
+
+    ``model_id`` names labels from that model's declaration, sets
+    ``names_from`` to ``declaration``, and defaults ``algorithm_type`` to
+    ``"AUTOMATIC"``; otherwise ``labels`` supplies names, ``names_from`` is
+    None, and ``algorithm_type`` defaults to ``"MANUAL"`` (no AI algorithm
+    identification). Pass ``algorithm_type`` explicitly (``"AUTOMATIC"``,
+    ``"SEMIAUTOMATIC"``, or ``"MANUAL"``) to override. ``RunResult`` and
+    ``CaseResult`` ``export_dicom_seg`` methods name labels from run outputs.
+    The NIfTI mask must align physically with the source DICOM series without
+    resampling; existing output entries are never replaced. Relative paths
+    resolve against ``root`` (the current directory by default).
+
+    Raises:
+        LookupError: ``model_id`` is unknown.
+        FileNotFoundError: ``mask_path`` does not exist.
+        NotADirectoryError: ``dicom_dir`` is not a folder.
+        FileExistsError: ``output_path`` already exists (including a symlink).
+        ValueError: Invalid mask, empty mask, mismatched geometry, missing DICOM
+            frame of reference, invalid ``algorithm_type``, or non-``.dcm`` path.
+        ImportError: ``highdicom``, ``pydicom``, ``SimpleITK``, or ``nibabel`` is missing.
+    """
+    names, source = _declared_names(model_id, labels)
+    return dicom_seg.export_dicom_seg(
+        mask_path,
+        dicom_dir,
+        output_path,
+        series_uid=series_uid,
+        labels=names,
+        names_from=source,
+        series_description=series_description,
+        algorithm_name=model_id,
+        algorithm_type=algorithm_type,
+        root=root,
+    )
+
+
+def export_job_dicom_seg(
+    jobs: Jobs,
+    mask_path: str | Path,
+    dicom_dir: str | Path,
+    output_path: str | Path,
+    *,
+    job_id: str | None = None,
+    model_id: str | None = None,
+    series_uid: str | None = None,
+    series_description: str | None = None,
+    algorithm_type: SegmentAlgorithmType | None = None,
+    _read_mask_path: str | Path | None = None,
+    _read_dicom_dir: str | Path | None = None,
+    _write_output_path: str | Path | None = None,
+) -> ExportedDicomSeg:
+    """Export a NIfTI mask as DICOM SEG in the supervised parser process for MCP callers."""
+    names, source, kind = _job_metadata(jobs, mask_path, job_id=job_id, model_id=model_id)
+    algorithm_name = model_id or (jobs.get(job_id).model_id if job_id is not None else None)
+    return output_runner.export_dicom_seg(
+        mask_path if _read_mask_path is None else _read_mask_path,
+        dicom_dir if _read_dicom_dir is None else _read_dicom_dir,
+        output_path if _write_output_path is None else _write_output_path,
+        series_uid=series_uid,
+        labels=names,
+        names_from=source,
+        artifact_kind=kind,
+        series_description=series_description,
+        algorithm_name=algorithm_name,
+        algorithm_type=algorithm_type,
+        root=jobs.root if _read_mask_path is None else None,
+    )
+
+
 def _root_directory(root: str | Path | None) -> Path:
     """Resolve a run root, expanding ``~``; the current directory when ``root`` is None.
 
@@ -1553,6 +1647,7 @@ class CaseResult:
     root: Path
     stage_seconds: dict[str, float] = field(default_factory=dict[str, float])
     case_id: str | None = None
+    model_id: str | None = None
 
     def summarize(
         self, role: str, *, frame: int = 0, image_path: str | Path | None = None,
@@ -1577,8 +1672,36 @@ class CaseResult:
             montage=montage, window=window, focus_label=focus_label, grid_overlay=grid_overlay,
         )
 
+    def export_dicom_seg(
+        self,
+        role: str,
+        dicom_dir: str | Path,
+        output_path: str | Path,
+        *,
+        series_uid: str | None = None,
+        series_description: str | None = None,
+        algorithm_type: SegmentAlgorithmType | None = None,
+    ) -> ExportedDicomSeg:
+        """Export this case's output ``role`` as a DICOM SEG file; see ``RunResult``."""
+        path, names, source, kind = _role_output(self.outputs, self.artifacts, role)
+        return dicom_seg.export_dicom_seg(
+            path,
+            dicom_dir,
+            output_path,
+            series_uid=series_uid,
+            labels=names,
+            names_from=source,
+            artifact_kind=kind,
+            series_description=series_description,
+            algorithm_name=self.model_id,
+            algorithm_type=algorithm_type,
+            root=self.root,
+        )
+
     @classmethod
-    def from_entry(cls, entry: Mapping[str, JsonValue], root: Path) -> Self:
+    def from_entry(
+        cls, entry: Mapping[str, JsonValue], root: Path, *, model_id: str | None = None,
+    ) -> Self:
         """Build a case from one ``cases`` entry of a cohort run rooted at ``root``.
 
         The cohort worker already validated each successful case and recorded an
@@ -1599,7 +1722,7 @@ class CaseResult:
         return cls(
             index, entry["ok"] is True, paths, artifacts, details, error, outputs_error, result,
             root, cast(dict[str, float], entry.get("stage_seconds", {})),
-            cast(str | None, entry.get("case_id")),
+            cast(str | None, entry.get("case_id")), model_id,
         )
 
 
@@ -1679,6 +1802,46 @@ class RunResult:
             montage=montage, window=window, focus_label=focus_label, grid_overlay=grid_overlay,
         )
 
+    def export_dicom_seg(
+        self,
+        role: str,
+        dicom_dir: str | Path,
+        output_path: str | Path,
+        *,
+        series_uid: str | None = None,
+        series_description: str | None = None,
+        algorithm_type: SegmentAlgorithmType | None = None,
+    ) -> ExportedDicomSeg:
+        """Export the mask file of ``role`` as a bit-packed ``BINARY`` DICOM SEG file.
+
+        Label names come from this run's ``artifacts`` entry for the role, with
+        ``names_from`` set to ``outputs`` and ``algorithm_type`` defaulting to
+        ``"AUTOMATIC"``. Relative paths resolve against ``root``. See
+        ``export_dicom_seg`` for alignment and output rules.
+
+        Raises:
+            LookupError: ``role`` is not a key of ``outputs``; the message lists them.
+            FileNotFoundError: The mask file does not exist.
+            NotADirectoryError: ``dicom_dir`` is not a folder.
+            FileExistsError: ``output_path`` already exists.
+            ValueError: Non-mask artifact, empty mask, mismatched grids, or non-``.dcm`` target.
+            ImportError: ``highdicom``, ``pydicom``, ``SimpleITK``, or ``nibabel`` is missing.
+        """
+        path, names, source, kind = _role_output(self.outputs, self.artifacts, role)
+        return dicom_seg.export_dicom_seg(
+            path,
+            dicom_dir,
+            output_path,
+            series_uid=series_uid,
+            labels=names,
+            names_from=source,
+            artifact_kind=kind,
+            series_description=series_description,
+            algorithm_name=self.job["model_id"],
+            algorithm_type=algorithm_type,
+            root=self.root,
+        )
+
     @classmethod
     def from_job(cls, job: JobPayload, root: Path) -> Self:
         """Build the result of a completed job run at ``root``, checking its outputs."""
@@ -1691,8 +1854,12 @@ class RunResult:
             details = result.get("details")
             entries = result.get("cases")
             if isinstance(entries, list):
-                cases = [CaseResult.from_entry(cast(dict[str, JsonValue], entry), root)
-                         for entry in entries]
+                cases = [
+                    CaseResult.from_entry(
+                        cast(dict[str, JsonValue], entry), root, model_id=job["model_id"],
+                    )
+                    for entry in entries
+                ]
             elif "outputs_error" not in job:
                 paths, artifacts = validate_outputs(result)
         return cls(paths, artifacts, details, cases, result, job, root)
@@ -2080,7 +2247,7 @@ class ModelSession:
                 self._in_flight = False
                 if not self._channel.closed:
                     self._arm_idle_timer()
-            return CaseResult.from_entry(entry, self._jobs.root)
+            return CaseResult.from_entry(entry, self._jobs.root, model_id=self.model_id or None)
 
     def submit(self, **case: JsonValue) -> CaseResult:
         """Run one case. Provider errors are returned in the case and leave the model usable."""

@@ -28,6 +28,7 @@ from medmlx.payloads import (
     CompactModelListItem,
     ConvertedSeries,
     DicomSeries,
+    ExportedDicomSeg,
     JobPayload,
     JobSummaryListPayload,
     JsonValue,
@@ -43,6 +44,7 @@ from medmlx.payloads import (
     RecommendationPayload,
     RunCheck,
     RuntimeToolPayload,
+    SegmentAlgorithmType,
     SessionClosePayload,
     SessionPayload,
     SessionStepPayload,
@@ -71,7 +73,7 @@ Workflow: recommend_models or list_models -> describe_model (parameters,
 example_arguments, labels and provider instructions) -> convert_dicom for DICOM folders
 (list_dicom_series first if several series) -> setup_model when weights are uncached ->
 check_run -> run_model, run_cohort, or open_session/session_step/close_session ->
-get_job until terminal -> summarize_output and preview_output.
+get_job until terminal -> summarize_output, preview_output, or export_dicom_seg.
 For nested DICOM studies, start with discover_cohort and review missing inputs,
 candidate series and grid errors. prepare_cohort converts eligible studies into
 a new directory. Use its execution field to select run_model or run_cohort.
@@ -599,6 +601,72 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
             return await to_thread.run_sync(lambda: output_runner.convert_dicom(
                 directory, output_path, series_uid=series_uid, root=root))
 
+    async def export_dicom_seg(
+        ctx: Context[Jobs, object],
+        mask_path: str,
+        dicom_dir: str,
+        output_path: str,
+        series_uid: str | None = None,
+        model_id: str | None = None,
+        job_id: str | None = None,
+        series_description: str | None = None,
+        algorithm_type: SegmentAlgorithmType | None = None,
+    ) -> ExportedDicomSeg:
+        """Export a 3D NIfTI mask as a bit-packed BINARY DICOM SEG (.dcm); never replaces a file.
+
+        The mask must match the source DICOM series voxel-for-voxel in physical space without
+        resampling. Pass job_id for this run's label names, or model_id for declared names.
+        algorithm_type defaults to AUTOMATIC with job_id or model_id and MANUAL for standalone
+        masks. series_uid may be omitted when dicom_dir holds one series.
+        """
+        check_paths({"mask_path": mask_path, "input_dir": dicom_dir, "output_path": output_path})
+        jobs = _jobs(ctx)
+        if job_id is not None:
+            with _tool_errors(missing="unknown_job"):
+                jobs.get(job_id)
+
+        def _export() -> ExportedDicomSeg:
+            if not Path(output_path).name.lower().endswith(".dcm"):
+                raise ValueError("output_path must end in .dcm")
+            if restrict_paths:
+                with jobs.restricted_request(
+                    {"input_path": mask_path, "input_dir": dicom_dir, "output_path": output_path},
+                    exclusive_outputs=True,
+                ) as request:
+                    exported = api.export_job_dicom_seg(
+                        jobs,
+                        mask_path,
+                        dicom_dir,
+                        output_path,
+                        job_id=job_id,
+                        model_id=model_id,
+                        series_uid=series_uid,
+                        series_description=series_description,
+                        algorithm_type=algorithm_type,
+                        _read_mask_path=cast(str, request.arguments["input_path"]),
+                        _read_dicom_dir=cast(str, request.arguments["input_dir"]),
+                        _write_output_path=cast(str, request.arguments["output_path"]),
+                    )
+                    request.publish()
+                    exported["output_path"] = cast(
+                        str, request.canonical_arguments["output_path"],
+                    )
+                    return exported
+            return api.export_job_dicom_seg(
+                jobs,
+                mask_path,
+                dicom_dir,
+                output_path,
+                job_id=job_id,
+                model_id=model_id,
+                series_uid=series_uid,
+                series_description=series_description,
+                algorithm_type=algorithm_type,
+            )
+
+        with _tool_errors():
+            return await to_thread.run_sync(_export)
+
     async def get_job(
         ctx: Context[Jobs, object],
         job_id: str,
@@ -767,6 +835,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         (memory_status, _READ_ONLY),
         (list_dicom_series, _READ_ONLY),
         (convert_dicom, _WRITES),
+        (export_dicom_seg, _WRITES),
         (discover_cohort, _READ_ONLY),
         (prepare_cohort, _WRITES),
         (qc_cohort, _WRITES),

@@ -6,6 +6,7 @@ import base64
 import binascii
 import json
 import os
+import stat
 import subprocess
 import sys
 import threading
@@ -18,14 +19,16 @@ from typing import Never, cast
 
 import psutil
 
-from medmlx import jobs, outputs
+from medmlx import dicom_seg, jobs, outputs
 from medmlx.payloads import (
     ConvertedSeries,
     DicomSeries,
+    ExportedDicomSeg,
     JsonValue,
     OutputNamesFrom,
     OutputSummary,
     QCMetrics,
+    SegmentAlgorithmType,
 )
 
 _PROTOCOL = 1
@@ -272,3 +275,67 @@ def convert_dicom(
         os.link(staged, target)
     result["output_path"] = target.as_posix()
     return cast(ConvertedSeries, result)
+
+
+def export_dicom_seg(
+    mask_path: str | Path,
+    dicom_dir: str | Path,
+    output_path: str | Path,
+    *,
+    series_uid: str | None = None,
+    labels: Mapping[int, str] | None = None,
+    names_from: OutputNamesFrom = None,
+    artifact_kind: str | None = None,
+    series_description: str | None = None,
+    algorithm_name: str | None = None,
+    algorithm_type: SegmentAlgorithmType | None = None,
+    root: str | Path | None = None,
+) -> ExportedDicomSeg:
+    """Export a NIfTI label mask to DICOM SEG in a supervised staging directory, then publish."""
+    mask_file = _resolve(mask_path, root)
+    if not mask_file.is_file():
+        raise FileNotFoundError(mask_file)
+    folder = _resolve(dicom_dir, root)
+    if not folder.is_dir():
+        raise NotADirectoryError(folder)
+    target = dicom_seg.resolve_output_path(output_path, root)
+    if not target.name.lower().endswith(".dcm"):
+        raise ValueError("output_path must end in .dcm")
+    anchor = target.parent
+    while not anchor.exists():
+        anchor = anchor.parent
+    with TemporaryDirectory(prefix=".medmlx-seg-worker-", dir=anchor) as directory_name:
+        directory_path = Path(directory_name)
+        staged = directory_path / target.name
+        result = _object(_invoke({
+            "action": "export_dicom_seg",
+            "mask_path": str(mask_file),
+            "dicom_dir": str(folder),
+            "output_path": str(staged),
+            "series_uid": series_uid,
+            "labels": _labels(labels),
+            "names_from": names_from,
+            "artifact_kind": artifact_kind,
+            "series_description": series_description,
+            "algorithm_name": algorithm_name,
+            "algorithm_type": algorithm_type,
+            "root": None,
+        }), "DICOM SEG export")
+        try:
+            descriptor = os.open(staged, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError as error:
+            raise RuntimeError(
+                "Medical output worker did not create a regular DICOM SEG file"
+            ) from error
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise RuntimeError("Medical output worker did not create a regular DICOM SEG file")
+            if info.st_size > outputs.MAX_OUTPUT_BYTES:
+                raise RuntimeError("Medical output worker returned an oversized DICOM SEG")
+        finally:
+            os.close(descriptor)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.link(staged, target, follow_symlinks=False)
+    result["output_path"] = target.as_posix()
+    return cast(ExportedDicomSeg, result)

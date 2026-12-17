@@ -330,6 +330,31 @@ def _parser() -> argparse.ArgumentParser:
         "--root", type=Path, default=Path.cwd(),
         help="Resolve relative paths against this directory (default: current directory).",
     )
+    export_seg = commands.add_parser(
+        "export-dicom-seg",
+        help="Export a 3D NIfTI label mask as a DICOM Segmentation (.dcm) file.",
+    )
+    export_seg.add_argument("mask_path", help="3D NIfTI segmentation mask (.nii or .nii.gz).")
+    export_seg.add_argument("dicom_dir", help="Folder containing the source DICOM image series.")
+    export_seg.add_argument("output_path", help="Destination DICOM SEG path (.dcm).")
+    export_seg.add_argument(
+        "--series-uid", help="Source Series Instance UID when the folder contains several series.",
+    )
+    export_seg.add_argument(
+        "--model-id", help="Model ID supplying declared label names and algorithm metadata.",
+    )
+    export_seg.add_argument(
+        "--series-description", help="SeriesDescription written to the exported DICOM SEG.",
+    )
+    export_seg.add_argument(
+        "--algorithm-type",
+        choices=("AUTOMATIC", "SEMIAUTOMATIC", "MANUAL"),
+        help="DICOM SegmentAlgorithmType (defaults to AUTOMATIC with --model-id, MANUAL without).",
+    )
+    export_seg.add_argument(
+        "--root", type=Path, default=Path.cwd(),
+        help="Resolve relative paths against this directory (default: current directory).",
+    )
     serve = commands.add_parser(
         "serve",
         help="Serve MCP on stdio or loopback streamable HTTP (requires the mcp extra).",
@@ -591,6 +616,17 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
                 options.directory,
                 options.output_path,
                 series_uid=options.series_uid,
+                root=options.root,
+            ), 0
+        case "export-dicom-seg":
+            return api.export_dicom_seg(
+                options.mask_path,
+                options.dicom_dir,
+                options.output_path,
+                series_uid=options.series_uid,
+                model_id=options.model_id,
+                series_description=options.series_description,
+                algorithm_type=options.algorithm_type,
                 root=options.root,
             ), 0
         case "serve":

@@ -102,9 +102,27 @@ result = medmlx.run(
 result.outputs["mask"]    # path by role
 result.artifacts["mask"]  # kind, coordinate space and labels of that file
 result.summarize("mask")  # each label's name, voxel count and volume in mL
+result.export_dicom_seg("mask", "dicom-dir", "out/seg.dcm")  # DICOM SEG for PACS or Slicer
 ```
 
 `result.job` holds the full job record, including `log_tail`.
+
+## Export a mask as DICOM SEG
+
+Export any 3D NIfTI segmentation mask aligned to its source DICOM series as a
+bit-packed `BINARY` DICOM Segmentation (`.dcm`) file. Install `medmlx[dicom]`
+or `medmlx[all]` for `highdicom`, `pydicom`, `SimpleITK` and `nibabel`.
+
+```sh
+medmlx export-dicom-seg mask.nii.gz dicom-dir seg.dcm --model-id totalsegmentator
+```
+
+Python exposes `medmlx.export_dicom_seg`, `RunResult.export_dicom_seg` and
+`CaseResult.export_dicom_seg`; MCP exposes `export_dicom_seg`. MedMLX aligns
+reoriented masks by exact axis permutation and flips without resampling, maps
+label names to SNOMED CT codes and laterality, defaults standalone masks to
+`MANUAL` provenance (or `AUTOMATIC` when tied to a run or `model_id`), and
+refuses to overwrite an existing file.
 
 ## Reuse a model across cases
 
