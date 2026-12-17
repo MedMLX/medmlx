@@ -2,13 +2,63 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import shutil
+import subprocess
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
+from typing import cast
 
 import pytest
 
 from medmlx_core.errors import InvalidInputError
-from medmlx_core.files import input_channels, output_targets, publish
+from medmlx_core.files import input_channels, output_targets, publish, write_atomic
+
+
+@pytest.fixture(scope="module")
+def exfat_mount(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Mount a small exFAT disk image, which has no hard links."""
+    folder = tmp_path_factory.mktemp("exfat")
+    image, mount = folder / "volume.dmg", folder / "mount"
+    mount.mkdir()
+    try:
+        for command in (
+            ["create", "-size", "16m", "-fs", "ExFAT", "-volname", "medmlx", str(image)],
+            ["attach", str(image), "-nobrowse", "-mountpoint", str(mount)],
+        ):
+            subprocess.run(["hdiutil", *command], check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        pytest.skip(f"cannot mount an exFAT disk image: {error}")
+    try:
+        yield mount
+    finally:
+        subprocess.run(
+            ["hdiutil", "detach", str(mount), "-force"], check=True, capture_output=True,
+        )
+        image.unlink()
+
+
+@pytest.fixture
+def exfat_volume(exfat_mount: Path, tmp_path: Path) -> Iterator[Path]:
+    """Provide an empty folder on the exFAT volume."""
+    folder = exfat_mount / tmp_path.name
+    folder.mkdir()
+    yield folder
+    shutil.rmtree(folder)
+
+
+@pytest.fixture(params=["tmp_path", "exfat_volume"])
+def volume(request: pytest.FixtureRequest) -> Path:
+    """Run a test on the default volume and on one without hard links."""
+    return cast(Path, request.getfixturevalue(cast(str, request.param)))
+
+
+def _names(folder: Path) -> list[str]:
+    """List file names without the ``._`` files macOS keeps on exFAT."""
+    return sorted(path.name for path in folder.iterdir() if not path.name.startswith("._"))
 
 
 def test_publish_restores_every_target_when_a_writer_fails(tmp_path: Path) -> None:
@@ -34,9 +84,12 @@ def test_publish_restores_replaced_targets_when_a_rename_fails(
     mask.write_text("old mask")
     record.write_text("old record")
     replace = os.replace
+    present: list[bool] = []
 
     def fail_on_record(source: Path, target: Path) -> None:
-        if target == record and Path(source).parent != tmp_path:
+        # Fail the staged rename once; restoring the backup must still succeed.
+        if target == record and Path(source).parent != tmp_path and not present:
+            present.append(record.exists())
             raise OSError("rename failed")
         replace(source, target)
 
@@ -47,8 +100,120 @@ def test_publish_restores_replaced_targets_when_a_rename_fails(
             record: lambda path: path.write_text("new"),
         })
 
+    # A process killed at this point must still leave the earlier record.
+    assert present == [True]
     assert (mask.read_text(), record.read_text()) == ("old mask", "old record")
     assert sorted(path.name for path in tmp_path.iterdir()) == ["mask.nii.gz", "record.json"]
+
+
+def test_publish_keeps_backups_when_restoring_is_interrupted(
+    volume: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mask, stale = volume / "mask.nii.gz", volume / "old.npy"
+    mask.write_text("first mask")
+    stale.write_text("first stale")
+    replace, unlink = os.replace, Path.unlink
+
+    def interrupt_restore(source: Path, target: Path) -> None:
+        if target == mask and source.name.startswith("backup-"):
+            raise KeyboardInterrupt
+        replace(source, target)
+
+    def fail_removal(path: Path, missing_ok: bool = False) -> None:
+        if path == stale:
+            raise OSError("removal failed")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(os, "replace", interrupt_restore)
+    monkeypatch.setattr(Path, "unlink", fail_removal)
+    with pytest.raises(KeyboardInterrupt):
+        publish({mask: lambda path: path.write_text("second")}, remove=(stale,))
+
+    assert "first mask" in {path.read_text() for path in volume.glob(".medmlx-staging-*/backup-*")}
+
+
+def test_write_atomic_without_overwrite_keeps_the_existing_file(volume: Path) -> None:
+    receipt = volume / "receipt.json"
+    staged: list[os.stat_result] = []
+
+    def write(path: Path) -> None:
+        path.write_text("ours")
+        os.utime(path, ns=(10**18, 10**18))
+        path.chmod(0o600)
+        staged.append(path.stat())
+
+    write_atomic(receipt, write, overwrite=False)
+    published = receipt.stat()
+    assert receipt.read_text() == "ours"
+    # Completion receipts compare size and modification time.
+    assert (published.st_mtime_ns, published.st_mode) == (staged[0].st_mtime_ns, staged[0].st_mode)
+
+    with pytest.raises(FileExistsError):
+        write_atomic(receipt, lambda path: path.write_text("again"), overwrite=False)
+    assert receipt.read_text() == "ours"
+    assert _names(volume) == ["receipt.json"]
+
+
+def test_write_atomic_lets_one_concurrent_writer_create_a_file(volume: Path) -> None:
+    target = volume / "receipt.json"
+    names = "abcdefgh"
+    staged = Barrier(len(names))
+
+    def compete(name: str) -> str | None:
+        def write(path: Path) -> None:
+            path.write_text(name)
+            staged.wait(timeout=30)  # Publish together, after every writer has staged.
+
+        try:
+            write_atomic(target, write, overwrite=False)
+        except FileExistsError:
+            return None
+        return name
+
+    with ThreadPoolExecutor(len(names)) as pool:
+        winners = [name for name in pool.map(compete, names) if name]
+
+    assert winners == [target.read_text()]
+    assert _names(volume) == ["receipt.json"]
+
+
+def test_write_atomic_removes_a_partial_copy_when_the_disk_fills(exfat_volume: Path) -> None:
+    free = shutil.disk_usage(exfat_volume).free
+
+    with pytest.raises(OSError, match="No space left") as failure:
+        # The staged file fits; its copy does not.
+        write_atomic(
+            exfat_volume / "mask.nii", lambda path: path.write_bytes(bytes(free * 2 // 3)),
+            overwrite=False,
+        )
+
+    assert failure.value.errno == errno.ENOSPC
+    assert _names(exfat_volume) == []
+
+
+def test_publish_replaces_removes_and_restores_on_each_volume(volume: Path) -> None:
+    mask, record, stale = (volume / name for name in ("mask.nii.gz", "record.json", "old.npy"))
+    for path in (mask, record, stale):
+        path.write_text("first")
+        os.utime(path, ns=(10**18, 10**18))
+    earlier = {path: path.stat().st_mtime_ns for path in (mask, record, stale)}
+
+    # The second writer creates no file, so its rename fails after the mask was replaced.
+    with pytest.raises(FileNotFoundError):
+        publish(
+            {mask: lambda path: path.write_text("second"), record: lambda path: None},
+            remove=(stale,),
+        )
+    assert {path: path.stat().st_mtime_ns for path in earlier} == earlier
+    assert {path.read_text() for path in earlier} == {"first"}
+
+    # A stale output listed twice is removed once.
+    publish({mask: lambda path: path.write_text("second")}, remove=(stale, stale))
+    assert (mask.read_text(), record.read_text()) == ("second", "first")
+    assert _names(volume) == ["mask.nii.gz", "record.json"]
+    # Both writers leave the mode to the umask.
+    write_atomic(record, lambda path: path.write_text("third"))
+    assert record.stat().st_mode == mask.stat().st_mode
 
 
 def test_publish_replaces_targets_and_removes_stale_outputs(tmp_path: Path) -> None:

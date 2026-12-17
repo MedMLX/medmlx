@@ -731,11 +731,13 @@ def weights_dir(
         # The marker contains one commit, not a model manifest. Write it only
         # after downloading or verifying every selected file at that revision
         # inside a cache that lower-trust users cannot modify.
-        write_atomic(
-            folder / _REVISION_FILE,
-            lambda staged: staged.write_text(revision + "\n", encoding="utf-8"),
-            prefix=".revision-",
-        )
+        def write_marker(staged: Path) -> None:
+            staged.write_text(revision + "\n", encoding="utf-8")
+            # write_atomic keeps the umask mode; a group-writable marker would
+            # fail the cache privacy check on the next run.
+            staged.chmod(0o600)
+
+        write_atomic(folder / _REVISION_FILE, write_marker, prefix=".revision-")
         notify(f"Weights are available for {model_id}.")
         return folder
 

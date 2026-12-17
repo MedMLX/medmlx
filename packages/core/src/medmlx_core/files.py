@@ -19,14 +19,22 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import stat
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
-from tempfile import mkdtemp, mkstemp
+from secrets import token_hex
+from tempfile import mkdtemp
 from typing import cast
 
 from medmlx_core.errors import InvalidInputError
 
 type PathLike = str | os.PathLike[str]
+
+# os.link errors on volumes without hard links, such as exFAT, FAT and some network
+# shares: macOS reports ENOTSUP, Linux EPERM.
+_NO_HARD_LINKS = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM})
+_EXCLUSIVE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
 
 
 def input_file(name: str, value: PathLike) -> Path:
@@ -132,16 +140,26 @@ def publish(
 
     Each writer receives a fresh path in a private staging folder created next
     to its target (in the same filesystem, so the final rename is atomic) and
-    must write the complete file there. Only after every writer succeeds are
-    existing targets hard-linked as backups, without following symlinks, and the
-    staged files renamed over them; ``remove`` then deletes stale outputs. If a
-    writer, rename or removal fails, every target is restored to its earlier
-    file, or removed if it had none, and the error propagates. Staging folders
-    are deleted afterwards, unless restoring failed, in which case the backups
-    are kept and an ``OSError`` names their folder. Target parents are created.
+    must write the complete file there. Only after every writer succeeds is each
+    existing target hard-linked into the staging folder as its backup, without
+    following symlinks, and its staged file renamed over it; ``remove`` then
+    deletes stale outputs after the same backup. On volumes without hard links,
+    such as exFAT, the backup is a rename, so a replaced path is briefly absent.
+    If a writer, rename or removal fails, every target is restored to its
+    earlier file, or removed if it had none, and the error propagates. Staging
+    folders are deleted afterwards, unless restoring failed or was interrupted,
+    in which case the backups are kept; a failure raises an ``OSError`` that
+    names their folder. Target parents are created. Restoring and cleanup run
+    only while Python unwinds: a process killed by a signal it does not handle
+    keeps its staging folders, which on a volume without hard links can hold the
+    only copy of an earlier file.
 
     Concurrent writers to the same targets need their own lock; this function
     makes one run's files consistent, not exclusive.
+
+    Raises:
+        IsADirectoryError: A target or stale output is a directory; nothing
+            is replaced.
     """
     if not writes:
         raise ValueError("publish needs at least one output")
@@ -164,22 +182,32 @@ def publish(
             stale = [
                 path for path in stale if path.parent.resolve() / path.name not in destinations
             ]
+        for path in (*writes, *stale):
+            # A backup rename would move a whole folder into staging, which cleanup deletes.
+            if path.is_dir() and not path.is_symlink():
+                raise IsADirectoryError(errno.EISDIR, "Cannot replace a directory", str(path))
         backups: dict[Path, Path] = {}
-        for index, path in enumerate((*writes, *stale)):
-            if path.exists() or path.is_symlink():
-                if path.parent not in staging:
-                    staging[path.parent] = Path(mkdtemp(prefix=".medmlx-staging-", dir=path.parent))
-                backups[path] = staging[path.parent] / f"backup-{index}"
-                os.link(path, backups[path], follow_symlinks=False)
         changed: list[Path] = []
+        # Until this step finishes or is undone, staging can hold the only earlier copy.
+        cleanup = False
         try:
-            for target, staged in partial.items():
-                os.replace(staged, target)
-                changed.append(target)
-            for path in stale:
+            for index, path in enumerate((*writes, *stale)):
+                # Checked here because a stale path listed twice is already gone.
                 if path.exists() or path.is_symlink():
-                    path.unlink()
+                    if path.parent not in staging:
+                        staging[path.parent] = Path(
+                            mkdtemp(prefix=".medmlx-staging-", dir=path.parent)
+                        )
+                    backups[path] = staging[path.parent] / f"backup-{index}"
+                    # Listed before each change, so an interrupt after it is still undone.
                     changed.append(path)
+                    _back_up(path, backups[path])
+                    if path not in partial:
+                        path.unlink(missing_ok=True)
+                if path in partial:
+                    if path not in backups:
+                        changed.append(path)
+                    os.replace(partial[path], path)
         except BaseException:
             try:
                 for path in reversed(changed):
@@ -187,12 +215,14 @@ def publish(
                     if backup is None:
                         path.unlink(missing_ok=True)
                     else:
-                        os.replace(backup, path)
+                        with suppress(FileNotFoundError):  # The backup itself failed.
+                            os.replace(backup, path)
             except OSError as error:
-                cleanup = False
                 kept = ", ".join(str(folder) for folder in staging.values())
                 raise OSError(f"Cannot restore outputs; backups retained at {kept}") from error
+            cleanup = True
             raise
+        cleanup = True
     finally:
         if cleanup:
             for folder in staging.values():
@@ -206,20 +236,61 @@ def write_atomic(
     prefix: str | None = None,
     overwrite: bool = True,
 ) -> None:
-    """Stage ``write`` in a sibling temporary file and publish it atomically."""
+    """Stage ``write`` in a sibling temporary file and publish it complete.
+
+    ``write`` receives an empty file named ``prefix`` (default ``.<name>.``)
+    plus random hex. Its mode is ``0o666`` less the process umask, as for
+    ``publish`` outputs; ``write`` may change it. The staged file is removed if
+    any step fails.
+
+    With ``overwrite`` false, an existing target, even a dangling symlink, raises
+    ``FileExistsError``, and a file another process creates first is kept. The
+    staged file is hard-linked to the target. On volumes without hard links, such
+    as exFAT, it is copied into an exclusively created target with its mode and
+    modification time, so readers can see a partial file until the copy ends. A
+    failed copy is removed.
+    """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = mkstemp(prefix=prefix or f".{target.name}.", dir=target.parent)
-    os.close(descriptor)
-    staged = Path(temporary_name)
+    staged = target.parent / f"{prefix or f'.{target.name}.'}{token_hex(8)}"
+    os.close(os.open(staged, _EXCLUSIVE, 0o666))
     try:
         write(staged)
         if overwrite:
             os.replace(staged, target)
-        else:
+            return
+        try:
             os.link(staged, target)
+        except OSError as error:
+            if error.errno not in _NO_HARD_LINKS:
+                raise
+            _copy_to_new_file(staged, target)
     finally:
         staged.unlink(missing_ok=True)
+
+
+def _back_up(path: Path, backup: Path) -> None:
+    """Link ``path`` as ``backup``, or rename it where hard links are unsupported."""
+    try:
+        os.link(path, backup, follow_symlinks=False)
+    except OSError as error:
+        if error.errno not in _NO_HARD_LINKS:
+            raise
+        os.replace(path, backup)
+
+
+def _copy_to_new_file(source: Path, target: Path) -> None:
+    """Copy data, times and mode (less the umask) into a file that must not exist yet."""
+    info = source.stat()
+    descriptor = os.open(target, _EXCLUSIVE, stat.S_IMODE(info.st_mode))
+    try:
+        with open(descriptor, "wb") as stream, source.open("rb") as staged:
+            shutil.copyfileobj(staged, stream)
+        # Completion receipts record size and modification time.
+        os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
 
 
 def _path(name: str, value: object) -> Path:
