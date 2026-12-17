@@ -847,6 +847,7 @@ def test_prostate_ignores_non_prostate_peripheral_lesion(tmp_path: Path) -> None
     summary = cast(dict[str, JsonValue], cast(dict[str, object], res["details"])["summary"])
     assert summary["prostate_volume_ml"] == pytest.approx(1.0, abs=1e-3)
     assert summary["psa_density_ng_ml2"] == pytest.approx(4.0, abs=1e-4)
+    assert "peripheral_zone_ml" not in summary
 
     zone_res = run(
         mask_path=path,
@@ -861,6 +862,14 @@ def test_prostate_ignores_non_prostate_peripheral_lesion(tmp_path: Path) -> None
     )
     assert zone_summary["prostate_volume_ml"] == pytest.approx(2.0, abs=1e-3)
     assert zone_summary["psa_density_ng_ml2"] == pytest.approx(2.0, abs=1e-4)
+
+    sided = run(
+        mask_path=path, preset="prostate", labels={"1": "prostate", "2": "left prostate lesion"},
+        psa=4.0, preview=False, output_dir=tmp_path / "out-sided-lesion",
+    )
+    side_summary = cast(dict[str, JsonValue], cast(dict[str, object], sided["details"])["summary"])
+    assert side_summary["prostate_volume_ml"] == pytest.approx(2.0)
+    assert side_summary["psa_density_ng_ml2"] == pytest.approx(2.0)
 
 
 def test_solitary_unsided_kidney_laterality_unavailable_and_padding_invariant(
@@ -1124,6 +1133,41 @@ def test_liver_rejects_bound_pancreas_vocab_and_empty_lesion_only_stays_unavaila
     assert ep_sum["liver_volume_ml"] == 0.0
     assert ep_sum["lesion_volume_ml"] == 0.0
     assert ep_sum["tumor_burden_percent"] is None
+
+
+def test_presets_reject_ambiguous_and_partial_organ_labels(tmp_path: Path) -> None:
+    mask = np.zeros((12, 8, 6), dtype=np.uint8)
+    mask[1:6, 1:6, 1:3] = 16  # 50 voxels at 8 mm³ = 0.4 mL
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    path = _save_nifti(tmp_path / "partial.nii.gz", mask, affine)
+    legacy = "prostate or uterus (deprecated)"
+    for name in (legacy, "prostate/uterus", "prostate cyst", "prostate urethra", "prostate bed"):
+        with pytest.raises(InvalidInputError, match="preset='prostate'"):
+            run(mask_path=path, preset="prostate", labels={"16": name}, psa=2.0,
+                preview=False, output_dir=tmp_path / "invalid")
+    for name in ("renal collecting system", "renal cortex", "right kidney cortex"):
+        with pytest.raises(InvalidInputError, match="preset='kidneys'"):
+            run(mask_path=path, preset="kidneys", labels={"16": name},
+                preview=False, output_dir=tmp_path / "invalid")
+
+    labels = {"16": legacy, "1": "prostate central gland"}
+    with pytest.raises(InvalidInputError, match="Ambiguous"):
+        run(mask_path=path, preset="prostate", labels=labels, psa=2.0,
+            preview=False, output_dir=tmp_path / "ambiguous")
+
+    mask[6:11, 1:6, 1:3] = 1
+    mixed = _save_nifti(tmp_path / "mixed.nii.gz", mask, affine)
+    result = run(mask_path=mixed, preset="prostate", labels=labels, psa=2.0,
+                 preview=False, output_dir=tmp_path / "gland")
+    summary = cast(dict[str, JsonValue], cast(dict[str, object], result["details"])["summary"])
+    assert summary["prostate_volume_ml"] == pytest.approx(0.4)
+    assert summary["psa_density_ng_ml2"] == pytest.approx(5.0)
+
+    result = run(mask_path=mixed, preset="kidneys",
+                 labels={"16": "renal cortex", "1": "left renal parenchyma"},
+                 preview=False, output_dir=tmp_path / "kidneys")
+    summary = cast(dict[str, JsonValue], cast(dict[str, object], result["details"])["summary"])
+    assert summary["left_kidney_ml"] == summary["total_kidney_volume_ml"] == pytest.approx(0.4)
 
 
 def test_resume_restores_only_missing_measurements(measure_site: Path, tmp_path: Path) -> None:

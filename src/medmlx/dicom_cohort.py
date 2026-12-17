@@ -83,7 +83,7 @@ def _select(
         study["reasons"].append("Repeated series UID: " + ", ".join(sorted(repeated)))
         return None
     groups = inputs.studies(rows)
-    accepted, matches = inputs.dicom_matches(options, groups)
+    accepted, matches = inputs.dicom_matches(options, groups, model_id=spec.id)
     if not matches:
         uid = study["study_uid"]
         unmet = inputs.unmet(spec.id, options, uid, [facts for _, facts in groups.get(uid, [])])
@@ -97,7 +97,10 @@ def _select(
         for key, choices in match["candidates"].items():
             study["candidates"].setdefault(key, []).extend(choices)
     if len(matches) != 1 or matches[0]["input_arguments"] is None:
-        study["reasons"].append("Multiple input options or candidate series require a choice")
+        if len(matches) == 1 and matches[0]["review"]:
+            study["reasons"].extend(matches[0]["review"])
+        else:
+            study["reasons"].append("Multiple input options or candidate series require a choice")
         return None
     option = accepted[0]
     by_uid = {source.row["series_uid"]: source for source in sources}

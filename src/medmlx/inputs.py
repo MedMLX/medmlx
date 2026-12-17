@@ -68,9 +68,14 @@ def check_channels(options: list[InputOption], image_paths: object) -> bool:
         channels = [key.removeprefix("image_paths.") for key in option["images"]
                     if key.startswith("image_paths.")]
         if not channels:
+            # Some declarations name the channels directly. Only treat them
+            # as a map when they match the supplied image_paths keys.
+            if (option.get("same_grid") and isinstance(image_paths, Mapping)
+                    and option["images"].keys() == image_paths.keys()):
+                return True
             continue
         try:
-            check_channel_names(image_paths, channels)
+            check_channel_names(cast(object, image_paths), channels)
         except ValueError as error:
             errors.append(str(error))
         else:
@@ -178,8 +183,19 @@ def image_arguments(option: InputOption, files: dict[str, str]) -> dict[str, Jso
     return arguments
 
 
+_CTMR_MODE_REQUIRED = (
+    "The installed mlx-segment-ct lacks automatic DICOM settings. Upgrade mlx-segment-ct "
+    "or specify modality explicitly (CT_BODY for CT, MRI_BODY or MRI_BRAIN for MRI)"
+)
+
+
+def _missing_ctmr_mode(model_id: str, option: InputOption) -> bool:
+    # Older CTMR releases advertise both acquisitions but default to MRI_BODY for either.
+    return model_id == "mlx-segment-ctmr" and "modality" not in option.get("arguments", {})
+
+
 def dicom_matches(
-    options: list[InputOption], groups: Studies,
+    options: list[InputOption], groups: Studies, *, model_id: str,
 ) -> tuple[list[InputOption], list[DicomMatch]]:
     """Suggest conversion destinations and input keywords only for unambiguous series."""
     accepted: list[InputOption] = []
@@ -223,11 +239,15 @@ def dicom_matches(
         if len(choices) > 1:
             plan["review"].append("Choose the segmentation modality for this acquisition")
             plan["input_arguments"] = None
+        elif _missing_ctmr_mode(model_id, accepted[plan["option_index"]]):
+            plan["review"].append(_CTMR_MODE_REQUIRED)
+            plan["input_arguments"] = None
     return accepted, plans
 
 
 def dicom_mode(
     options: list[InputOption], modality: str | None, arguments: Mapping[str, object],
+    *, model_id: str = "",
 ) -> dict[str, JsonValue]:
     """Select automatic runner options from the acquired single image."""
     modes = [
@@ -236,15 +256,28 @@ def dicom_mode(
         if set(option["images"]) == {"image_path"} and (defaults := option.get("arguments"))
         and {"ct", "modality"}.intersection(defaults)
     ]
-    if not modes:
-        return {}
     acquired = "MRI" if modality == "MR" else modality
+    prompted = any(arguments.get(key) is not None for key in (
+        "classes", "points", "point_labels", "previous_logits_path",
+    )) or arguments.get("interactive")
+    if not modes:
+        if not any(_missing_ctmr_mode(model_id, option) for option in options):
+            return {}
+        explicit = arguments.get("modality")
+        if acquired not in ("CT", "MRI"):
+            raise ValueError(f"No automatic input mode for DICOM modality {modality!r}")
+        if explicit is None:
+            if prompted:
+                return {}
+            raise ValueError(_CTMR_MODE_REQUIRED)
+        allowed = ("CT_BODY",) if acquired == "CT" else ("MRI_BODY", "MRI_BRAIN")
+        if not isinstance(explicit, str) or explicit not in allowed:
+            raise ValueError(f"Runner options conflict with DICOM modality {modality!r}")
+        return {"modality": explicit}
     candidates = [values for kind, values in modes if kind == acquired]
     if not candidates:
         raise ValueError(f"No automatic input mode for DICOM modality {modality!r}")
-    if any(arguments.get(key) is not None for key in (
-        "classes", "points", "point_labels", "previous_logits_path",
-    )) or arguments.get("interactive"):
+    if prompted:
         # Prompted CTMR requests prohibit an all-class modality.
         candidates = [{k: v for k, v in values.items() if k != "modality"} for values in candidates]
     compatible = [

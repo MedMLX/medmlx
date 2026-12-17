@@ -58,6 +58,19 @@ PRESETS: dict[str, _PresetSpec] = {
     ),
 }
 
+
+def measurement_model(
+    case: Mapping[str, JsonValue], preparation: Mapping[str, JsonValue],
+) -> str | None:
+    """Resolve model and preset independently, as in MeasureSession.run."""
+    target = case.get("model_id") or preparation.get("model_id")
+    if target is None and case.get("mask_path") is None:
+        preset = case.get("preset") or preparation.get("preset")
+        if isinstance(preset, str) and preset in PRESETS:
+            return PRESETS[preset].default_model
+    return target if isinstance(target, str) else None
+
+
 def _norm(name: str | None) -> str:
     if name is None:
         return ""
@@ -106,14 +119,14 @@ _LESION_WORDS = frozenset({
     "hcc",
 })
 _LIVER_LESION_HOSTS = frozenset({"liver", "hepatic", "hepatocellular", "hcc"})
-_PROSTATE_ZONE_WORDS = frozenset({"pz", "tz", "cg", "peripheral", "transition"})
-_KIDNEY_PARENCHYMA_WORDS = frozenset({"kidney", "kidneys", "renal"})
-_KIDNEY_EXCLUDED_WORDS = _LESION_WORDS | frozenset({
-    "cyst", "cysts",
-    "artery", "arteries", "vein", "veins", "vessel", "vessels",
-    "pelvis", "ureter", "ureters", "calyx", "calyces",
-    "stone", "stones", "calculus", "calculi",
-    "hilum", "sinus", "capsule", "fat", "perirenal", "pararenal", "adrenal",
+# Match the entire anatomical name. A label can mention an organ while
+# describing a substructure or a combined class such as "prostate or uterus".
+_PZ_NAMES = frozenset({"pz", "peripheral zone"})
+_TZ_NAMES = frozenset({"tz", "transition zone", "transitional zone"})
+_PROSTATE_ZONES = _PZ_NAMES | _TZ_NAMES | {"cg", "central gland", "central zone"}
+_PROSTATE_WHOLE_NAMES = frozenset({
+    "prostate", "prostate gland", "whole prostate", "whole prostate gland",
+    "prostate whole", "prostate whole gland", "prostate parenchyma", "prostatic parenchyma",
 })
 
 
@@ -130,24 +143,37 @@ def _is_liver_lesion(norm_text: str, *, allow_bare: bool = False) -> bool:
     )
 
 
+def _zone_name(text: str) -> str:
+    return text.removeprefix("prostate ").removeprefix("prostatic ")
+
+
+def _is_prostate_gland(norm_text: str) -> bool:
+    return norm_text in _PROSTATE_WHOLE_NAMES or _zone_name(norm_text) in _PROSTATE_ZONES
+
+
 def _is_prostate_lesion(norm_text: str) -> bool:
     """Match a prostate or prostatic-zone lesion without matching other organs."""
     if not _has_lesion_word(norm_text):
         return False
-    if {"prostate", "prostatic"}.intersection(norm_text.split()):
-        return True
-    zone_tokens = set(norm_text.split()) - _LESION_WORDS - {"zone"}
-    return bool(zone_tokens) and zone_tokens <= _PROSTATE_ZONE_WORDS
+    host = " ".join(
+        tok for tok in norm_text.split()
+        if tok not in _LESION_WORDS and tok not in {"left", "right"} and not tok.isdigit()
+    )
+    return _is_prostate_gland(host) or host in {"prostatic", "peripheral", "transition"}
+
+
+def _kidney_name(norm_text: str) -> str:
+    return " ".join(word for word in norm_text.split() if word not in {"left", "right"})
 
 
 def _is_kidney_parenchyma(norm_text: str) -> bool:
-    tokens = set(norm_text.split())
-    return bool(tokens & _KIDNEY_PARENCHYMA_WORDS) and not bool(tokens & _KIDNEY_EXCLUDED_WORDS)
+    return _kidney_name(norm_text) in {
+        "kidney", "whole kidney", "kidney parenchyma", "renal parenchyma",
+    } or norm_text in {"kidneys", "whole kidneys", "bilateral kidneys", "both kidneys"}
 
 
 def _is_kidney_cyst(norm_text: str) -> bool:
-    tokens = set(norm_text.split())
-    return bool(tokens & _KIDNEY_PARENCHYMA_WORDS) and bool(tokens & {"cyst", "cysts"})
+    return _kidney_name(norm_text) in {"kidney cyst", "kidney cysts", "renal cyst", "renal cysts"}
 
 
 def _is_generic_prompt_name(name: str | None) -> bool:
@@ -194,24 +220,21 @@ def build_clinical_summary(
         return sum(by_label[v]["voxels"] for v in label_ids if v in by_label) * voxel_ml
 
     if preset == "prostate":
-        zone_names = frozenset({
-            "pz", "tz", "cg", "peripheral zone", "transition zone", "central gland",
-        })
         ids = _single_fallback_ids(
             structures,
-            _matching_ids(
-                structures,
-                all_labels,
-                lambda text: (
-                    ("prostate" in text.split() or text in zone_names)
-                    and not _has_lesion_word(text)
-                ),
-            ),
+            _matching_ids(structures, all_labels, _is_prostate_gland),
             preset,
         )
         _require_target(preset, structures, all_labels, ids)
         present = {label for label in ids if label in by_label}
         if not present:
+            # A model may declare both a gland and an ambiguous pelvic class.
+            # Voxels in the latter alone do not establish a measured zero.
+            names = (_norm(row["name"]) for row in structures)
+            if any("prostate" in name and not _is_prostate_lesion(name) for name in names):
+                raise InvalidInputError(
+                    "Ambiguous prostate label. Pass labels= to identify the gland explicitly"
+                )
             summary: dict[str, JsonValue] = {"prostate_volume_ml": 0.0}
             if psa is not None:
                 summary["psa_ng_ml"] = psa
@@ -244,12 +267,8 @@ def build_clinical_summary(
             "extent_si_mm": si,
             "max_3d_diameter_mm": max_3d,
         }
-        pz_ids = _matching_ids(
-            structures, all_labels, lambda t: t == "pz" or "peripheral" in t,
-        )
-        tz_ids = _matching_ids(
-            structures, all_labels, lambda t: t == "tz" or "transition" in t,
-        )
+        pz_ids = _matching_ids(structures, all_labels, lambda t: _zone_name(t) in _PZ_NAMES)
+        tz_ids = _matching_ids(structures, all_labels, lambda t: _zone_name(t) in _TZ_NAMES)
         if pz_ids or tz_ids:
             summary["peripheral_zone_ml"] = round(_exact_ml(pz_ids), 3)
             summary["transition_zone_ml"] = round(_exact_ml(tz_ids), 3)

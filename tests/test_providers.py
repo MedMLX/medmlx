@@ -24,7 +24,7 @@ from typing import NotRequired, TypedDict, cast
 
 import numpy as np
 import pytest
-from medmlx_core.declarations import EstimateImage
+from medmlx_core.declarations import EstimateImage, InputOption
 from medmlx_core.testing import MaskFixture, assert_provider_outputs
 from medmlx_core.volumes import read_volume
 from numpy.typing import NDArray
@@ -516,7 +516,8 @@ def test_siam_requires_the_requested_subset_in_an_explicit_folder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A local weights path must not fall back to downloading missing region files."""
-    if "siam-v4" not in registry.discover().models:
+    spec = registry.discover().models.get("siam-v4")
+    if spec is None:
         pytest.skip("SIAM v4 is not installed")
     import nibabel as nib
 
@@ -529,9 +530,72 @@ def test_siam_requires_the_requested_subset_in_an_explicit_folder(
     )
     assert check["weights"]["source"] == "argument"
     assert check["weights"]["path"] == str((tmp_path / "weights").resolve())
-    assert check["weights"].get("missing_files")
     assert check["run_ready"] is False
-    assert "incomplete" in (check["reason"] or "")
+    reason = check["reason"] or ""
+    if spec.missing_cached_files:
+        assert check["weights"].get("missing_files")
+        assert "incomplete" in reason
+    else:
+        assert "missing_files" not in check["weights"]
+        assert "Cannot verify" in reason
+        assert "upgrade" in reason.lower()
+        assert (spec.package or "nnunet-mlx") in reason
+        assert "empty" in reason
+        (tmp_path / "weights/config.json").write_text("{}")
+        unverified = medmlx.check_run(
+            "siam-v4", root=tmp_path, image_path="head.nii", weights_path="weights",
+            regions="Head", output_dir="out",
+        )
+        assert unverified["run_ready"] is None
+        assert "Cannot verify" in (unverified["reason"] or "")
+
+
+def test_measure_preset_respects_explicit_subset() -> None:
+    from medmlx.workflows import measure
+    from medmlx.workflows.measure_presets import PRESETS
+
+    if "totalsegmentator" not in registry.discover().models:
+        pytest.skip("TotalSegmentator is not installed")
+    for preset in ("liver", "spleen", "kidneys"):
+        defaults = PRESETS[preset]
+        label = defaults.default_classes[0]
+        plan = measure.validate_arguments(
+            image_path="scan.nii", output_dir="out", preset=preset,
+            model_arguments={"roi_subset": [label]},
+        )
+        assert plan and plan.effective["classes"] is None
+        assert plan.effective["roi_subset"] == [label]
+        plan = measure.validate_arguments(
+            image_path="scan.nii", output_dir="out", preset=preset,
+            model_arguments={"roi_subset": None},
+        )
+        assert plan and plan.effective["classes"] == list(defaults.default_classes)
+        with pytest.raises(ValueError, match="roi_subset"):
+            measure.validate_arguments(
+                image_path="scan.nii", output_dir="out", preset=preset, classes=label,
+                model_arguments={"roi_subset": [label]},
+            )
+
+
+def test_installed_ctmr_never_selects_mri_body_on_ct() -> None:
+    """Installed mlx-segment-ct must reject unsafe CT defaults and accept explicit CT_BODY."""
+    spec = registry.discover().models.get("mlx-segment-ctmr")
+    if spec is None:
+        pytest.skip("mlx-segment-ct is not installed")
+    assert spec.input_requirements is not None
+    options = cast(list[InputOption], json.loads(spec.input_requirements))
+    has_mode_arguments = any("modality" in option.get("arguments", {}) for option in options)
+    if has_mode_arguments:
+        assert inputs.dicom_mode(options, "CT", {}, model_id=spec.id) == {"modality": "CT_BODY"}
+    else:
+        with pytest.raises(ValueError, match="CT_BODY"):
+            inputs.dicom_mode(options, "CT", {}, model_id=spec.id)
+    assert inputs.dicom_mode(
+        options, "CT", {"modality": "CT_BODY"}, model_id=spec.id,
+    ) == {"modality": "CT_BODY"}
+    assert inputs.dicom_mode(options, "CT", {"classes": "liver"}, model_id=spec.id) == {}
+    with pytest.raises(ValueError, match="conflict"):
+        inputs.dicom_mode(options, "CT", {"modality": "MRI_BODY"}, model_id=spec.id)
 
 
 def test_estimator_controls() -> None:

@@ -610,33 +610,61 @@ def _export_run_segs(
     return updated
 
 
-def _apply_dicom_mode(
-    model_id: str, modality: str | None, arguments: dict[str, JsonValue],
-) -> None:
-    nested = model_id == "measure" and arguments.get("mask_path") is None
-    target = arguments.get("model_id") if nested else model_id
-    if nested and target is None:
-        from medmlx.workflows.measure_presets import PRESETS
+def _dicom_provider(
+    model_id: str, arguments: Mapping[str, JsonValue], preparation: Mapping[str, JsonValue] | None,
+) -> registry.ModelSpec | None:
+    """Resolve the effective segmenter without passing preparation options to the case."""
+    if model_id == "measure":
+        if arguments.get("mask_path") is not None:
+            return None
+        from medmlx.workflows.measure_presets import measurement_model
 
-        preset = arguments.get("preset")
-        target = next((v.default_model for key, v in PRESETS.items() if key == preset), None)
-    if not isinstance(target, str) or not target:
-        return
+        target = measurement_model(arguments, preparation or {})
+        if target is None:
+            return None
+        model_id = target
     try:
-        spec = registry.get_model(target)
+        return registry.get_model(model_id)
     except LookupError:
-        return
+        return None
+
+
+def checkpoint_requirements(
+    model_id: str, preparation: dict[str, JsonValue], cases: list[dict[str, JsonValue]],
+) -> dict[str, str]:
+    """Bind directory inputs to the declarations used for mode and shared-grid checks."""
+    declarations: dict[str, str] = {}
+    root = Path.cwd()
+    for case in cases:
+        if not _directory_slots(case, root):
+            continue
+        spec = _dicom_provider(model_id, case, preparation)
+        if spec and spec.input_requirements and spec.id not in declarations:
+            options = json.loads(spec.input_requirements)
+            if spec.id == "mlx-segment-ctmr" or any(
+                option.get("arguments") or option.get("same_grid") for option in options
+            ):
+                declarations[spec.id] = spec.input_requirements
+    return declarations
+
+
+def _apply_dicom_mode(
+    spec: registry.ModelSpec, modality: str | None, arguments: dict[str, JsonValue],
+    *, nested: bool,
+) -> None:
     if spec.input_requirements is None:
         return
     options = json.loads(spec.input_requirements)
     if nested:
         extra = arguments.get("model_arguments") or {}
         if isinstance(extra, dict):
-            resolved = inputs.dicom_mode(options, modality, {**arguments, **extra})
+            resolved = inputs.dicom_mode(
+                options, modality, {**arguments, **extra}, model_id=spec.id,
+            )
             if resolved:
                 arguments["model_arguments"] = {**extra, **resolved}
     else:
-        arguments.update(inputs.dicom_mode(options, modality, arguments))
+        arguments.update(inputs.dicom_mode(options, modality, arguments, model_id=spec.id))
 
 
 def run_with_dicom(
@@ -645,12 +673,26 @@ def run_with_dicom(
     *,
     model_id: str,
     series_uid: SeriesUid = None,
+    preparation: Mapping[str, JsonValue] | None = None,
 ) -> object:
     """Convert any DICOM directory image inputs, invoke ``runner``, and export DICOM SEG."""
     root = Path.cwd()
     selected = _select_dicom_slots(arguments, root, series_uid)
     if not selected:
         return runner(**arguments)
+
+    spec = _dicom_provider(model_id, arguments, preparation)
+    if spec and spec.input_requirements and "image_paths" in arguments:
+        options = json.loads(spec.input_requirements)
+        if inputs.check_channels(options, arguments["image_paths"]):
+            # NIfTI conversion loses the DICOM frame of reference. Check the
+            # selected acquisitions together while their headers are available.
+            checks, reasons = check_dicom_inputs(
+                arguments, root, series_uid=series_uid, same_grid=True,
+            )
+            reasons.extend(c["reason"] for c in checks if c["reason"])
+            if reasons:
+                raise ValueError("; ".join(reasons))
 
     total_image_inputs = _count_image_inputs(arguments)
     call_arguments = dict(arguments)
@@ -677,8 +719,10 @@ def run_with_dicom(
                 )
                 converted.append(converted_input)
                 source_map[converted_input.nifti_path] = converted_input
-                if slot.param == "image_path":
-                    _apply_dicom_mode(model_id, info["modality"], call_arguments)
+                if slot.param == "image_path" and spec:
+                    _apply_dicom_mode(
+                        spec, info["modality"], call_arguments, nested=model_id == "measure",
+                    )
 
         token = _ACTIVE_DICOM_SOURCES.set(source_map)
         try:
@@ -751,6 +795,7 @@ def check_dicom_inputs(
                 if spec.input_requirements:
                     inputs.dicom_mode(
                         json.loads(spec.input_requirements), info["modality"], supplied or {},
+                        model_id=spec.id,
                     )
             grid_error = row.get("grid_error")
             grid = row.get("grid")

@@ -14,7 +14,7 @@ from medmlx_core.files import publish_new_files, write_atomic
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.weights import pinned_revision
 
-from medmlx import provenance, registry
+from medmlx import dicom_run, provenance, registry
 from medmlx.payloads import JsonValue
 from medmlx.restricted import path_arguments
 
@@ -171,15 +171,12 @@ def restore_measurement(
 
 def _measure_dependencies(preparation: Row, cases: list[Row]) -> Row:
     """Record all segmenters that supply predictions or a mask label vocabulary."""
-    from medmlx.workflows.measure_presets import PRESETS
+    from medmlx.workflows.measure_presets import measurement_model
 
     dependencies: Row = {}
     for case in cases:
-        target = case.get("model_id") or preparation.get("model_id")
-        if target is None and case.get("mask_path") is None:
-            preset = case.get("preset") or preparation.get("preset")
-            target = next((v.default_model for key, v in PRESETS.items() if key == preset), None)
-        if not isinstance(target, str) or target in dependencies:
+        target = measurement_model(case, preparation)
+        if target is None or target in dependencies:
             continue
         spec = registry.get_model(target)
         dependencies[target] = {
@@ -207,6 +204,11 @@ class Checkpoints:
             "preparation": _argument_key(preparation), "weights": input_state(weights),
             "cases": _argument_key([ids, cases]),
         }
+        # A provider can gain DICOM modes without a version change on dev.
+        # Receipts predating frame checks or mode selection cannot certify these inputs.
+        dicom = dicom_run.checkpoint_requirements(model, preparation, cases)
+        if dicom:
+            self.identity["dicom_inputs"] = _argument_key(dicom)
         manifest = directory / "manifest.json"
         if resume:
             if not manifest.is_file() or manifest.is_symlink():

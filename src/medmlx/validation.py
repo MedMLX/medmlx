@@ -221,7 +221,7 @@ def check_run_arguments(
                 # be admitted on the strength of a smaller reference request.
                 check["memory"]["fits"] = None
         check["arguments_valid"] = True
-        _judge(check, reasons, {"weights_path", *(name for name, _ in spec.weights_from)})
+        _judge(check, reasons, spec)
     except (TypeError, ValueError, ImportError, AttributeError, LookupError) as error:
         check["run_ready"] = False
         reasons.append(f"Invalid arguments: {error}")
@@ -286,13 +286,13 @@ def memory_status() -> MemoryStatus:
     return memory.status()
 
 
-def _judge(row: RunCheck, reasons: list[str], weight_arguments: set[str]) -> None:
+def _judge(row: RunCheck, reasons: list[str], spec: registry.ModelSpec) -> None:
     """Set ``run_ready`` from the run, path, weight and image checks of one bound run.
 
     Memory only adds a reason: a peak above the available memory does not block the run.
-    ``weight_arguments`` names the parameters that hold weight folders; they are
-    checked as weights, not reported as unchecked inputs.
+    Weight folders are checked as weights and excluded from unchecked inputs.
     """
+    weight_arguments = {"weights_path", *(name for name, _ in spec.weights_from)}
     blockers: list[str] = []
     running = row["memory"]["other_runs"]
     if len(running) >= memory.max_runs():
@@ -305,6 +305,7 @@ def _judge(row: RunCheck, reasons: list[str], weight_arguments: set[str]) -> Non
     missing = [item["path"] for item in row["path_checks"] if not item["available"]]
     if missing:
         blockers.append("Unavailable input/weight paths: " + ", ".join(missing))
+    unknown_subset = spec.id == "siam-v4" and not spec.missing_cached_files
     missing_files = row["weights"].get("missing_files")
     if missing_files:
         reasons.append(
@@ -314,6 +315,20 @@ def _judge(row: RunCheck, reasons: list[str], weight_arguments: set[str]) -> Non
             blockers.append("The supplied weights_path is incomplete")
         elif os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}:
             blockers.append("HF_HUB_OFFLINE prevents downloading the missing weights")
+    elif unknown_subset:
+        # Older providers can run a complete folder but cannot verify the
+        # requested region in preflight. Only a known blocker means False.
+        hint = "Upgrade nnunet-mlx to verify the required SIAM v4 region weights"
+        reasons.append(f"Cannot verify SIAM v4 weight completeness. {hint}")
+        row["setup_hint"] = row["setup_hint"] or hint
+        location = row["weights"]["path"]
+        if row["weights"]["source"] == "argument" and location is not None:
+            try:
+                with os.scandir(location) as entries:
+                    if next(entries, None) is None:
+                        blockers.append("The supplied SIAM v4 weights_path is empty")
+            except OSError as error:
+                blockers.append(f"Cannot inspect SIAM v4 weights_path: {error}")
     if row["weights"]["source"] == "manual":
         blockers.append("This model needs a local weights_path folder")
     unreadable_nifti = [
@@ -348,7 +363,10 @@ def _judge(row: RunCheck, reasons: list[str], weight_arguments: set[str]) -> Non
     ]
     if unchecked:
         reasons.append("Inputs that are not NIfTI files were not checked: " + ", ".join(unchecked))
-    row["run_ready"] = None if unchecked or row["weights"]["source"] == "download" else True
+    if unchecked or unknown_subset or row["weights"]["source"] == "download":
+        row["run_ready"] = None
+    else:
+        row["run_ready"] = True
 
 
 def weights_check(

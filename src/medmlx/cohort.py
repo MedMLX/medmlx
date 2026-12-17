@@ -52,8 +52,14 @@ def _destination(text: str | None, restricted: bool) -> Path | None:
 def _attempt(
     index: int, call: Callable[..., object], case: Row, previous: Record | None,
     store: Checkpoints | None, *, portable: bool, model_id: str = "",
+    preparation: Row | None = None,
 ) -> Record:
     """Include failed and missing-output attempts in this case's cumulative time."""
+    def run_case(arguments: Row) -> Row:
+        return _run_case(
+            index, call, arguments, model_id=model_id, preparation=preparation, validated=True,
+        )
+
     recovery = model_id == "measure" and previous is not None and previous.missing_output
     inputs: list[JsonValue] = []
     elapsed = 0.0
@@ -68,20 +74,20 @@ def _attempt(
             try:
                 folder = Path(str(case["output_dir"])).expanduser().absolute()
                 if not folder.exists() and not folder.is_symlink():
-                    entry = _run_case(index, call, case, model_id=model_id)
+                    entry = run_case(case)
                 else:
                     missing = measure_recovery(case, previous)
                     with TemporaryDirectory(dir=folder.parent, prefix=".recover-") as temp:
                         stage = Path(temp).resolve() / "output"
                         staged: Row = {**case, "output_dir": str(stage)}
-                        entry = _run_case(index, call, staged, model_id=model_id)
+                        entry = run_case(staged)
                         if entry["ok"]:
                             restore_measurement(case, previous, missing, stage, entry)
                             entry = previous.entry
             except (OSError, ValueError) as error:
                 entry = {"index": index, "ok": False, "error": cast(JsonValue, worker_error(error))}
         else:
-            entry = _run_case(index, call, case, model_id=model_id)
+            entry = run_case(case)
         elapsed = perf_counter() - before
     if portable:
         entry = relative_values(entry)
@@ -177,7 +183,7 @@ def run(
                     record = _attempt(
                         i, call, inputs[i], records[i], store,
                         portable=restricted and (store is not None or table is not None),
-                        model_id=model_id,
+                        model_id=model_id, preparation=preparation,
                     )
                     records[i] = record
                     if record.entry["ok"]:
@@ -312,6 +318,7 @@ def serve(
 def _run_case(
     index: int, runner: Callable[..., object], case: dict[str, JsonValue],
     *, allow_none: bool = False, model_id: str = "", preparation: Row | None = None,
+    validated: bool = False,
 ) -> dict[str, JsonValue]:
     """Return detached JSON, letting failed-case arrays and tracebacks leave scope."""
     try:
@@ -322,11 +329,13 @@ def _run_case(
         runner_case, case_series_uid = extract_series_uid(
             case, declared_params=declared_params,
         )
-        if preparation is not None and model_id:
+        # Cohort submissions validate every case before starting the worker.
+        if not validated and preparation is not None and model_id:
             registry.validate_prepared(registry.get_model(model_id), preparation, runner_case)
         with collect_stages() as stages:
             result = run_with_dicom(
                 runner, runner_case, model_id=model_id, series_uid=case_series_uid,
+                preparation=preparation,
             )
         if result is None and allow_none:
             result = {}

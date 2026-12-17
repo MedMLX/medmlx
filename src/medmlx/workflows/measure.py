@@ -195,6 +195,10 @@ def _resolve_segmentation_call(
     if weights_path is not None and resident_runner is None:
         call_args["weights_path"] = str(weights_path)
 
+    # TotalSegmentator accepts either a cropped subset or a class filter.
+    subset = target_model_id == "totalsegmentator" and call_args.get("roi_subset") is not None
+    if subset and classes is not None:
+        raise ValueError("roi_subset cannot be combined with classes")
     selected_classes = classes
     if (
         selected_classes is None
@@ -202,6 +206,7 @@ def _resolve_segmentation_call(
         and preset is not None
         and PRESETS[preset].default_classes
         and "classes" in params
+        and not subset
     ):
         selected_classes = list(PRESETS[preset].default_classes)
     if selected_classes is not None:

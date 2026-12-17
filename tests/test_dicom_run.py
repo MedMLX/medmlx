@@ -464,6 +464,39 @@ def test_measure_series_selection_is_independent_of_input_order(
         assert str(seg.ReferencedSeriesSequence[0].SeriesInstanceUID) == arterial
 
 
+@pytest.mark.parametrize("qualified", [False, True])
+def test_shared_grid_rejects_distinct_frames_before_running(
+    dicom_model_site: Path, tmp_path: Path, qualified: bool,
+) -> None:
+    from medmlx import api
+    from medmlx.dicom_run import run_with_dicom
+
+    if qualified:
+        with (dicom_model_site / "fakemlx" / "__init__.py").open("a") as stream:
+            stream.write("""
+images = DICOM_MULTI["input_requirements"][0]["images"]
+DICOM_MULTI["input_requirements"][0]["images"] = {"image_paths."+k: v for k,v in images.items()}
+""")
+
+    art, ven = tmp_path / "art", tmp_path / "ven"
+    study, _, _, _ = _write_ct_series(art)
+    _write_ct_series(ven, study_uid=study)
+    paths: dict[str, JsonValue] = {"arterial": str(art), "venous": str(ven)}
+    args: dict[str, JsonValue] = {"image_paths": paths, "output_dir": str(tmp_path / "out")}
+
+    def unexpected(**kwargs: JsonValue) -> None:
+        pytest.fail("The runner received channels with conflicting DICOM frames")
+
+    for model in ("dicom-multi", "measure"):
+        if model == "measure":
+            args["model_id"] = "dicom-multi"
+        check = api.check_run_arguments(model, args)
+        assert check["run_ready"] is False
+        assert "frames of reference" in (check["reason"] or "")
+        with pytest.raises(ValueError, match="frames of reference"):
+            run_with_dicom(unexpected, args, model_id=model)
+
+
 def test_multi_series_disambiguation_check_and_validation(
     dicom_model_site: Path, tmp_path: Path,
 ) -> None:
@@ -606,6 +639,50 @@ def test_edge_cases_empty_mask_jpeg_dir_nonseg_and_multichannel(
     assert str(multi_seg.ReferencedSeriesSequence[0].SeriesInstanceUID) == art_uid_2
     assert [s.SegmentLabel for s in multi_seg.SegmentSequence] == ["kidney_left"]
     assert art_uid_1 != art_uid_2 and uid_art
+
+
+def test_measure_uses_prepared_dicom_mode_in_session_batch_and_recovery(
+    dicom_model_site: Path, tmp_path: Path,
+) -> None:
+    with (dicom_model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+DICOM_SEG["input_requirements"] = [
+    {"images": {"image_path": {"modality": "CT"}}, "arguments": {"ct": True}}
+]
+
+class AutoSeg(_DicomSegLoaded):
+    def run(self, image_path, output_dir, *, ct=False):
+        assert ct is True, "The CT flag was lost after preparation"
+        return dicom_seg_run(image_path, output_dir)
+
+dicom_seg_ns.load_model = AutoSeg
+""")
+    _write_ct_series(tmp_path / "ct")
+    preparation: dict[str, JsonValue] = {"model_id": "dicom-seg"}
+    with medmlx.open_session("measure", preparation=preparation, root=tmp_path) as session:
+        assert session.submit(image_path="ct", output_dir="warm", preview=False).ok
+
+    def batch(*, resume: bool) -> None:
+        with medmlx.start_cohort(
+            "measure", preparation=preparation, root=tmp_path, checkpoint_dir="receipts",
+            cases=[{"image_path": "ct", "output_dir": "batch", "preview": False}], resume=resume,
+        ) as job:
+            case = job.wait().cases[0]
+            assert case.ok, case.error
+
+    batch(resume=False)
+    report = tmp_path / "batch/report.txt"
+    report.unlink()
+    batch(resume=True)
+    assert report.is_file()
+
+    # Prior receipts can contain an MRI-mode result for this same CT.
+    manifest = tmp_path / "receipts/manifest.json"
+    previous = json.loads(manifest.read_text())
+    del previous["dicom_inputs"]
+    manifest.write_text(json.dumps(previous))
+    with pytest.raises(RuntimeError, match="dicom_inputs"):
+        batch(resume=True)
 
 
 def test_cohort_checkpoint_resume_and_session_with_dicom_folders(

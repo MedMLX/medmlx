@@ -371,7 +371,7 @@ def list_models(
                 continue
             explain = bool(terms or label_terms)
             if groups is not None:
-                accepted, plans = inputs.dicom_matches(options, groups)
+                accepted, plans = inputs.dicom_matches(options, groups, model_id=spec.id)
                 if explain:
                     matched_uids = {plan["study_uid"] for plan in plans}
                     for uid, entries in groups.items():
@@ -510,7 +510,7 @@ def recommend_models(
             if not options:
                 continue
             if groups is not None:
-                options, dicom_plans = inputs.dicom_matches(options, groups)
+                options, dicom_plans = inputs.dicom_matches(options, groups, model_id=spec.id)
                 if not options:
                     continue
             elif available is not None:
