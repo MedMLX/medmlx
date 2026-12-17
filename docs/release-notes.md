@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **3D organ and lesion volumetry (`measure`).** Segments and measures exact 3D volume, linear diameters (RL x AP x SI, axial long and short axes, 3D maximum diameter), connected components and optional intensity statistics from a scan or an existing NIfTI mask. Presets cover prostate (with PSA density), kidneys (TKV and height-adjusted TKV), intracerebral hemorrhage (with per-focus ABC/2 reference), pleural and pericardial effusion (with right/left split), spleen and liver, with cohort and warm-session support.
+
 ## 0.14.0
 
 Adds over 100 models, prepares and resumes cohorts from DICOM, and keeps models loaded between calls.

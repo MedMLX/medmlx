@@ -28,6 +28,46 @@ medmlx run segment-radiomics image_path=ct.nii.gz 'structure:=["liver","spleen"]
 
 Use `params_path=settings.yaml` to select features and extraction settings.
 
+## Measure organ and lesion volumes
+
+`measure` calculates exact 3D volume, RL x AP x SI extents, axial longest and
+perpendicular short diameters, 3D maximum diameter, volume-equivalent sphere
+diameter, connected components and optional intensity statistics. Each run writes
+`measurements.json`, `measurements.csv`, `report.txt` and an orthoview `preview.png`
+into a new output directory.
+
+Run a clinical preset on a scan to segment and measure in one command:
+
+```sh
+medmlx run measure image_path=prostate_t2.nii.gz preset=prostate psa=6.5 output_dir=prostate-measure
+medmlx run measure image_path=abdomen_ct.nii.gz preset=kidneys height_cm=175 output_dir=kidneys-measure
+medmlx run measure image_path=head_ct.nii.gz preset=hemorrhage output_dir=bleed-measure
+medmlx run measure image_path=chest_ct.nii.gz preset=effusion output_dir=effusion-measure
+medmlx run measure image_path=abdomen_ct.nii.gz preset=spleen output_dir=spleen-measure
+medmlx run measure image_path=abdomen_ct.nii.gz preset=liver output_dir=liver-measure
+```
+
+- `prostate` runs `nnunet-promise12` and reports PSA density (`ng/mL^2`) when `psa` is given.
+- `kidneys` segments both kidneys and renal cysts with `totalsegmentator`, reports total kidney
+  volume (TKV), and computes height-adjusted TKV (`mL/m`) when `height_cm` is given.
+- `hemorrhage` runs `totalsegmentator-cerebral-bleed` and reports exact volume, focus count and
+  a per-focus ABC/2 reference.
+- `effusion` runs `totalsegmentator-pleural-effusion` and splits pleural effusion into right and
+  left hemithorax volumes plus pericardial volume.
+- `spleen` and `liver` run `totalsegmentator` and report exact volume, craniocaudal length and
+  reference indices (splenic index, or lesion burden when a tumor label is present).
+
+Pass `model_id` to run any installed segmentation model instead of a preset default, or pass
+`mask_path` to measure an existing NIfTI mask without running inference:
+
+```sh
+medmlx run measure image_path=ct.nii.gz model_id=totalsegmentator 'classes:=["liver","spleen"]' output_dir=organs-measure
+medmlx run measure mask_path=mask.nii.gz image_path=ct.nii.gz model_id=totalsegmentator output_dir=existing-measure
+```
+
+`measure` also supports `medmlx cohort` and `medmlx.open_session` so a segmentation model stays
+loaded across a study and cohort CSV export captures each case's clinical summary.
+
 ## Train nnU-Net
 
 `medmlx train nnunet --arguments train.json` streams progress to stderr. For example,

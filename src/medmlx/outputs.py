@@ -131,7 +131,7 @@ def _resolve(path: str | Path, root: str | Path | None) -> Path:
     return candidate.resolve()
 
 
-def _nifti(path: Path) -> nibabel.Nifti1Image:
+def open_nifti(path: Path) -> nibabel.Nifti1Image:
     """Open a spatial NIfTI, promoting 2D images to one slice before reorientation."""
     try:
         import nibabel as nib
@@ -199,7 +199,7 @@ def _canonical_frame(path: Path, frame: int) -> tuple[nibabel.Nifti1Image, tuple
     """Select one frame on disk before reorientation, retaining the nonspatial shape."""
     import nibabel as nib
 
-    image = _nifti(path)
+    image = open_nifti(path)
     axes = image.shape[3:]
     indices = _frame_indices(frame, axes)
     if indices:
@@ -208,14 +208,14 @@ def _canonical_frame(path: Path, frame: int) -> tuple[nibabel.Nifti1Image, tuple
     return nib.as_closest_canonical(image), axes
 
 
-def _millimetres_per_unit(image: nibabel.Nifti1Image) -> float:
+def millimetres_per_unit(image: nibabel.Nifti1Image) -> float:
     """Convert declared spatial units; retain the existing mm assumption when unspecified."""
     return {"meter": 1000.0, "mm": 1.0, "micron": 0.001, "unknown": 1.0}[
         image.header.get_xyzt_units()[0]
     ]
 
 
-def _label_counts(data: NDArray[np.generic]) -> list[tuple[int, int]] | None:
+def label_counts(data: NDArray[np.generic]) -> list[tuple[int, int]] | None:
     """Return sorted counts for at most 512 integral values, or None for an image."""
     import numpy as np
 
@@ -261,7 +261,7 @@ def _qc_image(path: Path) -> tuple[nibabel.Nifti1Image, QCGeometry]:
 
     if not path.name.lower().endswith((".nii", ".nii.gz")):
         raise ValueError("Mask QC requires single-file 3D NIfTI inputs")
-    image = _nifti(path)
+    image = open_nifti(path)
     grid = header_grid(image.header)
     affine = np.asarray(grid["affine_mm"], dtype=np.float64)
     return image, {
@@ -287,7 +287,7 @@ def measure_mask(image_path: Path, mask_path: Path) -> QCMetrics:
         data = np.asanyarray(mask.dataobj)
     except (HeaderDataError, EOFError, KeyError) as error:
         raise ValueError(f"Unreadable NIfTI input: {error}") from error
-    counts = _label_counts(data)
+    counts = label_counts(data)
     if counts is None or any(value < 0 for value, _ in counts):
         raise ValueError(f"Mask requires at most {_MAX_LABELS} nonnegative integral values")
     affine = np.asarray(grid["affine_mm"], dtype=np.float64)
@@ -340,7 +340,7 @@ def summarize_output(
     if image_path is not None:
         if summary["kind"] != "labels":
             raise ValueError("image_path ROI summary requires a label mask output")
-        scan_data = _canonical_scan_volume(_resolve(image_path, root), image, data.shape, frame)
+        scan_data = canonical_scan_volume(_resolve(image_path, root), image, data.shape, frame)
         _enrich_roi_stats(summary, image, data, scan_data)
     return summary
 
@@ -403,7 +403,7 @@ def _enrich_roi_stats(
     rows = summary["labels"]
     if not rows:
         return
-    scale = _millimetres_per_unit(image)
+    scale = millimetres_per_unit(image)
     affine = image.affine
     if affine is None:
         raise ValueError("Mask volume has no spatial affine")
@@ -492,7 +492,7 @@ def _summarize(
     import numpy as np
     from nibabel.affines import voxel_sizes
 
-    scale = _millimetres_per_unit(image)
+    scale = millimetres_per_unit(image)
     affine = image.affine
     if affine is None:
         raise ValueError(f"{file} has no spatial affine")
@@ -509,7 +509,7 @@ def _summarize(
     }
     if axes:
         summary["frame"] = frame
-    counts = _label_counts(data) if artifact_kind is None or artifact_kind in _MASK_KINDS else None
+    counts = label_counts(data) if artifact_kind is None or artifact_kind in _MASK_KINDS else None
     if artifact_kind in _MASK_KINDS and (counts is None or any(value < 0 for value, _ in counts)):
         raise ValueError(f"Mask requires at most {_MAX_LABELS} nonnegative integral values")
     if counts is not None:
@@ -588,7 +588,7 @@ def _open_matching_scan(
     from medmlx_core.geometry import same_grid
     from nibabel.orientations import inv_ornt_aff, io_orientation
 
-    scan = _nifti(path)
+    scan = open_nifti(path)
     affine = scan.affine
     if affine is None or output.affine is None:
         raise ValueError("Output affine differs from scan affine; overlay grids must match")
@@ -599,14 +599,14 @@ def _open_matching_scan(
         raise ValueError(f"Output grid {list(output_shape)} differs from scan grid {list(shape)}")
     canonical_affine = affine @ inv_ornt_aff(orientation, scan.shape[:3])
     output_mm = output.affine.copy()
-    output_mm[:3] *= _millimetres_per_unit(output)
-    canonical_affine[:3] *= _millimetres_per_unit(scan)
+    output_mm[:3] *= millimetres_per_unit(output)
+    canonical_affine[:3] *= millimetres_per_unit(scan)
     if not same_grid(output_shape, output_mm, shape, canonical_affine, atol_mm=1e-5):
         raise ValueError("Output affine differs from scan affine; overlay grids must match")
     return scan, orientation, axis_order
 
 
-def _canonical_scan_volume(
+def canonical_scan_volume(
     path: Path, output: nibabel.Nifti1Image, output_shape: tuple[int, ...], frame: int,
 ) -> NDArray[np.generic]:
     """Read a grid-verified scan frame in canonical RAS orientation."""
@@ -1241,7 +1241,7 @@ def _pixel_summary(
     if artifact_kind is not None and artifact_kind not in _MASK_KINDS:
         raise ValueError("PNG summaries require a mask artifact")
     data = np.asarray(image)
-    counts = _label_counts(data)
+    counts = label_counts(data)
     if counts is None:
         raise ValueError(f"Expected a PNG mask with at most {_MAX_LABELS} distinct labels")
     names = labels or {}

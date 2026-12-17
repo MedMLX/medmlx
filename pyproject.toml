@@ -24,6 +24,7 @@ Issues = "https://github.com/MedMLX/medmlx/issues"
 medmlx = "medmlx.cli:main"
 
 [project.entry-points."medmlx.models"]
+measure = "medmlx.workflows.measure:MODEL"
 reason-ct-tools = "medmlx.workflows.reason_ct:MODEL"
 segment-radiomics = "medmlx.workflows.segment_radiomics:MODEL"
 
