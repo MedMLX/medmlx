@@ -7,9 +7,12 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -513,3 +516,862 @@ def test_restricted_clonefile_preserves_isolation_metadata_budget_and_fallback(
         assert (tmp_path / "fallback.bin").read_bytes() == b"streamed-fallback"
     finally:
         root.close()
+
+
+def test_restricted_directory_suffix_and_symlink_root_alias(
+    model_site: Path, tmp_path: Path,
+) -> None:
+    from medmlx import api, restricted
+
+    (model_site / "fakemlx" / "__init__.py").write_text(
+        (model_site / "fakemlx" / "__init__.py").read_text()
+        + """
+THRESHOLD["example_arguments"] = {"mask_directory": "masks"}
+def run(*, mask_directory=None, mask_directories=None, output_dir=None):
+    return {"outputs": {}}
+"""
+    )
+
+    # mask_directory and mask_directories are validated by paths_outside and check_run.
+    masks = tmp_path / "masks"
+    masks.mkdir()
+    outside = api.paths_outside(
+        {"mask_directory": "../outside", "mask_directories": [str(masks)]},
+        tmp_path,
+    )
+    assert outside == [str((tmp_path.parent / "outside").resolve())]
+    check_ok = api.check_run_arguments(
+        "threshold", {"mask_directory": "masks"}, root=tmp_path,
+    )
+    assert check_ok["arguments_valid"] is True
+    assert check_ok["path_checks"] == [
+        {"parameter": "mask_directory", "path": str(masks.resolve()), "available": True},
+    ]
+    check_missing = api.check_run_arguments(
+        "threshold", {"mask_directory": "missing_masks"}, root=tmp_path,
+    )
+    assert check_missing["path_checks"] == [
+        {
+            "parameter": "mask_directory",
+            "path": str((tmp_path / "missing_masks").resolve()),
+            "available": False,
+        },
+    ]
+
+    # macOS /tmp symlink prefix (or arbitrary verified symlink root alias) stages cleanly.
+    real_root = tmp_path / "real_root"
+    real_root.mkdir()
+    (real_root / "masks").mkdir()
+    (real_root / "masks" / "seg.txt").write_text("ok")
+    alias_root = tmp_path / "alias_root"
+    alias_root.symlink_to(real_root)
+    pinned = restricted.RestrictedRoot(real_root, aliases=(alias_root,))
+    try:
+        stage_dir = tmp_path / "stage_alias"
+        req = pinned.prepare(
+            {"mask_directory": str(alias_root / "masks")}, stage_dir,
+        )
+        try:
+            staged_masks = Path(str(req.arguments["mask_directory"]))
+            assert (staged_masks / "seg.txt").read_text() == "ok"
+            assert req.restore_result(str(staged_masks)) == str(alias_root / "masks")
+        finally:
+            req.close()
+    finally:
+        pinned.close()
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp_dir:
+        tmp_case = Path(tmp_dir)
+        (tmp_case / "sample.bin").write_bytes(b"123")
+        resolved_pinned = restricted.RestrictedRoot(tmp_case.resolve())
+        try:
+            req_tmp = resolved_pinned.prepare(
+                {"input_path": str(tmp_case / "sample.bin")},
+                tmp_path / "stage_macos_tmp",
+            )
+            try:
+                assert Path(str(req_tmp.arguments["input_path"])).read_bytes() == b"123"
+            finally:
+                req_tmp.close()
+        finally:
+            resolved_pinned.close()
+
+
+def test_restricted_request_releases_staging_slot_during_execution(tmp_path: Path) -> None:
+    jobs = Jobs(tmp_path, restrict_paths=True)
+    entered = threading.Event()
+    release = threading.Event()
+    errors_seen: list[BaseException] = []
+
+    def worker_one() -> None:
+        try:
+            with jobs.restricted_request({"output_path": "first.bin"}) as req1:
+                entered.set()
+                assert release.wait(timeout=5.0)
+                Path(str(req1.arguments["output_path"])).write_bytes(b"first")
+                req1.publish()
+        except BaseException as exc:  # pragma: no cover - surfaced by assert below
+            errors_seen.append(exc)
+
+    thread = threading.Thread(target=worker_one)
+    thread.start()
+    try:
+        assert entered.wait(timeout=2.0)
+        # While request 1 is blocked before publish, request 2 stages and publishes concurrently.
+        with jobs.restricted_request({"output_path": "second.bin"}) as req2:
+            Path(str(req2.arguments["output_path"])).write_bytes(b"second")
+            req2.publish()
+        assert (tmp_path / "second.bin").read_bytes() == b"second"
+    finally:
+        release.set()
+        thread.join(timeout=2.0)
+        jobs.close()
+
+    assert not errors_seen
+    assert (tmp_path / "first.bin").read_bytes() == b"first"
+
+
+def test_restricted_session_workspace_confinement_cache_budget_and_serialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from medmlx import restricted
+
+    # 1. Authority resolution with symlink + '..': a/link -> b/child => root must be b, not a.
+    side_a = tmp_path / "side_a"
+    side_b = tmp_path / "side_b"
+    side_a.mkdir()
+    (side_b / "child").mkdir(parents=True)
+    (side_a / "secret.txt").write_bytes(b"secret")
+    (side_b / "allowed.txt").write_bytes(b"ok")
+    (side_a / "link").symlink_to(side_b / "child")
+    authority = restricted.RestrictedRoot(side_a / "link" / "..")
+    try:
+        assert authority.root == side_b.resolve()
+        with pytest.raises(restricted.RestrictedPathError):
+            authority.prepare({"input_path": str(side_a / "secret.txt")}, tmp_path / "st_a")
+        ok_req = authority.prepare({"input_path": "allowed.txt"}, tmp_path / "st_b")
+        try:
+            assert Path(str(ok_req.arguments["input_path"])).read_bytes() == b"ok"
+        finally:
+            ok_req.close()
+    finally:
+        authority.close()
+
+    # 2. Persistent session mirror: parent symlink rejection, cache tamper, budget, & rollback.
+    root = tmp_path / "session_root"
+    (root / "nested").mkdir(parents=True)
+    (root / "nested" / "sentinel.txt").write_bytes(b"inside")
+    (root / "scan.txt").write_bytes(b"abc")
+    (root / "f1.bin").write_bytes(b"1234")
+    (root / "f2.bin").write_bytes(b"5678")
+    (root / "existing.txt").write_bytes(b"good")
+    (root / "existing2.txt").write_bytes(b"four")
+
+    outside = tmp_path / "outside_sibling"
+    outside.mkdir()
+    external_sentinel = outside / "sentinel.txt"
+    external_sentinel.write_bytes(b"untouched")
+
+    jobs = Jobs(root, restrict_paths=True)
+    try:
+        ws = jobs.new_session_workspace()
+        with jobs.restricted_session_step(ws, {"input_path": "nested/sentinel.txt"}) as req:
+            assert Path(str(req.arguments["input_path"])).read_bytes() == b"inside"
+            req.publish()
+        # Replace staged parent directory inside mirror with a symlink to outside sibling.
+        staged_nested = ws.mirror / "nested"
+        for child in staged_nested.iterdir():
+            child.unlink()
+        staged_nested.rmdir()
+        staged_nested.symlink_to(outside)
+        with (
+            pytest.raises(restricted.RestrictedPathError),
+            jobs.restricted_session_step(ws, {"output_path": "nested/sentinel.txt"}),
+        ):
+            pass
+        with (
+            pytest.raises(restricted.RestrictedPathError),
+            jobs.restricted_session_step(ws, {"input_path": "nested/sentinel.txt"}),
+        ):
+            pass
+        assert external_sentinel.read_bytes() == b"untouched"
+        staged_nested.unlink()
+
+        # Worker mutating cached input bytes is detected and re-staged from root.
+        with jobs.restricted_session_step(ws, {"input_path": "scan.txt"}) as req:
+            staged_scan = Path(str(req.arguments["input_path"]))
+            assert staged_scan.read_bytes() == b"abc"
+            req.publish()
+            staged_scan.write_bytes(b"xyz")
+        with jobs.restricted_session_step(ws, {"input_path": "scan.txt"}) as req:
+            assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+            req.publish()
+
+        # Existing output modified by a failed step (unpublished) is removed before next step.
+        with jobs.restricted_session_step(ws, {"output_path": "existing.txt"}) as req:
+            staged_out = Path(str(req.arguments["output_path"]))
+            assert staged_out.read_bytes() == b"good"
+            staged_out.write_bytes(b"bad-uncommitted")
+        assert (root / "existing.txt").read_bytes() == b"good"
+        assert not (ws.mirror / "existing.txt").exists()
+        with jobs.restricted_session_step(ws, {"input_path": "existing.txt"}) as req:
+            assert Path(str(req.arguments["input_path"])).read_bytes() == b"good"
+            req.publish()
+
+        # Overlapping output on a previously retained input restores original input bytes & inode.
+        with jobs.restricted_session_step(ws, {"input_path": "scan.txt"}) as req:
+            retained_scan = Path(str(req.arguments["input_path"]))
+            retained_ino = retained_scan.lstat().st_ino
+            req.publish()
+        with jobs.restricted_session_step(ws, {"output_path": "scan.txt"}) as req:
+            Path(str(req.arguments["output_path"])).write_bytes(b"corrupt")
+        assert (root / "scan.txt").read_bytes() == b"abc"
+        assert retained_scan.read_bytes() == b"abc"
+        assert retained_scan.lstat().st_ino != retained_ino
+        with jobs.restricted_session_step(ws, {"input_path": "scan.txt"}) as req:
+            assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+            req.publish()
+
+        # Failed step re-staging an updated input restores prior retained input bytes & inode.
+        ver_src = root / "ver.txt"
+        ver_src.write_bytes(b"[1]")
+        with jobs.restricted_session_step(ws, {"input_path": "ver.txt"}) as req:
+            retained_ver = Path(str(req.arguments["input_path"]))
+            ver_ino = retained_ver.lstat().st_ino
+            assert retained_ver.read_bytes() == b"[1]"
+            req.publish()
+        ver_src.write_bytes(b"[2]")
+        with jobs.restricted_session_step(ws, {"input_path": "ver.txt"}) as req:
+            assert Path(str(req.arguments["input_path"])).read_bytes() == b"[2]"
+        with jobs.restricted_session_step(ws, {"output_path": "ver_noop.txt"}) as req:
+            assert retained_ver.read_bytes() == b"[1]"
+            assert retained_ver.lstat().st_ino != ver_ino
+
+        # In-place same-size source rewrite with restored mtime invalidates cache via ctime_ns.
+        rewrite_src = root / "rewrite.txt"
+        rewrite_src.write_bytes(b"abc")
+        orig_stat = rewrite_src.stat()
+        with jobs.restricted_session_step(ws, {"input_path": "rewrite.txt"}) as req:
+            assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+            req.publish()
+        rewrite_src.write_bytes(b"xyz")
+        os.utime(rewrite_src, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+        with jobs.restricted_session_step(ws, {"input_path": "rewrite.txt"}) as req:
+            assert Path(str(req.arguments["input_path"])).read_bytes() == b"xyz"
+            req.publish()
+
+        # Hard-linked output file, nested dir hard link, and multi-target partial publish reject.
+        ext_hard = outside / "hard_secret.txt"
+        ext_hard.write_bytes(b"external-secret")
+        with jobs.restricted_session_step(ws, {"output_path": "hard_out.txt"}) as req:
+            os.link(ext_hard, str(req.arguments["output_path"]))
+            with pytest.raises(restricted.RestrictedPathError, match="hard-linked"):
+                req.publish()
+        assert not (root / "hard_out.txt").exists()
+        with jobs.restricted_session_step(ws, {"output_dir": "hard_dir"}) as req:
+            hard_dir = Path(str(req.arguments["output_dir"]))
+            hard_dir.mkdir(parents=True, exist_ok=True)
+            os.link(ext_hard, hard_dir / "nested.txt")
+            with pytest.raises(restricted.RestrictedPathError, match="hard-linked"):
+                req.publish()
+        assert not (root / "hard_dir").exists()
+        with jobs.restricted_session_step(
+            ws, {"output_path": "valid_multi.txt", "output_file": "hard_multi.txt"},
+        ) as req:
+            Path(str(req.arguments["output_path"])).write_bytes(b"valid-first")
+            os.link(ext_hard, str(req.arguments["output_file"]))
+            with pytest.raises(restricted.RestrictedPathError, match="hard-linked"):
+                req.publish()
+        assert not (root / "valid_multi.txt").exists()
+        assert not (root / "hard_multi.txt").exists()
+
+        # Rollback failure preserves backups and rejects subsequent steps on the corrupted session.
+        (root / "perm.txt").write_bytes(b"keep")
+        ws_perm = jobs.new_session_workspace()
+        try:
+            with jobs.restricted_session_step(ws_perm, {"input_path": "perm.txt"}) as req:
+                assert Path(str(req.arguments["input_path"])).read_bytes() == b"keep"
+                req.publish()
+            with (
+                pytest.raises(restricted.RestrictedPathError, match="roll back"),
+                jobs.restricted_session_step(ws_perm, {"output_path": "perm.txt"}) as req,
+            ):
+                Path(str(req.arguments["output_path"])).write_bytes(b"dirty")
+                os.chmod(ws_perm.mirror, 0o500)
+            os.chmod(ws_perm.mirror, 0o700)
+            preserved = [
+                path for path in ws_perm.workspace.glob(".rollback-*/*") if path.is_file()
+            ]
+            assert preserved and preserved[0].read_bytes() == b"keep"
+            with (
+                pytest.raises(restricted.RestrictedPathError, match="failed rollback"),
+                jobs.restricted_session_step(ws_perm, {"input_path": "perm.txt"}),
+            ):
+                pass
+        finally:
+            if ws_perm.mirror.exists():
+                os.chmod(ws_perm.mirror, 0o700)
+            ws_perm.close()
+
+        # Cache hits enforce budget; failed prep rolls back root '.' clear, partial dirs & outputs.
+        (root / "partial_dir").mkdir()
+        (root / "partial_dir" / "a.bin").write_bytes(b"1234")
+        (root / "partial_dir" / "b.bin").write_bytes(b"5678")
+        pinned = restricted.RestrictedRoot(root)
+        try:
+            b_ws = restricted.RestrictedSessionWorkspace(tmp_path / "budget_ws")
+            try:
+                for name in ("f1.bin", "f2.bin"):
+                    r_ok = b_ws.prepare_step(pinned, {"input_path": name}, max_bytes=4)
+                    r_ok.publish()
+                    r_ok.close()
+                with pytest.raises(restricted.RestrictedPathError, match="byte limit"):
+                    b_ws.prepare_step(
+                        pinned, {"input_path": "f1.bin", "mask_path": "f2.bin"}, max_bytes=4,
+                    )
+                r_root_pre = b_ws.prepare_step(pinned, {"input_path": "scan.txt"})
+                r_root_pre.publish()
+                r_root_pre.close()
+                retained_scan_path = b_ws.mirror / "scan.txt"
+                retained_scan_ino = retained_scan_path.lstat().st_ino
+                with pytest.raises(restricted.RestrictedPathError, match="byte limit"):
+                    b_ws.prepare_step(pinned, {"input_dir": "."}, max_bytes=2)
+                assert retained_scan_path.read_bytes() == b"abc"
+                assert retained_scan_path.lstat().st_ino != retained_scan_ino
+            finally:
+                b_ws.close()
+
+            # Interrupted root '.' backup recovers all previously moved files & preserves inodes;
+            # double fault marks workspace corrupt and preserves backup.
+            ws_root_err = restricted.RestrictedSessionWorkspace(tmp_path / "root_err_ws")
+            try:
+                for name in ("scan.txt", "f1.bin"):
+                    r_init = ws_root_err.prepare_step(pinned, {"output_path": name})
+                    r_init.publish()
+                    r_init.close()
+                orig_scan_ino = (ws_root_err.mirror / "scan.txt").lstat().st_ino
+                orig_f1_ino = (ws_root_err.mirror / "f1.bin").lstat().st_ino
+                real_rename = os.rename
+                forward_calls = 0
+
+                def fail_second_rename(
+                    src: str | os.PathLike[str],
+                    dst: str | os.PathLike[str],
+                    *,
+                    src_dir_fd: int | None = None,
+                    dst_dir_fd: int | None = None,
+                ) -> None:
+                    nonlocal forward_calls
+                    if src_dir_fd is not None and dst_dir_fd is not None:
+                        forward_calls += 1
+                        if forward_calls == 2:
+                            raise PermissionError("simulated 2nd root rename failure")
+                    real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(restricted.os, "rename", fail_second_rename)
+                    with pytest.raises(PermissionError, match="simulated 2nd root rename failure"):
+                        ws_root_err.prepare_step(pinned, {"input_dir": "."})
+                assert (ws_root_err.mirror / "scan.txt").read_bytes() == b"abc"
+                assert (ws_root_err.mirror / "f1.bin").read_bytes() == b"1234"
+                assert (ws_root_err.mirror / "scan.txt").lstat().st_ino == orig_scan_ino
+                assert (ws_root_err.mirror / "f1.bin").lstat().st_ino == orig_f1_ino
+
+                forward_calls = 0
+
+                def fail_second_and_undo_rename(
+                    src: str | os.PathLike[str],
+                    dst: str | os.PathLike[str],
+                    *,
+                    src_dir_fd: int | None = None,
+                    dst_dir_fd: int | None = None,
+                ) -> None:
+                    nonlocal forward_calls
+                    if src_dir_fd is not None and dst_dir_fd is not None:
+                        forward_calls += 1
+                        if forward_calls == 2:
+                            raise PermissionError("simulated 2nd root rename failure")
+                        if forward_calls >= 3:
+                            raise PermissionError("simulated undo failure")
+                    real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(restricted.os, "rename", fail_second_and_undo_rename)
+                    with pytest.raises(
+                        restricted.RestrictedPathError, match="interrupted root backup",
+                    ):
+                        ws_root_err.prepare_step(pinned, {"input_dir": "."})
+                preserved_root = list(ws_root_err.workspace.glob(".rollback-*/*/*"))
+                assert preserved_root
+                with pytest.raises(restricted.RestrictedPathError, match="failed rollback"):
+                    ws_root_err.prepare_step(pinned, {"input_path": "scan.txt"})
+            finally:
+                ws_root_err.close()
+
+            fail_ws = restricted.RestrictedSessionWorkspace(tmp_path / "fail_prep_ws")
+            try:
+                with pytest.raises(restricted.RestrictedPathError, match="byte limit"):
+                    fail_ws.prepare_step(
+                        pinned, {"output_path": "existing.txt", "output_file": "existing2.txt"},
+                        max_bytes=6,
+                    )
+                assert not (fail_ws.mirror / "existing.txt").exists()
+                assert not (fail_ws.mirror / "existing2.txt").exists()
+                with pytest.raises(restricted.RestrictedPathError, match="byte limit"):
+                    fail_ws.prepare_step(pinned, {"input_dir": "partial_dir"}, max_bytes=6)
+                assert not (fail_ws.mirror / "partial_dir").exists()
+            finally:
+                fail_ws.close()
+        finally:
+            pinned.close()
+
+        # Worker modifying a cache-hit input in a failed step is rolled back before later reads.
+        (root / "ret_hit.txt").write_bytes(b"[1]")
+        with jobs.restricted_session_step(ws, {"input_path": "ret_hit.txt"}) as req:
+            retained_hit = Path(str(req.arguments["input_path"]))
+            assert retained_hit.read_bytes() == b"[1]"
+            req.publish()
+        with jobs.restricted_session_step(ws, {"input_path": "ret_hit.txt"}) as req:
+            assert Path(str(req.arguments["input_path"])).read_bytes() == b"[1]"
+            Path(str(req.arguments["input_path"])).write_bytes(b"[2]")
+        with jobs.restricted_session_step(ws, {"output_path": "ret_hit_out.txt"}) as req:
+            assert retained_hit.read_bytes() == b"[1]"
+
+        # Conflicting destination for second output aborts publication cleanly with first absent.
+        with jobs.restricted_session_step(
+            ws, {"output_path": "first_clean.txt", "output_dir": "conflict_dir"},
+        ) as req:
+            Path(str(req.arguments["output_path"])).write_bytes(b"first-clean")
+            c_dir = Path(str(req.arguments["output_dir"]))
+            c_dir.mkdir(parents=True, exist_ok=True)
+            (c_dir / "nested.txt").write_bytes(b"inside")
+            (root / "conflict_dir").write_bytes(b"blocking-regular-file")
+            with pytest.raises(FileExistsError):
+                req.publish()
+        assert not (root / "first_clean.txt").exists()
+        (root / "conflict_dir").unlink()
+
+        # Existing destination dir vanished before publish aborts cleanly with first absent.
+        (root / "vanished_dir").mkdir()
+        with jobs.restricted_session_step(
+            ws, {"output_path": "new_first.txt", "output_dir": "vanished_dir"},
+        ) as req:
+            Path(str(req.arguments["output_path"])).write_bytes(b"first")
+            v_dir = Path(str(req.arguments["output_dir"]))
+            (v_dir / "nested.txt").write_bytes(b"inside")
+            (root / "vanished_dir").rmdir()
+            with pytest.raises(FileNotFoundError):
+                req.publish()
+        assert not (root / "new_first.txt").exists()
+
+        # Un-submitted retained cached input altered in failed output-only step is rolled back.
+        (root / "out_only_ret.txt").write_bytes(b"abc")
+        with jobs.restricted_session_step(ws, {"input_path": "out_only_ret.txt"}) as req:
+            retained_out_only = Path(str(req.arguments["input_path"]))
+            assert retained_out_only.read_bytes() == b"abc"
+            req.publish()
+        with jobs.restricted_session_step(ws, {"output_path": "out_only_res.txt"}):
+            retained_out_only.write_bytes(b"xyz")
+        assert retained_out_only.read_bytes() == b"abc"
+        with jobs.restricted_session_step(ws, {"output_path": "out_only_res2.txt"}):
+            assert retained_out_only.read_bytes() == b"abc"
+
+        # Permission error inspecting cache-hit entry preserves backups and marks workspace corrupt.
+        ws_inspect = restricted.RestrictedSessionWorkspace(tmp_path / "inspect_err_ws")
+        try:
+            (root / "inspect.txt").write_bytes(b"orig")
+            with jobs.restricted_session_step(ws_inspect, {"input_path": "inspect.txt"}) as req:
+                inspect_staged = Path(str(req.arguments["input_path"]))
+                req.publish()
+            with (
+                pytest.raises(restricted.RestrictedPathError, match="roll back"),
+                jobs.restricted_session_step(ws_inspect, {"input_path": "inspect.txt"}),
+            ):
+                inspect_staged.write_bytes(b"dirty")
+                os.chmod(ws_inspect.mirror, 0o000)
+            os.chmod(ws_inspect.mirror, 0o700)
+            preserved_inspect = list(ws_inspect.workspace.glob(".rollback-*/*"))
+            assert any(path.read_bytes() == b"orig" for path in preserved_inspect)
+            with (
+                pytest.raises(restricted.RestrictedPathError, match="failed rollback"),
+                jobs.restricted_session_step(ws_inspect, {"input_path": "inspect.txt"}),
+            ):
+                pass
+        finally:
+            os.chmod(ws_inspect.mirror, 0o700)
+            ws_inspect.close()
+
+        # Post-rename rollback refreshes cached identity so later output-only steps still protect.
+        (root / "scan_ren.txt").write_bytes(b"abc")
+        with jobs.restricted_session_step(ws, {"input_path": "scan_ren.txt"}) as req:
+            retained_ren = Path(str(req.arguments["input_path"]))
+            assert retained_ren.read_bytes() == b"abc"
+            req.publish()
+        with jobs.restricted_session_step(ws, {"output_path": "scan_ren.txt"}) as req:
+            Path(str(req.arguments["output_path"])).write_bytes(b"overwritten")
+        assert retained_ren.read_bytes() == b"abc"
+        with jobs.restricted_session_step(ws, {"output_path": "res_ren.txt"}):
+            retained_ren.write_bytes(b"xyz")
+        assert retained_ren.read_bytes() == b"abc"
+        with jobs.restricted_session_step(ws, {"output_path": "res_ren2.txt"}):
+            retained_ren.write_bytes(b"zzz")
+        assert retained_ren.read_bytes() == b"abc"
+
+        # Retained directory inputs roll back mutations, deletions, and additions on failed steps.
+        (root / "ret_images").mkdir()
+        (root / "ret_images" / "scan.txt").write_bytes(b"abc")
+        (root / "ret_images" / "keep.txt").write_bytes(b"keep")
+        with jobs.restricted_session_step(ws, {"input_dir": "ret_images"}) as req:
+            retained_dir = Path(str(req.arguments["input_dir"]))
+            assert (retained_dir / "scan.txt").read_bytes() == b"abc"
+            req.publish()
+        untouched_dir_ino = (retained_dir / "scan.txt").lstat().st_ino
+        with jobs.restricted_session_step(ws, {"output_path": "ret_dir_noop.txt"}):
+            pass
+        assert (retained_dir / "scan.txt").lstat().st_ino == untouched_dir_ino
+
+        with jobs.restricted_session_step(ws, {"output_path": "ret_dir_out1.txt"}):
+            (retained_dir / "scan.txt").write_bytes(b"xyz")
+            (retained_dir / "keep.txt").unlink()
+            (retained_dir / "extra.txt").write_bytes(b"extra")
+            (retained_dir / "extra_dir").mkdir()
+            (retained_dir / "extra_dir" / "junk.txt").write_bytes(b"junk")
+        assert (retained_dir / "scan.txt").read_bytes() == b"abc"
+        assert (retained_dir / "keep.txt").read_bytes() == b"keep"
+        assert not (retained_dir / "extra.txt").exists()
+        assert not (retained_dir / "extra_dir").exists()
+
+        with jobs.restricted_session_step(ws, {"output_path": "ret_dir_out2.txt"}):
+            (retained_dir / "scan.txt").write_bytes(b"zzz")
+        assert (retained_dir / "scan.txt").read_bytes() == b"abc"
+
+        (root / "ret_masks" / "nested").mkdir(parents=True)
+        (root / "ret_masks" / "nested" / "deep.txt").write_bytes(b"deep")
+        with jobs.restricted_session_step(ws, {"mask_directory": "ret_masks"}) as req:
+            retained_masks = Path(str(req.arguments["mask_directory"]))
+            assert (retained_masks / "nested" / "deep.txt").read_bytes() == b"deep"
+            req.publish()
+        with jobs.restricted_session_step(ws, {"output_path": "ret_mask_out.txt"}):
+            (retained_masks / "nested" / "deep.txt").write_bytes(b"corrupt")
+            (retained_masks / "nested" / "extra.txt").write_bytes(b"junk")
+        assert (retained_masks / "nested" / "deep.txt").read_bytes() == b"deep"
+        assert not (retained_masks / "nested" / "extra.txt").exists()
+
+        ws_dir_perm = restricted.RestrictedSessionWorkspace(tmp_path / "dir_perm_ws")
+        try:
+            with jobs.restricted_session_step(ws_dir_perm, {"input_dir": "ret_images"}) as req:
+                perm_dir = Path(str(req.arguments["input_dir"]))
+                req.publish()
+            with (
+                pytest.raises(restricted.RestrictedPathError, match="roll back"),
+                jobs.restricted_session_step(ws_dir_perm, {"output_path": "perm_dir_out.txt"}),
+            ):
+                (perm_dir / "scan.txt").write_bytes(b"dirty")
+                os.chmod(ws_dir_perm.mirror, 0o000)
+            os.chmod(ws_dir_perm.mirror, 0o700)
+            preserved_dir = list(ws_dir_perm.workspace.glob(".rollback-*/*/*"))
+            assert any(
+                path.is_file() and path.read_bytes() == b"abc" for path in preserved_dir
+            )
+            with (
+                pytest.raises(restricted.RestrictedPathError, match="failed rollback"),
+                jobs.restricted_session_step(ws_dir_perm, {"output_path": "perm_dir_after.txt"}),
+            ):
+                pass
+        finally:
+            os.chmod(ws_dir_perm.mirror, 0o700)
+            ws_dir_perm.close()
+
+        # Externally modified staged input is never legitimized into serving stale bytes.
+        (root / "corrupt_src.txt").write_bytes(b"abc")
+        with jobs.restricted_session_step(ws, {"input_path": "corrupt_src.txt"}) as req:
+            assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+            req.publish()
+        (ws.mirror / "corrupt_src.txt").write_bytes(b"xyz")
+        with jobs.restricted_session_step(ws, {"output_path": "corrupt_src.txt"}) as req:
+            Path(str(req.arguments["output_path"])).write_bytes(b"tmp")
+        with jobs.restricted_session_step(ws, {"input_path": "corrupt_src.txt"}) as req:
+            assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+            req.publish()
+        corrupt_staged = ws.mirror / "corrupt_src.txt"
+        corrupt_staged.write_bytes(b"xyz")
+        with jobs.restricted_session_step(ws, {"input_path": "corrupt_src.txt"}):
+            assert corrupt_staged.read_bytes() == b"abc"
+        assert corrupt_staged.read_bytes() == b"abc"
+
+        (root / "corrupt_dir" / "nested").mkdir(parents=True)
+        (root / "corrupt_dir" / "scan.txt").write_bytes(b"abc")
+        with jobs.restricted_session_step(ws, {"input_dir": "corrupt_dir"}) as req:
+            req.publish()
+        with jobs.restricted_session_step(ws, {"input_path": "corrupt_dir/scan.txt"}) as req:
+            req.publish()
+        (ws.mirror / "corrupt_dir" / "scan.txt").write_bytes(b"xyz")
+        with jobs.restricted_session_step(ws, {"output_path": "corrupt_dir/nested/out.txt"}) as req:
+            Path(str(req.arguments["output_path"])).write_bytes(b"tmp")
+        with jobs.restricted_session_step(ws, {"input_path": "corrupt_dir/scan.txt"}) as req:
+            assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+            req.publish()
+        corrupt_dir_staged = ws.mirror / "corrupt_dir" / "scan.txt"
+        corrupt_dir_staged.write_bytes(b"xyz")
+        with jobs.restricted_session_step(ws, {"output_path": "corrupt_dir_out.txt"}):
+            assert corrupt_dir_staged.read_bytes() == b"abc"
+        assert corrupt_dir_staged.read_bytes() == b"abc"
+
+        # Newly created parent directories inside retained directory inputs are removed on rollback.
+        (root / "flat_ret_imgs" / "nested").mkdir(parents=True)
+        (root / "flat_ret_imgs" / "scan.txt").write_bytes(b"abc")
+        with jobs.restricted_session_step(ws, {"input_dir": "flat_ret_imgs"}) as req:
+            retained_flat = Path(str(req.arguments["input_dir"]))
+            assert not (retained_flat / "nested").exists()
+            req.publish()
+        with jobs.restricted_session_step(
+            ws, {"output_path": "flat_ret_imgs/nested/result.txt"},
+        ) as req:
+            Path(str(req.arguments["output_path"])).write_bytes(b"out")
+        assert not (retained_flat / "nested").exists()
+        assert (retained_flat / "scan.txt").read_bytes() == b"abc"
+
+        # Held writable file descriptor to a staged input cannot corrupt its rollback snapshot.
+        (root / "fd_scan.txt").write_bytes(b"abc")
+        with jobs.restricted_session_step(ws, {"input_path": "fd_scan.txt"}) as req:
+            assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+            req.publish()
+        with (
+            (ws.mirror / "fd_scan.txt").open("r+b") as retained_fd,
+            jobs.restricted_session_step(ws, {"output_path": "fd_scan.txt"}),
+        ):
+            retained_fd.seek(0)
+            retained_fd.write(b"xyz")
+            retained_fd.flush()
+        assert (ws.mirror / "fd_scan.txt").read_bytes() == b"abc"
+        with jobs.restricted_session_step(ws, {"input_path": "fd_scan.txt"}) as req:
+            assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+            req.publish()
+
+        with (
+            (ws.mirror / "fd_scan.txt").open("r+b") as retained_fd,
+            jobs.restricted_session_step(ws, {"input_dir": "."}),
+        ):
+            retained_fd.seek(0)
+            retained_fd.write(b"xyz")
+            retained_fd.flush()
+        assert (ws.mirror / "fd_scan.txt").read_bytes() == b"abc"
+        with jobs.restricted_session_step(ws, {"input_path": "fd_scan.txt"}) as req:
+            assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+            req.publish()
+
+        # Concurrent write between cache-hit check and snapshot rejects tainted backup/cache.
+        (root / "race_scan.txt").write_bytes(b"abc")
+        ws_race = jobs.new_session_workspace()
+        try:
+            with jobs.restricted_session_step(ws_race, {"input_path": "race_scan.txt"}) as req:
+                assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+                req.publish()
+            real_snapshot = cast(
+                Callable[[int, os.stat_result, Path], str],
+                vars(restricted)["_snapshot_staged_file"],
+            )
+
+            def snapshot_after_write(fd_num: int) -> Callable[[int, os.stat_result, Path], str]:
+                injected = False
+
+                def wrapped(src_fd: int, info: os.stat_result, backup_dir: Path) -> str:
+                    nonlocal injected
+                    if not injected:
+                        injected = True
+                        os.pwrite(fd_num, b"xyz", 0)
+                    return real_snapshot(src_fd, info, backup_dir)
+
+                return wrapped
+
+            with (
+                (ws_race.mirror / "race_scan.txt").open("r+b") as race_fd,
+                monkeypatch.context() as patch,
+            ):
+                patch.setattr(
+                    restricted, "_snapshot_staged_file", snapshot_after_write(race_fd.fileno()),
+                )
+                with jobs.restricted_session_step(
+                    ws_race, {"input_path": "race_scan.txt"},
+                ) as req:
+                    assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+            assert (ws_race.mirror / "race_scan.txt").read_bytes() == b"abc"
+            with jobs.restricted_session_step(ws_race, {"input_path": "race_scan.txt"}) as req:
+                assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+                req.publish()
+
+            with (
+                (ws_race.mirror / "race_scan.txt").open("r+b") as race_fd,
+                monkeypatch.context() as patch,
+            ):
+                patch.setattr(
+                    restricted, "_snapshot_staged_file", snapshot_after_write(race_fd.fileno()),
+                )
+                with jobs.restricted_session_step(ws_race, {"output_path": "race_out.txt"}):
+                    assert (ws_race.mirror / "race_scan.txt").read_bytes() == b"abc"
+            assert (ws_race.mirror / "race_scan.txt").read_bytes() == b"abc"
+            with jobs.restricted_session_step(ws_race, {"input_path": "race_scan.txt"}) as req:
+                assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+        finally:
+            ws_race.close()
+
+        (root / "race_unrec.txt").write_bytes(b"abc")
+        ws_race_fail = jobs.new_session_workspace()
+        try:
+            with jobs.restricted_session_step(
+                ws_race_fail, {"input_path": "race_unrec.txt"},
+            ) as req:
+                assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+                req.publish()
+            with (
+                (ws_race_fail.mirror / "race_unrec.txt").open("r+b") as unrec_fd,
+                monkeypatch.context() as patch,
+            ):
+                (root / "race_unrec.txt").write_bytes(b"changed")
+                patch.setattr(
+                    restricted, "_snapshot_staged_file", snapshot_after_write(unrec_fd.fileno()),
+                )
+                with (
+                    pytest.raises(restricted.RestrictedPathError, match="cannot be recovered"),
+                    jobs.restricted_session_step(ws_race_fail, {"output_path": "unrec_out.txt"}),
+                ):
+                    pass
+            with (
+                pytest.raises(restricted.RestrictedPathError, match="failed rollback"),
+                jobs.restricted_session_step(ws_race_fail, {"output_path": "unrec_after.txt"}),
+            ):
+                pass
+        finally:
+            ws_race_fail.close()
+
+        (root / "race_one.txt").write_bytes(b"abc")
+        (root / "race_two.txt").write_bytes(b"abc")
+        ws_race_two = jobs.new_session_workspace()
+        try:
+            with jobs.restricted_session_step(ws_race_two, {"input_path": "race_one.txt"}) as req:
+                assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+                req.publish()
+            with jobs.restricted_session_step(ws_race_two, {"input_path": "race_two.txt"}) as req:
+                assert Path(str(req.arguments["input_path"])).read_bytes() == b"abc"
+                req.publish()
+            with (
+                (ws_race_two.mirror / "race_one.txt").open("r+b") as fd_one,
+                monkeypatch.context() as patch,
+            ):
+                snap_calls = 0
+
+                def corrupt_first_on_second_snapshot(
+                    src_fd: int, info: os.stat_result, backup_dir: Path,
+                ) -> str:
+                    nonlocal snap_calls
+                    snap_calls += 1
+                    if snap_calls == 2:
+                        os.pwrite(fd_one.fileno(), b"xyz", 0)
+                    return real_snapshot(src_fd, info, backup_dir)
+
+                patch.setattr(
+                    restricted, "_snapshot_staged_file", corrupt_first_on_second_snapshot,
+                )
+                with jobs.restricted_session_step(
+                    ws_race_two, {"output_path": "race_two_out.txt"},
+                ):
+                    assert (ws_race_two.mirror / "race_one.txt").read_bytes() == b"abc"
+                    assert (ws_race_two.mirror / "race_two.txt").read_bytes() == b"abc"
+            assert (ws_race_two.mirror / "race_one.txt").read_bytes() == b"abc"
+            assert (ws_race_two.mirror / "race_two.txt").read_bytes() == b"abc"
+        finally:
+            ws_race_two.close()
+
+        # 3. Same-session steps serialize while independent session workspaces run concurrently.
+        real_lock_cls = threading.Lock
+        created_locks: list[_TrackedLock] = []
+        waiter_thread: threading.Thread | None = None
+        a2_acquiring = threading.Event()
+
+        class _TrackedLock:
+            def __init__(self) -> None:
+                self._inner = real_lock_cls()
+
+            def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+                if (
+                    waiter_thread is not None
+                    and threading.current_thread() is waiter_thread
+                    and blocking
+                ):
+                    a2_acquiring.set()
+                return self._inner.acquire(blocking, timeout)
+
+            def release(self) -> None:
+                self._inner.release()
+
+            def __enter__(self) -> bool:
+                return self.acquire()
+
+            def __exit__(self, *_exc: object) -> None:
+                self.release()
+
+        def make_tracked_lock() -> _TrackedLock:
+            lock = _TrackedLock()
+            created_locks.append(lock)
+            return lock
+
+        with monkeypatch.context() as lock_patch:
+            lock_patch.setattr(restricted.threading, "Lock", make_tracked_lock)
+            ws_a = jobs.new_session_workspace()
+        step_lock = created_locks[0]
+        ws_b = jobs.new_session_workspace()
+        a_ready = threading.Event()
+        release_a = threading.Event()
+        a2_entered = threading.Event()
+        errors_thread: list[BaseException] = []
+
+        def step_a1() -> None:
+            try:
+                with jobs.restricted_session_step(ws_a, {"output_path": "shared.txt"}) as req:
+                    Path(str(req.arguments["output_path"])).write_bytes(b"step-a1")
+                    a_ready.set()
+                    assert release_a.wait(timeout=5.0)
+                    assert not a2_entered.is_set()
+                    req.publish()
+            except BaseException as exc:  # pragma: no cover
+                errors_thread.append(exc)
+
+        def step_a2() -> None:
+            try:
+                assert a_ready.wait(timeout=2.0)
+                with jobs.restricted_session_step(ws_a, {"output_path": "shared.txt"}) as req:
+                    a2_entered.set()
+                    assert release_a.is_set()
+                    assert Path(str(req.arguments["output_path"])).read_bytes() == b"step-a1"
+                    Path(str(req.arguments["output_path"])).write_bytes(b"step-a2")
+                    req.publish()
+            except BaseException as exc:  # pragma: no cover
+                errors_thread.append(exc)
+
+        t1 = threading.Thread(target=step_a1)
+        t2 = threading.Thread(target=step_a2)
+        waiter_thread = t2
+        t1.start()
+        t2.start()
+        try:
+            assert a_ready.wait(timeout=2.0)
+            assert step_lock.acquire(blocking=False) is False
+            assert a2_acquiring.wait(timeout=2.0)
+            with jobs.restricted_session_step(ws_b, {"output_path": "independent.txt"}) as req_b:
+                Path(str(req_b.arguments["output_path"])).write_bytes(b"ws-b")
+                req_b.publish()
+            assert (root / "independent.txt").read_bytes() == b"ws-b"
+            assert not a2_entered.is_set()
+        finally:
+            release_a.set()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+            ws_a.close()
+            ws_b.close()
+        assert step_lock.acquire(blocking=False)
+        step_lock.release()
+        assert not errors_thread
+        assert a2_entered.is_set()
+        assert (root / "shared.txt").read_bytes() == b"step-a2"
+    finally:
+        jobs.close()

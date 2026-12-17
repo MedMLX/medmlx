@@ -166,3 +166,55 @@ def test_clinical_derived_axial_and_adc_admission_rules(tmp_path: Path) -> None:
     for idx in range(5, 11):
         row = rows[f"1.2.1.{idx}"]
         assert row["image_input"] is None and row["review"] and row["suggested_path"] is None
+
+
+def test_contrast_and_sequence_disambiguation_guards(tmp_path: Path) -> None:
+    # Ambiguous minus-C descriptions must trigger review rather than t1ce.
+    _series(tmp_path, 1, "MR", "T1-C")
+    _series(tmp_path, 2, "MR", "T1 -C")
+    # Cervical spine "C-SPINE" / "C SPINE" must stay unenhanced T1, never t1ce.
+    _series(tmp_path, 3, "MR", "SAG T1 C-SPINE")
+    _series(tmp_path, 4, "MR", "AX T1 C SPINE")
+    # Procedure/surgical timing words must not infer IV contrast.
+    _series(tmp_path, 5, "CT", "CT Abdomen Post-Op")
+    _series(tmp_path, 6, "CT", "CT Abdomen Pre-Op")
+    _series(tmp_path, 7, "CT", "CT Liver Pre-ablation")
+    _series(tmp_path, 8, "CT", "CT Liver Post-ablation")
+    _series(tmp_path, 9, "CT", "CT Lung Post-biopsy")
+    _series(tmp_path, 10, "CT", "CT Abdomen Post-Op Portal Venous")
+    # w/o and w/ normalize cleanly before stripping slashes.
+    _series(tmp_path, 11, "CT", "CT Abdomen w/o contrast")
+    _series(tmp_path, 12, "CT", "CT Abdomen w/ contrast")
+    _series(tmp_path, 13, "CT", "CT Abdomen w/ and w/o contrast")
+    # PET admission bypasses CT/MR multiphase contrast rejection.
+    _series(tmp_path, 14, "PT", "PET multiphase", Units="GML")
+    _series(tmp_path, 15, "MR", "AX T1 C_SPINE")
+    _series(tmp_path, 16, "MR", "T1_C_SPINE")
+    # Combined with/without descriptions must never resolve to one contrast state.
+    _series(tmp_path, 17, "CT", "CT Abdomen W & W/O Contrast")
+    _series(tmp_path, 18, "CT", "CT Abdomen W+WO Contrast")
+    _series(tmp_path, 19, "CT", "CT Abdomen w/o & w/ contrast")
+    _series(tmp_path, 20, "MR", "AX T1 W&W/O CONTRAST", ContrastBolusAgent="Gadolinium")
+    _series(tmp_path, 21, "CT", "CT Abdomen with/without contrast")
+    # A later "w/" that does not refer to contrast keeps the noncontrast reading.
+    _series(tmp_path, 22, "CT", "CT Abdomen w/o contrast w/ 3D recon")
+
+    rows = {row["series_uid"]: row for row in medmlx.list_dicom_series(tmp_path)}
+    for number in (1, 2, 13, 17, 18, 19, 20, 21):
+        row = rows[f"1.2.1.{number}"]
+        assert row["image_input"] is None and row["review"]
+    for uid in ("1.2.1.3", "1.2.1.4", "1.2.1.15", "1.2.1.16"):
+        assert rows[uid]["image_input"] == {"modality": "MRI", "sequence": "t1"}
+    for uid in ("1.2.1.5", "1.2.1.6", "1.2.1.7", "1.2.1.8", "1.2.1.9"):
+        assert rows[uid]["image_input"] == {"modality": "CT", "units": "HU"}
+    assert rows["1.2.1.10"]["image_input"] == {
+        "modality": "CT", "units": "HU", "contrast": "enhanced", "phase": "portal_venous",
+    }
+    for uid in ("1.2.1.11", "1.2.1.22"):
+        assert rows[uid]["image_input"] == {
+            "modality": "CT", "units": "HU", "contrast": "noncontrast",
+        }
+    assert rows["1.2.1.12"]["image_input"] == {
+        "modality": "CT", "units": "HU", "contrast": "enhanced",
+    }
+    assert rows["1.2.1.14"]["image_input"] == {"modality": "PET", "units": "SUV"}

@@ -406,6 +406,39 @@ def test_strided_chunks_match_full_anisotropic_convolution(stride: int, transpos
     )
 
 
+@pytest.mark.parametrize(
+    ("length", "splits", "stride", "transposed"),
+    [
+        (12, 6, 1, False),
+        (12, 6, 2, False),
+        (12, 6, 2, True),
+        (10, 2, 2, False),
+        (9, 3, 2, True),
+    ],
+)
+def test_split_conv_matches_full_when_split_size_is_smaller_than_overlap(
+    length: int, splits: int, stride: int, transposed: bool,
+) -> None:
+    values = mx.reshape(mx.arange(length * 8 * 6, dtype=mx.float32), (1, 1, length, 8, 6))
+    weight = mx.ones((1, 1, 3, 3, 3))
+
+    def convolve(num_splits: int) -> mx.array:
+        if transposed:
+            return ops.split_conv_transpose3d_ncdhw(
+                values, weight, None, padding=1, output_padding=stride - 1, stride=stride,
+                num_splits=num_splits, dim_split=0, mx=_MX,
+            )
+        return ops.split_conv3d_ncdhw(
+            values, weight, None, padding=1, stride=stride, num_splits=num_splits, dim_split=0,
+            mx=_MX,
+        )
+
+    np.testing.assert_array_equal(
+        np.asarray(convolve(splits), dtype=np.float32),
+        np.asarray(convolve(1), dtype=np.float32),
+    )
+
+
 def test_precision_layers_returns_identical_classes_across_call_forms() -> None:
     from importlib import import_module
 
@@ -414,4 +447,60 @@ def test_precision_layers_returns_identical_classes_across_call_forms() -> None:
         precision_tiers.precision_layers()
         is precision_tiers.precision_layers(mx=_MX)
         is precision_tiers.precision_layers(nn, mx=_MX)
+    )
+
+
+@pytest.mark.parametrize("dim_split", [0, 1, 2])
+@pytest.mark.parametrize("output_padding", [0, 1])
+def test_split_conv_transpose3d_matches_unsplit_across_all_axes(
+    dim_split: int, output_padding: int,
+) -> None:
+    rng = np.random.default_rng(17 + dim_split * 3 + output_padding)
+    values = mx.array(rng.standard_normal((1, 2, 8, 6, 4), dtype=np.float32))
+    weight = mx.array(rng.standard_normal((2, 2, 3, 3, 3), dtype=np.float32))
+    bias = mx.array(rng.standard_normal((2,), dtype=np.float32))
+    unsplit = ops.conv_transpose3d_ncdhw(
+        values, weight, bias, padding=1, output_padding=output_padding, stride=2, mx=_MX,
+    )
+    splits = 4 if dim_split == 0 else 2
+    split_out = ops.split_conv_transpose3d_ncdhw(
+        values, weight, bias, padding=1, output_padding=output_padding, stride=2,
+        num_splits=splits, dim_split=dim_split, mx=_MX,
+    )
+    assert tuple(split_out.shape) == tuple(unsplit.shape)
+    np.testing.assert_allclose(
+        np.asarray(split_out, dtype=np.float32),
+        np.asarray(unsplit, dtype=np.float32),
+        rtol=1e-5, atol=1e-5,
+    )
+
+
+@pytest.mark.parametrize("kernel_shape", [(3, 1, 3), (1, 3, 3)])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_split_conv_odd_stride2_and_asymmetric_kernels_match_unsplit(
+    kernel_shape: tuple[int, int, int], transposed: bool,
+) -> None:
+    rng = np.random.default_rng(41)
+    values = mx.array(rng.standard_normal((1, 2, 9, 9, 6), dtype=np.float32))
+    weight = mx.array(rng.standard_normal((2, 2, *kernel_shape), dtype=np.float32))
+    dim_split = 0 if kernel_shape[0] == 3 else 1
+    if transposed:
+        unsplit = ops.conv_transpose3d_ncdhw(
+            values, weight, None, padding=1, output_padding=1, stride=2, mx=_MX,
+        )
+        split_out = ops.split_conv_transpose3d_ncdhw(
+            values, weight, None, padding=1, output_padding=1, stride=2,
+            num_splits=3, dim_split=dim_split, mx=_MX,
+        )
+    else:
+        unsplit = ops.conv3d_ncdhw(values, weight, None, padding=1, stride=2, mx=_MX)
+        split_out = ops.split_conv3d_ncdhw(
+            values, weight, None, padding=1, stride=2,
+            num_splits=3, dim_split=dim_split, mx=_MX,
+        )
+    assert tuple(split_out.shape) == tuple(unsplit.shape)
+    np.testing.assert_allclose(
+        np.asarray(split_out, dtype=np.float32),
+        np.asarray(unsplit, dtype=np.float32),
+        rtol=1e-5, atol=1e-5,
     )

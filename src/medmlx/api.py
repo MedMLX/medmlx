@@ -1237,8 +1237,9 @@ def check_run_arguments(
     download first. A true ``run_ready`` does not prove that the weights and
     images are compatible.
 
-    Input/weight parameters ending in ``_path``, ``_paths``, ``_dir`` or ``_dirs``
-    are checked for existence; output parameters are excluded. NIfTI inputs
+    Input/weight parameters ending in ``_path``, ``_paths``, ``_dir``, ``_dirs``,
+    ``_directory`` or ``_directories`` are checked for existence; output parameters
+    are excluded. NIfTI inputs
     (``.nii``, ``.nii.gz``) have their headers read. Named channels declared
     on a shared grid must have matching shapes and affines. A name the runner lacks,
     ``root`` included, sets ``arguments_valid=False`` instead of raising.
@@ -1334,7 +1335,7 @@ def _check_paths(arguments: dict[str, object], root: Path) -> list[PathCheck]:
     for name, value in arguments.items():
         if value is None or name.startswith("output") or not is_path_key(name):
             continue
-        plural = name.endswith(("_paths", "_dirs", "_files"))
+        plural = name.endswith(("_paths", "_dirs", "_directories", "_files"))
         if plural:
             if not isinstance(value, list | tuple | dict):
                 raise ValueError(f"{name} must be a list of paths or map names to paths")
@@ -1346,7 +1347,11 @@ def _check_paths(arguments: dict[str, object], root: Path) -> list[PathCheck]:
                 raise ValueError(f"{name} must contain non-empty paths")
             path = Path(item).expanduser()
             path = (root / path).resolve() if not path.is_absolute() else path.resolve()
-            available = path.is_dir() if name.endswith(("_dir", "_dirs")) else path.exists()
+            available = (
+                path.is_dir()
+                if name.endswith(("_dir", "_dirs", "_directory", "_directories"))
+                else path.exists()
+            )
             checks.append({"parameter": name, "path": path.as_posix(), "available": available})
     return checks
 
@@ -1573,7 +1578,8 @@ def paths_outside(arguments: dict[str, JsonValue], root: Path) -> list[str]:
     """Return argument paths, outputs included, that resolve outside ``root``.
 
     Checks path-named arguments (``*_path``, ``*_paths``, ``*_dir``, ``*_dirs``,
-    ``*_file``, ``*_files``, ``mask``, ``checkpoint``) at any nesting depth, resolving
+    ``*_directory``, ``*_directories``, ``*_file``, ``*_files``, ``mask``, ``checkpoint``)
+    at any nesting depth, resolving
     symlinks and stripping whitespace before comparing against ``root``.
     """
     root = root.resolve()

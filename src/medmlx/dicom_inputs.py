@@ -36,6 +36,11 @@ _SEQUENCES = {
     "diffusion": r"\b(?:diffusion|dwi)\b",
     "adc": r"\b(?:adc|apparent diffusion coefficient)\b",
 }
+_NON_CONTRAST_TIMING = (
+    r"(?:op|operative|surgical|surgery|ablation|biopsy|procedure|procedural|treatment|"
+    r"therapy|chemo|radiation|resection|transplant|embolization|tace|tare|rfa|mwa|cryo|"
+    r"drainage|stent|intervention|interventional)"
+)
 _EXCLUDED_IMAGE_TYPES = frozenset({
     "LOCALIZER", "SECONDARY", "SCOUT", "TOPOGRAM", "SURVEY", "MIP", "MPR", "SUBTRACTION",
     "REFORMATTED", "PROJECTION IMAGE", "SCREEN SAVE",
@@ -52,10 +57,16 @@ def _items(header: Dataset, key: str) -> Sequence[Dataset]:
 
 def _contrast(header: Dataset, text: str, image: ImageInput) -> None:
     phases = {name for name, pattern in _PHASES.items() if re.search(pattern, text)}
-    pre = bool(re.search(r"\b(?:non ?contrast|unenhanced|(?:without|no|wo) (?:iv )?contrast|"
-                         r"pre(?:contrast)?|ncct|t1pre)\b", text))
-    post = bool(re.search(r"\b(?:post(?:contrast)?|enhanced|with (?:iv )?contrast|cect|"
-                          r"t1(?:ce|c|gd|post)|t1 (?:ce|gd|c))\b", text))
+    pre = bool(re.search(
+        rf"\b(?:non ?contrast|unenhanced|(?:without|no|wo) (?:iv )?contrast|"
+        rf"precontrast|pre(?! {_NON_CONTRAST_TIMING}\b)|ncct|t1pre)\b",
+        text,
+    ))
+    post = bool(re.search(
+        rf"\b(?:postcontrast|post(?! {_NON_CONTRAST_TIMING}\b)|enhanced|with (?:iv )?contrast|"
+        rf"cect|t1(?:ce|c|gd|post)|t1 (?:ce|gd|c))\b",
+        text,
+    ))
     for item in (header, *_items(header, "ContrastBolusUsageSequence")):
         phase = _text(item, "ContrastBolusAgentPhase").lower()
         if phase == "pre_contrast":
@@ -150,7 +161,10 @@ def _image(header: Dataset) -> ImageInput:
         raise ValueError("Automatic matching supports classic single-frame CT, MR and PT images")
     types = _image_types(header)
     raw = _text(header, "SeriesDescription").lower()
-    text = re.sub(r"[^a-z0-9]+", " ", raw).strip()
+    cleaned_raw = re.sub(r"(?<![a-z0-9])c[\s_-]+spine(?![a-z0-9])", "cervical spine", raw)
+    cleaned_text = re.sub(r"\bw\s*/\s*o\b", " without ", cleaned_raw)
+    cleaned_text = re.sub(r"\bw\s*/(?=\s|[a-z0-9]|$)", " with ", cleaned_text)
+    text = re.sub(r"[^a-z0-9]+", " ", cleaned_text).strip()
     text = re.sub(r"\bnon enhanced\b", "unenhanced", text)
     excluded = r"\b(?:locali[sz]er|scout|topogram|survey|mip|mpr|subtraction)\b"
     if any(token in _EXCLUDED_IMAGE_TYPES for token in types) or re.search(excluded, text):
@@ -167,10 +181,15 @@ def _image(header: Dataset) -> ImageInput:
     if modality == "PT":
         _pet(header, image)
         return image
-    mixed = r"\bw\s*/?\s*(?:and\s+)?w/?o\b|\bwith (?:and )?without\b|\bmulti[ -]?phase\b"
-    if re.search(mixed, raw):
+    # Match normalized text so every separator ("W & W/O", "w+wo") is caught before
+    # _contrast reads the trailing "without contrast" as a noncontrast acquisition.
+    mixed = (
+        r"\b(?:with|w) (?:iv )?(?:and )?(?:without|wo)\b|"
+        r"\b(?:without|wo) (?:iv )?(?:and )?(?:with|w)\b|\bww ?o\b|\bmulti ?phase\b"
+    )
+    if re.search(mixed, text):
         raise ValueError("Mixed contrast description")
-    if re.search(r"\b(?:t1\s*)?c\s*-(?:\s|$)|\bpost (?:op|operative|surgical|surgery)\b", raw):
+    if re.search(r"\bt1\s*-\s*c\b|(?:^|[\s,(/])-\s*c\b|\b(?:t1\s*)?c\s*-(?:\s|$)", cleaned_raw):
         raise ValueError("Ambiguous contrast description")
     _contrast(header, text, image)
     if modality == "MR":

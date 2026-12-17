@@ -13,8 +13,10 @@ import nibabel as nib
 import numpy as np
 import pytest
 from mcp import Client
+from pydicom.dataelem import RawDataElement
 from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.filereader import dcmread
+from pydicom.tag import Tag
 from pydicom.uid import (
     CTImageStorage,
     EnhancedCTImageStorage,
@@ -836,3 +838,287 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
     case_rep = case.export_dicom_seg("mask", small_dir, tmp_path / "case_seg.dcm")
     assert case_rep["algorithm_type"] == "AUTOMATIC"
     assert _read_seg(tmp_path / "case_seg.dcm").ManufacturerModelName == "labelled"
+
+
+def test_snomed_coding_brain_ventricles_pathology_and_cartilage(tmp_path: Path) -> None:
+    ct_dir = tmp_path / "snomed_ct"
+    _write_ct_stack(ct_dir, num_slices=2, rows=6, cols=6, slice_spacing=2.0)
+    ct_nii = tmp_path / "snomed_ct.nii.gz"
+    medmlx.convert_dicom(ct_dir, ct_nii)
+    ct_img = nib.load(ct_nii)
+    assert isinstance(ct_img, nib.Nifti1Image) and ct_img.affine is not None
+
+    label_names = {
+        1: "lateral_ventricle_left",
+        2: "ventricle_frontal_horn_right",
+        3: "third_ventricle",
+        4: "fourth_ventricle",
+        5: "brain_ventricle",
+        6: "left_ventricle",
+        7: "lung_adenocarcinoma",
+        8: "lung_abnormality",
+        9: "infiltrate",
+        10: "consolidation",
+        11: "costal_cartilages",
+    }
+    mask = np.zeros((6, 6, 2), dtype=np.uint8)
+    for idx, val in enumerate(label_names):
+        mask[idx % 6, idx // 6, 0] = val
+    mask_path = tmp_path / "snomed_mask.nii.gz"
+    nib.save(nib.Nifti1Image(mask, ct_img.affine), mask_path)
+    report = medmlx.export_dicom_seg(
+        mask_path, ct_dir, tmp_path / "snomed.dcm", labels=label_names,
+    )
+    by_name = {seg["name"]: seg for seg in report["segments"]}
+    lat_left = by_name["lateral_ventricle_left"]
+    assert (lat_left["type_code"], lat_left["laterality"]) == ("66720007", "Left")
+    frontal_right = by_name["ventricle_frontal_horn_right"]
+    assert (frontal_right["type_code"], frontal_right["laterality"]) == ("66720007", "Right")
+    assert by_name["third_ventricle"]["type_code"] == "49841001"
+    assert by_name["fourth_ventricle"]["type_code"] == "35918002"
+    assert by_name["brain_ventricle"]["type_code"] == "35764002"
+    lv = by_name["left_ventricle"]
+    assert (lv["type_code"], lv["laterality"]) == ("87878005", None)
+    assert by_name["lung_adenocarcinoma"]["type_code"] == "108369006"
+    for name in ("lung_abnormality", "infiltrate", "consolidation"):
+        assert by_name[name]["type_code"] == "49755003"
+    assert by_name["costal_cartilages"]["type_code"] == "309312004"
+
+
+def test_export_tolerates_malformed_unrelated_source_elements(tmp_path: Path) -> None:
+    ct_dir = tmp_path / "malformed_ct"
+    _write_ct_stack(ct_dir, num_slices=2, rows=6, cols=6, slice_spacing=2.0)
+    ct_nii = tmp_path / "malformed_ct.nii.gz"
+    medmlx.convert_dicom(ct_dir, ct_nii)
+    ct_img = nib.load(ct_nii)
+    assert isinstance(ct_img, nib.Nifti1Image) and ct_img.affine is not None
+    mask = np.zeros((6, 6, 2), dtype=np.uint8)
+    mask[2, 3, 1] = 1
+    mask_path = tmp_path / "malformed_mask.nii.gz"
+    nib.save(nib.Nifti1Image(mask, ct_img.affine), mask_path)
+
+    # Non-numeric KVP (DS) and a private FD whose length is not a multiple of eight bytes.
+    kvp, private = Tag(0x0018, 0x0060), Tag(0x0011, 0x1010)
+    for path in ct_dir.glob("*.dcm"):
+        ds = dcmread(path)
+        ds[kvp] = RawDataElement(kvp, "DS", 4, b"N/A ", 0, False, True)
+        ds[private] = RawDataElement(private, "FD", 4, bytes(4), 0, False, True)
+        ds.save_as(path, enforce_file_format=True)
+
+    report = medmlx.export_dicom_seg(
+        mask_path, ct_dir, tmp_path / "malformed.dcm", labels={1: "liver"},
+    )
+    assert report["seg_frames"] == 1
+    assert np.argwhere(dcmread(tmp_path / "malformed.dcm").pixel_array > 0).tolist() == [[3, 2]]
+
+
+def test_export_shuffled_iop_drift_classic_and_perframe_enhanced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import copy
+
+    import pydicom.filereader as filereader
+    from pydicom.dataset import FileDataset
+
+    real_dcmread = filereader.dcmread
+    observed_reads: list[tuple[FileDataset, FileDataset]] = []
+
+    def tracking_dcmread(
+        fp: str | Path,
+        *,
+        specific_tags: list[str] | None = None,
+        stop_before_pixels: bool = False,
+    ) -> FileDataset:
+        if specific_tags is not None:
+            return real_dcmread(
+                fp, specific_tags=specific_tags, stop_before_pixels=stop_before_pixels,
+            )
+        ds = real_dcmread(fp, stop_before_pixels=stop_before_pixels)
+        observed_reads.append((ds, copy.deepcopy(ds)))
+        return ds
+
+    # 1. Shuffled classic stack with 1e-7 IOP drift and disagreeing SpacingBetweenSlices=5.0.
+    shuffled_dir = tmp_path / "shuffled_classic"
+    _st, _sr, _fr, sop_uids = _write_ct_stack(
+        shuffled_dir, num_slices=4, rows=6, cols=8, row_spacing=0.8, col_spacing=1.2,
+        slice_spacing=2.5, include_thickness=False,
+    )
+    ct_path = tmp_path / "shuffled_ct.nii.gz"
+    medmlx.convert_dicom(shuffled_dir, ct_path)
+    ct_img = nib.load(ct_path)
+    assert isinstance(ct_img, nib.Nifti1Image) and ct_img.affine is not None
+
+    loaded_slices = [dcmread(shuffled_dir / f"slice-{idx:03d}.dcm") for idx in range(4)]
+    for path in shuffled_dir.glob("*.dcm"):
+        path.unlink()
+    reordered = [2, 0, 3, 1]
+    for disk_idx, src_idx in enumerate(reordered):
+        ds = loaded_slices[src_idx]
+        ds.InstanceNumber = disk_idx + 1
+        iop = [float(v) for v in ds.ImageOrientationPatient]
+        iop[0] += src_idx * 1e-7
+        ds.ImageOrientationPatient = iop
+        ds.SpacingBetweenSlices = "5.0"
+        ds.save_as(shuffled_dir / f"unsorted-{disk_idx:03d}.dcm", enforce_file_format=True)
+
+    # Place one asymmetric voxel in noncentral slice k=2 at NIfTI (col=6, row=1, slice=2).
+    mask_classic = np.zeros((8, 6, 4), dtype=np.uint8)
+    mask_classic[6, 1, 2] = 1
+    ras_classic = (ct_img.affine @ np.array([6.0, 1.0, 2.0, 1.0], dtype=np.float64))[:3]
+    lps_classic = np.array([-ras_classic[0], -ras_classic[1], ras_classic[2]], dtype=np.float64)
+    classic_mask_path = tmp_path / "shuffled_mask.nii.gz"
+    nib.save(nib.Nifti1Image(mask_classic, ct_img.affine), classic_mask_path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(filereader, "dcmread", tracking_dcmread)
+        classic_report = medmlx.export_dicom_seg(
+            classic_mask_path, shuffled_dir, tmp_path / "shuffled.dcm", labels={1: "liver"},
+        )
+    assert len(observed_reads) == 4
+    for actual_ds, before_ds in observed_reads:
+        assert list(actual_ds.ImageOrientationPatient) == list(before_ds.ImageOrientationPatient)
+        assert list(actual_ds.PixelSpacing) == list(before_ds.PixelSpacing)
+        assert str(actual_ds.SpacingBetweenSlices) == str(before_ds.SpacingBetweenSlices)
+    observed_reads.clear()
+
+    assert classic_report["seg_frames"] == 1
+    classic_seg_ds = dcmread(tmp_path / "shuffled.dcm")
+    classic_seg = hd.seg.Segmentation.from_dataset(classic_seg_ds)
+    assert int(classic_seg.NumberOfFrames) == 1
+    c_shared = classic_seg_ds.SharedFunctionalGroupsSequence[0]
+    c_pm = c_shared.PixelMeasuresSequence[0]
+    c_po = c_shared.PlaneOrientationSequence[0]
+    c_fg = classic_seg_ds.PerFrameFunctionalGroupsSequence[0]
+    c_pos = np.array([float(v) for v in c_fg.PlanePositionSequence[0].ImagePositionPatient])
+    c_iop = np.array([float(v) for v in c_po.ImageOrientationPatient])
+    c_ps = [float(v) for v in c_pm.PixelSpacing]
+    assert c_ps == pytest.approx([0.8, 1.2])
+    assert float(c_pm.SpacingBetweenSlices) == pytest.approx(2.5)
+    assert (
+        str(c_fg.DerivationImageSequence[0].SourceImageSequence[0].ReferencedSOPInstanceUID)
+        == sop_uids[2]
+    )
+    assert np.allclose(
+        c_pos, [float(v) for v in loaded_slices[2].ImagePositionPatient], atol=1e-4,
+    )
+    coords_c = np.argwhere(classic_seg_ds.pixel_array > 0)
+    assert coords_c.tolist() == [[1, 6]]
+    p_seg_c = c_pos + coords_c[0, 0] * c_ps[0] * c_iop[3:6] + coords_c[0, 1] * c_ps[1] * c_iop[:3]
+    np.testing.assert_allclose(p_seg_c, lps_classic, atol=1e-4)
+
+    # 2. Shuffled enhanced multi-frame DICOM carrying PixelMeasures & PlaneOrientation per frame.
+    enh_dir = tmp_path / "per_frame_enhanced"
+    _es, _esr, _efr, enh_sop = _write_enhanced_ct(enh_dir, num_frames=4)
+    enh_dcm = enh_dir / "enhanced.dcm"
+    base_enh = dcmread(enh_dcm)
+    frame_pixels = np.stack(
+        [np.full((8, 10), (k + 1) * 100, dtype=np.int16) for k in range(4)], axis=0,
+    )
+    base_enh.PixelData = frame_pixels.tobytes()
+    base_enh.save_as(enh_dcm, enforce_file_format=True)
+
+    enh_ct = tmp_path / "perframe_ct.nii.gz"
+    medmlx.convert_dicom(enh_dir, enh_ct)
+    enh_img = nib.load(enh_ct)
+    assert isinstance(enh_img, nib.Nifti1Image) and enh_img.affine is not None
+    assert int(np.asarray(enh_img.dataobj)[7, 2, 2].item()) == 300
+
+    enh_ds = dcmread(enh_dcm)
+    sfg = enh_ds.SharedFunctionalGroupsSequence[0]
+    pm_proto = sfg.PixelMeasuresSequence[0]
+    po_proto = sfg.PlaneOrientationSequence[0]
+    del enh_ds.SharedFunctionalGroupsSequence
+    shuffle_order = [2, 0, 3, 1]
+    shuffled_frames: list[Dataset] = []
+    # Reorder both functional groups and PixelData frames [2, 0, 3, 1] (z=4.0 at frame 1).
+    for idx, src_idx in enumerate(shuffle_order):
+        frame = enh_ds.PerFrameFunctionalGroupsSequence[src_idx]
+        pm_copy = Dataset()
+        pm_copy.PixelSpacing = list(pm_proto.PixelSpacing)
+        pm_copy.SliceThickness = float(pm_proto.SliceThickness)
+        pm_copy.SpacingBetweenSlices = "9.0"
+        po_copy = Dataset()
+        iop = [float(v) for v in po_proto.ImageOrientationPatient]
+        iop[0] += idx * 1e-7
+        po_copy.ImageOrientationPatient = iop
+        frame.PixelMeasuresSequence = [pm_copy]
+        frame.PlaneOrientationSequence = [po_copy]
+        shuffled_frames.append(frame)
+    enh_ds.PerFrameFunctionalGroupsSequence = shuffled_frames
+    enh_ds.PixelData = frame_pixels[shuffle_order].tobytes()
+    enh_ds.save_as(enh_dcm, enforce_file_format=True)
+
+    # Single asymmetric noncentral voxel at NIfTI (col=7, row=2, slice=2 -> z=4.0 / frame 1).
+    enh_mask = np.zeros((10, 8, 4), dtype=np.uint8)
+    enh_mask[7, 2, 2] = 1
+    ras_enh = (enh_img.affine @ np.array([7.0, 2.0, 2.0, 1.0], dtype=np.float64))[:3]
+    lps_enh = np.array([-ras_enh[0], -ras_enh[1], ras_enh[2]], dtype=np.float64)
+    enh_mask_path = tmp_path / "perframe_mask.nii.gz"
+    nib.save(nib.Nifti1Image(enh_mask, enh_img.affine), enh_mask_path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(filereader, "dcmread", tracking_dcmread)
+        enh_report = medmlx.export_dicom_seg(
+            enh_mask_path, enh_dir, tmp_path / "perframe_seg.dcm", labels={1: "spleen"},
+        )
+    assert len(observed_reads) == 1
+    actual_enh, enh_before = observed_reads[0]
+    assert "SharedFunctionalGroupsSequence" not in actual_enh
+    assert len(actual_enh.PerFrameFunctionalGroupsSequence) == len(
+        enh_before.PerFrameFunctionalGroupsSequence
+    )
+    for orig_fg, after_fg in zip(
+        enh_before.PerFrameFunctionalGroupsSequence,
+        actual_enh.PerFrameFunctionalGroupsSequence,
+        strict=True,
+    ):
+        assert "PlaneOrientationSequence" in after_fg and "PixelMeasuresSequence" in after_fg
+        assert (
+            after_fg.PlaneOrientationSequence[0].ImageOrientationPatient
+            == orig_fg.PlaneOrientationSequence[0].ImageOrientationPatient
+        )
+
+    assert enh_report["seg_frames"] == 1
+    enh_seg_ds = dcmread(tmp_path / "perframe_seg.dcm")
+    enh_seg = hd.seg.Segmentation.from_dataset(enh_seg_ds)
+    assert int(enh_seg.NumberOfFrames) == 1
+    e_shared = enh_seg_ds.SharedFunctionalGroupsSequence[0]
+    e_pm = e_shared.PixelMeasuresSequence[0]
+    e_po = e_shared.PlaneOrientationSequence[0]
+    e_fg = enh_seg_ds.PerFrameFunctionalGroupsSequence[0]
+    e_src = e_fg.DerivationImageSequence[0].SourceImageSequence[0]
+    e_pos = np.array([float(v) for v in e_fg.PlanePositionSequence[0].ImagePositionPatient])
+    e_iop = np.array([float(v) for v in e_po.ImageOrientationPatient])
+    e_ps = [float(v) for v in e_pm.PixelSpacing]
+    assert str(e_src.ReferencedSOPInstanceUID) == enh_sop
+    assert int(e_src.ReferencedFrameNumber) == 1
+    assert e_ps == pytest.approx([0.75, 1.25])
+    assert float(e_pm.SpacingBetweenSlices) == pytest.approx(2.0)
+    expected_frame_ipp = [
+        float(v)
+        for v in enh_before.PerFrameFunctionalGroupsSequence[0]
+        .PlanePositionSequence[0]
+        .ImagePositionPatient
+    ]
+    assert np.allclose(e_pos, expected_frame_ipp, atol=1e-4)
+    coords_e = np.argwhere(enh_seg_ds.pixel_array > 0)
+    assert coords_e.tolist() == [[2, 7]]
+    p_seg_e = e_pos + coords_e[0, 0] * e_ps[0] * e_iop[3:6] + coords_e[0, 1] * e_ps[1] * e_iop[:3]
+    np.testing.assert_allclose(p_seg_e, lps_enh, atol=1e-4)
+    shuffled_src = dcmread(enh_dcm)
+    assert int(
+        shuffled_src.pixel_array[
+            int(e_src.ReferencedFrameNumber) - 1, int(coords_e[0, 0]), int(coords_e[0, 1]),
+        ]
+    ) == 300
+
+    # 3. Differing per-frame PixelSpacing in enhanced DICOM is rejected.
+    bad_enh_ds = dcmread(enh_dcm)
+    bad_enh_ds.PerFrameFunctionalGroupsSequence[1].PixelMeasuresSequence[0].PixelSpacing = [
+        1.5, 1.5,
+    ]
+    bad_enh_ds.save_as(enh_dcm, enforce_file_format=True)
+    with pytest.raises(ValueError, match="PixelSpacing or ImageOrientationPatient varies"):
+        medmlx.export_dicom_seg(
+            enh_mask_path, enh_dir, tmp_path / "bad_perframe_seg.dcm", labels={1: "spleen"},
+        )

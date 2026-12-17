@@ -180,8 +180,9 @@ def _classify_label(name: str | None) -> _LabelSemantics:
     if words & {"nodule", "nodules"}:
         return (_CAT_ABNORMAL, ("27925004", "Nodule"), laterality)
     if words & {
-        "tumor", "tumour", "tumors", "tumours", "cancer", "carcinoma", "hcc", "pdac",
-        "gbm", "glioma", "metastasis", "metastases", "sarcoma", "melanoma", "lymphoma",
+        "tumor", "tumour", "tumors", "tumours", "cancer", "carcinoma", "adenocarcinoma",
+        "adenocarcinomas", "hcc", "pdac", "gbm", "glioma", "metastasis", "metastases",
+        "sarcoma", "melanoma", "lymphoma",
     }:
         return (_CAT_ABNORMAL, ("108369006", "Tumor"), laterality)
     if words & {"neoplasm", "neoplasms"}:
@@ -190,6 +191,11 @@ def _classify_label(name: str | None) -> _LabelSemantics:
         return (_CAT_ABNORMAL, ("4147007", "Mass"), laterality)
     if words & {"lesion", "lesions"}:
         return (_CAT_ABNORMAL, ("52988006", "Lesion"), laterality)
+    if words & {
+        "abnormality", "abnormalities", "infiltrate", "infiltrates",
+        "consolidation", "consolidations",
+    }:
+        return (_CAT_ABNORMAL, ("49755003", "Morphologically Abnormal Structure"), laterality)
 
     # Compound labels joined with "and" (e.g. portal_vein_and_splenic_vein) fall back
     # to a broader valid parent concept rather than dropping one of the combined structures.
@@ -201,6 +207,19 @@ def _classify_label(name: str | None) -> _LabelSemantics:
         if words & {"vessel", "vessels", "vascular", "vein", "veins", "artery", "arteries"}:
             return (_CAT_STRUCTURE, ("59820001", "Blood Vessel"), laterality)
         return (_CAT_STRUCTURE, _CAT_STRUCTURE, laterality)
+
+    # Cerebral ventricles must precede cardiac ventricles so brain/ventricle labels stay cerebral.
+    if words & {"ventricle", "ventricles"} and not (words & {"heart", "cardiac", "myocardium"}):
+        if words & {"third", "3rd"}:
+            return (_CAT_STRUCTURE, ("49841001", "Third ventricle"), None)
+        if words & {"fourth", "4th"}:
+            return (_CAT_STRUCTURE, ("35918002", "Fourth Ventricle"), None)
+        if words & {
+            "lateral", "horn", "horns", "trigone", "frontal", "occipital", "temporal", "body",
+        }:
+            return (_CAT_STRUCTURE, ("66720007", "Lateral Ventricle"), laterality)
+        if words & {"cerebral", "brain"}:
+            return (_CAT_STRUCTURE, ("35764002", "Brain ventricle"), laterality)
 
     # Cardiac chambers and myocardium encode sidedness in their anatomy rather than as
     # paired-organ laterality modifiers.
@@ -317,6 +336,8 @@ def _classify_label(name: str | None) -> _LabelSemantics:
         return (_CAT_TISSUE, ("71616004", "Muscle"), laterality)
     if words & {"fat", "adipose", "sat", "vat"}:
         return (_CAT_TISSUE, ("55603005", "Fat"), laterality)
+    if words & {"cartilage", "cartilages"}:
+        return (_CAT_TISSUE, ("309312004", "Cartilage"), laterality)
     if words & {"bone", "bones", "skeleton", "costal"}:
         return (_CAT_TISSUE, ("272673000", "Bone"), laterality)
     return (_CAT_STRUCTURE, _CAT_STRUCTURE, laterality)
@@ -681,6 +702,13 @@ def _load_source_stack(folder: Path, series_uid: str | None) -> _SourceStack:
     col_cos = ref_iop[3:6]
     slice_step: NDArray[np.float64] | None = None
     if num_slices >= 2:
+        normal = np.cross(row_cos, col_cos)
+        normal /= float(np.linalg.norm(normal))
+        order = np.argsort(positions @ normal, kind="mergesort")
+        datasets = [datasets[int(index)] for index in order]
+        positions = positions[order]
+        row_steps = row_steps[order]
+        col_steps = col_steps[order]
         slice_step, distance = _validate_slice_progression(positions, row_cos, col_cos)
         thickness = _resolve_thickness(datasets, fallback_spacing_mm=distance)
     else:
@@ -936,6 +964,109 @@ def _check_packed_seg_budget(
     return total_frames
 
 
+def _clone_dataset_elements(ds: Dataset) -> Dataset:
+    """Create a shallow copy with independent element wrappers while keeping PixelData shared.
+
+    Private elements are skipped because ``highdicom`` never reads them and decoding
+    malformed vendor data can fail. Values keep pydicom's lenient read conversion;
+    validating them again would reject invalid numeric strings in unrelated elements.
+    """
+    from pydicom.dataelem import DataElement
+    from pydicom.dataset import Dataset, FileDataset
+
+    if isinstance(ds, FileDataset):
+        cloned: Dataset = FileDataset(
+            "", {}, preamble=ds.preamble, file_meta=ds.file_meta,
+        )
+    else:
+        cloned = Dataset()
+    for tag in list(ds.keys()):
+        if tag.is_private:
+            continue
+        if tag == 0x7FE00010:
+            cloned.add(ds.get_item(tag))
+        else:
+            elem = ds[tag]
+            value = list(elem.value) if elem.VR == "SQ" else elem.value
+            cloned.add(DataElement(elem.tag, elem.VR, value, already_converted=True))
+    return cloned
+
+
+def _canonicalize_source_datasets(stack: _SourceStack) -> list[FileDataset]:
+    """Return shallow-copied datasets with shared/consistent spatial metadata for highdicom."""
+    import numpy as np
+    from pydicom.dataset import Dataset
+    from pydicom.valuerep import format_number_as_ds
+
+    spacing_between = (
+        float(np.linalg.norm(stack.slice_step_lps))
+        if stack.slice_step_lps is not None
+        else stack.slice_thickness_mm
+    )
+    spacing_ds = format_number_as_ds(spacing_between)
+    thickness_ds = format_number_as_ds(stack.slice_thickness_mm)
+    first = stack.datasets[0]
+    is_enhanced = len(stack.datasets) == 1 and (
+        _positive_int_tag(first, "NumberOfFrames", default=1) > 1
+        or "PerFrameFunctionalGroupsSequence" in first
+        or "SharedFunctionalGroupsSequence" in first
+    )
+    if is_enhanced:
+        src = cast("FileDataset", _clone_dataset_elements(first))
+        per_frame = list(cast("Sequence[Dataset]", src.get("PerFrameFunctionalGroupsSequence", ())))
+        shared = _sequence_first(src, "SharedFunctionalGroupsSequence")
+        shared_item = _clone_dataset_elements(shared) if shared is not None else Dataset()
+
+        po = _sequence_first(shared_item, "PlaneOrientationSequence")
+        if po is None and per_frame:
+            po = _sequence_first(per_frame[0], "PlaneOrientationSequence")
+        if po is not None:
+            shared_item.PlaneOrientationSequence = [_clone_dataset_elements(po)]
+
+        pm = _sequence_first(shared_item, "PixelMeasuresSequence")
+        if pm is None and per_frame:
+            pm = _sequence_first(per_frame[0], "PixelMeasuresSequence")
+        pm_item = _clone_dataset_elements(pm) if pm is not None else Dataset()
+        if _positive_float_tag(pm_item, "SliceThickness") is None:
+            pm_item.SliceThickness = thickness_ds
+        if (
+            stack.slice_step_lps is not None
+            or _positive_float_tag(pm_item, "SpacingBetweenSlices") is None
+        ):
+            pm_item.SpacingBetweenSlices = spacing_ds
+        shared_item.PixelMeasuresSequence = [pm_item]
+        src.SharedFunctionalGroupsSequence = [shared_item]
+
+        if per_frame:
+            cleaned_frames: list[Dataset] = []
+            for group in per_frame:
+                frame_copy = _clone_dataset_elements(group)
+                if "PlaneOrientationSequence" in frame_copy:
+                    del frame_copy.PlaneOrientationSequence
+                if "PixelMeasuresSequence" in frame_copy:
+                    del frame_copy.PixelMeasuresSequence
+                cleaned_frames.append(frame_copy)
+            src.PerFrameFunctionalGroupsSequence = cleaned_frames
+        return [src]
+
+    ref_iop = first.ImageOrientationPatient
+    ref_ps = first.PixelSpacing
+    canonical: list[FileDataset] = []
+    for ds in stack.datasets:
+        ds_copy = cast("FileDataset", _clone_dataset_elements(ds))
+        ds_copy.ImageOrientationPatient = ref_iop
+        ds_copy.PixelSpacing = ref_ps
+        if _positive_float_tag(ds_copy, "SliceThickness") is None:
+            ds_copy.SliceThickness = thickness_ds
+        if (
+            stack.slice_step_lps is not None
+            or _positive_float_tag(ds_copy, "SpacingBetweenSlices") is None
+        ):
+            ds_copy.SpacingBetweenSlices = spacing_ds
+        canonical.append(ds_copy)
+    return canonical
+
+
 def export_dicom_seg(
     mask_path: str | Path,
     dicom_dir: str | Path,
@@ -1097,8 +1228,9 @@ def export_dicom_seg(
 
     seg_series_uid = str(generate_uid())
     seg_sop_uid = str(generate_uid())
+    source_datasets = _canonicalize_source_datasets(stack)
     segmentation = Segmentation(
-        source_images=stack.datasets,
+        source_images=source_datasets,
         pixel_array=pixel_array,
         segmentation_type=SegmentationTypeValues.BINARY,
         segment_descriptions=segment_descriptions,

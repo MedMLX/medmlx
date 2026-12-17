@@ -286,56 +286,23 @@ def _split_convolution_ncdhw(
         raise ValueError(f"{name} stride must be >= 1; got {stride}")
     if overlap % stride > 0:
         overlap = (overlap // stride + 1) * stride
-    if stride > 2:
-        # MAISI's size-ratio heuristic only models unit and double resolution.
-        # Align each forward chunk with the global stride grid; transposed
-        # convolution instead expands every input index to stride output indices.
-        chunks_out: list[Array] = []
-        for low in range(0, length, split_size):
-            high = low + split_size
-            start = max(0, low - overlap)
-            if not transposed:
-                start -= start % stride
-            chunk = _slice_axis(array, axis, start, min(length, high + overlap))
-            output = apply(chunk)
-            offset = start * stride if transposed else start // stride
-            left = (low * stride if transposed else low // stride) - offset
-            right = (high * stride if transposed else high // stride) - offset
-            if high == length:
-                right = int(output.shape[axis])
-            chunks_out.append(_slice_axis(output, axis, left, right))
-        return mx.concatenate(chunks_out, axis=axis)
-    chunks: list[Array] = []
-    for index in range(num_splits):
-        start = 0 if index == 0 else index * split_size - overlap
-        extra = 0 if index == num_splits - 1 else overlap
-        end = (index + 1) * split_size + extra
-        chunks.append(_slice_axis(array, axis, start, end))
-    outputs = [apply(chunk) for chunk in chunks]
-    other = (dim_split + 1 if dim_split < 2 else 0) + 2
-    in_other = int(chunks[0].shape[other])
-    out_other = int(outputs[0].shape[other])
-    out_split = split_size
-    out_overlap = overlap
-    # MaisiConvolution checks integer // == 2, not exact 2x growth. A
-    # trailing-pad stride-2 downsample maps S+1 to S//2, for example 16 -> 17 -> 8.
-    if in_other > 0 and out_other // in_other == 2:
-        out_split *= 2
-        out_overlap *= 2
-    elif out_other > 0 and in_other // out_other == 2:
-        if out_split % 2 != 0 or out_overlap % 2 != 0:
-            raise ValueError(
-                f"Expected even split_size={out_split} and overlap={out_overlap} for 2x downsample"
-            )
-        out_split //= 2
-        out_overlap //= 2
-    cropped: list[Array] = []
-    for index, output in enumerate(outputs):
-        if index == 0:
-            cropped.append(_slice_axis(output, axis, 0, out_split))
-        else:
-            cropped.append(_slice_axis(output, axis, out_overlap, out_overlap + out_split))
-    return mx.concatenate(cropped, axis=axis)
+    # Align each forward chunk with the global stride grid; transposed
+    # convolution instead expands every input index to stride output indices.
+    chunks_out: list[Array] = []
+    for low in range(0, length, split_size):
+        high = low + split_size
+        start = max(0, low - overlap)
+        if not transposed:
+            start -= start % stride
+        chunk = _slice_axis(array, axis, start, min(length, high + overlap))
+        output = apply(chunk)
+        offset = start * stride if transposed else start // stride
+        left = (low * stride if transposed else low // stride) - offset
+        right = (high * stride if transposed else high // stride) - offset
+        if high == length:
+            right = int(output.shape[axis])
+        chunks_out.append(_slice_axis(output, axis, left, right))
+    return mx.concatenate(chunks_out, axis=axis)
 
 
 def _slice_axis(array: Array, axis: int, start: int, end: int) -> Array:

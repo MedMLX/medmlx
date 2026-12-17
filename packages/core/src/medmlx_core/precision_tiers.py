@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import os
+import threading
 import weakref
 from dataclasses import dataclass
 from importlib import import_module
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from medmlx_core.errors import InvalidInputError
-from medmlx_core.runtime import import_mlx, request_tf32, require_tf32, tf32_active
+from medmlx_core.runtime import TF32_VARIABLE, import_mlx, request_tf32, require_tf32, tf32_active
 from medmlx_core.typing import ArrayLayer, MlxRuntime
 
 if TYPE_CHECKING:
@@ -22,6 +23,7 @@ _DEFAULT_FP32_ERROR = (
     "Full FP32 requires launching Python with MLX_ENABLE_TF32=0; "
     "set it before starting the process (make test sets it automatically)"
 )
+_TF32_LOCK = threading.Lock()
 
 
 def parse_precision(value: object) -> Precision:
@@ -69,18 +71,29 @@ def require_runtime(
 ) -> None:
     """Verify Metal availability and process-wide float32/TF32 precision state."""
     parsed = parse_precision(precision)
-    if parsed == "tf32":
-        # Opt into TF32 before import_mlx() runs any Metal float32 probe.
-        request_tf32(True)
-    runtime = import_mlx() if mx is None else mx
-    if not runtime.metal.is_available():
-        raise RuntimeError(metal_error)
-    if parsed == "tf32":
-        require_tf32()
-        return
-    if parsed == "source-fp32" and os.environ.get("MLX_ENABLE_TF32") != "0":
-        raise RuntimeError(fp32_error)
-    check_matmul_precision(parsed, runtime)
+    with _TF32_LOCK:
+        if parsed == "tf32":
+            previous_tf32 = os.environ.get(TF32_VARIABLE)
+            # Opt into TF32 before import_mlx() runs any Metal float32 probe.
+            request_tf32(True)
+            try:
+                runtime = import_mlx() if mx is None else mx
+                if not runtime.metal.is_available():
+                    raise RuntimeError(metal_error)
+                require_tf32()
+                return
+            except Exception:
+                if previous_tf32 is None:
+                    os.environ.pop(TF32_VARIABLE, None)
+                else:
+                    os.environ[TF32_VARIABLE] = previous_tf32
+                raise
+        runtime = import_mlx() if mx is None else mx
+        if not runtime.metal.is_available():
+            raise RuntimeError(metal_error)
+        if parsed == "source-fp32" and os.environ.get(TF32_VARIABLE) != "0":
+            raise RuntimeError(fp32_error)
+        check_matmul_precision(parsed, runtime)
 
 
 def cast_visual_input(

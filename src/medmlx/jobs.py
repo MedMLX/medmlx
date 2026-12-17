@@ -9,7 +9,7 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -30,7 +30,7 @@ from medmlx.payloads import (
     JsonValue,
     WorkerResponse,
 )
-from medmlx.restricted import RestrictedRequest, RestrictedRoot
+from medmlx.restricted import RestrictedRequest, RestrictedRoot, RestrictedSessionWorkspace
 
 _TERMINATE_GRACE_SECONDS = 5.0
 _LOG_TAIL_BYTES = 4000
@@ -229,16 +229,51 @@ class Jobs:
     their control files.
     """
 
-    def __init__(self, root: Path, *, restrict_paths: bool = False) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        restrict_paths: bool = False,
+        root_aliases: Sequence[Path] = (),
+    ) -> None:
         """Create an empty session rooted at the server directory."""
 
         self.root = root
         self._control = TemporaryDirectory(prefix="medmlx-")
-        self._restricted = RestrictedRoot(root) if restrict_paths else None
+        self._restricted = (
+            RestrictedRoot(root, aliases=root_aliases) if restrict_paths else None
+        )
         self._staging_slot = threading.Lock()
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
         self._closed = False
+
+    def new_session_workspace(self) -> RestrictedSessionWorkspace:
+        """Allocate a private staging workspace tied to one interactive session's lifetime."""
+        if self._restricted is None:
+            raise RuntimeError("This job session does not restrict paths")
+        # Resolve macOS /var so result paths that models resolve still match the mirror.
+        control = Path(self._control.name).resolve()
+        return RestrictedSessionWorkspace(control / f"session-{uuid4().hex}")
+
+    @contextmanager
+    def restricted_session_step(
+        self,
+        workspace: RestrictedSessionWorkspace,
+        arguments: dict[str, JsonValue],
+    ) -> Generator[RestrictedRequest]:
+        """Stage one interactive session step, holding the staging slot only for I/O boundaries."""
+        # Hold the session step lock across prep, execution, publish, and cleanup
+        # while taking the staging slot only for short I/O boundaries.
+        with workspace.lock_step():
+            with self.restricted_access() as root:
+                request = workspace.prepare_step(
+                    root, arguments, publish_gate=self.restricted_access,
+                )
+            try:
+                yield request
+            finally:
+                request.close()
 
     @contextmanager
     def restricted_access(self) -> Generator[RestrictedRoot]:
@@ -261,18 +296,19 @@ class Jobs:
         exclusive_outputs: bool = False,
     ) -> Generator[RestrictedRequest]:
         """Stage one synchronous operation when this is a restricted MCP session."""
-        workspace = Path(self._control.name) / f"request-{uuid4().hex}"
+        workspace = Path(self._control.name).resolve() / f"request-{uuid4().hex}"
         with self.restricted_access() as root:
             request = root.prepare(
                 arguments, workspace, stage_outputs=stage_outputs,
                 exclusive_outputs=exclusive_outputs,
                 max_bytes=2 * 1024**3, max_entries=4098,
                 flat_inputs=stage_outputs and "input_dir" in arguments,
+                publish_gate=self.restricted_access,
             )
-            try:
-                yield request
-            finally:
-                request.close()
+        try:
+            yield request
+        finally:
+            request.close()
 
     def start(
         self, model_id: str, run: str, arguments: dict[str, JsonValue], *,

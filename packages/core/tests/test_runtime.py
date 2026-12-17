@@ -268,3 +268,228 @@ def test_import_mlx_applies_cache_limit_once_per_env_setting(
         monkeypatch.setenv(runtime.CACHE_LIMIT_VARIABLE, "512")
         assert runtime.import_mlx() is backend
         assert limits == [384 << 20, 512 << 20]
+
+
+def test_require_runtime_restores_tf32_env_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import cast
+
+    from medmlx_core.precision_tiers import require_runtime
+    from medmlx_core.typing import MlxRuntime
+
+    no_metal = cast(MlxRuntime, SimpleNamespace(metal=SimpleNamespace(is_available=lambda: False)))
+    monkeypatch.setenv(runtime.TF32_VARIABLE, "0")
+    with pytest.raises(RuntimeError, match="Metal"):
+        require_runtime("tf32", mx=no_metal)
+    assert os.environ.get(runtime.TF32_VARIABLE) == "0"
+
+    monkeypatch.delenv(runtime.TF32_VARIABLE, raising=False)
+    with pytest.raises(RuntimeError, match="Metal"):
+        require_runtime("tf32", mx=no_metal)
+    assert runtime.TF32_VARIABLE not in os.environ
+
+
+def test_reduced_float32_matmul_skips_probe_without_metal_and_uses_gpu_stream() -> None:
+    no_metal_code = (
+        "import sys\n"
+        "from types import SimpleNamespace\n"
+        "def fail(*_a, **_kw):\n"
+        "    raise AssertionError('matmul probe must not run without Metal')\n"
+        "sys.modules['mlx.core'] = SimpleNamespace(\n"
+        "    metal=SimpleNamespace(is_available=lambda: False), matmul=fail,\n"
+        ")\n"
+        "from medmlx_core.runtime import tf32_active\n"
+        "assert tf32_active() is False\n"
+    )
+    subprocess.run([sys.executable, "-c", no_metal_code], check=True)
+
+    gpu_stream_code = (
+        "import sys\n"
+        "from types import SimpleNamespace\n"
+        "streams = []\n"
+        "class _Cell:\n"
+        "    def item(self): return 2.0 + 2.0**-14\n"
+        "class _Result:\n"
+        "    def __getitem__(self, idx):\n"
+        "        assert idx == (0, 0)\n"
+        "        return _Cell()\n"
+        "def probe(_a, _b, *, stream=None):\n"
+        "    streams.append(stream)\n"
+        "    return _Result()\n"
+        "sys.modules['mlx.core'] = SimpleNamespace(\n"
+        "    metal=SimpleNamespace(is_available=lambda: True),\n"
+        "    float32='float32', gpu='gpu-stream',\n"
+        "    full=lambda shape, value, dtype=None: (shape, value, dtype),\n"
+        "    ones=lambda shape, dtype=None: (shape, dtype),\n"
+        "    matmul=probe,\n"
+        ")\n"
+        "from medmlx_core.runtime import tf32_active\n"
+        "assert tf32_active() is False\n"
+        "assert streams == ['gpu-stream']\n"
+    )
+    subprocess.run([sys.executable, "-c", gpu_stream_code], check=True)
+
+    env = os.environ.copy()
+    env[runtime.TF32_VARIABLE] = "1"
+    real_mlx_code = (
+        "import mlx.core as mx\n"
+        "mx.set_default_device(mx.cpu)\n"
+        "from medmlx_core.runtime import apple_gpu_generation, tf32_active\n"
+        "active = tf32_active()\n"
+        "if mx.metal.is_available():\n"
+        "    eps = 2.0**-12\n"
+        "    a = mx.array([[1.0 + eps, 1.0], [1.0, 1.0]], dtype=mx.float32)\n"
+        "    b = mx.array([[2.0, 0.0], [eps, 0.0]], dtype=mx.float32)\n"
+        "    cell = mx.matmul(a, b, stream=mx.gpu)[0, 0].item()\n"
+        "    expected_fp32 = 2.0 + 3.0 * eps\n"
+        "    rounded = abs(cell - expected_fp32) > eps * 0.5\n"
+        "    gen = apple_gpu_generation(mx)\n"
+        "    if gen is not None and gen >= 15:\n"
+        "        assert active is True and rounded is True\n"
+        "    else:\n"
+        "        assert active == rounded\n"
+    )
+    subprocess.run([sys.executable, "-c", real_mlx_code], check=True, env=env)
+
+    fp32_env = os.environ.copy()
+    fp32_env[runtime.TF32_VARIABLE] = "0"
+    fp32_code = (
+        "import mlx.core as mx\n"
+        "mx.set_default_device(mx.cpu)\n"
+        "from medmlx_core.runtime import tf32_active\n"
+        "assert tf32_active() is False\n"
+        "if mx.metal.is_available():\n"
+        "    eps = 2.0**-12\n"
+        "    a = mx.array([[1.0 + eps, 1.0], [1.0, 1.0]], dtype=mx.float32)\n"
+        "    b = mx.array([[2.0, 0.0], [eps, 0.0]], dtype=mx.float32)\n"
+        "    cell = mx.matmul(a, b, stream=mx.gpu)[0, 0].item()\n"
+        "    assert cell == 2.0 + 3.0 * eps\n"
+    )
+    subprocess.run([sys.executable, "-c", fp32_code], check=True, env=fp32_env)
+
+
+def test_require_runtime_serializes_concurrent_tf32_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from typing import Protocol, cast
+
+    from medmlx_core import precision_tiers
+    from medmlx_core.typing import MlxRuntime
+
+    class _LockProto(Protocol):
+        def acquire(self, blocking: bool = ..., timeout: float = ...) -> bool: ...
+        def release(self) -> None: ...
+        def __enter__(self) -> bool: ...
+        def __exit__(self, *_exc: object) -> None: ...
+
+    failing_entered = threading.Event()
+    second_acquiring = threading.Event()
+    release_fail = threading.Event()
+    second_entered = threading.Event()
+    waiter_threads: set[threading.Thread] = set()
+    errors_seen: list[BaseException] = []
+
+    lock_name = next(name for name in vars(precision_tiers) if name.endswith("LOCK"))
+    inner_lock = cast(_LockProto, getattr(precision_tiers, lock_name))
+
+    class _TrackedLock:
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            if threading.current_thread() in waiter_threads and blocking:
+                second_acquiring.set()
+            return inner_lock.acquire(blocking, timeout)
+
+        def release(self) -> None:
+            inner_lock.release()
+
+        def __enter__(self) -> bool:
+            return self.acquire()
+
+        def __exit__(self, *_exc: object) -> None:
+            self.release()
+
+    tracked_lock = _TrackedLock()
+
+    def slow_fail() -> bool:
+        failing_entered.set()
+        assert release_fail.wait(timeout=5.0)
+        assert not second_entered.is_set()
+        return False
+
+    def fast_ok() -> bool:
+        second_entered.set()
+        return True
+
+    def noop_check(*_args: object) -> None:
+        return None
+
+    no_metal = cast(MlxRuntime, SimpleNamespace(metal=SimpleNamespace(is_available=slow_fail)))
+    yes_metal = cast(MlxRuntime, SimpleNamespace(metal=SimpleNamespace(is_available=fast_ok)))
+    monkeypatch.setattr(precision_tiers, lock_name, tracked_lock)
+    monkeypatch.setattr(precision_tiers, "require_tf32", lambda: None)
+    monkeypatch.setattr(precision_tiers, "check_matmul_precision", noop_check)
+    monkeypatch.setenv(runtime.TF32_VARIABLE, "0")
+
+    def run_failing() -> None:
+        with pytest.raises(RuntimeError, match="Metal"):
+            precision_tiers.require_runtime("tf32", mx=no_metal)
+
+    def run_succeeding() -> None:
+        try:
+            assert failing_entered.wait(timeout=2.0)
+            precision_tiers.require_runtime("tf32", mx=yes_metal)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors_seen.append(exc)
+
+    t1 = threading.Thread(target=run_failing)
+    t2 = threading.Thread(target=run_succeeding)
+    waiter_threads.add(t2)
+    t1.start()
+    t2.start()
+    try:
+        assert failing_entered.wait(timeout=2.0)
+        assert tracked_lock.acquire(blocking=False) is False
+        assert second_acquiring.wait(timeout=2.0)
+        assert not second_entered.is_set()
+    finally:
+        release_fail.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+    assert tracked_lock.acquire(blocking=False)
+    tracked_lock.release()
+    assert not errors_seen and second_entered.is_set()
+    assert os.environ.get(runtime.TF32_VARIABLE) == "1"
+
+    # A concurrent source-fp32 check must not observe transient MLX_ENABLE_TF32=1 before rollback.
+    failing_entered.clear()
+    second_acquiring.clear()
+    release_fail.clear()
+    second_entered.clear()
+    monkeypatch.setenv(runtime.TF32_VARIABLE, "0")
+
+    def run_fp32() -> None:
+        try:
+            assert failing_entered.wait(timeout=2.0)
+            precision_tiers.require_runtime("source-fp32", mx=yes_metal)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors_seen.append(exc)
+
+    t3 = threading.Thread(target=run_failing)
+    t4 = threading.Thread(target=run_fp32)
+    waiter_threads.add(t4)
+    t3.start()
+    t4.start()
+    try:
+        assert failing_entered.wait(timeout=2.0)
+        assert tracked_lock.acquire(blocking=False) is False
+        assert second_acquiring.wait(timeout=2.0)
+        assert not second_entered.is_set()
+    finally:
+        release_fail.set()
+        t3.join(timeout=2.0)
+        t4.join(timeout=2.0)
+    assert tracked_lock.acquire(blocking=False)
+    tracked_lock.release()
+    assert not errors_seen and second_entered.is_set()
+    assert os.environ.get(runtime.TF32_VARIABLE) == "0"

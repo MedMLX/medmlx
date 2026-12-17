@@ -42,9 +42,9 @@ rounding and does not substitute for Metal testing. Maximum absolute differences
 | `test_equivalence.py::test_upstream_outputs[ops.split_conv3d_ncdhw_11]` | MONAI split/crop semantics match; convolution rounding differs. |
 | `test_equivalence.py::test_upstream_outputs[ops.split_conv_transpose3d_ncdhw_12]` | Same axis-0 split/crop semantics, different arithmetic. |
 | `test_equivalence.py::test_upstream_outputs[ops.split_conv3d_ncdhw_13]` | Same axis-1 split/crop semantics, different arithmetic. |
-| `test_equivalence.py::test_upstream_outputs[ops.split_conv_transpose3d_ncdhw_14]` | Same axis-1 transpose split/crop semantics, different arithmetic. |
-| `test_equivalence.py::test_upstream_outputs[ops.split_conv3d_ncdhw_15]` | Same axis-2 split/crop semantics, different arithmetic. |
-| `test_equivalence.py::test_upstream_outputs[ops.split_conv_transpose3d_ncdhw_16]` | Same axis-2 transpose split/crop semantics, different arithmetic. |
+| `test_equivalence.py::test_upstream_outputs[ops.split_conv_transpose3d_ncdhw_14]` | Clamps negative chunk starts when `split_size < overlap`; compared against the pinned unsplit PyTorch reference rather than MONAI's truncated output. |
+| `test_equivalence.py::test_upstream_outputs[ops.split_conv3d_ncdhw_15]` | Clamps negative chunk starts when `split_size < overlap`; compared against the pinned unsplit PyTorch reference rather than MONAI's truncated output. |
+| `test_equivalence.py::test_upstream_outputs[ops.split_conv_transpose3d_ncdhw_16]` | Clamps negative chunk starts when `split_size < overlap`; compared against the pinned unsplit PyTorch reference rather than MONAI's truncated output. |
 | `test_equivalence.py::test_upstream_outputs[ops.split_conv3d_ncdhw_17]` | Unsplit convolution has the same FP32 rounding issue. |
 | `test_equivalence.py::test_upstream_outputs[ops.split_conv_transpose3d_ncdhw_18]` | Unsplit transpose convolution has the same rounding issue. |
 | `test_equivalence.py::test_upstream_outputs[ops.split_conv3d_ncdhw_19]` | Stride-2 split/crop matches upstream; compare numerically. |

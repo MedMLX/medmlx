@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import fcntl
+import os
+import shutil
+import stat
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatch
@@ -1399,3 +1402,100 @@ def test_load_tensors_rejects_unreadable_file(tmp_path: Path) -> None:
         load_tensors(path, model_id="unest", label="UNesT", shapes={"a": (2,)})
 
     assert error.value.reason == "unreadable net.safetensors"
+
+
+def test_weights_dir_strips_group_write_umask_from_locks_and_downloads(
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def download(repo: str, *, revision: str, local_dir: Path, **_kwargs: object) -> str:
+        assert revision == REVISION
+        nested = local_dir / "nested"
+        nested.mkdir(mode=0o777, exist_ok=True)
+        (nested / "model.safetensors").write_bytes(b"weights")
+        (local_dir / "network.safetensors").write_bytes(b"weights")
+        (local_dir / "README.md").write_bytes(b"hello\n")
+        return str(local_dir)
+
+    hub(monkeypatch, download, siblings=cache_files())
+    previous_umask = os.umask(0o002)
+    try:
+        folder = weights_dir("test-model")
+        reused = weights_dir("test-model")
+    finally:
+        os.umask(previous_umask)
+
+    assert reused == folder
+    assert cached_weights("test-model") == folder
+    assert ((cache / ".locks/test-model.lock").stat().st_mode & 0o077) == 0
+    assert (stat.S_IMODE((folder / "nested").stat().st_mode) & 0o022) == 0
+    assert (stat.S_IMODE((folder / "nested/model.safetensors").stat().st_mode) & 0o022) == 0
+
+
+def test_weights_dir_rejects_group_writable_lock_and_protects_hardlinked_sentinel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected(*_args: object, **_kwargs: object) -> str:
+        pytest.fail("Unsafe pre-existing lock must block before downloading")
+
+    sub_cache = tmp_path / "private_cache"
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(sub_cache))
+    lock_dir = sub_cache / ".locks"
+    lock_dir.mkdir(mode=0o700, parents=True)
+    bad_lock = lock_dir / "test-model.lock"
+    bad_lock.write_bytes(b"")
+    os.chmod(bad_lock, 0o664)
+    hub(monkeypatch, unexpected, siblings=cache_files())
+    with pytest.raises(AssetNotReadyError):
+        weights_dir("test-model")
+    assert stat.S_IMODE(bad_lock.stat().st_mode) == 0o664
+
+    os.chmod(bad_lock, 0o600)
+    sentinel = tmp_path / "external_sentinel.bin"
+    sentinel.write_bytes(b"weights")
+    os.chmod(sentinel, 0o664)
+
+    def download_with_hardlink(
+        repo: str, *, revision: str, local_dir: Path, **_kwargs: object,
+    ) -> str:
+        del repo
+        assert revision == REVISION
+        os.link(sentinel, local_dir / "network.safetensors")
+        (local_dir / "README.md").write_bytes(b"hello\n")
+        return str(local_dir)
+
+    hub(monkeypatch, download_with_hardlink, siblings=cache_files())
+    with pytest.raises(AssetNotReadyError):
+        weights_dir("test-model")
+    assert stat.S_IMODE(sentinel.stat().st_mode) == 0o664
+
+    ext_parent = tmp_path / "external_parent"
+    ext_model = ext_parent / "MedMLX--radimagenet-mlx"
+    ext_model.mkdir(mode=0o755, parents=True)
+    ext_file = ext_model / "nested.bin"
+    ext_file.write_bytes(b"weights")
+    os.chmod(ext_file, 0o664)
+    os.chmod(ext_model, 0o775)
+    hub_cache = tmp_path / "symlink_cache"
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(hub_cache))
+    rad_rev = pinned_revision("radimagenet-resnet50") or REVISION
+
+    def download_with_symlink_ancestor(
+        repo: str, *, revision: str, local_dir: Path, **_kwargs: object,
+    ) -> str:
+        del repo, revision
+        shutil.rmtree(local_dir.parent, ignore_errors=True)
+        local_dir.parent.symlink_to(ext_parent)
+        return str(local_dir)
+
+    hub(
+        monkeypatch,
+        download_with_symlink_ancestor,
+        repo="MedMLX/radimagenet-mlx",
+        revision=rad_rev,
+        siblings=cache_files("RadImageNet-ResNet50_notop.safetensors"),
+    )
+    with pytest.raises(AssetNotReadyError):
+        weights_dir("radimagenet-resnet50")
+    assert (hub_cache / "radimagenet-resnet50").is_symlink()
+    assert stat.S_IMODE(ext_file.stat().st_mode) == 0o664
+    assert stat.S_IMODE(ext_model.stat().st_mode) == 0o775

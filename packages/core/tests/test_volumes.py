@@ -764,3 +764,122 @@ def test_save_nifti_streams_c_order_volumes_above_128mib_without_cap(tmp_path: P
 
     assert out_path.stat().st_size == ref_path.stat().st_size
     assert out_path.read_bytes() == ref_path.read_bytes()
+
+
+def test_nifti_size_budget_admits_scaled_ct_and_documented_float32_ceiling(
+    tmp_path: Path,
+) -> None:
+    rng = np.random.default_rng(0)
+
+    # Over-512-slice scaled int16 CT passes when streamed as float32, not implicit float64.
+    scaled_ct = tmp_path / "scaled_ct.nii.gz"
+    write_nifti(
+        scaled_ct, np.empty((0,), dtype=np.int16), dim=(512, 512, 600),
+        slope=1.0, intercept=-1024.0,
+    )
+    scaled_ct.write_bytes(gzip.compress(scaled_ct.read_bytes() + rng.bytes(160_000)))
+    with pytest.raises(InvalidInputError, match="decoded volume"):
+        read_volume(scaled_ct, role="scan", dtype=None)
+    with pytest.raises(InvalidInputError, match="voxels cannot be read"):
+        read_volume(scaled_ct, role="scan", dtype=np.float32)
+
+    # Documented 512 x 512 x 1024 float32 .nii.gz passes size admission despite 352-byte header.
+    doc_max = tmp_path / "doc_max.nii.gz"
+    write_nifti(doc_max, np.empty((0,), dtype=np.float32), dim=(512, 512, 1024))
+    doc_max.write_bytes(gzip.compress(doc_max.read_bytes() + rng.bytes(530_000)))
+    with pytest.raises(InvalidInputError, match="voxels cannot be read"):
+        read_volume(doc_max, role="scan", dtype=np.float32)
+
+    above_max = tmp_path / "above_max.nii.gz"
+    write_nifti(above_max, np.empty((0,), dtype=np.float32), dim=(512, 512, 1025))
+    above_max.write_bytes(gzip.compress(above_max.read_bytes() + rng.bytes(530_000)))
+    with pytest.raises(InvalidInputError, match="voxels; limit is"):
+        read_volume(above_max, role="scan", dtype=np.float32)
+
+    over_bytes = tmp_path / "over_bytes.nii.gz"
+    write_nifti(over_bytes, np.empty((0,), dtype=np.float64), dim=(512, 512, 513))
+    over_bytes.write_bytes(gzip.compress(over_bytes.read_bytes() + rng.bytes(530_000)))
+    with pytest.raises(InvalidInputError, match="decoded volume"):
+        read_volume(over_bytes, role="scan", dtype=np.float32)
+
+    # End-to-end scaled int16 gzipped read as float32 applies scaling accurately.
+    raw = np.arange(24, dtype=np.int16).reshape(2, 3, 4)
+    scaled_path = tmp_path / "scaled.nii.gz"
+    header = nib.Nifti1Image(raw, np.eye(4))
+    cast(NiftiHeader, header.header).set_slope_inter(2.0, -10.0)
+    cast(NiftiHeader, header.header).set_xyzt_units("mm")
+    _NIB.save(header, scaled_path)
+    loaded = read_volume(scaled_path, dtype=np.float32)
+    assert loaded.data.dtype == np.float32
+    np.testing.assert_allclose(loaded.data, raw.astype(np.float32) * 2.0 - 10.0)
+
+
+def test_nifti_large_scaled_decode_extension_and_gzip_tail_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tracemalloc
+
+    # Stream-write a full 512 x 512 x 513 scaled int16 .nii.gz and decode end-to-end as float32.
+    hdr_stub = tmp_path / "hdr_stub.nii"
+    write_nifti(
+        hdr_stub, np.empty((0,), dtype=np.int16), dim=(512, 512, 513),
+        slope=2.0, intercept=-1024.0,
+    )
+    hdr_bytes = hdr_stub.read_bytes()
+    hdr_stub.unlink()
+
+    full_scaled = tmp_path / "full_scaled_513.nii.gz"
+    zero_slice = bytes(512 * 512 * 2)
+    first_slice = bytearray(zero_slice)
+    struct.pack_into("<h", first_slice, 0, 10)
+    last_slice = bytearray(zero_slice)
+    struct.pack_into("<h", last_slice, (512 * 512 - 1) * 2, -24)
+    with gzip.open(full_scaled, "wb", compresslevel=1) as stream:
+        stream.write(hdr_bytes)
+        stream.write(first_slice)
+        for _ in range(511):
+            stream.write(zero_slice)
+        stream.write(last_slice)
+
+    tracemalloc.start()
+    try:
+        loaded = read_volume(full_scaled, role="scan", dtype=np.float32)
+        _current, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert loaded.data.shape == (512, 512, 513)
+    assert loaded.data.dtype == np.float32
+    assert loaded.data[0, 0, 0] == pytest.approx(-1004.0)
+    assert loaded.data[511, 511, 512] == pytest.approx(-1072.0)
+    assert peak_bytes < (768 << 20)
+    del loaded
+    full_scaled.unlink()
+
+    # Exact payload limit with nonzero extension header, +1 trailing byte, and bad gzip CRC.
+    monkeypatch.setattr("medmlx_core.volumes._MAX_NIFTI_DECODED_BYTES", 4096)
+    monkeypatch.setattr("medmlx_core.volumes._MAX_NIFTI_HEADER_BYTES", 1024)
+    ext_stub = tmp_path / "ext_stub.nii"
+    arr = np.arange(16 * 16 * 4, dtype=np.float32).reshape(16, 16, 4)
+    write_nifti(ext_stub, arr)
+    raw_blob = bytearray(ext_stub.read_bytes())
+    ext_stub.unlink()
+    struct.pack_into("<f", raw_blob, 108, 896.0)
+    ext_region = b"EXT\x01" * 136  # 544 nonzero extension bytes (352 + 544 = 896)
+    valid_blob = bytes(raw_blob[:352]) + ext_region + arr.tobytes(order="F")
+
+    ext_ok = tmp_path / "ext_ok.nii.gz"
+    ext_ok.write_bytes(gzip.compress(valid_blob))
+    decoded_ext = read_volume(ext_ok, dtype=np.float32)
+    np.testing.assert_array_equal(decoded_ext.data, arr)
+
+    plus_one = tmp_path / "plus_one.nii.gz"
+    plus_one.write_bytes(gzip.compress(valid_blob + b"\x00"))
+    with pytest.raises(InvalidInputError):
+        read_volume(plus_one, dtype=np.float32)
+
+    corrupt_crc = tmp_path / "corrupt_crc.nii.gz"
+    gz_bytes = bytearray(gzip.compress(valid_blob))
+    gz_bytes[-6] ^= 0xFF
+    corrupt_crc.write_bytes(bytes(gz_bytes))
+    with pytest.raises(InvalidInputError):
+        read_volume(corrupt_crc, dtype=np.float32)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
@@ -48,8 +49,10 @@ from medmlx.payloads import (
     SessionClosePayload,
     SessionPayload,
     SessionStepPayload,
+    WorkerError,
 )
 from medmlx.probe import runtime_info as probe_runtime
+from medmlx.restricted import RestrictedSessionWorkspace
 
 _MAX_WAIT_SECONDS = 60.0
 _WAIT_SLICE_SECONDS = 0.25
@@ -177,7 +180,13 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
     their own managed caches.
     """
 
-    root = root.resolve()
+    expanded_root = root.expanduser()
+    root = expanded_root.resolve()
+    requested_root = (
+        Path(os.path.abspath(expanded_root))
+        if ".." not in expanded_root.parts
+        else root
+    )
 
     def check_paths(arguments: dict[str, JsonValue] | None) -> None:
         if restrict_paths and arguments and (outside := api.paths_outside(arguments, root)):
@@ -186,20 +195,26 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
             )
 
     sessions: dict[str, api.ModelSession] = {}
+    session_workspaces: dict[str, RestrictedSessionWorkspace] = {}
     sessions_lock = threading.Lock()
 
     def _close_all_sessions() -> None:
         with sessions_lock:
             active = list(sessions.values())
+            workspaces = list(session_workspaces.values())
             sessions.clear()
+            session_workspaces.clear()
         for session in active:
             with suppress(Exception):
                 session.close()
+        for workspace in workspaces:
+            with suppress(Exception):
+                workspace.close()
 
     @asynccontextmanager
     async def lifespan(_server: MCPServer[Jobs]) -> AsyncGenerator[Jobs]:
         """Own one job supervisor per server session; on exit, cancel its running workers."""
-        jobs = Jobs(root, restrict_paths=restrict_paths)
+        jobs = Jobs(root, restrict_paths=restrict_paths, root_aliases=(requested_root,))
         try:
             yield jobs
         finally:
@@ -744,12 +759,22 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         check_paths({"preparation": prep})
         jobs = _jobs(ctx)
         session_id = uuid4().hex[:12]
+        workspace = jobs.new_session_workspace() if restrict_paths else None
+        if workspace is not None:
+            with sessions_lock:
+                session_workspaces[session_id] = workspace
 
         def _drop() -> None:
             with sessions_lock:
                 sessions.pop(session_id, None)
+                stale_workspace = session_workspaces.pop(session_id, None)
+            if stale_workspace is not None:
+                with suppress(Exception):
+                    stale_workspace.close()
 
         def _open() -> api.ModelSession:
+            # Jobs stages preparation paths in the worker's own mirror for the session's
+            # lifetime; pass root paths, since it rejects paths already staged elsewhere.
             return api.open_session_in_jobs(
                 jobs,
                 model_id,
@@ -759,11 +784,21 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                 on_close=_drop,
             )
 
-        with _tool_errors():
-            session = await to_thread.run_sync(_open)
+        try:
+            with _tool_errors():
+                session = await to_thread.run_sync(_open)
+        except BaseException:
+            _drop()
+            raise
         with sessions_lock:
-            if not session.closed:
+            if session.closed:
+                stale_workspace = session_workspaces.pop(session_id, None)
+            else:
                 sessions[session_id] = session
+                stale_workspace = None
+        if stale_workspace is not None:
+            with suppress(Exception):
+                stale_workspace.close()
         return {
             "session_id": session_id,
             "job_id": session.job_id,
@@ -784,21 +819,30 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         check_paths(step_args)
         with sessions_lock:
             session = sessions.get(session_id)
-        if session is None:
+            workspace = session_workspaces.get(session_id)
+        if session is None or (restrict_paths and workspace is None):
             raise _failure("unknown_session", f"Unknown or expired session_id {session_id!r}")
         jobs = _jobs(ctx)
 
         def _invoke_step() -> SessionStepPayload:
             if restrict_paths:
-                with jobs.restricted_request(step_args) as request:
+                assert workspace is not None
+                with jobs.restricted_session_step(workspace, step_args) as request:
                     case = session.step(method, **request.arguments)
                     result_value = case.result
+                    error_value = case.error
                     if case.ok:
                         request.publish()
                         result_value = request.restore_result(result_value)
+                    elif error_value is not None:
+                        error_value = cast(
+                            WorkerError,
+                            request.restore_result(cast(JsonValue, error_value)),
+                        )
             else:
                 case = session.step(method, **step_args)
                 result_value = case.result
+                error_value = case.error
             payload: SessionStepPayload = {
                 "session_id": session_id,
                 "method": method,
@@ -812,7 +856,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                 if case.outputs_error is not None:
                     payload["outputs_error"] = case.outputs_error
             else:
-                payload["error"] = case.error
+                payload["error"] = error_value
             return payload
 
         with _tool_errors(missing="unknown_session"):
@@ -825,10 +869,19 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         del ctx
         with sessions_lock:
             session = sessions.pop(session_id, None)
+            workspace = session_workspaces.pop(session_id, None)
         if session is None:
+            if workspace is not None:
+                with suppress(Exception):
+                    workspace.close()
             raise _failure("unknown_session", f"Unknown or expired session_id {session_id!r}")
-        with _tool_errors(missing="unknown_session"):
-            await to_thread.run_sync(session.close)
+        try:
+            with _tool_errors(missing="unknown_session"):
+                await to_thread.run_sync(session.close)
+        finally:
+            if workspace is not None:
+                with suppress(Exception):
+                    await to_thread.run_sync(workspace.close)
         return {"session_id": session_id, "model_id": session.model_id, "closed": True}
 
     tools: tuple[tuple[Tool, ToolAnnotations], ...] = (

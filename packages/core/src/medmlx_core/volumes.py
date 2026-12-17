@@ -60,6 +60,7 @@ _NIFTI2_MAGIC = b"n+2\x00\r\n\x1a\n"
 _MAX_NIFTI_AXIS = 32767
 _MAX_NIFTI_VOXELS = 256 << 20
 _MAX_NIFTI_COMPRESSED_BYTES = 1024 << 20
+_MAX_NIFTI_HEADER_BYTES = 16 << 20
 _MAX_NIFTI_DECODED_BYTES = 1024 << 20
 _MAX_NIFTI_COMPRESSION_RATIO = 2048
 
@@ -337,6 +338,7 @@ def read_volume(
                     role=role,
                     dtype=dtype,
                     compressed=compressed,
+                    offset=offset,
                 )
             except InvalidInputError:
                 raise
@@ -407,7 +409,7 @@ def _read_nifti_header(
             break
     if header_cls is None or raw_offset is None:
         raise InvalidInputError(f"{role} must be a NIfTI-1 or NIfTI-2 file: {file}")
-    if not math.isfinite(raw_offset) or not 0 <= raw_offset <= 16 * 1024**2:
+    if not math.isfinite(raw_offset) or not 0 <= raw_offset <= _MAX_NIFTI_HEADER_BYTES:
         raise ValueError("NIfTI extension region exceeds the header limit")
     minimum = len(fixed) + 4
     if not raw_offset.is_integer() or 0 < raw_offset < minimum:
@@ -467,9 +469,11 @@ def _validate_nifti_size(
 
     stored_bytes = voxel_count * stored_dtype.itemsize
     result_itemsize = stored_dtype.itemsize if dtype is None else np.dtype(dtype).itemsize
-    # Nibabel can promote a scaled integer proxy to float64 before the requested cast.
+    # Nibabel promotes scaled reads to float64 only when dtype is None; explicit
+    # float32 casts each streamed slab before storing it in the output array.
     scaled = slope != 1.0 or inter != 0.0
-    peak_itemsize = max(stored_dtype.itemsize, result_itemsize, 8 if scaled else 0)
+    promoted_itemsize = 8 if (scaled and dtype is None) else 0
+    peak_itemsize = max(stored_dtype.itemsize, result_itemsize, promoted_itemsize)
     materialized_bytes = voxel_count * peak_itemsize
     if materialized_bytes > _MAX_NIFTI_DECODED_BYTES:
         raise InvalidInputError(
@@ -479,14 +483,14 @@ def _validate_nifti_size(
     if compressed_bytes is None:
         return
 
-    if offset < 0:
+    if offset < 0 or offset > _MAX_NIFTI_HEADER_BYTES:
         raise InvalidInputError(f"{role} has an invalid NIfTI voxel offset")
-    payload_bytes = offset + stored_bytes
-    if payload_bytes > _MAX_NIFTI_DECODED_BYTES:
+    if stored_bytes > _MAX_NIFTI_DECODED_BYTES:
         raise InvalidInputError(
-            f"{role} decoded NIfTI payload requires {payload_bytes} bytes; "
+            f"{role} decoded NIfTI payload requires {stored_bytes} bytes; "
             f"limit is {_MAX_NIFTI_DECODED_BYTES} bytes"
         )
+    payload_bytes = offset + stored_bytes
     if payload_bytes > compressed_bytes * _MAX_NIFTI_COMPRESSION_RATIO:
         raise InvalidInputError(
             f"{role} NIfTI compression ratio exceeds {_MAX_NIFTI_COMPRESSION_RATIO}:1"
@@ -514,6 +518,7 @@ def _read_voxels(
     role: str,
     dtype: type[np.float32] | type[np.float64] | None,
     compressed: bool,
+    offset: int = 0,
 ) -> NDArray[StoredScalar]:
     """Stream file-order slabs from one open handle, overlapping decode with C-order copy."""
     from nibabel.volumeutils import apply_read_scaling
@@ -590,7 +595,7 @@ def _read_voxels(
                 store(block, target)
         # A voxel read can stop before gzip checks the CRC and uncompressed length.
         while compressed and stream.read(_READ_CHUNK_BYTES):
-            if stream.tell() > _MAX_NIFTI_DECODED_BYTES:
+            if stream.tell() > offset + _MAX_NIFTI_DECODED_BYTES:
                 raise ValueError("NIfTI data exceeds the decoded byte limit")
     assert output is not None  # Admission requires a nonempty volume.
     return output

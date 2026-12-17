@@ -644,7 +644,20 @@ def weights_dir(
         raise _unsafe_cache(cache)
     # Keep lock files: unlinking one can let concurrent processes lock different
     # inodes. A cancelled worker automatically releases its advisory lock.
-    with (lock_dir / f"{model_id}.lock").open("a+b") as lock:
+    lock_fd = os.open(
+        lock_dir / f"{model_id}.lock",
+        os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
+        0o600,
+    )
+    with os.fdopen(lock_fd, "r+b") as lock:
+        lock_meta = os.fstat(lock.fileno())
+        if (
+            lock_meta.st_uid != os.geteuid()
+            or not stat.S_ISREG(lock_meta.st_mode)
+            or lock_meta.st_nlink != 1
+            or bool(lock_meta.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+        ):
+            raise _unsafe_cache(cache)
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         if (target.exists() or target.is_symlink()) and not _managed_tree_is_private(
             cache, target,
@@ -673,30 +686,37 @@ def weights_dir(
             patterns = _allow_patterns(source)
             reused = False
             legacy = cache / model_id
-            if not refresh and (target.is_dir() or legacy.is_dir()):
-                notify(f"Checking cached files for {model_id}…")
-                info = hub.HfApi().model_info(repo, revision=revision, files_metadata=True)
-                _ensure_managed_parent(cache, target, Path())
-                if not _managed_tree_is_private(cache, target):
-                    raise _unsafe_cache(cache)
-                reused = _reuse_verified_files(info, revision, patterns, cache, target, legacy)
-            if reused:
-                notify(f"Using verified cached weights for {model_id}.")
-            else:
-                notify(f"Downloading {repo}…")
-                _ensure_managed_parent(cache, target, Path())
-                if not _managed_tree_is_private(cache, target):
-                    raise _unsafe_cache(cache)
-                # Invalidate completion immediately before files can change. An
-                # interrupted refresh resumes on the next ordinary call.
-                (folder / _REVISION_FILE).unlink(missing_ok=True)
-                with download_progress_bar(
-                    model_id, f"Downloading {repo}…", download_progress,
-                ) as tqdm_class:
-                    hub.snapshot_download(
-                        repo, revision=revision, local_dir=target, force_download=refresh,
-                        allow_patterns=patterns, tqdm_class=tqdm_class,
-                    )
+            touched_target = False
+            try:
+                if not refresh and (target.is_dir() or legacy.is_dir()):
+                    notify(f"Checking cached files for {model_id}…")
+                    info = hub.HfApi().model_info(repo, revision=revision, files_metadata=True)
+                    _ensure_managed_parent(cache, target, Path())
+                    if not _managed_tree_is_private(cache, target):
+                        raise _unsafe_cache(cache)
+                    touched_target = True
+                    reused = _reuse_verified_files(info, revision, patterns, cache, target, legacy)
+                if reused:
+                    notify(f"Using verified cached weights for {model_id}.")
+                else:
+                    notify(f"Downloading {repo}…")
+                    _ensure_managed_parent(cache, target, Path())
+                    if not _managed_tree_is_private(cache, target):
+                        raise _unsafe_cache(cache)
+                    # Invalidate completion immediately before files can change. An
+                    # interrupted refresh resumes on the next ordinary call.
+                    (folder / _REVISION_FILE).unlink(missing_ok=True)
+                    touched_target = True
+                    with download_progress_bar(
+                        model_id, f"Downloading {repo}…", download_progress,
+                    ) as tqdm_class:
+                        hub.snapshot_download(
+                            repo, revision=revision, local_dir=target, force_download=refresh,
+                            allow_patterns=patterns, tqdm_class=tqdm_class,
+                        )
+            finally:
+                if touched_target and target.is_dir() and not target.is_symlink():
+                    _strip_group_other_write(cache, target)
             if missing := _missing_weights(source, target, folder):
                 raise FileNotFoundError(f"Missing {missing} in the downloaded model bundle")
         except AssetNotReadyError:
@@ -1024,6 +1044,78 @@ def _managed_tree_is_private(cache: Path, tree: Path) -> bool:
                            directory=True)
     except (AttributeError, OSError, RuntimeError, ValueError):
         return False
+
+
+def _strip_group_other_write(cache: Path, tree: Path) -> None:
+    """Clear group and world write bits under ``tree``, anchored from ``cache`` via descriptors."""
+    uid = os.geteuid()
+    open_flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        open_flags |= os.O_NONBLOCK
+    try:
+        root = Path(os.path.abspath(cache))
+        managed = Path(os.path.abspath(tree))
+        relative = managed.relative_to(root)
+    except (OSError, ValueError):
+        return
+    if not relative.parts:
+        return
+    seen: set[tuple[int, int]] = set()
+
+    def walk(descriptor: int) -> None:
+        metadata = os.fstat(descriptor)
+        if metadata.st_uid != uid:
+            return
+        if stat.S_ISREG(metadata.st_mode):
+            if metadata.st_nlink != 1:
+                return
+            mode = stat.S_IMODE(metadata.st_mode)
+            if mode & (stat.S_IWGRP | stat.S_IWOTH):
+                os.fchmod(descriptor, mode & ~(stat.S_IWGRP | stat.S_IWOTH))
+            return
+        if not stat.S_ISDIR(metadata.st_mode):
+            return
+        identity = (metadata.st_dev, metadata.st_ino)
+        if identity in seen:
+            return
+        seen.add(identity)
+        mode = stat.S_IMODE(metadata.st_mode)
+        if mode & (stat.S_IWGRP | stat.S_IWOTH):
+            os.fchmod(descriptor, mode & ~(stat.S_IWGRP | stat.S_IWOTH))
+        with os.scandir(descriptor) as entries:
+            child_names = [entry.name for entry in entries]
+        for name in child_names:
+            try:
+                child = os.open(name, open_flags, dir_fd=descriptor)
+            except OSError:
+                continue
+            try:
+                walk(child)
+            finally:
+                os.close(child)
+
+    try:
+        cur_fd = os.open(root, open_flags | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        root_meta = os.fstat(cur_fd)
+        if root_meta.st_uid != uid or (
+            stat.S_IMODE(root_meta.st_mode) & (stat.S_IWGRP | stat.S_IWOTH)
+        ):
+            return
+        for part in relative.parts:
+            try:
+                next_fd = os.open(part, open_flags | os.O_DIRECTORY, dir_fd=cur_fd)
+            except OSError:
+                return
+            os.close(cur_fd)
+            cur_fd = next_fd
+            if os.fstat(cur_fd).st_uid != uid:
+                return
+        walk(cur_fd)
+    finally:
+        os.close(cur_fd)
 
 
 def _owned_tree(path: Path, uid: int, *, lock_folder: Path, directory: bool = False) -> bool:

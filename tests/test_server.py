@@ -983,3 +983,199 @@ def test_mcp_http_server_persists_jobs_across_client_reconnect(
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_mcp_restricted_session_persists_inputs_and_cleans_workspace(
+    model_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+    import tempfile
+    import time
+
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+THRESHOLD["cohort"] = "fakemlx:load_model"
+class _PersistentSessionModel:
+    def __init__(self) -> None:
+        self.image_path = None
+        self.image_stat = None
+    def run(self, *, image_path: str, output_path: str) -> dict[str, object]:
+        return run(image_path, output_path)
+    def set_image(self, *, image_path: str) -> dict[str, object]:
+        st = os.stat(image_path)
+        self.image_path = image_path
+        self.image_stat = (st.st_ino, st.st_mtime_ns)
+        return {
+            "loaded": json.loads(Path(image_path).read_text()),
+            "ino": st.st_ino,
+            "mtime_ns": st.st_mtime_ns,
+        }
+    def refine(self, *, output_path: str, fail: bool = False) -> dict[str, object]:
+        assert self.image_path is not None
+        st = os.stat(self.image_path)
+        same_stage = (st.st_ino, st.st_mtime_ns) == self.image_stat
+        data = json.loads(Path(self.image_path).read_text())
+        Path(output_path).write_text(json.dumps({"data": data, "same_stage": same_stage}))
+        if fail:
+            raise RuntimeError("simulated refine failure")
+        return {"same_stage": same_stage, "output_path": output_path}
+    def reset(self) -> dict[str, object]:
+        return {"path": str(Path(self.image_path).resolve())}
+    def close(self) -> None:
+        pass
+def load_model(image_path: str | None = None) -> _PersistentSessionModel:
+    model = _PersistentSessionModel()
+    if image_path is not None:
+        model.set_image(image_path=image_path)
+    return model
+""")
+    root = tmp_path / "server_root"
+    root.mkdir()
+    (root / "scan.json").write_text("[1, 2, 3]")
+    (root / "other.json").write_text("[4, 5]")
+
+    # Like macOS /var/folders, TEMP is a symlinked path outside the restricted root.
+    scratch_real = tmp_path / "control_real"
+    scratch_real.mkdir()
+    scratch_tmp = tmp_path / "control_tmp"
+    scratch_tmp.symlink_to(scratch_real)
+
+    async def body(client: Client) -> None:
+        checked = await _call(
+            client, "check_run",
+            {"model_id": "threshold",
+             "arguments": {"image_path": "scan.json", "output_path": "checked.json"}},
+            RunCheck,
+        )
+        assert [row["path"] for row in checked["path_checks"]] == [str(root / "scan.json")]
+
+        opened = await _call(
+            client, "open_session", {"model_id": "threshold", "idle_timeout_seconds": 60},
+            SessionPayload,
+        )
+        sid = opened["session_id"]
+        assert len(list(scratch_tmp.glob("medmlx-*/session-*"))) == 1
+        step1 = await _call(
+            client, "session_step",
+            {"session_id": sid, "method": "set_image", "arguments": {"image_path": "scan.json"}},
+            SessionStepPayload,
+        )
+        step1_res = cast(dict[str, object], step1.get("result"))
+        assert step1["ok"] is True and step1_res["loaded"] == [1, 2, 3]
+
+        failed_step = await _call(
+            client, "session_step",
+            {"session_id": sid, "method": "refine",
+             "arguments": {"output_path": "failed_out.json", "fail": True}},
+            SessionStepPayload,
+        )
+        assert failed_step["ok"] is False
+        assert not (root / "failed_out.json").exists()
+
+        # Verify step-1 staged file stayed intact across failed step without re-calling set_image.
+        refined = await _call(
+            client, "session_step",
+            {"session_id": sid, "method": "refine",
+             "arguments": {"output_path": "refined.json", "fail": False}},
+            SessionStepPayload,
+        )
+        assert refined["ok"] is True
+        assert refined.get("result") == {"same_stage": True, "output_path": "refined.json"}
+
+        # Re-calling set_image with unchanged source reuses the cached inode and mtime.
+        set_again = await _call(
+            client, "session_step",
+            {"session_id": sid, "method": "set_image", "arguments": {"image_path": "scan.json"}},
+            SessionStepPayload,
+        )
+        assert set_again["ok"] is True and set_again.get("result") == step1_res
+
+        # reset() returns earlier staged input path, restored without exposing staging temp dir.
+        reset_res = await _call(
+            client, "session_step",
+            {"session_id": sid, "method": "reset", "arguments": {}},
+            SessionStepPayload,
+        )
+        assert reset_res["ok"] is True and reset_res.get("result") == {"path": "scan.json"}
+
+        await _call(client, "close_session", {"session_id": sid}, SessionClosePayload)
+        assert list(scratch_tmp.glob("medmlx-*/session-*")) == []
+
+        # Idle timeout also cleans up the session workspace directory before server exit.
+        ephemeral = await _call(
+            client, "open_session", {"model_id": "threshold", "idle_timeout_seconds": 0.1},
+            SessionPayload,
+        )
+        eid = ephemeral["session_id"]
+        assert len(list(scratch_tmp.glob("medmlx-*/session-*"))) == 1
+        await _call(
+            client, "session_step",
+            {"session_id": eid, "method": "set_image", "arguments": {"image_path": "other.json"}},
+            SessionStepPayload,
+        )
+        await anyio.sleep(0.35)
+        expired = await client.call_tool(
+            "session_step",
+            {"session_id": eid, "method": "reset", "arguments": {}},
+        )
+        assert expired.is_error and "unknown_session" in str(expired.content)
+        assert list(scratch_tmp.glob("medmlx-*/session-*")) == []
+
+        # Even if session.close() raises, close_session must clean the session workspace.
+        failing = await _call(
+            client, "open_session",
+            {"model_id": "threshold", "idle_timeout_seconds": 60},
+            SessionPayload,
+        )
+        fid = failing["session_id"]
+        assert len(list(scratch_tmp.glob("medmlx-*/session-*"))) == 1
+        real_close = api.ModelSession.close
+
+        def raise_on_close(self: api.ModelSession) -> None:
+            real_close(self)
+            raise RuntimeError("close failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(api.ModelSession, "close", raise_on_close)
+            close_err = await client.call_tool("close_session", {"session_id": fid})
+        assert close_err.is_error
+        assert list(scratch_tmp.glob("medmlx-*/session-*")) == []
+
+        # Path-valued preparation, such as local weights, loads from the restricted root.
+        prepared = await _call(
+            client, "open_session",
+            {"model_id": "threshold", "preparation": {"image_path": "scan.json"}},
+            SessionPayload,
+        )
+        pid = prepared["session_id"]
+        prepared_step = await _call(
+            client, "session_step",
+            {"session_id": pid, "method": "refine",
+             "arguments": {"output_path": "prepared.json"}},
+            SessionStepPayload,
+        )
+        assert prepared_step["ok"] is True
+        await _call(client, "close_session", {"session_id": pid}, SessionClosePayload)
+
+        # Preparation that cannot be staged leaves no session workspace behind.
+        open_err = await client.call_tool(
+            "open_session",
+            {"model_id": "threshold", "preparation": {"image_path": "missing.json"}},
+        )
+        assert open_err.is_error
+        assert list(scratch_tmp.glob("medmlx-*/session-*")) == []
+
+    # Isolate TEMP so we can assert no session-* staging folder lingers during session teardown.
+    monkeypatch.setenv("TMPDIR", str(scratch_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch_tmp))
+    try:
+        t0 = time.monotonic()
+        _with_client(root, body, restricted=True)
+        assert time.monotonic() - t0 < 30.0
+    finally:
+        shutil.rmtree(scratch_real, ignore_errors=True)
+
+    for name in ("refined.json", "prepared.json"):
+        assert json.loads((root / name).read_text()) == {
+            "data": [1, 2, 3], "same_stage": True,
+        }
