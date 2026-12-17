@@ -1,5 +1,22 @@
 # medmlx-core release notes
 
+## 0.3.9
+
+MedMLX runtimes can now save and replace outputs on exFAT and FAT drives that don’t support hard links.
+
+### Highlights
+- **Larger CT volumes.** Core used to count eight bytes per voxel when reading a scaled 16-bit NIfTI scan as float32. It now counts four, so more scans fit under the array size limit. Peak memory use can still exceed that limit.
+- **DICOM segmentation outputs.** Model packages can now identify DICOM SEG files as `dicom_seg` in their output metadata.
+
+### Fixes
+- **Split 3D convolutions.** Splitting a volume into chunks smaller than the overlap could drop slices. Core now keeps the correct output boundaries for both forward and transposed convolutions.
+- **NIfTI data integrity.** Core rejects truncated voxel data and invalid voxel offsets. Writing an integer mask now fails if a value is fractional or outside the output type’s range.
+- **Model cache.** A pinned model folder containing only metadata no longer counts as a cached model.
+
+### Upgrade notes
+- **Check output permissions.** On Unix, `write_atomic` previously created owner-only files (`0600`). With `umask 022`, new files now default to `0644`, readable by others with folder access. Set `umask 077` before launching Python for owner-only access.
+- **Wait for writes to finish.** On drives without hard links, other processes may see a partial file during a copy. An output may briefly disappear during replacement. Wait for the writer to finish before reading the outputs.
+
 ## 0.3.8
 
 Pins the weights for the new nnU-Net, TotalSegmentator, Merlin, SIAM, BiomedCLIP, uniGradICON and nnInteractive models, and caps MLX's buffer cache by default.
