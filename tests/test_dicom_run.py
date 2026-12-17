@@ -840,3 +840,51 @@ def test_review_regressions_source_matching_stale_seg_and_atomicity(
         c_resumed.wait()
     assert uid_a != uid_v
 
+    # 8. Off-grid label_map without grid_of (e.g. cropped sub-region) is skipped cleanly.
+    cropped_csf = tx_dir / "cropped_csf.nii.gz"
+    cropped_affine = ref.affine.copy()
+    cropped_affine[:3, 3] += 2.0
+    nib.save(
+        nib.Nifti1Image(np.ones((6, 5, 3), dtype=np.uint8), cropped_affine),
+        cropped_csf,
+    )
+
+    def _cropped_region_runner(image_path: str, overwrite: bool = False) -> dict[str, object]:
+        del image_path, overwrite
+        return {
+            "outputs": {
+                "mask": mask_ok.as_posix(),
+                "region_csf": cropped_csf.as_posix(),
+            },
+            "artifacts": {
+                "mask": {
+                    "kind": "label_map",
+                    "coordinate_space": "image_physical",
+                    "labels": [{"value": 1, "name": "liver"}],
+                    "grid_of": "image_path",
+                },
+                "region_csf": {
+                    "kind": "label_map",
+                    "coordinate_space": "image_physical",
+                    "labels": [{"value": 1, "name": "csf"}],
+                },
+            },
+        }
+
+    res_offgrid = cast(
+        dict[str, object],
+        dicom_run.run_with_dicom(
+            _cropped_region_runner,
+            {"image_path": str(dicom_dir), "overwrite": True},
+            model_id="dicom-seg",
+        ),
+    )
+    offgrid_outputs = cast(dict[str, str], res_offgrid["outputs"])
+    offgrid_details = cast(dict[str, object], res_offgrid["details"])
+    assert "dicom_seg" in offgrid_outputs
+    assert "region_csf_dicom_seg" not in offgrid_outputs
+    assert not (tx_dir / "region_csf_seg.dcm").exists()
+    assert offgrid_details["dicom_seg_skipped"] == (
+        "region_csf is not on the source DICOM image grid"
+    )
+

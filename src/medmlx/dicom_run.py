@@ -392,6 +392,25 @@ def _is_3d_nifti(path: Path) -> bool:
     return isinstance(image, nib.Nifti1Image) and len(image.shape) == 3
 
 
+def _matches_nifti_grid(mask_file: Path, source_nifti: Path) -> bool:
+    """Return True when two 3D NIfTI volumes share shape and physical affine."""
+    try:
+        import nibabel as nib
+        import numpy as np
+
+        mask_img = nib.load(mask_file)
+        src_img = nib.load(source_nifti)
+    except Exception:
+        return False
+    if not isinstance(mask_img, nib.Nifti1Image) or not isinstance(src_img, nib.Nifti1Image):
+        return False
+    if len(mask_img.shape) != 3 or mask_img.shape != src_img.shape:
+        return False
+    if mask_img.affine is None or src_img.affine is None:
+        return False
+    return bool(np.allclose(mask_img.affine, src_img.affine, atol=1e-3, rtol=1e-5))
+
+
 def _scratch_parent() -> Path | None:
     """Place worker scratch inside MEDMLX_WORKER_CONTROL_DIR so forced kills leave nothing."""
     control = os.environ.get("MEDMLX_WORKER_CONTROL_DIR")
@@ -476,6 +495,15 @@ def _export_run_segs(
 
                 seg_target = mask_parent / seg_name
                 if seg_target in used_targets:
+                    continue
+                if (
+                    entry is not None
+                    and entry.get("grid_of") is None
+                    and not _matches_nifti_grid(mask_file, source.nifti_path)
+                ):
+                    skipped_reasons[seg_role] = f"{role} is not on the source DICOM image grid"
+                    if overwrite and seg_target.exists() and not seg_target.is_symlink():
+                        stale_targets.append(seg_target)
                     continue
                 if seg_target.is_symlink():
                     raise FileExistsError(seg_target)

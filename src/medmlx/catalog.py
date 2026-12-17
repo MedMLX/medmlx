@@ -590,7 +590,7 @@ CHECKPOINTS = (
     Checkpoint(
         "siam-hf", "SIAM v0.3 head tissue segmentation", "siam",
         "https://huggingface.co/MedMLX/siam",
-        "SIAM v0.3 (model 0, 17 head tissue and anomaly classes)", ("Head MRI or CT",),
+        "SIAM v0.3 (model 3, 17 head tissue and anomaly classes)", ("Head MRI or CT",),
         "named_adapter",
         "Omit weights_path to download the pinned five-fold SIAM v0.3 safetensors "
         "checkpoint (revision 43c68035); medmlx setup siam pre-downloads it. "
