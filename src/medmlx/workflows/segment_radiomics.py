@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
@@ -26,6 +27,7 @@ MODEL: ModelDeclaration = {
     "label": "CT segmentation and ROI radiomics",
     "task": "workflow",
     "run": "medmlx.workflows.segment_radiomics:run",
+    "validate_arguments": "medmlx.workflows.segment_radiomics:validate_arguments",
     "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     "readiness": "medmlx.workflows.segment_radiomics:readiness",
     "weights_from": {"weights_path": "totalsegmentator"},
@@ -58,6 +60,34 @@ def _names(structure: object) -> list[str]:
     if len(set(names)) != len(names):
         raise ValueError("structure names must be unique")
     return names
+
+
+def _validate_case_id(identifier: object) -> str:
+    """Reject missing, non-string or blank case identifiers."""
+    if not isinstance(identifier, str) or not identifier.strip():
+        raise ValueError("case_id must be non-empty text")
+    return identifier
+
+
+def _case_id(image_path: str | os.PathLike[str], case_id: str | None) -> str:
+    """Resolve ``case_id`` or derive it from ``image_path`` without touching disk."""
+    stem = Path(image_path).name.removesuffix(".gz").removesuffix(".nii")
+    return _validate_case_id(case_id if case_id is not None else stem)
+
+
+def validate_arguments(
+    *,
+    structure: object,
+    image_path: str | os.PathLike[str] | None = None,
+    case_id: object = None,
+    **_: object,
+) -> None:
+    """Validate workflow arguments without touching the filesystem."""
+    _names(structure)
+    if case_id is not None:
+        _validate_case_id(case_id)
+    elif image_path is not None:
+        _case_id(image_path, None)
 
 
 def _multi_region_features(
@@ -171,10 +201,7 @@ def run(
     from totalsegmentator_mlx.medmlx import run as segment
 
     names = _names(structure)
-    stem = Path(image_path).name.removesuffix(".gz").removesuffix(".nii")
-    identifier = case_id if case_id is not None else stem
-    if not isinstance(cast(object, identifier), str) or not identifier.strip():
-        raise ValueError("case_id must be non-empty text")
+    identifier = _case_id(image_path, case_id)
     destination = Path(output_dir).expanduser().absolute()
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"Output directory already exists: {destination}")
