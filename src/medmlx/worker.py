@@ -13,6 +13,8 @@ from medmlx_core.timing import collect_stages
 
 from medmlx._json import require_string_keys, worker_error
 from medmlx._worker_memory import WorkerMemory
+from medmlx.dicom_run import SeriesUid, run_with_dicom
+from medmlx.payloads import JsonValue
 from medmlx.registry import resolve
 
 
@@ -42,7 +44,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         try:
             with collect_stages() as stages:
-                result = resolve(request["run"])(**request["arguments"])
+                target = resolve(request["run"])
+                if request.get("dicom_wrap"):
+                    result = run_with_dicom(
+                        target,
+                        cast(dict[str, JsonValue], request["arguments"]),
+                        model_id=cast(str, request.get("model_id", "")),
+                        series_uid=cast(SeriesUid, request.get("series_uid")),
+                    )
+                else:
+                    result = target(**request["arguments"])
             if not isinstance(result, dict):
                 raise TypeError("Model run must return a JSON object")
             require_string_keys(cast(dict[object, object], result))

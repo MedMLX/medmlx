@@ -261,7 +261,13 @@ contains the provider's output paths and details when the run succeeds.
 
 ## Inputs and outputs
 
-DICOM is converted before a run: `list_dicom_series` shows the series in a
+`run_model`, `run_cohort`, `check_run`, and sessions accept a DICOM series folder directly as any
+image input (`image_path`, `input_path`, `image_paths`, `moving_path`, `fixed_path`). When a folder
+holds several series, include `series_uid` in `arguments` (or per case in `run_cohort`). When a run
+from DICOM produces a non-empty 3D NIfTI mask, MedMLX writes `seg.dcm` beside the mask and adds it
+to `outputs["dicom_seg"]` and `artifacts["dicom_seg"]`.
+
+For manual inspection or standalone conversion, `list_dicom_series` shows the series in a
 folder, and `convert_dicom` writes one image series as NIfTI with its geometry and
 rescaled values (Hounsfield units for CT). Non-image objects such as SEG, RTSTRUCT
 and SR are refused. Each slice in a stack needs a patient position within 0.001 mm of its output grid point.

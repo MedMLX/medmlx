@@ -68,6 +68,10 @@ type _CodePair = tuple[str, str]
 type _LabelSemantics = tuple[_CodePair, _CodePair, _CodePair | None]
 
 
+class EmptyMaskError(ValueError):
+    """Raised when a segmentation mask has no foreground voxels to export."""
+
+
 @dataclass(frozen=True, slots=True)
 class _SourceStack:
     """Validated metadata-only DICOM image series in spatially sorted slice order."""
@@ -1024,7 +1028,7 @@ def export_dicom_seg(
         )
     foreground = [(value, count) for value, count in counts if value != 0]
     if not foreground:
-        raise ValueError("Mask contains no foreground voxels to export as DICOM SEG")
+        raise EmptyMaskError("Mask contains no foreground voxels to export as DICOM SEG")
 
     aligned = _align_mask_to_dicom(mask_data, mask_affine_mm, stack)
     pixel_array = _remap_contiguous(aligned, foreground)

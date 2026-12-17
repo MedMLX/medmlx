@@ -107,6 +107,41 @@ result.export_dicom_seg("mask", "dicom-dir", "out/seg.dcm")  # DICOM SEG for PAC
 
 `result.job` holds the full job record, including `log_tail`.
 
+## Run directly on a DICOM folder
+
+Pass a DICOM series folder as any image input to `medmlx run`, `medmlx.run()`, `medmlx cohort`,
+`medmlx.open_session`, or MCP `run_model` / `run_cohort`. Install `medmlx[dicom]` or `medmlx[all]`
+for `SimpleITK`, `pydicom`, `highdicom`, and `nibabel`.
+
+```sh
+medmlx run measure image_path=ct-dicom preset=spleen output_dir=spleen-measure
+```
+
+MedMLX converts the series in a temporary workspace, runs inference and volumetry, and writes
+`seg.dcm` beside `mask.nii.gz`. The completed result exposes the DICOM SEG under
+`result.outputs["dicom_seg"]` and `result.artifacts["dicom_seg"]`.
+
+```python
+import medmlx
+
+result = medmlx.run(
+    "measure",
+    image_path="ct-dicom",
+    preset="spleen",
+    output_dir="spleen-measure",
+)
+result.outputs["mask"]       # spleen-measure/mask.nii.gz
+result.outputs["dicom_seg"]  # spleen-measure/seg.dcm
+```
+
+- When a folder contains several series, MedMLX lists the UIDs and asks for `series_uid`. Pass
+  `--series-uid UID` (or `series_uid=UID` on the CLI, `series_uid="UID"` in Python, or a per-case
+  `"series_uid"` entry in `cases.json`). Multi-channel inputs (`image_paths`) accept a mapping
+  keyed by channel name.
+- Empty segmentation masks complete normally without writing `seg.dcm` and record the skip reason
+  in `result.details["dicom_seg_skipped"]`.
+- NIfTI inputs keep their existing behavior and do not write `seg.dcm`.
+
 ## Export a mask as DICOM SEG
 
 Export any 3D NIfTI segmentation mask aligned to its source DICOM series as a

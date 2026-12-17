@@ -119,6 +119,10 @@ def _add_argument_options(command: argparse.ArgumentParser, help_file: str) -> N
     )
     command.add_argument("--arguments", type=Path, help=help_file)
     command.add_argument(
+        "--series-uid",
+        help="Series Instance UID when an image input is a DICOM folder with several series.",
+    )
+    command.add_argument(
         "--root", type=Path, default=Path.cwd(),
         help="Resolve relative paths against this directory (default: current directory).",
     )
@@ -541,11 +545,15 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
             return api.model_readiness(options.model_ids), 0
         case "check":
             arguments = _arguments(options.model_id, options.arguments, options.pairs)
-            check = api.check_run_arguments(options.model_id, arguments, root=options.root)
+            check = api.check_run_arguments(
+                options.model_id, arguments, root=options.root, series_uid=options.series_uid,
+            )
             return check, int(check["run_ready"] is False)
         case "run":
             arguments = _arguments(options.model_id, options.arguments, options.pairs)
-            with api.start_run(options.model_id, arguments, root=options.root) as model_run:
+            with api.start_run(
+                options.model_id, arguments, root=options.root, series_uid=options.series_uid,
+            ) as model_run:
                 return model_run.wait().job, 0
         case "train":
             arguments = read_arguments(options.arguments)

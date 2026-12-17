@@ -81,6 +81,7 @@ def _raise_error(value: object) -> Never:
     if not isinstance(name, str) or not isinstance(message, str):
         raise RuntimeError("Malformed medical output worker error")
     exceptions: dict[str, type[Exception]] = {
+        "EmptyMaskError": dicom_seg.EmptyMaskError,
         "FileExistsError": FileExistsError,
         "FileNotFoundError": FileNotFoundError,
         "ImportError": ImportError,

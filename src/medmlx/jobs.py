@@ -21,6 +21,7 @@ from uuid import uuid4
 from medmlx_core.outputs import validate_outputs
 
 from medmlx import memory
+from medmlx.dicom_run import SeriesUid
 from medmlx.payloads import (
     CohortProgress,
     JobPayload,
@@ -277,6 +278,7 @@ class Jobs:
         self, model_id: str, run: str, arguments: dict[str, JsonValue], *,
         holds_memory: bool = True, peak_memory_gb: float | None = None,
         version: str | None = None, channel_fd: int | None = None,
+        series_uid: SeriesUid = None, dicom_wrap: bool = False,
     ) -> Job:
         """Start a worker for one run call and return without waiting.
 
@@ -307,12 +309,15 @@ class Jobs:
                         f"MedMLX already has an active model run ({ids}); "
                         "wait for it to finish or cancel it before starting another."
                     )
-            return self._start(model_id, run, arguments, holds_memory, peak_memory_gb,
-                               version, channel_fd)
+            return self._start(
+                model_id, run, arguments, holds_memory, peak_memory_gb, version, channel_fd,
+                series_uid=series_uid, dicom_wrap=dicom_wrap,
+            )
 
     def _start(
         self, model_id: str, run: str, arguments: dict[str, JsonValue], holds_memory: bool,
         peak_memory_gb: float | None, version: str | None, channel_fd: int | None,
+        *, series_uid: SeriesUid = None, dicom_wrap: bool = False,
     ) -> Job:
         """Launch and register a worker while the session lock is held."""
 
@@ -321,6 +326,7 @@ class Jobs:
             job = self._launch(
                 job_id, model_id, run, arguments, None, None, channel_fd,
                 holds_memory=False, start_watcher=False,
+                series_uid=series_uid, dicom_wrap=dicom_wrap,
             )
             threading.Thread(target=self._wait, args=(job,), daemon=True).start()
             return job
@@ -328,6 +334,7 @@ class Jobs:
             job = self._launch(
                 job_id, model_id, run, arguments, lock, version, channel_fd,
                 holds_memory=True, start_watcher=False,
+                series_uid=series_uid, dicom_wrap=dicom_wrap,
             )
             memory.record_pid(job_id, job.process.pid)
         threading.Thread(target=self._wait, args=(job,), daemon=True).start()
@@ -337,6 +344,7 @@ class Jobs:
         self, job_id: str, model_id: str, run: str, arguments: dict[str, JsonValue],
         lock: int | None, version: str | None, channel_fd: int | None,
         *, holds_memory: bool = True, start_watcher: bool = True,
+        series_uid: SeriesUid = None, dicom_wrap: bool = False,
     ) -> Job:
         """Start the worker; it inherits ``lock`` so the run's memory claim ends with it."""
 
@@ -359,8 +367,14 @@ class Jobs:
         if run in _RESIDENT_RUNS:
             environment["MallocLargeCache"] = "0"
         try:
+            payload: dict[str, object] = {"run": run, "arguments": launch_arguments}
+            if dicom_wrap:
+                payload["dicom_wrap"] = True
+                payload["model_id"] = model_id
+                if series_uid is not None:
+                    payload["series_uid"] = series_uid
             request_path.write_text(
-                json.dumps({"run": run, "arguments": launch_arguments}, allow_nan=False),
+                json.dumps(payload, allow_nan=False),
                 encoding="utf-8",
             )
             with (control_dir / "worker.log").open("wb") as log:

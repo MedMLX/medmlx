@@ -26,6 +26,7 @@ from medmlx.cohort_files import (
     input_state,
     validate_destinations,
 )
+from medmlx.dicom_run import extract_series_uid, run_with_dicom
 from medmlx.payloads import MAX_COHORT_BATCH_SIZE, CohortProgress, JsonValue
 from medmlx.registry import operation_signature, resolve
 from medmlx.restricted import relative_values
@@ -45,7 +46,7 @@ def _destination(text: str | None, restricted: bool) -> Path | None:
 
 def _attempt(
     index: int, call: Callable[..., object], case: Row, previous: Record | None,
-    store: Checkpoints | None, *, portable: bool,
+    store: Checkpoints | None, *, portable: bool, model_id: str = "",
 ) -> Record:
     """Include failed and missing-output attempts in this case's cumulative time."""
     inputs: list[JsonValue] = []
@@ -57,7 +58,7 @@ def _attempt(
         entry: Row = {"index": index, "ok": False, "error": cast(JsonValue, worker_error(error))}
     else:
         before = perf_counter()
-        entry = _run_case(index, call, case)
+        entry = _run_case(index, call, case, model_id=model_id)
         elapsed = perf_counter() - before
     if portable:
         entry = relative_values(entry)
@@ -83,10 +84,12 @@ def run(
     inputs = [{k: v for k, v in case.items() if k != "case_id"} for case in cases]
     # Validate per-case signatures before touching checkpoints or loading weights.
     inferred_sig = operation_signature(prepare, operation)
-    if inferred_sig is not None:
-        for index, case in enumerate(inputs):
+    inferred_params = None if inferred_sig is None else inferred_sig.parameters
+    for index, case in enumerate(inputs):
+        runner_case, _ = extract_series_uid(case, declared_params=inferred_params)
+        if inferred_sig is not None:
             try:
-                inferred_sig.bind(**case)
+                inferred_sig.bind(**runner_case)
             except TypeError as error:
                 raise ValueError(f"Invalid arguments for case {index}: {error}") from error
     validate_destinations(inputs, preparation, directory, table)
@@ -138,13 +141,17 @@ def run(
                     # A malformed later batch must not leave partial provider outputs.
                     signature = inspect.signature(call)
                     for case in inputs:
-                        signature.bind(**case)
+                        runner_case, _ = extract_series_uid(
+                            case, declared_params=signature.parameters,
+                        )
+                        signature.bind(**runner_case)
                     if store is not None and not resume:
                         store.initialize()
                 for i in indices:
                     record = _attempt(
                         i, call, inputs[i], records[i], store,
                         portable=restricted and (store is not None or table is not None),
+                        model_id=model_id,
                     )
                     records[i] = record
                     if record.entry["ok"]:
@@ -201,6 +208,7 @@ def _prepared(
 
 def serve(
     *, prepare: str, operation: str, preparation: dict[str, JsonValue], channel_fd: int,
+    model_id: str = "",
 ) -> dict[str, JsonValue]:
     """Serve named session method calls over a private socket until closed."""
     with Connection(channel_fd) as channel:
@@ -266,6 +274,7 @@ def serve(
                         result = _run_case(
                             index, target, cast(dict[str, JsonValue], raw_args),
                             allow_none=(method != operation),
+                            model_id=model_id,
                         )
                 channel.send_bytes(json.dumps(result, allow_nan=False).encode())
                 index += 1
@@ -274,12 +283,21 @@ def serve(
 
 def _run_case(
     index: int, runner: Callable[..., object], case: dict[str, JsonValue],
-    *, allow_none: bool = False,
+    *, allow_none: bool = False, model_id: str = "",
 ) -> dict[str, JsonValue]:
     """Return detached JSON, letting failed-case arrays and tracebacks leave scope."""
     try:
+        try:
+            declared_params = inspect.signature(runner).parameters
+        except (TypeError, ValueError):
+            declared_params = None
+        runner_case, case_series_uid = extract_series_uid(
+            case, declared_params=declared_params,
+        )
         with collect_stages() as stages:
-            result = runner(**case)
+            result = run_with_dicom(
+                runner, runner_case, model_id=model_id, series_uid=case_series_uid,
+            )
         if result is None and allow_none:
             result = {}
         if not isinstance(result, dict):

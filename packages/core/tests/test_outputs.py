@@ -32,8 +32,8 @@ def test_artifact_describes_a_mask_role_in_a_result() -> None:
 
 def test_artifacts_accept_the_vocabulary_and_ignore_future_fields() -> None:
     kinds = (
-        "binary_mask", "label_map", "point_set", "centerline", "detection_set", "transform",
-        "correspondence_set", "feature_tensor", "measurement", "report", "preview",
+        "binary_mask", "label_map", "dicom_seg", "point_set", "centerline", "detection_set",
+        "transform", "correspondence_set", "feature_tensor", "measurement", "report", "preview",
         "registered_image", "synthetic_image", "class_label", "scalar_field",
     )
     spaces = (

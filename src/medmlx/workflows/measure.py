@@ -18,7 +18,7 @@ from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.outputs import Artifact, CheckedOutputs, OutputLabel, artifact, validate_outputs
 
-from medmlx import registry
+from medmlx import dicom_run, registry
 from medmlx.cohort_files import csv_cell
 from medmlx.outputs import preview_with_summary
 from medmlx.payloads import JsonValue
@@ -1067,6 +1067,7 @@ def _publish_measurements(
     csv_path = stage / "measurements.csv"
     report_path = stage / "report.txt"
 
+    recorded_image = dicom_run.active_dicom_source(image_path) or image_path
     document: dict[str, object] = {
         "schema_version": 1,
         "case_id": case_id,
@@ -1075,7 +1076,7 @@ def _publish_measurements(
             "preset": preset,
             "model_id": model_id,
             "mask_path": published_mask_path,
-            "image_path": None if image_path is None else image_path.resolve().as_posix(),
+            "image_path": None if recorded_image is None else recorded_image.resolve().as_posix(),
         },
         "geometry": loaded.geometry,
         "structures": structures,

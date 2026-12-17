@@ -31,6 +31,7 @@ from packaging.utils import canonicalize_name
 from medmlx import (
     catalog,
     cohort,
+    dicom_run,
     dicom_seg,
     families,
     inputs,
@@ -797,6 +798,9 @@ def text_arguments(model_id: str, text: Mapping[str, str]) -> dict[str, JsonValu
         if parameter is None or parameter.kind in (
             inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD,
         ):
+            if name == "series_uid":
+                converted[name] = value
+                continue
             raise ValueError(
                 f"{model_id} has no argument {name!r}; choose: {', '.join(declared)}"
             )
@@ -1200,18 +1204,28 @@ def model_readiness(model_ids: Sequence[str] | None = None) -> ReadinessPayload:
 
 
 def check_run(
-    model_id: str, /, *, root: str | Path | None = None, **arguments: JsonValue,
+    model_id: str,
+    /,
+    *,
+    root: str | Path | None = None,
+    **arguments: JsonValue,
 ) -> RunCheck:
     """Check one run of a model without inference, downloads or output writes.
 
-    The keyword arguments are the runner's; ``root`` is MedMLX's own. See
+    The keyword arguments are the runner's (plus optional ``series_uid`` when an
+    image input is a multi-series DICOM folder); ``root`` is MedMLX's own. See
     ``check_run_arguments`` for the checks and the result.
     """
     return check_run_arguments(model_id, arguments, root=root)
 
 
 def check_run_arguments(
-    model_id: str, arguments: Mapping[str, JsonValue], *, root: str | Path | None = None,
+    model_id: str,
+    arguments: Mapping[str, JsonValue],
+    *,
+    root: str | Path | None = None,
+    series_uid: dicom_run.SeriesUidInput = None,
+    _inspect_dicom: bool = True,
 ) -> RunCheck:
     """Check one run given its runner arguments as a mapping, as the CLI and MCP do.
 
@@ -1252,7 +1266,13 @@ def check_run_arguments(
     }
     try:
         runner = registry.resolve(spec.run)
-        bound = inspect.signature(runner).bind(**registry.bound_arguments(spec, runner, arguments))
+        declared_params = inspect.signature(runner).parameters
+        runner_args, resolved_series_uid = dicom_run.extract_series_uid(
+            arguments, series_uid, declared_params=declared_params,
+        )
+        bound = inspect.signature(runner).bind(
+            **registry.bound_arguments(spec, runner, runner_args),
+        )
         bound.apply_defaults()
         values = dict(bound.arguments)
         same_grid = False
@@ -1265,6 +1285,14 @@ def check_run_arguments(
         check["path_checks"] = _check_paths(values, directory)
         check["weights"] = _weights(spec, values, directory)
         check["image_checks"] = _check_images(check["path_checks"])
+        if _inspect_dicom:
+            dicom_checks, dicom_reasons = dicom_run.check_dicom_inputs(
+                values, directory, series_uid=resolved_series_uid, same_grid=same_grid,
+            )
+            check["image_checks"].extend(dicom_checks)
+            if dicom_reasons:
+                reasons.extend(dicom_reasons)
+                check["run_ready"] = False
         if same_grid:
             from medmlx.grids import check_paths
 
@@ -1349,11 +1377,20 @@ def _judge(row: RunCheck, reasons: list[str], weight_arguments: set[str]) -> Non
         blockers.append("Unavailable input/weight paths: " + ", ".join(missing))
     if row["weights"]["source"] == "manual":
         blockers.append("This model needs a local weights_path folder")
-    unreadable = [
-        f"{item['path']} ({item['reason']})" for item in row["image_checks"] if not item["valid"]
+    unreadable_nifti = [
+        f"{item['path']} ({item['reason']})"
+        for item in row["image_checks"]
+        if not item["valid"] and item["path"].lower().endswith(_NIFTI_SUFFIXES)
     ]
-    if unreadable:
-        blockers.append("Unreadable NIfTI inputs: " + ", ".join(unreadable))
+    if unreadable_nifti:
+        blockers.append("Unreadable NIfTI inputs: " + ", ".join(unreadable_nifti))
+    unreadable_dicom = [
+        f"{item['path']} ({item['reason']})"
+        for item in row["image_checks"]
+        if not item["valid"] and not item["path"].lower().endswith(_NIFTI_SUFFIXES)
+    ]
+    if unreadable_dicom:
+        blockers.append("Invalid DICOM inputs: " + ", ".join(unreadable_dicom))
     reasons.extend(blockers)
     if blockers:
         row["run_ready"] = False
@@ -1565,32 +1602,47 @@ def start_setup(jobs: Jobs, model_id: str) -> JobPayload:
     ).to_payload()
 
 
-def start_model(jobs: Jobs, model_id: str, arguments: dict[str, JsonValue]) -> JobPayload:
+def start_model(
+    jobs: Jobs,
+    model_id: str,
+    arguments: dict[str, JsonValue],
+    *,
+    series_uid: dicom_run.SeriesUidInput = None,
+) -> JobPayload:
     """Bind a runner's arguments and check Metal before starting a worker.
 
     The arguments are only bound to the runner's signature (names and arity);
-    their values are validated by the runner itself in the worker.
+    their values are validated by the runner itself in the worker. Any image
+    argument pointing to a DICOM series folder is converted in a worker-owned
+    temporary directory and, when the run produces a 3D NIfTI mask, exported as
+    ``seg.dcm`` beside it.
 
     Returns:
         The job payload, which may already be finished; poll ``jobs`` for completion.
 
     Raises:
         LookupError: ``model_id`` is not a discovered model.
-        ValueError: ``arguments`` do not match the runner's signature.
+        ValueError: ``arguments`` do not match the runner's signature or
+            ``series_uid`` is invalid.
         RuntimeError: MLX Metal is not usable on this host.
     """
     spec = registry.get_model(model_id)
     runner = registry.resolve(spec.run)
-    arguments = registry.bound_arguments(spec, runner, arguments)
+    declared_params = inspect.signature(runner).parameters
+    runner_args, resolved_series_uid = dicom_run.extract_series_uid(
+        arguments, series_uid, declared_params=declared_params,
+    )
+    bound_args = registry.bound_arguments(spec, runner, runner_args)
     try:
-        inspect.signature(runner).bind(**arguments)
+        inspect.signature(runner).bind(**bound_args)
     except TypeError as error:
         raise ValueError(f"Invalid arguments for {model_id}: {error}") from error
     mlx = runtime_info()["mlx"]
     if not mlx["usable"]:
         raise RuntimeError(f"MLX is not usable: {mlx.get('reason')}. {_MLX_HINT}")
     job = jobs.start(
-        model_id, spec.run, arguments, peak_memory_gb=spec.peak_memory_gb, version=spec.version,
+        model_id, spec.run, bound_args, peak_memory_gb=spec.peak_memory_gb, version=spec.version,
+        series_uid=resolved_series_uid, dicom_wrap=True,
     )
     return job.to_payload()
 
@@ -1994,25 +2046,37 @@ def start_training(
     return TrainingRun(jobs, job.job_id)
 
 
-def start(model_id: str, /, *, root: str | Path | None = None, **arguments: JsonValue) -> ModelRun:
+def start(
+    model_id: str,
+    /,
+    *,
+    root: str | Path | None = None,
+    **arguments: JsonValue,
+) -> ModelRun:
     """Start a model in a supervised worker and return without waiting.
 
     The keyword arguments are the runner's, for example
-    ``start("mlx-segment-ct", image_path="ct.nii.gz", output_dir="segment-ct")``;
-    ``root`` is MedMLX's own. See ``start_run`` for paths and errors.
+    ``start("mlx-segment-ct", image_path="ct.nii.gz", output_dir="segment-ct")``,
+    plus optional ``series_uid`` when an image input is a multi-series DICOM
+    folder; ``root`` is MedMLX's own. See ``start_run`` for paths and errors.
     """
     return start_run(model_id, arguments, root=root)
 
 
 def start_run(
-    model_id: str, arguments: dict[str, JsonValue], *, root: str | Path | None = None,
+    model_id: str,
+    arguments: dict[str, JsonValue],
+    *,
+    root: str | Path | None = None,
+    series_uid: dicom_run.SeriesUidInput = None,
 ) -> ModelRun:
     """Start a model given its runner arguments as a mapping, as the CLI does.
 
     Relative model paths resolve against ``root`` (the current directory by
-    default; ``~`` is expanded). Call ``wait`` on the result for the
-    ``RunResult``, or ``cancel``. A name the runner lacks, ``root`` included,
-    raises ``ValueError``.
+    default; ``~`` is expanded). Image arguments may point to a DICOM series
+    directory; pass ``series_uid`` when a folder holds several series. Call
+    ``wait`` on the result for the ``RunResult``, or ``cancel``. A name the
+    runner lacks, ``root`` included, raises ``ValueError``.
 
     Raises:
         NotADirectoryError: ``root`` is not an existing directory.
@@ -2022,7 +2086,7 @@ def start_run(
     """
     jobs = Jobs(_root_directory(root))
     try:
-        submitted = start_model(jobs, model_id, arguments)
+        submitted = start_model(jobs, model_id, arguments, series_uid=series_uid)
     except BaseException:
         jobs.close()
         raise
@@ -2069,9 +2133,13 @@ def start_cohort_job(
     spec, arguments = _prepared_arguments(model_id, preparation)
     # Pre-validate per-case argument signatures before launching a worker or loading weights.
     case_sig = registry.case_signature(spec)
-    if case_sig is not None:
-        for index, case in enumerate(cases):
-            case_args = {k: v for k, v in case.items() if k != "case_id"}
+    case_params = None if case_sig is None else case_sig.parameters
+    for index, case in enumerate(cases):
+        case_args, _ = dicom_run.extract_series_uid(
+            {k: v for k, v in case.items() if k != "case_id"},
+            declared_params=case_params,
+        )
+        if case_sig is not None:
             try:
                 case_sig.bind(**case_args)
             except TypeError as error:
@@ -2321,6 +2389,7 @@ def open_session_in_jobs(
     try:
         with child:
             arguments["channel_fd"] = child.fileno()
+            arguments["model_id"] = spec.id
             job = jobs.start(
                 model_id, "medmlx.cohort:serve", arguments, channel_fd=child.fileno(),
                 peak_memory_gb=spec.peak_memory_gb, version=spec.version,
@@ -2430,15 +2499,23 @@ def start_cohort(
     return CohortRun(jobs, submitted["job_id"])
 
 
-def run(model_id: str, /, *, root: str | Path | None = None, **arguments: JsonValue) -> RunResult:
+def run(
+    model_id: str,
+    /,
+    *,
+    root: str | Path | None = None,
+    **arguments: JsonValue,
+) -> RunResult:
     """Run a model synchronously in a worker; cancel its process group on interruption.
 
     The keyword arguments are the runner's, for example
     ``run("mlx-segment-ct", image_path="ct.nii.gz", output_dir="segment-ct")``;
     ``root`` is MedMLX's own and resolves relative paths (the current directory by
-    default). Return the ``RunResult`` with the outputs and artifacts by role, the
-    provider's details and the completed job. A failed worker
-    raises with its reported error instead of returning an apparent success.
+    default). Image arguments may point to a DICOM series directory; pass
+    ``series_uid`` when a folder holds several series. Return the ``RunResult``
+    with the outputs and artifacts by role, the provider's details and the
+    completed job. A failed worker raises with its reported error instead of
+    returning an apparent success.
 
     Raises:
         NotADirectoryError: ``root`` is not an existing directory.

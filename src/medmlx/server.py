@@ -325,11 +325,12 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
     def check_run(
         ctx: Context[Jobs, object], model_id: str, arguments: dict[str, JsonValue],
     ) -> RunCheck:
-        """Check arguments, input and weight paths, NIfTI headers and required shared grids.
+        """Check arguments, input and weight paths, NIfTI/DICOM headers and required shared grids.
 
-        run_ready true means every local check passed, null that something could
-        not be checked, false that reason names a blocker. Paths resolve against
-        the server root.
+        Image inputs may be DICOM series folders; pass series_uid inside arguments
+        when a folder holds several series. run_ready true means every local check
+        passed, null that something could not be checked, false that reason names a
+        blocker. Paths resolve against the server root.
         """
         check_paths(arguments)
         with _tool_errors():
@@ -338,6 +339,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
             with _jobs(ctx).restricted_request(arguments, stage_outputs=False) as request:
                 checked = api.check_run_arguments(
                     model_id, request.arguments, root=request.workspace_root,
+                    _inspect_dicom=False,
                 )
                 return cast(
                     RunCheck, request.restore_canonical(cast(JsonValue, checked)),
@@ -351,7 +353,12 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
     def run_model(
         ctx: Context[Jobs, object], model_id: str, arguments: dict[str, JsonValue],
     ) -> JobPayload:
-        """Check argument binding and Metal, start a worker, and return its job; poll get_job."""
+        """Check argument binding and Metal, start a worker, and return its job; poll get_job.
+
+        Image inputs may be DICOM series folders (pass series_uid inside arguments when
+        a folder holds several series); segmentation runs from DICOM also write seg.dcm
+        beside the mask and include it under outputs.dicom_seg.
+        """
         check_paths(arguments)
         with _tool_errors():
             return api.start_model(_jobs(ctx), model_id, arguments)
@@ -431,7 +438,8 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
 
         Supply checkpoint_dir to save each outcome. Resume runs unfinished cases.
         retry_failed also retries saved errors. csv_path exports one row per case.
-        Cases can include a unique string case_id.
+        Cases can include a unique string case_id and optional series_uid when an
+        image input is a multi-series DICOM folder.
         """
         prep = preparation or {}
         check_paths({"preparation": prep, "cases": cast(list[JsonValue], cases),
