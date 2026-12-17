@@ -1,13 +1,30 @@
 # medmlx-core release notes
 
+## 0.3.9
+
+MedMLX runtimes can now save and replace outputs on exFAT and FAT drives that don’t support hard links.
+
+### Highlights
+- **Larger CT volumes.** Core used to count eight bytes per voxel when reading a scaled 16-bit NIfTI scan as float32. It now counts four, so more scans fit under the array size limit. Peak memory use can still exceed that limit.
+- **DICOM segmentation outputs.** Model packages can now identify DICOM SEG files as `dicom_seg` in their output metadata.
+
+### Fixes
+- **Split 3D convolutions.** Splitting a volume into chunks smaller than the overlap could drop slices. Core now keeps the correct output boundaries for both forward and transposed convolutions.
+- **NIfTI data integrity.** Core rejects truncated voxel data and invalid voxel offsets. Writing an integer mask now fails if a value is fractional or outside the output type’s range.
+- **Model cache.** A pinned model folder containing only metadata no longer counts as a cached model.
+
+### Upgrade notes
+- **Check output permissions.** On Unix, `write_atomic` previously created owner-only files (`0600`). With `umask 022`, new files now default to `0644`, readable by others with folder access. Set `umask 077` before launching Python for owner-only access.
+- **Wait for writes to finish.** On drives without hard links, other processes may see a partial file during a copy. An output may briefly disappear during replacement. Wait for the writer to finish before reading the outputs.
+
 ## 0.3.8
 
 Pins the weights for the new nnU-Net, TotalSegmentator, Merlin, SIAM, BiomedCLIP, uniGradICON and nnInteractive models, and caps MLX's buffer cache by default.
 
 ### Highlights
 - **Weights for the new models.** Pins the 76 DKFZ nnU-Net Model Hub checkpoints, the TotalSegmentator v2 MRI model and 25 subtasks, the four Merlin models, SIAM, BiomedCLIP, uniGradICON, multiGradICON and nnInteractive, so `nnunet-mlx` 0.12.0, `totalsegmentator-mlx` 0.5.0, `merlin-mlx` 0.2.0 and the new runtimes download them on first use.
-- **Bounded MLX cache.** `import_mlx()` caps MLX's free-buffer cache according to host memory, so freed buffers no longer inflate a process's footprint between windows and cases. Set `MEDMLX_MLX_CACHE_LIMIT_MB` to a size in MiB, or to `off`, to change it.
-- **Faster NIfTI input and output.** `read_volume()` opens each file once, and large volumes are reordered and written in slabs instead of one full-size copy.
+- **Lower memory between cases.** MedMLX caps MLX's cache of freed GPU buffers to fit the Mac's memory. Set `MEDMLX_MLX_CACHE_LIMIT_MB` to a size in MiB, or to `off`, to change it.
+- **Leaner NIfTI reading and writing.** Each file is opened once, and large volumes are written without a full-size temporary copy.
 
 ### Upgrade notes
 - **Removed modules.** `medmlx_core.graph`, `medmlx_core.registration` and `volume_workspace.restored_argmax` are removed; no published MedMLX runtime uses them.

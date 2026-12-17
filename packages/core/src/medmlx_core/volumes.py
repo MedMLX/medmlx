@@ -25,7 +25,7 @@ import struct
 import sys
 import zlib
 from collections import deque
-from collections.abc import Buffer
+from collections.abc import Buffer, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -60,8 +60,11 @@ _NIFTI2_MAGIC = b"n+2\x00\r\n\x1a\n"
 _MAX_NIFTI_AXIS = 32767
 _MAX_NIFTI_VOXELS = 256 << 20
 _MAX_NIFTI_COMPRESSED_BYTES = 1024 << 20
+_MAX_NIFTI_HEADER_BYTES = 16 << 20
 _MAX_NIFTI_DECODED_BYTES = 1024 << 20
 _MAX_NIFTI_COMPRESSION_RATIO = 2048
+
+type _NiftiStream = gzip.GzipFile | io.BufferedReader
 
 
 @runtime_checkable
@@ -165,7 +168,8 @@ class _Image(Protocol):
     affine: Float64Array
 
     def __init__(
-        self, dataobj: HostArray, affine: Float64Array, header: NiftiHeader | None = None
+        self, dataobj: HostArray, affine: Float64Array, header: NiftiHeader | None = None,
+        *, dtype: type[np.generic] | None = None,
     ) -> None: ...
     def to_filename(self, filename: Path) -> None: ...
     def to_stream(self, io_obj: io.IOBase) -> None: ...
@@ -276,10 +280,9 @@ def read_volume(
         raise InvalidInputError(f"{role} is not a readable NIfTI file: {file}: {error}") from error
     compressed = compressed_bytes is not None
     try:
-        with gzip.open(file, "rb") if compressed else file.open("rb") as raw_stream:
-            stream = cast(BinaryIO, raw_stream)
+        with gzip.open(file, "rb") if compressed else file.open("rb") as stream:
             try:
-                header, header_buf = _read_nifti_header(nib, stream, role=role, file=file)
+                header = _read_nifti_header(nib, stream, role=role, file=file)
                 slope_raw, inter_raw = header.get_slope_inter()
                 offset = int(header.get_data_offset())
             except InvalidInputError:
@@ -312,32 +315,30 @@ def read_volume(
                 )
             scale = _UNIT_TO_MM[unit_code]
 
-            affine = np.array(header.get_best_affine(), dtype=np.float64)
-            if (
-                affine.shape != (4, 4)
-                or not np.isfinite(affine).all()
-                or not np.array_equal(affine[3], [0.0, 0.0, 0.0, 1.0])
-            ):
-                raise InvalidInputError(f"{role} affine must be finite with last row 0 0 0 1")
-            affine[:3] *= scale
-            if np.linalg.matrix_rank(affine[:3, :3]) < 3:
-                raise InvalidInputError(f"{role} affine must be invertible")
-            zooms = np.asarray(header.get_zooms()[:3], dtype=np.float64)
+            try:
+                with np.errstate(over="raise", invalid="raise"):
+                    affine = np.array(header.get_best_affine(), dtype=np.float64)
+                    sform = header.get_sform(coded=False).astype(np.float64)
+                    qform = header.get_qform(coded=False).astype(np.float64)
+                    affine[:3] *= scale
+                    zooms = np.asarray(header.get_zooms()[:3], dtype=np.float64) * scale
+            except (FloatingPointError, HeaderDataError, ValueError) as error:
+                raise InvalidInputError(f"{role} has invalid geometry in millimeters") from error
+            _validate_affine(affine, role)
             if zooms.shape != (3,) or not np.isfinite(zooms).all() or (zooms <= 0.0).any():
                 raise InvalidInputError(f"{role} voxel sizes must be finite and positive")
 
             try:
                 values = _read_voxels(
                     stream,
-                    header_buf=header_buf,
                     shape=shape[:3],
                     stored_dtype=cast(np.dtype[StoredScalar], stored_dtype),
-                    offset=offset,
                     slope=slope,
                     inter=inter,
                     role=role,
                     dtype=dtype,
                     compressed=compressed,
+                    offset=offset,
                 )
             except InvalidInputError:
                 raise
@@ -348,11 +349,10 @@ def read_volume(
     except OSError as error:
         raise InvalidInputError(f"{role} is not a readable NIfTI file: {file}: {error}") from error
 
-    sform = header.get_sform(coded=False).astype(np.float64)
-    qform = header.get_qform(coded=False).astype(np.float64)
+    # An uncoded form can contain arbitrary offsets. Only the grid selected
+    # by the reader (or subsequently selected by MONAI) determines admission.
     sform[:3] *= scale
     qform[:3] *= scale
-    zooms *= scale
     return Volume(
         data=values,
         affine=affine,
@@ -366,7 +366,7 @@ def read_volume(
     )
 
 
-def _read_exact(stream: BinaryIO, size: int) -> bytes:
+def _read_exact(stream: _NiftiStream, size: int) -> bytes:
     """Read up to ``size`` bytes from ``stream``, handling short reads."""
     if size <= 0:
         return b""
@@ -382,9 +382,9 @@ def _read_exact(stream: BinaryIO, size: int) -> bytes:
 
 
 def _read_nifti_header(
-    nib: _Nibabel, stream: BinaryIO, *, role: str, file: Path,
-) -> tuple[NiftiHeader, bytes]:
-    """Read and parse a NIfTI-1 or NIfTI-2 header once from an already-open stream."""
+    nib: _Nibabel, stream: _NiftiStream, *, role: str, file: Path,
+) -> NiftiHeader:
+    """Read one single-file header, leaving the stream at the first voxel."""
     fixed = _read_exact(stream, 348)
     if len(fixed) < 348:
         raise ValueError("File is smaller than a NIfTI header")
@@ -409,14 +409,23 @@ def _read_nifti_header(
             break
     if header_cls is None or raw_offset is None:
         raise InvalidInputError(f"{role} must be a NIfTI-1 or NIfTI-2 file: {file}")
-    if not math.isfinite(raw_offset) or not 0 <= raw_offset <= 16 * 1024**2:
+    if not math.isfinite(raw_offset) or not 0 <= raw_offset <= _MAX_NIFTI_HEADER_BYTES:
         raise ValueError("NIfTI extension region exceeds the header limit")
-    vox_offset = int(raw_offset)
-    # Single-file NIfTI follows the fixed header with 4 flag bytes and optional extensions.
-    header_end = max(len(fixed) + 4, vox_offset)
+    minimum = len(fixed) + 4
+    if not raw_offset.is_integer() or 0 < raw_offset < minimum:
+        raise ValueError(f"NIfTI voxel offset must be zero or a whole byte position >= {minimum}")
+    # A zero offset is the default. Single-file voxels always follow the fixed
+    # header and four flag bytes, even when the stored offset says zero.
+    header_end = int(raw_offset) or minimum
     header_buf = fixed + _read_exact(stream, header_end - len(fixed))
+    if len(header_buf) != header_end:
+        raise EOFError("Incomplete NIfTI header padding")
+    if header_buf[len(fixed)] and header_end - minimum < 16:
+        raise ValueError("NIfTI voxel offset leaves no room for the declared extension")
     header = header_cls.from_fileobj(io.BytesIO(header_buf), check=True)
-    return header, header_buf
+    if raw_offset == 0:
+        header["vox_offset"] = np.asarray(header_end)
+    return header
 
 
 def _compressed_nifti_bytes(role: str, file: Path) -> int | None:
@@ -460,9 +469,11 @@ def _validate_nifti_size(
 
     stored_bytes = voxel_count * stored_dtype.itemsize
     result_itemsize = stored_dtype.itemsize if dtype is None else np.dtype(dtype).itemsize
-    # Nibabel can promote a scaled integer proxy to float64 before the requested cast.
+    # Nibabel promotes scaled reads to float64 only when dtype is None; explicit
+    # float32 casts each streamed slab before storing it in the output array.
     scaled = slope != 1.0 or inter != 0.0
-    peak_itemsize = max(stored_dtype.itemsize, result_itemsize, 8 if scaled else 0)
+    promoted_itemsize = 8 if (scaled and dtype is None) else 0
+    peak_itemsize = max(stored_dtype.itemsize, result_itemsize, promoted_itemsize)
     materialized_bytes = voxel_count * peak_itemsize
     if materialized_bytes > _MAX_NIFTI_DECODED_BYTES:
         raise InvalidInputError(
@@ -472,39 +483,54 @@ def _validate_nifti_size(
     if compressed_bytes is None:
         return
 
-    if offset < 0:
+    if offset < 0 or offset > _MAX_NIFTI_HEADER_BYTES:
         raise InvalidInputError(f"{role} has an invalid NIfTI voxel offset")
-    payload_bytes = offset + stored_bytes
-    if payload_bytes > _MAX_NIFTI_DECODED_BYTES:
+    if stored_bytes > _MAX_NIFTI_DECODED_BYTES:
         raise InvalidInputError(
-            f"{role} decoded NIfTI payload requires {payload_bytes} bytes; "
+            f"{role} decoded NIfTI payload requires {stored_bytes} bytes; "
             f"limit is {_MAX_NIFTI_DECODED_BYTES} bytes"
         )
+    payload_bytes = offset + stored_bytes
     if payload_bytes > compressed_bytes * _MAX_NIFTI_COMPRESSION_RATIO:
         raise InvalidInputError(
             f"{role} NIfTI compression ratio exceeds {_MAX_NIFTI_COMPRESSION_RATIO}:1"
         )
 
 
+def _voxel_slabs(
+    shape: tuple[int, ...], itemsize: int,
+) -> Iterator[tuple[int, int, int, int]]:
+    """Yield consecutive file-order regions, splitting a large plane at row boundaries."""
+    rows = max(1, _READ_SLAB_BYTES // (shape[0] * itemsize))
+    depth = max(1, rows // shape[1])
+    for z in range(0, shape[2], depth):
+        for y in range(0, shape[1], rows):
+            yield y, z, min(rows, shape[1] - y), min(depth, shape[2] - z)
+
+
 def _read_voxels(
-    stream: BinaryIO,
+    stream: _NiftiStream,
     *,
-    header_buf: bytes,
     shape: tuple[int, ...],
     stored_dtype: np.dtype[StoredScalar],
-    offset: int,
     slope: float,
     inter: float,
     role: str,
     dtype: type[np.float32] | type[np.float64] | None,
     compressed: bool,
+    offset: int = 0,
 ) -> NDArray[StoredScalar]:
     """Stream file-order slabs from one open handle, overlapping decode with C-order copy."""
     from nibabel.volumeutils import apply_read_scaling
 
+    # Check the open file, including any header extensions, before reserving the output.
+    if not compressed:
+        remaining = os.fstat(stream.fileno()).st_size - stream.tell()
+        if remaining < prod(shape) * stored_dtype.itemsize:
+            raise EOFError("Incomplete NIfTI voxel data")
+
     scaled = slope != 1.0 or inter != 0.0
     itemsize = max(stored_dtype.itemsize, 8 if scaled else 0)
-    depth = max(1, _READ_SLAB_BYTES // (shape[0] * shape[1] * itemsize))
     limit = float(np.finfo(np.float32).max)
 
     def store(block: NDArray[StoredScalar], target: NDArray[StoredScalar]) -> None:
@@ -530,41 +556,29 @@ def _read_voxels(
         np.empty(shape, dtype=stored_dtype, order="F") if direct else None
     )
     pending: Future[None] | None = None
-    buffered = memoryview(header_buf)[offset:] if offset < len(header_buf) else memoryview(b"")
-    buffered_pos = 0
-    if offset > len(header_buf):
-        skip = offset - len(header_buf)
-        if len(_read_exact(stream, skip)) != skip:
-            raise EOFError("Incomplete NIfTI header padding")
 
     def fill(raw: memoryview) -> None:
-        nonlocal buffered_pos
-        written = 0
-        if buffered_pos < len(buffered):
-            take = min(len(raw), len(buffered) - buffered_pos)
-            raw[:take] = buffered[buffered_pos : buffered_pos + take]
-            buffered_pos += take
-            written = take
-        for pos in range(written, len(raw), _READ_CHUNK_BYTES):
-            chunk = raw[pos : pos + _READ_CHUNK_BYTES]
-            # Buffered readers can return short reads; loop until chunk is filled or EOF.
-            filled = 0
-            while filled < len(chunk):
-                piece = stream.read(len(chunk) - filled)
-                if not piece:
-                    raise EOFError("Incomplete NIfTI voxel data")
-                chunk[filled : filled + len(piece)] = piece
-                filled += len(piece)
+        # Only gzip needs an intermediate buffer. Bound it independently of slab size.
+        filled = 0
+        while filled < len(raw):
+            if compressed:
+                piece = stream.read(min(_READ_CHUNK_BYTES, len(raw) - filled))
+                count = len(piece)
+                raw[filled : filled + count] = piece
+            else:
+                count = stream.readinto(raw[filled:])
+            if not count:
+                raise EOFError("Incomplete NIfTI voxel data")
+            filled += count
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        for start in range(0, shape[2], depth):
-            length = min(depth, shape[2] - start)
-            section = slice(start, start + length)
+        for y, z, height, depth in _voxel_slabs(shape, itemsize):
+            section = (slice(None), slice(y, y + height), slice(z, z + depth))
             if direct:
                 assert output is not None
-                block = output[:, :, section]
+                block = output[section]
             else:
-                block = np.empty((*shape[:2], length), dtype=stored_dtype, order="F")
+                block = np.empty((shape[0], height, depth), dtype=stored_dtype, order="F")
             fill(memoryview(block.T).cast("B"))
             if scaled:
                 # Match ArrayProxy's promotion and rounding before the requested cast.
@@ -574,14 +588,14 @@ def _read_voxels(
                                   order="F" if dtype is None else "C")
             if pending is not None:
                 pending.result()
-            target = block if direct else output[:, :, section]
-            if dtype is not None and start + length < shape[2]:
+            target = block if direct else output[section]
+            if dtype is not None and (z + depth < shape[2] or y + height < shape[1]):
                 pending = pool.submit(store, block, target)
             else:
                 store(block, target)
         # A voxel read can stop before gzip checks the CRC and uncompressed length.
-        while compressed and stream.read(_READ_SLAB_BYTES):
-            if stream.tell() > _MAX_NIFTI_DECODED_BYTES:
+        while compressed and stream.read(_READ_CHUNK_BYTES):
+            if stream.tell() > offset + _MAX_NIFTI_DECODED_BYTES:
                 raise ValueError("NIfTI data exceeds the decoded byte limit")
     assert output is not None  # Admission requires a nonempty volume.
     return output
@@ -637,7 +651,22 @@ def read_monai_volume(
         volume.qform_code,
         header_float=header_float,
     )
+    _validate_affine(corrected_affine, role)
     return replace(volume, affine=corrected_affine)
+
+
+def _validate_affine(matrix: Float64Array, role: str) -> None:
+    if (
+        matrix.shape != (4, 4)
+        or not np.isfinite(matrix).all()
+        or not np.array_equal(matrix[3], [0.0, 0.0, 0.0, 1.0])
+    ):
+        raise InvalidInputError(f"{role} affine must be finite with last row 0 0 0 1")
+    # Rank depends on axis directions, not the ratio of voxel sizes.
+    axes = matrix[:3, :3]
+    scales = np.max(np.abs(axes), axis=0)
+    if np.any(scales == 0) or np.linalg.matrix_rank(axes / scales) < 3:
+        raise InvalidInputError(f"{role} affine must be invertible")
 
 
 def write_volume(
@@ -654,12 +683,23 @@ def write_volume(
 
     Raises:
         MissingDependencyError: nibabel is not installed.
-        InvalidInputError: ``data`` is not 3D.
+        InvalidInputError: Invalid grid, empty or non-3D data, non-finite
+            voxels, overflow or fractional values for an integer output.
     """
     nib = _nibabel()
     array = _cast_volume(data, dtype)
     matrix = np.asarray(affine, dtype=np.float64)
-    image = nib.Nifti1Image(array, matrix)
+    _validate_affine(matrix, "Output")
+    # NIfTI-1 stores the sform and voxel sizes in float32. A full-rank
+    # float64 transform can become singular when stored.
+    with np.errstate(over="raise"):
+        try:
+            stored = matrix.astype(np.float32).astype(np.float64)
+            np.linalg.norm(matrix[:3, :3], axis=0).astype(np.float32)
+        except FloatingPointError as error:
+            raise InvalidInputError("Output affine exceeds the NIfTI-1 range") from error
+    _validate_affine(stored, "Output")
+    image = nib.Nifti1Image(array, matrix, dtype=dtype)
     image.header.set_xyzt_units("mm")
     image.header.set_sform(matrix, 1)
     image.header.set_qform(matrix, 1)
@@ -681,8 +721,8 @@ def write_like[S: np.generic](
 
     Raises:
         MissingDependencyError: nibabel is not installed.
-        InvalidInputError: ``data`` is not 3D or its shape differs from the
-            reference's.
+        InvalidInputError: Empty, non-3D or mismatched data, non-finite voxels,
+            overflow or fractional values for an integer output.
     """
     nib = _nibabel()
     array = _cast_volume(data, dtype)
@@ -853,9 +893,26 @@ def save_nifti(image: _NiftiImageWriter, path: PathLike) -> None:
 
 def _cast_volume(data: HostArray, dtype: type[np.generic]) -> HostArray:
     array = np.asarray(data)
-    if array.ndim != 3:
-        raise InvalidInputError(f"Output volume must be 3D; got shape {array.shape}")
-    return array.astype(dtype, copy=False)
+    if array.ndim != 3 or not array.size:
+        raise InvalidInputError(f"Output volume must be nonempty and 3D; got shape {array.shape}")
+    target = np.dtype(dtype)
+    if array.dtype.kind not in "biuf" or target.kind not in "iuf":
+        raise InvalidInputError("Output voxels must be real numbers")
+    if array.dtype.kind == "f" and not (np.isfinite(array.min()) and np.isfinite(array.max())):
+        raise InvalidInputError("Output contains non-finite voxels")
+    if target.kind in "iu" and not np.can_cast(array.dtype, target, casting="safe"):
+        limits = np.iinfo(target.str)
+        # Compare Python scalars so that 2**63 and 2**63 - 1 remain distinct.
+        if array.min().item() < int(limits.min) or array.max().item() > int(limits.max):
+            raise InvalidInputError(f"Output voxels are outside the {target} range")
+    with np.errstate(over="raise", invalid="raise"):
+        try:
+            result = array.astype(dtype, copy=False)
+        except FloatingPointError as error:
+            raise InvalidInputError(f"Output voxels are outside the {target} range") from error
+    if target.kind in "iu" and array.dtype.kind == "f" and not np.array_equal(result, array):
+        raise InvalidInputError(f"Output voxels must be integral for {target}")
+    return result
 
 
 def _nibabel() -> _Nibabel:

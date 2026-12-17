@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import fcntl
+import os
+import shutil
+import stat
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatch
@@ -38,7 +41,6 @@ CT_REVISION = CTMR_REVISION
 FLEXIBLE_UNET_REVISION = pinned_revision("flexible-unet") or ""
 
 REPRESENTATIVE_BUNDLES = [
-    ("totalsegmentator", "MedMLX/totalsegmentator-mlx"),
     ("mlx-segment-ct", "MedMLX/vista3d-ct-mlx"),
     ("mlx-generate-ctmr-ct", "MedMLX/mlx-generate-ctmr"),
     ("radimagenet-resnet50", "MedMLX/radimagenet-mlx"),
@@ -744,6 +746,7 @@ _TS_PIN = "08028519c8f6e74feb31fe029521d7a65bed0af1"
 
 
 @pytest.mark.parametrize(("model_id", "folders"), [
+    ("totalsegmentator", ("291", "292", "293", "294", "295", "297", "298", "300")),
     ("totalsegmentator-mr", ("850", "851", "852", "853")),
     ("totalsegmentator-liver-segments", ("570", "298")),
     ("totalsegmentator-liver-segments-mr", ("576", "852")),
@@ -779,7 +782,8 @@ def test_totalsegmentator_subtask_selects_only_its_folders(
     assert pinned_revision(model_id) == expected_pin
     assert weights_repo(model_id) == "MedMLX/totalsegmentator-mlx"
     required = [*(f"{folder}/fold_0/checkpoint_final/weights.safetensors" for folder in folders)]
-    unrelated = "291/fold_0/checkpoint_final/weights.safetensors"
+    other = "850" if model_id == "totalsegmentator" else "291"
+    unrelated = f"{other}/fold_0/checkpoint_final/weights.safetensors"
     calls: list[bool] = []
     hub(
         monkeypatch,
@@ -793,6 +797,11 @@ def test_totalsegmentator_subtask_selects_only_its_folders(
     assert not (folder / unrelated).exists()
     assert weights_revision(folder) == expected_pin
     assert calls == [False]
+    assert cached_weights(model_id) == folder
+    (folder / required[-1]).write_bytes(b"")
+    assert cached_weights(model_id) is None
+    (folder / required[-1]).unlink()
+    assert cached_weights(model_id) is None
 
 
 def test_missing_selected_variant_is_not_marked_complete(
@@ -1073,7 +1082,9 @@ def test_cached_weights_reads_the_model_folder_in_the_custom_cache(
     folder.mkdir(parents=True)
     (folder / ".medmlx-revision").write_text(revision + "\n")
     if model_id in BUNDLE_LAYOUTS:
-        (folder / BUNDLE_LAYOUTS[model_id][1]).touch()
+        (folder / BUNDLE_LAYOUTS[model_id][1]).write_bytes(b'weights')
+    else:
+        (folder / "model.safetensors").write_bytes(b"weights")
     assert cached_weights(model_id) == folder
 
 
@@ -1084,8 +1095,23 @@ def test_cached_weights_requires_the_runtime_pinned_revision(
     pinned = "b72a14d8127e17e6f2a3d2e075bbbf4307ba146e"
     folder = cache / "sam3" / "mlx-community--sam3-image"
     folder.mkdir(parents=True)
+    (folder / "model.safetensors").write_bytes(b"weights")
     (folder / ".medmlx-revision").write_text(pinned if matches_pin else REVISION)
     assert cached_weights("sam3") == (folder if matches_pin else None)
+
+
+def test_pinned_bundle_needs_weight_data(cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Metadata alone must neither trigger an offline hit nor certify a repair."""
+    folder = cache / "merlin"
+    folder.mkdir()
+    pin = pinned_revision("merlin")
+    assert pin is not None
+    (folder / ".medmlx-revision").write_text(pin)
+    assert cached_weights("merlin") is None
+    hub(monkeypatch, files("config.json", expected_revision=pin), "MedMLX/merlin", revision=pin)
+    with pytest.raises(AssetNotReadyError, match="Missing safetensors"):
+        weights_dir("merlin")
+    assert weights_revision(folder) is None
 
 
 def test_cached_weights_requires_the_companion_file(cache: Path) -> None:
@@ -1093,12 +1119,12 @@ def test_cached_weights_requires_the_companion_file(cache: Path) -> None:
     folder = target / "ct"
     folder.mkdir(parents=True)
     (folder / ".medmlx-revision").write_text(CT_REVISION)
-    (folder / "model.safetensors").touch()
+    (folder / "model.safetensors").write_bytes(b"weights")
     assert cached_weights("mlx-generate-ctmr-ct") is None
 
     companion = target / "mask" / "model.safetensors"
     companion.parent.mkdir()
-    companion.touch()
+    companion.write_bytes(b"weights")
     assert cached_weights("mlx-generate-ctmr-ct") == folder
 
 
@@ -1376,3 +1402,100 @@ def test_load_tensors_rejects_unreadable_file(tmp_path: Path) -> None:
         load_tensors(path, model_id="unest", label="UNesT", shapes={"a": (2,)})
 
     assert error.value.reason == "unreadable net.safetensors"
+
+
+def test_weights_dir_strips_group_write_umask_from_locks_and_downloads(
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def download(repo: str, *, revision: str, local_dir: Path, **_kwargs: object) -> str:
+        assert revision == REVISION
+        nested = local_dir / "nested"
+        nested.mkdir(mode=0o777, exist_ok=True)
+        (nested / "model.safetensors").write_bytes(b"weights")
+        (local_dir / "network.safetensors").write_bytes(b"weights")
+        (local_dir / "README.md").write_bytes(b"hello\n")
+        return str(local_dir)
+
+    hub(monkeypatch, download, siblings=cache_files())
+    previous_umask = os.umask(0o002)
+    try:
+        folder = weights_dir("test-model")
+        reused = weights_dir("test-model")
+    finally:
+        os.umask(previous_umask)
+
+    assert reused == folder
+    assert cached_weights("test-model") == folder
+    assert ((cache / ".locks/test-model.lock").stat().st_mode & 0o077) == 0
+    assert (stat.S_IMODE((folder / "nested").stat().st_mode) & 0o022) == 0
+    assert (stat.S_IMODE((folder / "nested/model.safetensors").stat().st_mode) & 0o022) == 0
+
+
+def test_weights_dir_rejects_group_writable_lock_and_protects_hardlinked_sentinel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected(*_args: object, **_kwargs: object) -> str:
+        pytest.fail("Unsafe pre-existing lock must block before downloading")
+
+    sub_cache = tmp_path / "private_cache"
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(sub_cache))
+    lock_dir = sub_cache / ".locks"
+    lock_dir.mkdir(mode=0o700, parents=True)
+    bad_lock = lock_dir / "test-model.lock"
+    bad_lock.write_bytes(b"")
+    os.chmod(bad_lock, 0o664)
+    hub(monkeypatch, unexpected, siblings=cache_files())
+    with pytest.raises(AssetNotReadyError):
+        weights_dir("test-model")
+    assert stat.S_IMODE(bad_lock.stat().st_mode) == 0o664
+
+    os.chmod(bad_lock, 0o600)
+    sentinel = tmp_path / "external_sentinel.bin"
+    sentinel.write_bytes(b"weights")
+    os.chmod(sentinel, 0o664)
+
+    def download_with_hardlink(
+        repo: str, *, revision: str, local_dir: Path, **_kwargs: object,
+    ) -> str:
+        del repo
+        assert revision == REVISION
+        os.link(sentinel, local_dir / "network.safetensors")
+        (local_dir / "README.md").write_bytes(b"hello\n")
+        return str(local_dir)
+
+    hub(monkeypatch, download_with_hardlink, siblings=cache_files())
+    with pytest.raises(AssetNotReadyError):
+        weights_dir("test-model")
+    assert stat.S_IMODE(sentinel.stat().st_mode) == 0o664
+
+    ext_parent = tmp_path / "external_parent"
+    ext_model = ext_parent / "MedMLX--radimagenet-mlx"
+    ext_model.mkdir(mode=0o755, parents=True)
+    ext_file = ext_model / "nested.bin"
+    ext_file.write_bytes(b"weights")
+    os.chmod(ext_file, 0o664)
+    os.chmod(ext_model, 0o775)
+    hub_cache = tmp_path / "symlink_cache"
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(hub_cache))
+    rad_rev = pinned_revision("radimagenet-resnet50") or REVISION
+
+    def download_with_symlink_ancestor(
+        repo: str, *, revision: str, local_dir: Path, **_kwargs: object,
+    ) -> str:
+        del repo, revision
+        shutil.rmtree(local_dir.parent, ignore_errors=True)
+        local_dir.parent.symlink_to(ext_parent)
+        return str(local_dir)
+
+    hub(
+        monkeypatch,
+        download_with_symlink_ancestor,
+        repo="MedMLX/radimagenet-mlx",
+        revision=rad_rev,
+        siblings=cache_files("RadImageNet-ResNet50_notop.safetensors"),
+    )
+    with pytest.raises(AssetNotReadyError):
+        weights_dir("radimagenet-resnet50")
+    assert (hub_cache / "radimagenet-resnet50").is_symlink()
+    assert stat.S_IMODE(ext_file.stat().st_mode) == 0o664
+    assert stat.S_IMODE(ext_model.stat().st_mode) == 0o775

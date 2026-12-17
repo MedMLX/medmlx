@@ -1,5 +1,6 @@
 """Bit-exact parity of ``medmlx_core.transforms`` with MONAI 1.6.1 and PyTorch."""
 
+import math
 from collections.abc import Callable
 from types import ModuleType
 from typing import Literal, Protocol, cast
@@ -12,9 +13,35 @@ from real_images import real_image
 
 from medmlx_core import transforms
 from medmlx_core.errors import InvalidInputError
+from medmlx_core.geometry import fma
 
 type Float32Array = npt.NDArray[np.float32]
 type Float64Array = npt.NDArray[np.float64]
+
+
+def test_fma_preserves_products_across_the_split_range() -> None:
+    """A finite product can have one factor too large for Dekker's split."""
+    a = np.array([[1e308], [-1e308]], dtype=np.float64)
+    b = np.array([1e-300, 1e-308, -1e-310], dtype=np.float64)
+    c = np.array([-1e8, 0.0, 0.01], dtype=np.float64)
+    expected = np.array([
+        [math.fma(float(x), float(y), float(z)) for y, z in zip(b, c, strict=True)]
+        for x in a[:, 0]
+    ])
+    np.testing.assert_array_equal(fma(a, b, c), expected, strict=True)
+
+
+def test_fma_signed_zeros_and_subnormals() -> None:
+    """The exact tail of a product can change an underflow tie."""
+    tiny = math.ulp(0.0)
+    a = np.array([-0.0, 0.0, tiny, -tiny, 1.0, 1.0])
+    b = np.array([1.0, 1.0, 0.5, 0.5, 1.0, -1.0])
+    c = np.array([-0.0, -0.0, tiny, -tiny, -1.0, 1.0])
+    expected = np.array([
+        math.fma(float(x), float(y), float(z)) for x, y, z in zip(a, b, c, strict=True)
+    ])
+    np.testing.assert_array_equal(fma(a, b, c).view(np.uint64), expected.view(np.uint64))
+    assert np.signbit(fma(-0.0, 1.0, -0.0))
 
 
 class _Tensor(Protocol):

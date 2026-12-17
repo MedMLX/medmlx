@@ -233,8 +233,10 @@ def _reduced_float32_matmul() -> bool:
     # rounds it to 1. MLX takes the reduced path from 2x2 upward; the setting is
     # fixed per process, so one probe answers for the process.
     mx = _load_mlx_core()
+    if not mx.metal.is_available():
+        return False
     value = mx.full((2, 2), 1.0 + 2.0**-15, dtype=mx.float32)
-    product = mx.matmul(value, mx.ones((2, 2), dtype=mx.float32))
+    product = mx.matmul(value, mx.ones((2, 2), dtype=mx.float32), stream=mx.gpu)
     return product[0, 0].item() != 2.0 + 2.0**-14
 
 

@@ -109,6 +109,69 @@ def raw_datatype(path: Path) -> int:
     return int(struct.unpack_from("<h", path.read_bytes(), 70)[0])
 
 
+@pytest.mark.parametrize(("version", "compressed"), [(1, False), (1, True), (2, False), (2, True)])
+def test_zero_offset_starts_after_single_file_header(
+    tmp_path: Path, version: int, compressed: bool,
+) -> None:
+    values = np.arange(24, dtype=np.int16).reshape(2, 3, 4) + 14
+    file = tmp_path / "image.nii"
+    if version == 1:
+        write_nifti(file, values)
+        position, field, minimum = 108, "<f", 352
+    else:
+        _NIB.save(nib.Nifti2Image(values, np.eye(4)), file)
+        position, field, minimum = 168, "<q", 544
+    raw = bytearray(file.read_bytes())
+    struct.pack_into(field, raw, position, 0)
+    if compressed:
+        file = tmp_path / "image.nii.gz"
+    file.write_bytes(gzip.compress(raw) if compressed else raw)
+    volume = read_volume(file, dtype=None)
+    np.testing.assert_array_equal(volume.data, values, strict=True)
+    assert volume.header.get_data_offset() == minimum
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_extended_header_round_trip_keeps_comment_and_voxel_boundary(
+    tmp_path: Path, compressed: bool,
+) -> None:
+    values = np.arange(24, dtype=np.int16).reshape(2, 3, 4) + 14
+    source = tmp_path / "image.nii"
+    write_nifti(source, values)
+    raw = bytearray(source.read_bytes())
+    # An ecode 6 comment occupies exactly one 16-byte extension record.
+    extension = struct.pack("<ii8s", 16, 6, b"comment")
+    raw[348] = 1
+    raw[352:352] = extension
+    struct.pack_into("<f", raw, 108, 368)
+    if compressed:
+        source = tmp_path / "image.nii.gz"
+    source.write_bytes(gzip.compress(raw) if compressed else raw)
+    volume = read_volume(source, dtype=None)
+    assert volume.header.get_data_offset() == 368
+    np.testing.assert_array_equal(volume.data, values, strict=True)
+
+    output = tmp_path / "labels.nii"
+    mask = np.asarray(values > 24, dtype=np.uint8)
+    write_like(output, mask, volume, dtype=np.uint8)
+    assert output.read_bytes()[352:368] == extension
+    np.testing.assert_array_equal(np.asarray(_NIB.load(output).dataobj), mask, strict=True)
+
+
+@pytest.mark.parametrize(("offset", "extended"), [(352.5, 0), (100, 0), (0, 1), (352, 1)])
+def test_read_rejects_invalid_voxel_offset(
+    tmp_path: Path, offset: float, extended: int,
+) -> None:
+    file = tmp_path / "image.nii"
+    write_nifti(file, np.arange(24, dtype=np.int16).reshape(2, 3, 4))
+    raw = bytearray(file.read_bytes())
+    struct.pack_into("<f", raw, 108, offset)
+    raw[348] = extended
+    file.write_bytes(raw)
+    with pytest.raises(InvalidInputError, match=r"^scan .*offset"):
+        read_volume(file, role="scan")
+
+
 @pytest.mark.parametrize("damage", ["truncated", "checksum"])
 @pytest.mark.parametrize("members", ["single", "split", "after_voxels"])
 def test_read_rejects_damaged_gzip_after_the_last_voxel(
@@ -257,6 +320,82 @@ def test_read_rejects_inputs_a_model_cannot_use(tmp_path: Path, case: str) -> No
         read_volume(file, role="mask_path")
 
     assert str(raised.value).startswith("mask_path")
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_meter_translation_on_active_and_unused_grids(tmp_path: Path, active: bool) -> None:
+    path = tmp_path / "scan.nii"
+    _NIB.save(nib.Nifti2Image(np.ones((2, 2, 2)), np.eye(4)), path)
+    # NIfTI-2 stores xyzt_units at 500, the srow_x offset at 424 and qoffset_x at 376.
+    with path.open("r+b") as stream:
+        stream.seek(500)
+        stream.write(struct.pack("<i", 1))
+        stream.seek(424 if active else 376)
+        stream.write(struct.pack("<d", 1e308))
+    if active:
+        with pytest.raises(InvalidInputError, match=r"scan.*millimeter"):
+            read_volume(path, role="scan")
+    else:
+        with pytest.warns(RuntimeWarning, match="overflow"):
+            volume = read_volume(path, role="scan")
+        assert volume.qform_code == 0
+        np.testing.assert_array_equal(volume.affine, np.diag([1000.0, 1000.0, 1000.0, 1.0]))
+
+
+def test_invertible_grid_can_have_unequal_axis_scales(tmp_path: Path) -> None:
+    path = tmp_path / "thin.nii"
+    affine = np.diag([1e-16, 1.0, 1.0, 1.0])
+    write_volume(path, np.ones((2, 2, 2)), affine, dtype=np.uint8)
+    np.testing.assert_allclose(read_volume(path).affine, affine, rtol=1e-6, atol=0.0)
+
+
+@pytest.mark.parametrize(
+    ("value", "dtype"),
+    [
+        (-1, np.uint8), (256, np.uint8), (1.75, np.uint8), (np.nan, np.uint16),
+        (1e45, np.float32), (np.inf, np.float64), (float(2**63), np.int64),
+        (2**63 + 1, np.int64), (1 + 2j, np.float32),
+    ],
+)
+def test_unsafe_voxels_are_rejected_before_writing(
+    tmp_path: Path, value: int | float | complex, dtype: type[np.generic],
+) -> None:
+    path = tmp_path / "output.nii"
+    write_nifti(path, np.zeros((2, 3, 4), dtype=np.int16))
+    reference = read_volume(path)
+    before = path.read_bytes()
+    data = np.full(reference.data.shape, value)
+    with pytest.raises(InvalidInputError, match="Output"):
+        write_volume(path, data, np.eye(4), dtype=dtype)
+    with pytest.raises(InvalidInputError, match="Output"):
+        write_like(path, data, reference, dtype=dtype)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("case", ["last-row", "singular", "overflow", "empty"])
+def test_write_rejects_grid_that_cannot_round_trip(tmp_path: Path, case: str) -> None:
+    affine = np.eye(4)
+    data = np.ones((2, 2, 2), dtype=np.uint8)
+    if case == "last-row":
+        affine[3, 1] = 1.0
+    elif case == "singular":
+        affine[0, 0] = 0.0
+    elif case == "overflow":
+        affine[1, 3] = 1e60
+    else:
+        data = data[:, :0]
+    with pytest.raises(InvalidInputError, match="Output"):
+        write_volume(tmp_path / "invalid.nii", data, affine, dtype=np.uint8)
+
+
+def test_integer_output_preserves_exact_boundaries(tmp_path: Path) -> None:
+    path = tmp_path / "labels.nii"
+    labels = np.array([0.0, 1.0, 255.0]).reshape(1, 1, 3)
+    write_volume(path, labels, np.eye(4), dtype=np.uint8)
+    np.testing.assert_array_equal(read_volume(path, dtype=None).data, labels)
+    large = np.array([2**63 + 1, 2**64 - 1], dtype=np.uint64).reshape(1, 1, 2)
+    write_volume(path, large, np.eye(4), dtype=np.uint64)
+    np.testing.assert_array_equal(read_volume(path, dtype=None).data, large, strict=True)
 
 
 def test_write_volume_reads_back_with_the_same_voxels_and_millimeter_grid(
@@ -430,21 +569,24 @@ def test_write_volume_and_write_like_produce_single_gzip_member(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("native", [False, True])
-def test_read_volume_rejects_short_voxel_payload_even_with_valid_gzip(
-    tmp_path: Path, native: bool,
+@pytest.mark.parametrize("compressed", [False, True])
+def test_read_volume_rejects_short_voxel_payload(
+    tmp_path: Path, native: bool, compressed: bool,
 ) -> None:
-    file = tmp_path / "incomplete.nii.gz"
+    file = tmp_path / ("incomplete.nii.gz" if compressed else "incomplete.nii")
     write_nifti(file, np.zeros((257, 257, 33), dtype=np.int16))
-    file.write_bytes(gzip.compress(file.read_bytes()[:-1], compresslevel=1))
+    partial = file.read_bytes()[:-1]
+    file.write_bytes(gzip.compress(partial, compresslevel=1) if compressed else partial)
     with pytest.raises(InvalidInputError, match=r"^scan"):
         read_volume(file, role="scan", dtype=None if native else np.float32)
 
 
 @pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("slab_bytes", [96, 512])
 def test_fractional_scaling_across_slabs_matches_proxy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compressed: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compressed: bool, slab_bytes: int,
 ) -> None:
-    monkeypatch.setattr("medmlx_core.volumes._READ_SLAB_BYTES", 512)
+    monkeypatch.setattr("medmlx_core.volumes._READ_SLAB_BYTES", slab_bytes)
     monkeypatch.setattr("medmlx_core.volumes._READ_CHUNK_BYTES", 17)
     stored = np.arange(-175, 175, dtype=np.int16).reshape(5, 7, 10)
     path = tmp_path / ("scaled.nii.gz" if compressed else "scaled.nii")
@@ -622,3 +764,122 @@ def test_save_nifti_streams_c_order_volumes_above_128mib_without_cap(tmp_path: P
 
     assert out_path.stat().st_size == ref_path.stat().st_size
     assert out_path.read_bytes() == ref_path.read_bytes()
+
+
+def test_nifti_size_budget_admits_scaled_ct_and_documented_float32_ceiling(
+    tmp_path: Path,
+) -> None:
+    rng = np.random.default_rng(0)
+
+    # Over-512-slice scaled int16 CT passes when streamed as float32, not implicit float64.
+    scaled_ct = tmp_path / "scaled_ct.nii.gz"
+    write_nifti(
+        scaled_ct, np.empty((0,), dtype=np.int16), dim=(512, 512, 600),
+        slope=1.0, intercept=-1024.0,
+    )
+    scaled_ct.write_bytes(gzip.compress(scaled_ct.read_bytes() + rng.bytes(160_000)))
+    with pytest.raises(InvalidInputError, match="decoded volume"):
+        read_volume(scaled_ct, role="scan", dtype=None)
+    with pytest.raises(InvalidInputError, match="voxels cannot be read"):
+        read_volume(scaled_ct, role="scan", dtype=np.float32)
+
+    # Documented 512 x 512 x 1024 float32 .nii.gz passes size admission despite 352-byte header.
+    doc_max = tmp_path / "doc_max.nii.gz"
+    write_nifti(doc_max, np.empty((0,), dtype=np.float32), dim=(512, 512, 1024))
+    doc_max.write_bytes(gzip.compress(doc_max.read_bytes() + rng.bytes(530_000)))
+    with pytest.raises(InvalidInputError, match="voxels cannot be read"):
+        read_volume(doc_max, role="scan", dtype=np.float32)
+
+    above_max = tmp_path / "above_max.nii.gz"
+    write_nifti(above_max, np.empty((0,), dtype=np.float32), dim=(512, 512, 1025))
+    above_max.write_bytes(gzip.compress(above_max.read_bytes() + rng.bytes(530_000)))
+    with pytest.raises(InvalidInputError, match="voxels; limit is"):
+        read_volume(above_max, role="scan", dtype=np.float32)
+
+    over_bytes = tmp_path / "over_bytes.nii.gz"
+    write_nifti(over_bytes, np.empty((0,), dtype=np.float64), dim=(512, 512, 513))
+    over_bytes.write_bytes(gzip.compress(over_bytes.read_bytes() + rng.bytes(530_000)))
+    with pytest.raises(InvalidInputError, match="decoded volume"):
+        read_volume(over_bytes, role="scan", dtype=np.float32)
+
+    # End-to-end scaled int16 gzipped read as float32 applies scaling accurately.
+    raw = np.arange(24, dtype=np.int16).reshape(2, 3, 4)
+    scaled_path = tmp_path / "scaled.nii.gz"
+    header = nib.Nifti1Image(raw, np.eye(4))
+    cast(NiftiHeader, header.header).set_slope_inter(2.0, -10.0)
+    cast(NiftiHeader, header.header).set_xyzt_units("mm")
+    _NIB.save(header, scaled_path)
+    loaded = read_volume(scaled_path, dtype=np.float32)
+    assert loaded.data.dtype == np.float32
+    np.testing.assert_allclose(loaded.data, raw.astype(np.float32) * 2.0 - 10.0)
+
+
+def test_nifti_large_scaled_decode_extension_and_gzip_tail_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tracemalloc
+
+    # Stream-write a full 512 x 512 x 513 scaled int16 .nii.gz and decode end-to-end as float32.
+    hdr_stub = tmp_path / "hdr_stub.nii"
+    write_nifti(
+        hdr_stub, np.empty((0,), dtype=np.int16), dim=(512, 512, 513),
+        slope=2.0, intercept=-1024.0,
+    )
+    hdr_bytes = hdr_stub.read_bytes()
+    hdr_stub.unlink()
+
+    full_scaled = tmp_path / "full_scaled_513.nii.gz"
+    zero_slice = bytes(512 * 512 * 2)
+    first_slice = bytearray(zero_slice)
+    struct.pack_into("<h", first_slice, 0, 10)
+    last_slice = bytearray(zero_slice)
+    struct.pack_into("<h", last_slice, (512 * 512 - 1) * 2, -24)
+    with gzip.open(full_scaled, "wb", compresslevel=1) as stream:
+        stream.write(hdr_bytes)
+        stream.write(first_slice)
+        for _ in range(511):
+            stream.write(zero_slice)
+        stream.write(last_slice)
+
+    tracemalloc.start()
+    try:
+        loaded = read_volume(full_scaled, role="scan", dtype=np.float32)
+        _current, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert loaded.data.shape == (512, 512, 513)
+    assert loaded.data.dtype == np.float32
+    assert loaded.data[0, 0, 0] == pytest.approx(-1004.0)
+    assert loaded.data[511, 511, 512] == pytest.approx(-1072.0)
+    assert peak_bytes < (768 << 20)
+    del loaded
+    full_scaled.unlink()
+
+    # Exact payload limit with nonzero extension header, +1 trailing byte, and bad gzip CRC.
+    monkeypatch.setattr("medmlx_core.volumes._MAX_NIFTI_DECODED_BYTES", 4096)
+    monkeypatch.setattr("medmlx_core.volumes._MAX_NIFTI_HEADER_BYTES", 1024)
+    ext_stub = tmp_path / "ext_stub.nii"
+    arr = np.arange(16 * 16 * 4, dtype=np.float32).reshape(16, 16, 4)
+    write_nifti(ext_stub, arr)
+    raw_blob = bytearray(ext_stub.read_bytes())
+    ext_stub.unlink()
+    struct.pack_into("<f", raw_blob, 108, 896.0)
+    ext_region = b"EXT\x01" * 136  # 544 nonzero extension bytes (352 + 544 = 896)
+    valid_blob = bytes(raw_blob[:352]) + ext_region + arr.tobytes(order="F")
+
+    ext_ok = tmp_path / "ext_ok.nii.gz"
+    ext_ok.write_bytes(gzip.compress(valid_blob))
+    decoded_ext = read_volume(ext_ok, dtype=np.float32)
+    np.testing.assert_array_equal(decoded_ext.data, arr)
+
+    plus_one = tmp_path / "plus_one.nii.gz"
+    plus_one.write_bytes(gzip.compress(valid_blob + b"\x00"))
+    with pytest.raises(InvalidInputError):
+        read_volume(plus_one, dtype=np.float32)
+
+    corrupt_crc = tmp_path / "corrupt_crc.nii.gz"
+    gz_bytes = bytearray(gzip.compress(valid_blob))
+    gz_bytes[-6] ^= 0xFF
+    corrupt_crc.write_bytes(bytes(gz_bytes))
+    with pytest.raises(InvalidInputError):
+        read_volume(corrupt_crc, dtype=np.float32)

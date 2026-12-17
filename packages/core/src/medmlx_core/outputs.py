@@ -13,7 +13,7 @@ from typing import NamedTuple, NotRequired, TypedDict, cast
 
 # OutputKind and CoordinateSpace vocabulary.
 _OUTPUT_KINDS = frozenset({
-    "binary_mask", "label_map", "point_set", "centerline", "detection_set",
+    "binary_mask", "label_map", "dicom_seg", "point_set", "centerline", "detection_set",
     "transform", "correspondence_set", "feature_tensor", "measurement", "report",
     "preview", "registered_image", "synthetic_image", "class_label", "scalar_field",
 })

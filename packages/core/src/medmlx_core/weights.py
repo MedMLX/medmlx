@@ -88,6 +88,7 @@ class _HubSource:
     revision: str | None = None
     companion_subfolder: str = ""
     allow_patterns: tuple[str, ...] = ()
+    required_files: tuple[str, ...] = ()
 
 
 def _nnunet_hub(
@@ -112,11 +113,9 @@ def _totalsegmentator_subtask(*folders: str) -> _HubSource:
     return _HubSource(
         "MedMLX/totalsegmentator-mlx",
         revision=_TOTALSEG_REVISION,
-        allow_patterns=(
-            *(f"{folder}/**" for folder in folders),
-            "config.json",
-            "LICENSE",
-            "NOTICE",
+        allow_patterns=tuple(f"{folder}/**" for folder in folders),
+        required_files=tuple(
+            f"{folder}/fold_0/checkpoint_final/weights.safetensors" for folder in folders
         ),
     )
 
@@ -529,7 +528,9 @@ _SOURCES = {
     "synthseg": _HubSource(
         "MedMLX/synthseg-mlx", revision="107699f8aa8d069640bff56ff92de022636e2cb6"
     ),
-    "totalsegmentator": _HubSource("MedMLX/totalsegmentator-mlx", revision=_TOTALSEG_REVISION),
+    # Standard parts, fast/coarse tiers and the optional body crop.
+    "totalsegmentator": _totalsegmentator_subtask("291", "292", "293", "294", "295",
+                                                 "297", "298", "300"),
     "totalsegmentator-abdominal-muscles": _totalsegmentator_subtask("952", "300"),
     "totalsegmentator-body": _totalsegmentator_subtask("299", "300"),
     "totalsegmentator-body-mr": _totalsegmentator_subtask("597", "598"),
@@ -643,7 +644,20 @@ def weights_dir(
         raise _unsafe_cache(cache)
     # Keep lock files: unlinking one can let concurrent processes lock different
     # inodes. A cancelled worker automatically releases its advisory lock.
-    with (lock_dir / f"{model_id}.lock").open("a+b") as lock:
+    lock_fd = os.open(
+        lock_dir / f"{model_id}.lock",
+        os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
+        0o600,
+    )
+    with os.fdopen(lock_fd, "r+b") as lock:
+        lock_meta = os.fstat(lock.fileno())
+        if (
+            lock_meta.st_uid != os.geteuid()
+            or not stat.S_ISREG(lock_meta.st_mode)
+            or lock_meta.st_nlink != 1
+            or bool(lock_meta.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+        ):
+            raise _unsafe_cache(cache)
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         if (target.exists() or target.is_symlink()) and not _managed_tree_is_private(
             cache, target,
@@ -672,39 +686,39 @@ def weights_dir(
             patterns = _allow_patterns(source)
             reused = False
             legacy = cache / model_id
-            if not refresh and (target.is_dir() or legacy.is_dir()):
-                notify(f"Checking cached files for {model_id}…")
-                info = hub.HfApi().model_info(repo, revision=revision, files_metadata=True)
-                _ensure_managed_parent(cache, target, Path())
-                if not _managed_tree_is_private(cache, target):
-                    raise _unsafe_cache(cache)
-                reused = _reuse_verified_files(info, revision, patterns, cache, target, legacy)
-            if reused:
-                notify(f"Using verified cached weights for {model_id}.")
-            else:
-                notify(f"Downloading {repo}…")
-                _ensure_managed_parent(cache, target, Path())
-                if not _managed_tree_is_private(cache, target):
-                    raise _unsafe_cache(cache)
-                # Invalidate completion immediately before files can change. An
-                # interrupted refresh resumes on the next ordinary call.
-                (folder / _REVISION_FILE).unlink(missing_ok=True)
-                with download_progress_bar(
-                    model_id, f"Downloading {repo}…", download_progress,
-                ) as tqdm_class:
-                    hub.snapshot_download(
-                        repo, revision=revision, local_dir=target, force_download=refresh,
-                        allow_patterns=patterns, tqdm_class=tqdm_class,
-                    )
-            if source.filename and not (folder / source.filename).is_file():
-                raise FileNotFoundError(f"Missing {source.filename} in the downloaded model folder")
-            if source.companion_subfolder and not (
-                target / source.companion_subfolder / source.filename
-            ).is_file():
-                raise FileNotFoundError(
-                    f"Missing {source.companion_subfolder}/{source.filename} "
-                    "in the downloaded model bundle"
-                )
+            touched_target = False
+            try:
+                if not refresh and (target.is_dir() or legacy.is_dir()):
+                    notify(f"Checking cached files for {model_id}…")
+                    info = hub.HfApi().model_info(repo, revision=revision, files_metadata=True)
+                    _ensure_managed_parent(cache, target, Path())
+                    if not _managed_tree_is_private(cache, target):
+                        raise _unsafe_cache(cache)
+                    touched_target = True
+                    reused = _reuse_verified_files(info, revision, patterns, cache, target, legacy)
+                if reused:
+                    notify(f"Using verified cached weights for {model_id}.")
+                else:
+                    notify(f"Downloading {repo}…")
+                    _ensure_managed_parent(cache, target, Path())
+                    if not _managed_tree_is_private(cache, target):
+                        raise _unsafe_cache(cache)
+                    # Invalidate completion immediately before files can change. An
+                    # interrupted refresh resumes on the next ordinary call.
+                    (folder / _REVISION_FILE).unlink(missing_ok=True)
+                    touched_target = True
+                    with download_progress_bar(
+                        model_id, f"Downloading {repo}…", download_progress,
+                    ) as tqdm_class:
+                        hub.snapshot_download(
+                            repo, revision=revision, local_dir=target, force_download=refresh,
+                            allow_patterns=patterns, tqdm_class=tqdm_class,
+                        )
+            finally:
+                if touched_target and target.is_dir() and not target.is_symlink():
+                    _strip_group_other_write(cache, target)
+            if missing := _missing_weights(source, target, folder):
+                raise FileNotFoundError(f"Missing {missing} in the downloaded model bundle")
         except AssetNotReadyError:
             raise
         except (HTTPError, OSError) as error:
@@ -717,11 +731,13 @@ def weights_dir(
         # The marker contains one commit, not a model manifest. Write it only
         # after downloading or verifying every selected file at that revision
         # inside a cache that lower-trust users cannot modify.
-        write_atomic(
-            folder / _REVISION_FILE,
-            lambda staged: staged.write_text(revision + "\n", encoding="utf-8"),
-            prefix=".revision-",
-        )
+        def write_marker(staged: Path) -> None:
+            staged.write_text(revision + "\n", encoding="utf-8")
+            # write_atomic keeps the umask mode; a group-writable marker would
+            # fail the cache privacy check on the next run.
+            staged.chmod(0o600)
+
+        write_atomic(folder / _REVISION_FILE, write_marker, prefix=".revision-")
         notify(f"Weights are available for {model_id}.")
         return folder
 
@@ -1032,6 +1048,78 @@ def _managed_tree_is_private(cache: Path, tree: Path) -> bool:
         return False
 
 
+def _strip_group_other_write(cache: Path, tree: Path) -> None:
+    """Clear group and world write bits under ``tree``, anchored from ``cache`` via descriptors."""
+    uid = os.geteuid()
+    open_flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        open_flags |= os.O_NONBLOCK
+    try:
+        root = Path(os.path.abspath(cache))
+        managed = Path(os.path.abspath(tree))
+        relative = managed.relative_to(root)
+    except (OSError, ValueError):
+        return
+    if not relative.parts:
+        return
+    seen: set[tuple[int, int]] = set()
+
+    def walk(descriptor: int) -> None:
+        metadata = os.fstat(descriptor)
+        if metadata.st_uid != uid:
+            return
+        if stat.S_ISREG(metadata.st_mode):
+            if metadata.st_nlink != 1:
+                return
+            mode = stat.S_IMODE(metadata.st_mode)
+            if mode & (stat.S_IWGRP | stat.S_IWOTH):
+                os.fchmod(descriptor, mode & ~(stat.S_IWGRP | stat.S_IWOTH))
+            return
+        if not stat.S_ISDIR(metadata.st_mode):
+            return
+        identity = (metadata.st_dev, metadata.st_ino)
+        if identity in seen:
+            return
+        seen.add(identity)
+        mode = stat.S_IMODE(metadata.st_mode)
+        if mode & (stat.S_IWGRP | stat.S_IWOTH):
+            os.fchmod(descriptor, mode & ~(stat.S_IWGRP | stat.S_IWOTH))
+        with os.scandir(descriptor) as entries:
+            child_names = [entry.name for entry in entries]
+        for name in child_names:
+            try:
+                child = os.open(name, open_flags, dir_fd=descriptor)
+            except OSError:
+                continue
+            try:
+                walk(child)
+            finally:
+                os.close(child)
+
+    try:
+        cur_fd = os.open(root, open_flags | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        root_meta = os.fstat(cur_fd)
+        if root_meta.st_uid != uid or (
+            stat.S_IMODE(root_meta.st_mode) & (stat.S_IWGRP | stat.S_IWOTH)
+        ):
+            return
+        for part in relative.parts:
+            try:
+                next_fd = os.open(part, open_flags | os.O_DIRECTORY, dir_fd=cur_fd)
+            except OSError:
+                return
+            os.close(cur_fd)
+            cur_fd = next_fd
+            if os.fstat(cur_fd).st_uid != uid:
+                return
+        walk(cur_fd)
+    finally:
+        os.close(cur_fd)
+
+
 def _owned_tree(path: Path, uid: int, *, lock_folder: Path, directory: bool = False) -> bool:
     """Recursively reject foreign, writable, linked, or special managed entries."""
     metadata = path.lstat()
@@ -1050,21 +1138,47 @@ def _owned_tree(path: Path, uid: int, *, lock_folder: Path, directory: bool = Fa
     return all(_owned_tree(child, uid, lock_folder=lock_folder) for child in path.iterdir())
 
 
+def _missing_weights(source: _HubSource, target: Path, folder: Path) -> str | None:
+    """Apply the same payload check before writing and when trusting a revision."""
+    def present(path: Path) -> bool:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return False
+        return stat.S_ISREG(info.st_mode) and info.st_size > 0
+
+    if source.filename and not present(folder / source.filename):
+        return source.filename
+    if source.companion_subfolder:
+        companion = f"{source.companion_subfolder}/{source.filename}"
+        if not present(target / companion):
+            return companion
+    for name in source.required_files:
+        if not present(target / name):
+            return name
+    # Whole repositories can have multiple shards or folds. A revision and
+    # metadata alone cannot serve a model, even after a successful download.
+    if (
+        source.revision and not source.filename and not source.required_files
+        and not any(
+            present(path)
+            for path in folder.rglob("*.safetensors")
+            if ".cache" not in path.relative_to(folder).parts
+        )
+    ):
+        return "safetensors weights"
+    return None
+
+
 def _complete(source: _HubSource, cache: Path, target: Path, folder: Path) -> bool:
     """Whether a managed folder finished downloading the selected revision."""
     if not _managed_tree_is_private(cache, target):
         return False
     cached_revision = weights_revision(folder)
-    primary_ready = not source.filename or (folder / source.filename).is_file()
-    companion_ready = (
-        not source.companion_subfolder
-        or (target / source.companion_subfolder / source.filename).is_file()
-    )
     return (
         cached_revision is not None
         and (source.revision is None or cached_revision == source.revision)
-        and primary_ready
-        and companion_ready
+        and _missing_weights(source, target, folder) is None
     )
 
 
