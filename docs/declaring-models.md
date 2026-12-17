@@ -45,7 +45,7 @@ is returned as `instructions`.
 | `labels` | Integer label names, such as `{"1": "spleen"}`, for output summaries. |
 | `input_requirements` | [Image combinations](#image-combinations) accepted by the runner. |
 | `example_arguments` | One runnable argument object. |
-| `estimate_peak_bytes` | Optional `module:function` for `check`. Receives keyword arguments `arguments` (bound runner arguments), `images` (ordered `EstimateImage` header records), and `device` (MLX device info). Return estimated peak MLX allocation bytes as a positive integer, or `None` outside the supported domain. Use metadata only. |
+| `estimate_peak_bytes` | Optional `module:function` for `check`. Receives keyword arguments `arguments` (bound runner arguments), `images` (ordered `EstimateImage` header records), and `device` (MLX device info). An estimator that declares `reference_peak_bytes` also receives the declaration’s measured peak converted to bytes. Return a positive integer estimate of peak MLX allocations in bytes, or `None` outside the supported domain. Use metadata only. |
 | `peak_memory_gb` | Measured peak memory in GB; readiness reports fit without blocking runs. |
 | `cohort` | The package's `load_model`, for prepared cohorts; see [Reusing a loaded model](#reusing-a-loaded-model). |
 | `weights_from` | Map workflow weight arguments to model IDs, such as `{"detector_weights_path": "lung-nodule"}`. Setup prepares each model; resolve omitted paths with `medmlx_core.weights.weights_dir(model_id)`. |
@@ -104,9 +104,9 @@ Use the standard MedMLX output kinds and coordinate spaces. Name every nonzero l
 call can write. Mask kinds require `labels`. For prompted runs, use the names
 from that call's prompts. `grid_of` names the input argument whose grid the
 output shares. It and `units` default to `null`. Paths may be absolute or relative
-to the run's working directory. Invalid `outputs` or `artifacts` add
-`outputs_error` to the job. The run still completes and its result stays
-unchanged.
+to the run's working directory. A one-shot job preserves invalid output metadata
+and reports `outputs_error`. A cohort records the case as failed with
+`InvalidOutput`, whether or not the caller requested checkpoints.
 
 ## Runtime API
 
@@ -211,9 +211,10 @@ with load_model() as model:
 Arguments that change the loaded weights or compiled graph belong to `load_model`;
 per-case arguments belong to the method. Declare it as `cohort` so
 `medmlx.start_cohort` reuses one loaded model per batch of up to 256 cases.
-The worker reserves `case_id` for tracking and removes it before calling the
-provider. The one-shot `run` releases its memory before returning. Avoid hidden
-global caches.
+The worker tracks each case by `case_id`. It also passes a supplied ID to the
+case method when that method names `case_id` explicitly. A method that accepts
+only `**kwargs` receives no tracking ID. The one-shot `run` releases its memory
+before returning. Avoid hidden global caches.
 
 ### Platform
 

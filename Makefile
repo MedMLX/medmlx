@@ -19,7 +19,7 @@ check-env:
 	@command -v "$(PYTHON)" >/dev/null || { echo "Missing project Python: run make env explicitly, or set PYTHON to its existing interpreter" >&2; exit 1; }
 
 lint: check-env
-	$(RUN) -m ruff check src tests tools/readme_memory.py tools/extraction/tests
+	$(RUN) -m ruff check src tests tools/check_compatibility.py tools/extraction/tests
 
 typecheck: check-env
 	@command -v node >/dev/null || { echo "Maintained host Node is required for Pyright" >&2; exit 1; }
@@ -65,3 +65,15 @@ clean:
 # Rebuild the memory table in docs/models.md from the versions uv.lock resolves.
 readme-memory:
 	uv run --locked --isolated --extra all --extra mcp python tools/readme_memory.py
+
+# Install wheels outside the workspace. The published check gates the minimum core.
+.PHONY: test-published test-candidate
+test-published: check-env
+	$(RUN) tools/check_compatibility.py
+
+test-candidate: check-env
+	$(RUN) tools/check_compatibility.py --local-core
+
+.PHONY: test-providers
+test-providers: check-env
+	MEDMLX_CHECK_DECLARATIONS=1 $(RUN) -m pytest tests/test_providers.py $(PYTEST_ARGS)

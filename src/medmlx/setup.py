@@ -118,7 +118,10 @@ def _plan(spec: registry.ModelSpec) -> SetupPlan:
             "normal runs download on first use."
             if shared
             else "Pre-download model files for offline use; normal runs download on first use."
-            if spec.requires_weights else "This model does not need learned weights."
+            if spec.requires_weights
+            else "Existing masks need no weights. For a scan, set up the selected segmenter."
+            if spec.run == "medmlx.workflows.measure:run"
+            else "This model does not need learned weights."
         ),
     }
 

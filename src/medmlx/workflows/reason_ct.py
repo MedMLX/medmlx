@@ -27,6 +27,7 @@ MODEL: ModelDeclaration = {
     "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     "readiness": "medmlx.workflows.reason_ct:readiness",
     "weights_from": WEIGHTS,
+    "validate_arguments": "medmlx.workflows.reason_ct:validate_arguments",
     "summary": "Reason-CT calls nodule detection and MedSAM2; source-grid masks and review HTML.",
     "example_arguments": {
         "image_path": "chest_ct.nii.gz",
@@ -72,6 +73,15 @@ def readiness() -> dict[str, object]:
             else "Install medmlx with its reason-tools extra (e.g. medmlx[reason-tools])."
         ),
     }
+
+
+def validate_arguments(*, hu_window: Sequence[float], **arguments: object) -> None:
+    """Validate workflow limits before resolving model folders or reading a scan."""
+    from medmlx.workflows.ct_agent import checked_window
+    from medmlx.workflows.ct_contracts import Limits
+
+    checked_window(hu_window)
+    Limits.model_validate({key: arguments[key] for key in Limits.model_fields})
 
 
 def run(
@@ -134,9 +144,10 @@ def run(
         RuntimeError: A provider fails or the model cannot complete within max_steps.
         FileExistsError: output_dir already exists.
     """
-    from medmlx.workflows.ct_agent import execute
+    from medmlx.workflows.ct_agent import checked_window, execute
     from medmlx.workflows.ct_contracts import Limits
 
+    checked_window(hu_window)
     limits = Limits(
         prompt=prompt,
         score_threshold=score_threshold,

@@ -60,10 +60,11 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from importlib.metadata import EntryPoint, entry_points
 from typing import cast, get_origin
 
@@ -163,6 +164,14 @@ class ModelSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class ProviderCall:
+    """A workflow's validated provider call, also used for preflight and provenance."""
+
+    spec: ModelSpec
+    arguments: dict[str, JsonValue]
+
+
+@dataclass(frozen=True, slots=True)
 class Discovery:
     """Valid models by id, entry points that could not be used, and ignored fields."""
 
@@ -229,14 +238,45 @@ def discover() -> Discovery:
     if cached is not None:
         return cached.copy()
 
+    entries = sorted(entry_points(group=ENTRY_POINT_GROUP), key=_entry_point_key)
+    # Even a third-party declaration can import a native runtime at module scope.
+    # Only the child loads provider modules. One probe covers the entire cache miss.
+    request = [(entry.name, entry.value, *_distribution(entry)) for entry in entries]
+    response = subprocess.run(
+        [sys.executable, "-I", "-m", "medmlx._declarations"],
+        input=json.dumps([sys.path, request]), capture_output=True, text=True, timeout=60,
+        check=True,
+    )
+    payload = json.loads(response.stdout)
+    models: dict[str, ModelSpec] = {}
+    for name, fields in payload["models"].items():
+        # Restore the frozen tuple fields across the JSON boundary.
+        for key in ("labels", "weights_from"):
+            fields[key] = tuple(tuple(pair) for pair in fields[key])
+        models[name] = ModelSpec(**fields)
+    discovery = Discovery(models, payload["errors"], payload["warnings"])
+    if len(_DISCOVERY_CACHE) >= _DISCOVERY_CACHE_LIMIT:
+        _DISCOVERY_CACHE.pop(next(iter(_DISCOVERY_CACHE)))
+    _DISCOVERY_CACHE[cache_key] = discovery.copy()
+    return discovery
+
+
+def _distribution(entry: EntryPoint) -> tuple[str | None, str | None]:
+    dist = entry.dist
+    return (None, None) if dist is None else (dist.name, dist.version)
+
+
+def load_declarations(entries: list[tuple[str, str, str | None, str | None]]) -> str:
+    """Validate declarations inside the probe, including duplicate IDs and aliases."""
     models: dict[str, ModelSpec] = {}
     errors: list[DiscoveryError] = []
     warnings: list[DiscoveryWarning] = []
     duplicates: set[str] = set()
-    for entry_point in sorted(entry_points(group=ENTRY_POINT_GROUP), key=_entry_point_key):
+    for name, value, package, version in entries:
+        entry_point = EntryPoint(name=name, value=value, group=ENTRY_POINT_GROUP)
         label = _entry_point_label(entry_point)
         try:
-            spec, unknown = _spec(entry_point)
+            spec, unknown = _spec(entry_point, package, version)
         except Exception as error:
             errors.append({"entry_point": label, "error": f"{type(error).__name__}: {error}"})
             continue
@@ -262,10 +302,7 @@ def discover() -> Discovery:
                 }
             )
     discovery = Discovery(models=models, errors=errors, warnings=warnings)
-    if len(_DISCOVERY_CACHE) >= _DISCOVERY_CACHE_LIMIT:
-        _DISCOVERY_CACHE.pop(next(iter(_DISCOVERY_CACHE)))
-    _DISCOVERY_CACHE[cache_key] = discovery.copy()
-    return discovery
+    return json.dumps(asdict(discovery), allow_nan=False)
 
 
 def get_model(model_id: str) -> ModelSpec:
@@ -380,6 +417,16 @@ def operation_signature(prepare: str, operation_name: str) -> inspect.Signature 
     return sig
 
 
+def case_arguments(
+    case: Mapping[str, JsonValue], parameters: Mapping[str, inspect.Parameter] | None,
+) -> dict[str, JsonValue]:
+    """Only pass the tracking ID to operations that explicitly request it."""
+    result = dict(case)
+    if parameters is None or "case_id" not in parameters:
+        result.pop("case_id", None)
+    return result
+
+
 def case_signature(spec: ModelSpec) -> inspect.Signature | None:
     """Return the inferred per-case method signature for a cohort-capable model, if typed."""
     if spec.cohort is None:
@@ -417,7 +464,9 @@ def readiness(spec: ModelSpec) -> Readiness:
     }
 
 
-def _spec(entry_point: EntryPoint) -> tuple[ModelSpec, list[str]]:
+def _spec(
+    entry_point: EntryPoint, package: str | None, version: str | None,
+) -> tuple[ModelSpec, list[str]]:
     """Validate one declaration; return it and its unknown field names."""
     loaded: object = entry_point.load()
     value: object = loaded() if callable(loaded) else loaded
@@ -454,7 +503,6 @@ def _spec(entry_point: EntryPoint) -> tuple[ModelSpec, list[str]]:
         if reference is not None and not _REFERENCE.match(reference):
             raise ValueError(f"field {key!r} must be a 'module:attribute' reference")
     _check_operation(cast(str, fields["task"]), run, fields["cohort"])
-    distribution = entry_point.dist
     requires_weights = raw.get("requires_weights", True)
     if not isinstance(requires_weights, bool):
         raise ValueError("field 'requires_weights' must be a boolean")
@@ -475,8 +523,8 @@ def _spec(entry_point: EntryPoint) -> tuple[ModelSpec, list[str]]:
         run=run,
         readiness=fields["readiness"],
         summary=fields["summary"],
-        package=None if distribution is None else distribution.name,
-        version=None if distribution is None else distribution.version,
+        package=package,
+        version=version,
         entry_point=_entry_point_label(entry_point),
         requires_weights=requires_weights,
         setup_supported=setup_supported,

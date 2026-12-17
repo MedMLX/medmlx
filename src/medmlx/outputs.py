@@ -140,8 +140,12 @@ def resolve_path(path: str | Path, root: str | Path | None) -> Path:
 _resolve = resolve_path
 
 
-def open_nifti(path: Path) -> nibabel.Nifti1Image:
-    """Open a spatial NIfTI, promoting 2D images to one slice before reorientation."""
+def open_nifti(
+    path: Path, *, loaded: nibabel.Nifti1Image | None = None,
+) -> nibabel.Nifti1Image:
+    """Admit a file or its provider-owned image under the same grid and size limits."""
+    import numpy as np
+
     try:
         import nibabel as nib
         from nibabel.filebasedimages import ImageFileError
@@ -155,7 +159,7 @@ def open_nifti(path: Path) -> nibabel.Nifti1Image:
             f"{path} is {size} bytes; NIfTI inputs are limited to {_MAX_INPUT_BYTES} bytes"
         )
     try:
-        image = nib.load(path)
+        image = nib.load(path) if loaded is None else loaded
     except ImageFileError as error:
         # nibabel cannot identify the file type, as for a PNG or .npy mask.
         raise ValueError(f"{path} is not a NIfTI image") from error
@@ -178,6 +182,9 @@ def open_nifti(path: Path) -> nibabel.Nifti1Image:
     # Scaling an integer proxy may promote it to float64. This conservative
     # estimate also covers orientation copies before a full array is requested.
     itemsize = max(8, int(image.get_data_dtype().itemsize))
+    data = cast(object, image.dataobj)
+    if isinstance(data, np.ndarray):
+        itemsize = max(itemsize, cast("NDArray[np.generic]", data).dtype.itemsize)
     decoded_bytes = voxels * itemsize
     if decoded_bytes > _MAX_DECODED_BYTES:
         raise ValueError(
@@ -188,8 +195,6 @@ def open_nifti(path: Path) -> nibabel.Nifti1Image:
     if not all(math.isfinite(size) and size > 0 for size in zooms):
         raise ValueError(f"{path} has invalid spatial zooms {zooms}")
     if len(image.shape) == 2:
-        import numpy as np
-
         return type(image)(np.asanyarray(image.dataobj)[:, :, None], image.affine, image.header)
     return image
 
@@ -591,13 +596,15 @@ def _resolve_window(window: object) -> tuple[float, float] | None:
 
 def _open_matching_scan(
     path: Path, output: nibabel.Nifti1Image, output_shape: tuple[int, ...],
+    *, scan: nibabel.Nifti1Image | None = None,
 ) -> tuple[nibabel.Nifti1Image, NDArray[np.float64], NDArray[np.intp]]:
     """Open ``path`` and verify that its canonical grid matches ``output`` within 1e-5 mm."""
     import numpy as np
     from medmlx_core.geometry import same_grid
     from nibabel.orientations import inv_ornt_aff, io_orientation
 
-    scan = open_nifti(path)
+    if scan is None:
+        scan = open_nifti(path)
     affine = scan.affine
     if affine is None or output.affine is None:
         raise ValueError("Output affine differs from scan affine; overlay grids must match")
@@ -617,11 +624,12 @@ def _open_matching_scan(
 
 def canonical_scan_volume(
     path: Path, output: nibabel.Nifti1Image, output_shape: tuple[int, ...], frame: int,
+    *, scan: nibabel.Nifti1Image | None = None,
 ) -> NDArray[np.generic]:
     """Read a grid-verified scan frame in canonical RAS orientation."""
     from nibabel.orientations import apply_orientation
 
-    scan, orientation, _ = _open_matching_scan(path, output, output_shape)
+    scan, orientation, _ = _open_matching_scan(path, output, output_shape, scan=scan)
     indices = _frame_indices(frame, scan.shape[3:]) if len(scan.shape) > 3 else ()
     selection: tuple[slice | int, ...] = (slice(None), slice(None), slice(None), *indices)
     return apply_orientation(scan.dataobj[selection], orientation)
@@ -915,6 +923,21 @@ def _render_montage(
     return canvas
 
 
+def measurement_preview(
+    path: Path, image: nibabel.Nifti1Image, mask: NDArray[np.generic],
+    scan: NDArray[np.generic] | None, labels: Mapping[int, str] | None,
+    names_from: OutputNamesFrom, window: PreviewWindow | None,
+) -> bytes:
+    """Render already grid-checked canonical arrays without decoding either volume again."""
+    summary = _summarize(path, image, mask, labels, "label_map", (), 0)
+    summary["names_from"] = names_from
+    picture = _render_orthoview(
+        path, image, mask, summary, image_path=None, scan_data=scan, frame=0,
+        window_range=_resolve_window(window), focus_label=None, grid_overlay=False,
+    )
+    return _encode_preview(picture, summary)
+
+
 def _render_orthoview(
     output: Path,
     volume: nibabel.Nifti1Image,
@@ -926,6 +949,7 @@ def _render_orthoview(
     window_range: tuple[float, float] | None,
     focus_label: int | None,
     grid_overlay: bool,
+    scan_data: NDArray[np.generic] | None = None,
 ) -> Image.Image:
     """Render axial, coronal and sagittal views side by side around the structure center."""
     import numpy as np
@@ -933,6 +957,7 @@ def _render_orthoview(
 
     mask = summary["kind"] == "labels"
     scan_info = _open_matching_scan(image_path, volume, data.shape) if image_path else None
+    has_scan = scan_data is not None or scan_info is not None
     indices: list[int] = []
     for axis_idx in (2, 1, 0):
         if focus_label is not None:
@@ -947,7 +972,9 @@ def _render_orthoview(
         ("Axial", "Coronal", "Sagittal"), (2, 1, 0), indices, strict=True,
     ):
         lbl = _display(_slice_2d(data, axis_idx, idx)) if mask else None
-        if scan_info is not None:
+        if scan_data is not None:
+            plane = _display(_slice_2d(scan_data, axis_idx, idx)).astype(np.float64)
+        elif scan_info is not None:
             scan, orientation, axis_order = scan_info
             sl = _scan_slice(scan, orientation, axis_order, axis_idx, idx, frame)
             plane = _display(sl).astype(np.float64)
@@ -958,16 +985,16 @@ def _render_orthoview(
         views.append((title, axis_idx, idx, plane, lbl))
 
     shared_window = window_range
-    if shared_window is None and (scan_info is not None or not mask):
+    if shared_window is None and (has_scan or not mask):
         all_finite = np.concatenate([p[np.isfinite(p)] for _, _, _, p, _ in views])
-        if scan_info is not None and all_finite.size and float(all_finite.min()) < -500:
+        if has_scan and all_finite.size and float(all_finite.min()) < -500:
             shared_window = _CT_WINDOW
         elif all_finite.size:
             shared_window = (
                 float(np.percentile(all_finite, 1)), float(np.percentile(all_finite, 99)),
             )
 
-    sharp = mask and scan_info is None
+    sharp = mask and not has_scan
     mode = Image.Resampling.NEAREST if sharp else Image.Resampling.BILINEAR
     panel_side, heading, gap = 384, 28, 8
     font = ImageFont.load_default(size=15)
@@ -975,7 +1002,7 @@ def _render_orthoview(
     for title, axis_idx, idx, plane, lbl in views:
         col_mm, row_mm = _plane_spacings(summary["spacing_mm"], axis_idx)
         _, rgb, _ = _render_plane(
-            plane, lbl, has_image=scan_info is not None,
+            plane, lbl, has_image=has_scan,
             window_range=shared_window, focus_label=focus_label,
         )
         pic = Image.fromarray(rgb)

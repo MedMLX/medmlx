@@ -177,6 +177,7 @@ def _spatial() -> _SpatialModule | None:
 
 def load_canonical_volumes(
     mask_path: Path, *, image_path: Path | None = None,
+    volumes: Mapping[Path, nibabel.Nifti1Image] | None = None,
 ) -> LoadedVolumes:
     """Load a 3D NIfTI label mask and optional matching scan in canonical RAS space.
 
@@ -190,7 +191,9 @@ def load_canonical_volumes(
     from nibabel.spatialimages import HeaderDataError
 
     try:
-        raw_mask = open_nifti(mask_path)
+        raw_mask = open_nifti(
+            mask_path, loaded=volumes.get(mask_path.resolve()) if volumes else None,
+        )
     except (ValueError, HeaderDataError, EOFError, KeyError) as error:
         raise InvalidInputError(str(error)) from error
     if len(raw_mask.shape) != 3:
@@ -235,12 +238,14 @@ def load_canonical_volumes(
     scan_data: NDArray[np.generic] | None = None
     if image_path is not None:
         try:
-            raw_scan = open_nifti(image_path)
+            raw_scan = open_nifti(
+                image_path, loaded=volumes.get(image_path.resolve()) if volumes else None,
+            )
             if len(raw_scan.shape) != 3:
                 raise ValueError(
                     f"Matching scan must be a 3D NIfTI volume; got shape {list(raw_scan.shape)}"
                 )
-            scan_data = canonical_scan_volume(image_path, canonical, data.shape, 0)
+            scan_data = canonical_scan_volume(image_path, canonical, data.shape, 0, scan=raw_scan)
         except (ValueError, HeaderDataError, EOFError, KeyError) as error:
             raise InvalidInputError(str(error)) from error
 

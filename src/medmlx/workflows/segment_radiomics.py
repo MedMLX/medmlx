@@ -16,6 +16,7 @@ from medmlx_core.outputs import CheckedOutputs, artifact
 
 from medmlx.cohort_files import csv_cell
 from medmlx.payloads import JsonValue
+from medmlx.provenance import radiomics
 
 if TYPE_CHECKING:
     from mlxradiomics.imaging.spatial import LoadedCase
@@ -211,5 +212,9 @@ def run(
         outputs = {
             role: str(destination / Path(path).relative_to(stage)) for role, path in paths.items()
         }
+        details["provenance"] = radiomics(
+            segmented, weights_path, labels, mode, multiple=not isinstance(structure, str),
+            segment=segment,
+        )
         stage.rename(destination)
     return {"outputs": outputs, "artifacts": artifacts, "details": details}

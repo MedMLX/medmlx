@@ -398,6 +398,12 @@ def test_workflow_rejects_bad_actions_and_persists_grounded_results(
     assert details["status"] == "completed"
     saved: dict[str, object] = json.loads((tmp_path / "out/run.json").read_text())
     assert saved == details
+    history = json.loads(json.dumps(saved["provenance"]))
+    assert history["providers"]["mlx-reason-ct"]["parameters"]["prefill_reuse"] == "fast"
+    assert history["providers"]["lung-nodule"]["parameters"]["resample_raw_input"]
+    steps = history["transformations"]["segmentation_calls"]
+    assert [step["candidate_id"] for step in steps] == ["candidate-001"]
+    assert "prompt" not in history["parameters"]
     assert saved["requires_human_review"] is True
     measurements = cast(list[dict[str, object]], saved["measurements"])
     assert measurements[0]["volume_mm3"] == pytest.approx(432.0)

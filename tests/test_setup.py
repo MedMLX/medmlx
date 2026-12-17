@@ -6,7 +6,6 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from importlib.metadata import EntryPoint
 from pathlib import Path
-from types import ModuleType
 
 import huggingface_hub
 import pytest
@@ -216,12 +215,11 @@ def test_workflow_prepares_each_model_it_uses(
 )
 @pytest.mark.usefixtures("isolated_discovery_cache")
 def test_invalid_weights_from_is_a_discovery_error(
-    monkeypatch: pytest.MonkeyPatch, fields: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch, fields: dict[str, object], tmp_path: Path,
 ) -> None:
-    module = ModuleType("fake_workflow")
     declaration = {"id": "fake", "label": "Fake", "task": "workflow", "run": "fake:run"}
-    module.__dict__["MODEL"] = declaration | fields
-    monkeypatch.setitem(sys.modules, "fake_workflow", module)
+    (tmp_path / "fake_workflow.py").write_text(f"MODEL = {declaration | fields!r}")
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
     entry = EntryPoint(name="fake", value="fake_workflow:MODEL", group="medmlx.models")
 
     def entry_points(**_kwargs: object) -> list[EntryPoint]:

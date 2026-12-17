@@ -1,0 +1,513 @@
+"""Check provider arguments, image headers, weights and memory without inference."""
+
+from __future__ import annotations
+
+import gzip
+import inspect
+import json
+import math
+import struct
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import cast
+
+from medmlx_core.declarations import EstimateImage
+from medmlx_core.weights import cached_weights, weights_repo
+
+from medmlx import dicom_run, inputs, memory, registry
+from medmlx.arguments import validate_options
+from medmlx.payloads import (
+    ImageCheck,
+    JsonValue,
+    MemoryStatus,
+    MlxProbe,
+    ModelReadiness,
+    PathCheck,
+    ReadinessPayload,
+    RunCheck,
+    WeightsCheck,
+)
+from medmlx.probe import runtime_info
+from medmlx.restricted import is_path_key
+
+_NIFTI_SUFFIXES = (".nii", ".nii.gz")
+
+MLX_HINT = "Use macOS arm64 (Apple Silicon) with MLX installed and Metal available."
+
+
+def root_directory(root: str | Path | None) -> Path:
+    """Resolve a run root, expanding ``~``; the current directory when ``root`` is None.
+
+    Raises:
+        NotADirectoryError: The root is not an existing directory.
+    """
+    directory = Path.cwd() if root is None else Path(root).expanduser().resolve()
+    if not directory.is_dir():
+        raise NotADirectoryError(directory)
+    return directory
+
+
+def _install_check(
+    spec: registry.ModelSpec, mlx: MlxProbe, snapshot: memory.ReadinessMemory,
+) -> ModelReadiness:
+    """Combine the provider/import check with the shared Metal probe for one model."""
+    runtime = registry.readiness(spec)
+    ready = runtime["ready"]
+    hint = runtime["setup_hint"]
+    reasons = [str(runtime["reason"])] if runtime["reason"] else []
+    if not mlx["usable"]:
+        ready = False
+        hint = hint or MLX_HINT
+        reasons.append(f"MLX is not usable: {mlx.get('reason')}")
+    return {
+        "id": spec.id, "runtime_ready": ready, "reason": "; ".join(reasons) or None,
+        "setup_hint": hint, "weights": weights_check(spec, None, Path.cwd()),
+        "memory": snapshot.check(spec.id, spec.version, spec.peak_memory_gb),
+    }
+
+
+def model_readiness(model_ids: Sequence[str] | None = None) -> ReadinessPayload:
+    """Check that models are installed and that MLX can use Metal, without running them.
+
+    ``runtime_ready`` combines the provider's ``readiness`` (or, without one, an
+    import of its runner) with the Metal probe. ``weights`` says where a run
+    without ``weights_path`` would get its weights and ``memory`` whether a run
+    would be admitted now. Use ``check_run`` to check one run's arguments.
+
+    Args:
+        model_ids: Models to check; all discovered models when omitted or empty.
+
+    Raises:
+        LookupError: A requested id is not discovered.
+    """
+    discovery = registry.discover()
+    specs = [discovery.get_model(model_id) for model_id in model_ids] if model_ids else (
+        discovery.models.values()
+    )
+    mlx = runtime_info()["mlx"]
+    rows: list[ModelReadiness] = []
+    if specs:
+        snapshot = memory.ReadinessMemory()
+        rows = [_install_check(spec, mlx, snapshot) for spec in specs]
+    return {"mlx_usable": mlx["usable"], "models": rows}
+
+
+def check_run(
+    model_id: str,
+    /,
+    *,
+    root: str | Path | None = None,
+    **arguments: JsonValue,
+) -> RunCheck:
+    """Check one run of a model without inference, downloads or output writes.
+
+    The keyword arguments are the runner's (plus optional ``series_uid`` when an
+    image input is a multi-series DICOM folder); ``root`` is MedMLX's own. See
+    ``check_run_arguments`` for the checks and the result.
+    """
+    return check_run_arguments(model_id, arguments, root=root)
+
+
+def check_run_arguments(
+    model_id: str,
+    arguments: Mapping[str, JsonValue],
+    *,
+    root: str | Path | None = None,
+    series_uid: dicom_run.SeriesUidInput = None,
+    _inspect_dicom: bool = True,
+) -> RunCheck:
+    """Check one run given its runner arguments as a mapping, as the CLI and MCP do.
+
+    ``run_ready=False`` identifies a known blocker. ``run_ready=True`` means every
+    check passed: the runtime and Metal, argument binding, input and weight paths,
+    weights supplied or already cached, and a readable NIfTI header for every input
+    file. Otherwise ``run_ready=None``: no blocker was found, but something could
+    not be checked, such as a non-NIfTI input or weights that the run would
+    download first. A true ``run_ready`` does not prove that the weights and
+    images are compatible.
+
+    Input/weight parameters ending in ``_path``, ``_paths``, ``_dir``, ``_dirs``,
+    ``_directory`` or ``_directories`` are checked for existence; output parameters
+    are excluded. NIfTI inputs
+    (``.nii``, ``.nii.gz``) have their headers read. Named channels declared
+    on a shared grid must have matching shapes and affines. A name the runner lacks,
+    ``root`` included, sets ``arguments_valid=False`` instead of raising.
+
+    Args:
+        model_id: The model to check.
+        arguments: The runner's keyword arguments.
+        root: Resolve relative paths against this directory, as runs do.
+
+    Raises:
+        LookupError: ``model_id`` is not discovered.
+        NotADirectoryError: ``root`` is not an existing directory.
+    """
+    directory = root_directory(root)
+    spec = registry.get_model(model_id)
+    mlx = runtime_info()["mlx"]
+    snapshot = memory.ReadinessMemory()
+    install = _install_check(spec, mlx, snapshot)
+    reasons = [install["reason"]] if install["reason"] else []
+    check: RunCheck = {
+        "id": spec.id, "runtime_ready": install["runtime_ready"],
+        "run_ready": None if install["runtime_ready"] else False, "reason": None,
+        "setup_hint": install["setup_hint"], "arguments_valid": False, "path_checks": [],
+        "weights": install["weights"], "image_checks": [], "memory": install["memory"],
+    }
+    try:
+        runner = registry.resolve(spec.run)
+        declared_params = inspect.signature(runner).parameters
+        runner_args, resolved_series_uid = dicom_run.extract_series_uid(
+            arguments, series_uid, declared_params=declared_params,
+        )
+        bound = inspect.signature(runner).bind(
+            **registry.bound_arguments(spec, runner, runner_args),
+        )
+        validate_options(runner, bound)
+        bound.apply_defaults()
+        values = dict(bound.arguments)
+        if spec.validate_arguments is not None:
+            nested = registry.resolve(spec.validate_arguments)(**values)
+            if isinstance(nested, registry.ProviderCall):
+                # A mask-only call needs no weights. A segmentation call inherits
+                # the selected provider's readiness, channel, weight and memory checks.
+                spec = nested.spec
+                child = _install_check(spec, mlx, snapshot)
+                if not child["runtime_ready"]:
+                    check["runtime_ready"] = False
+                    check["run_ready"] = False
+                    check["setup_hint"] = child["setup_hint"] or check["setup_hint"]
+                    reasons.append(f"{spec.id}: {child['reason']}")
+                check["memory"] = child["memory"]
+                runner = registry.resolve(spec.run)
+                bound = inspect.signature(runner).bind(**nested.arguments)
+                validate_options(runner, bound)
+                bound.apply_defaults()
+                values = dict(bound.arguments)
+        same_grid = False
+        if spec.input_requirements is not None and "image_paths" in values:
+            same_grid = inputs.check_channels(
+                json.loads(spec.input_requirements), values["image_paths"],
+            )
+        check["path_checks"] = _check_paths(values, directory)
+        check["weights"] = weights_check(spec, values, directory)
+        check["image_checks"] = _check_images(check["path_checks"])
+        if _inspect_dicom:
+            dicom_checks, dicom_reasons = dicom_run.check_dicom_inputs(
+                values, directory, series_uid=resolved_series_uid, same_grid=same_grid,
+            )
+            check["image_checks"].extend(dicom_checks)
+            if dicom_reasons:
+                reasons.extend(dicom_reasons)
+                check["run_ready"] = False
+        if same_grid:
+            from medmlx.grids import check_paths
+
+            channels = cast(dict[str, str | Path], values["image_paths"])
+            paths = {name: directory / Path(path).expanduser() for name, path in channels.items()}
+            if all(path.is_file() for path in paths.values()):
+                try:
+                    check_paths(paths)
+                except (ImportError, ValueError) as error:
+                    reasons.append(str(error))
+                    check["run_ready"] = False
+        if spec.estimate_peak_bytes and check["runtime_ready"] and all(
+            item["available"] for item in check["path_checks"]
+        ) and all(image["valid"] for image in check["image_checks"]):
+            images: list[EstimateImage] = [
+                {"parameter": image["parameter"], "shape": image["shape"],
+                 "spacing_mm": image.get("spacing_mm")}
+                for image in check["image_checks"] if image["shape"] is not None
+            ]
+            predicted = estimate_peak_bytes(spec, values, images, mlx.get("device_info", {}))
+            if predicted is not None:
+                snapshot.apply_estimate(check["memory"], predicted)
+        check["arguments_valid"] = True
+        _judge(check, reasons, {"weights_path", *(name for name, _ in spec.weights_from)})
+    except (TypeError, ValueError, ImportError, AttributeError, LookupError) as error:
+        check["run_ready"] = False
+        reasons.append(f"Invalid arguments: {error}")
+    check["reason"] = "; ".join(reasons) or None
+    return check
+
+
+def estimate_peak_bytes(
+    spec: registry.ModelSpec, arguments: Mapping[str, object], images: Sequence[EstimateImage],
+    device: Mapping[str, object],
+) -> int | None:
+    """Provide a declared reference peak only to estimators that request it.
+
+    A family of providers can share a single formula without repeating measured
+    peaks. The reference is independent of prior jobs on the machine.
+    """
+    if spec.estimate_peak_bytes is None:
+        return None
+    estimate = registry.resolve(spec.estimate_peak_bytes)
+    options: dict[str, object] = {}
+    if "reference_peak_bytes" in inspect.signature(estimate).parameters:
+        if spec.peak_memory_gb is None:
+            return None
+        options["reference_peak_bytes"] = round(spec.peak_memory_gb * 1_000_000_000)
+    predicted = estimate(arguments=arguments, images=images, device=device, **options)
+    if predicted is not None and (type(predicted) is not int or predicted <= 0):
+        raise ValueError("estimate_peak_bytes must return a positive int or None")
+    return predicted
+
+
+def _check_paths(arguments: dict[str, object], root: Path) -> list[PathCheck]:
+    """Check conventional input/weight paths without reading data or writing outputs."""
+    checks: list[PathCheck] = []
+    for name, value in arguments.items():
+        if value is None or name.startswith("output") or not is_path_key(name):
+            continue
+        plural = name.endswith(("_paths", "_dirs", "_directories", "_files"))
+        if plural:
+            if not isinstance(value, list | tuple | dict):
+                raise ValueError(f"{name} must be a list of paths or map names to paths")
+            values = _path_values(cast(object, value))
+        else:
+            values = [value]
+        for item in values:
+            if not isinstance(item, str | Path) or not str(item).strip():
+                raise ValueError(f"{name} must contain non-empty paths")
+            path = Path(item).expanduser()
+            path = (root / path).resolve() if not path.is_absolute() else path.resolve()
+            available = (
+                path.is_dir()
+                if name.endswith(("_dir", "_dirs", "_directory", "_directories"))
+                else path.exists()
+            )
+            checks.append({"parameter": name, "path": path.as_posix(), "available": available})
+    return checks
+
+
+def memory_status() -> MemoryStatus:
+    """Report this Mac's memory and every MedMLX model run holding it, from any session."""
+    return memory.status()
+
+
+def _judge(row: RunCheck, reasons: list[str], weight_arguments: set[str]) -> None:
+    """Set ``run_ready`` from the run, path, weight and image checks of one bound run.
+
+    Memory only adds a reason: a peak above the available memory does not block the run.
+    ``weight_arguments`` names the parameters that hold weight folders; they are
+    checked as weights, not reported as unchecked inputs.
+    """
+    blockers: list[str] = []
+    running = row["memory"]["other_runs"]
+    if len(running) >= memory.max_runs():
+        blockers.append("Another MedMLX model is running on this Mac: "
+                        + ", ".join(run["model_id"] for run in running))
+    if row["memory"]["fits"] is False:
+        reasons.append(f"Needs about {row['memory']['effective_peak_memory_gb']} GB at peak "
+                       f"and about {row['memory']['available_gb']} GB is available; "
+                       "the run is not blocked")
+    missing = [item["path"] for item in row["path_checks"] if not item["available"]]
+    if missing:
+        blockers.append("Unavailable input/weight paths: " + ", ".join(missing))
+    if row["weights"]["source"] == "manual":
+        blockers.append("This model needs a local weights_path folder")
+    unreadable_nifti = [
+        f"{item['path']} ({item['reason']})"
+        for item in row["image_checks"]
+        if not item["valid"] and item["path"].lower().endswith(_NIFTI_SUFFIXES)
+    ]
+    if unreadable_nifti:
+        blockers.append("Unreadable NIfTI inputs: " + ", ".join(unreadable_nifti))
+    unreadable_dicom = [
+        f"{item['path']} ({item['reason']})"
+        for item in row["image_checks"]
+        if not item["valid"] and not item["path"].lower().endswith(_NIFTI_SUFFIXES)
+    ]
+    if unreadable_dicom:
+        blockers.append("Invalid DICOM inputs: " + ", ".join(unreadable_dicom))
+    reasons.extend(blockers)
+    if blockers:
+        row["run_ready"] = False
+        return
+    if row["run_ready"] is False:
+        return
+    if row["weights"]["source"] == "download":
+        reasons.append(
+            "Weights are not cached; the run downloads them first (setup_model, "
+            "`medmlx setup` or the setup_model MCP tool downloads them ahead of time)"
+        )
+    checked = {item["path"] for item in row["image_checks"]}
+    unchecked = [
+        item["path"] for item in row["path_checks"]
+        if item["parameter"] not in weight_arguments and item["path"] not in checked
+    ]
+    if unchecked:
+        reasons.append("Inputs that are not NIfTI files were not checked: " + ", ".join(unchecked))
+    row["run_ready"] = None if unchecked or row["weights"]["source"] == "download" else True
+
+
+def weights_check(
+    spec: registry.ModelSpec, arguments: dict[str, object] | None, root: Path,
+) -> WeightsCheck:
+    """Report where a run's weights would come from, without downloading anything.
+
+    A workflow that declares ``weights_from`` takes one folder per weight argument,
+    each defaulting to the named model's automatic download, so it has no single
+    ``path``. Its ``source`` is ``"argument"`` when every folder is supplied, and
+    otherwise the least ready omitted folder: ``"manual"``, ``"download"``, then
+    ``"cache"``.
+    """
+    if not spec.requires_weights:
+        return {"required": False, "source": None, "path": None}
+    if spec.weights_from:
+        values = arguments or {}
+        omitted = [
+            model_id for name, model_id in spec.weights_from
+            if not (isinstance(value := values.get(name), str | Path) and str(value).strip())
+        ]
+        if omitted and (
+            not spec.setup_supported or any(weights_repo(item) is None for item in omitted)
+        ):
+            source = "manual"
+        elif any(cached_weights(item) is None for item in omitted):
+            source = "download"
+        else:
+            source = "cache" if omitted else "argument"
+        return {"required": True, "source": source, "path": None}
+    supplied = (arguments or {}).get("weights_path")
+    if isinstance(supplied, str | Path) and str(supplied).strip():
+        path = Path(supplied).expanduser()
+        path = path.resolve() if path.is_absolute() else (root / path).resolve()
+        return {"required": True, "source": "argument", "path": path.as_posix()}
+    if not spec.setup_supported or weights_repo(spec.id) is None:
+        return {"required": True, "source": "manual", "path": None}
+    folder = cached_weights(spec.id)
+    if folder is None:
+        return {"required": True, "source": "download", "path": None}
+    return {"required": True, "source": "cache", "path": folder.as_posix()}
+
+
+def _check_images(paths: list[PathCheck]) -> list[ImageCheck]:
+    """Read the header of every available NIfTI input; other formats are left unchecked."""
+    checks: list[ImageCheck] = []
+    for item in paths:
+        if not item["available"] or not item["path"].lower().endswith(_NIFTI_SUFFIXES):
+            continue
+        try:
+            shape, spacing = _nifti_dimensions(item["path"])
+        except (OSError, ValueError, EOFError, struct.error) as error:
+            checks.append({"parameter": item["parameter"], "path": item["path"],
+                           "shape": None, "valid": False, "reason": str(error)})
+            continue
+        checks.append({"parameter": item["parameter"], "path": item["path"],
+                       "shape": shape, "spacing_mm": spacing, "valid": True, "reason": None})
+    return checks
+
+
+def nifti_shape(path: str | Path) -> list[int]:
+    """Return a NIfTI-1 or NIfTI-2 image's dimensions from its header alone.
+
+    Only the header is read; gzip-compressed files are decompressed as far as
+    the header. Raises ``ValueError`` when the file is not a NIfTI image or
+    declares impossible dimensions.
+    """
+    return _nifti_dimensions(path)[0]
+
+
+def _nifti_dimensions(path: str | Path) -> tuple[list[int], list[float] | None]:
+    """Read stored dimensions and spatial pixdim in mm without decoding any voxels."""
+    path = Path(path)
+    opener = gzip.open if path.name.lower().endswith(".gz") else open
+    with opener(path, "rb") as stream:
+        header = stream.read(540)
+    for order in "<>":
+        if (
+            len(header) >= 348
+            and struct.unpack(f"{order}i", header[:4])[0] == 348
+            and header[344:348] in (b"n+1\0", b"ni1\0")
+        ):
+            dims = struct.unpack(f"{order}8h", header[40:56])
+            zooms = struct.unpack_from(f"{order}3f", header, 80)
+            unit = header[123] & 7
+            break
+        if (
+            len(header) >= 540
+            and struct.unpack(f"{order}i", header[:4])[0] == 540
+            and header[4:8] in (b"n+2\0", b"ni2\0")
+        ):
+            dims = struct.unpack(f"{order}8q", header[16:80])
+            zooms = struct.unpack_from(f"{order}3d", header, 112)
+            unit = struct.unpack_from(f"{order}i", header, 500)[0] & 7
+            break
+    else:
+        raise ValueError("not a NIfTI-1 or NIfTI-2 header")
+    rank = dims[0]
+    if not 1 <= rank <= 7 or any(size < 1 for size in dims[1:rank + 1]):
+        raise ValueError(f"invalid NIfTI dimensions {list(dims)}")
+    scale = {0: 1.0, 1: 1000.0, 2: 1.0, 3: 0.001}.get(unit)
+    spacing = None
+    if scale is not None and rank >= 3 and all(
+        value > 0 and math.isfinite(value * scale) for value in zooms
+    ):
+        spacing = [value * scale for value in zooms]
+    return [int(size) for size in dims[1:rank + 1]], spacing
+
+
+def _path_values(value: object) -> list[object]:
+    """The paths a path argument holds: one value, a list, or a name-to-path map.
+
+    ``image_paths`` maps a model's channel names to files, so its values are paths.
+    """
+    if isinstance(value, dict):
+        return list(cast(dict[object, object], value).values())
+    if isinstance(value, list | tuple):
+        return list(cast(Sequence[object], value))
+    return [value]
+
+
+def _iter_nested_paths(value: object) -> list[str]:
+    """Collect non-empty string path candidates recursively through mappings and sequences."""
+    found: list[str] = []
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped:
+            found.append(stripped)
+    elif isinstance(value, Mapping):
+        for item in cast(Mapping[object, object], value).values():
+            found.extend(_iter_nested_paths(item))
+    elif isinstance(value, list | tuple):
+        for item in cast(Sequence[object], value):
+            found.extend(_iter_nested_paths(item))
+    return found
+
+
+def _collect_outside(value: object, root: Path, outside: list[str]) -> None:
+    if isinstance(value, Mapping):
+        for key, item in cast(Mapping[object, object], value).items():
+            key_str = str(key)
+            if is_path_key(key_str):
+                for text in _iter_nested_paths(item):
+                    candidate = Path(text).expanduser()
+                    resolved = (
+                        candidate.resolve()
+                        if candidate.is_absolute()
+                        else (root / candidate).resolve()
+                    )
+                    if not resolved.is_relative_to(root):
+                        outside.append(resolved.as_posix())
+            elif isinstance(item, Mapping | list | tuple):
+                _collect_outside(cast(object, item), root, outside)
+    elif isinstance(value, list | tuple):
+        for item in cast(Sequence[object], value):
+            if isinstance(item, Mapping | list | tuple):
+                _collect_outside(cast(object, item), root, outside)
+
+
+def paths_outside(arguments: dict[str, JsonValue], root: Path) -> list[str]:
+    """Return argument paths, outputs included, that resolve outside ``root``.
+
+    Checks path-named arguments (``*_path``, ``*_paths``, ``*_dir``, ``*_dirs``,
+    ``*_directory``, ``*_directories``, ``*_file``, ``*_files``, ``mask``, ``checkpoint``)
+    at any nesting depth, resolving
+    symlinks and stripping whitespace before comparing against ``root``.
+    """
+    root = root.resolve()
+    outside: list[str] = []
+    _collect_outside(arguments, root, outside)
+    return outside

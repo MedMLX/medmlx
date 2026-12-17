@@ -28,7 +28,7 @@ from medmlx.cohort_files import (
 )
 from medmlx.dicom_run import extract_series_uid, run_with_dicom
 from medmlx.payloads import MAX_COHORT_BATCH_SIZE, CohortProgress, JsonValue
-from medmlx.registry import operation_signature, resolve
+from medmlx.registry import case_arguments, operation_signature, resolve
 from medmlx.restricted import relative_values
 
 SESSION_METHODS = frozenset({
@@ -81,10 +81,10 @@ def run(
     directory = _destination(output_checkpoint_dir, restricted)
     table = _destination(output_csv_path, restricted)
     ids = [str(case.get("case_id", i)) for i, case in enumerate(cases)]
-    inputs = [{k: v for k, v in case.items() if k != "case_id"} for case in cases]
     # Validate per-case signatures before touching checkpoints or loading weights.
     inferred_sig = operation_signature(prepare, operation)
     inferred_params = None if inferred_sig is None else inferred_sig.parameters
+    inputs = [case_arguments(case, inferred_params) for case in cases]
     for index, case in enumerate(inputs):
         runner_case, _ = extract_series_uid(case, declared_params=inferred_params)
         if inferred_sig is not None:
@@ -140,6 +140,9 @@ def run(
                 if batch == 1:
                     # A malformed later batch must not leave partial provider outputs.
                     signature = inspect.signature(call)
+                    # Use the actual bound method even for untyped loaders. Keep IDs
+                    # separate in the checkpoint identity and only inject supplied IDs.
+                    inputs = [case_arguments(case, signature.parameters) for case in cases]
                     for case in inputs:
                         runner_case, _ = extract_series_uid(
                             case, declared_params=signature.parameters,
@@ -311,7 +314,10 @@ def _run_case(
         try:
             validate_outputs(value)
         except ValueError as error:
+            item["ok"] = False
             item["outputs_error"] = str(error)
+            item["error"] = {"type": "InvalidOutput", "message": str(error)}
+            del item["result"]
         return item
     except Exception as error:
         return {"index": index, "ok": False, "error": cast(JsonValue, worker_error(error))}

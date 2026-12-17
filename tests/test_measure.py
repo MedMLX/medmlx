@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import json
 import math
+from contextlib import nullcontext
+from importlib import import_module
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -262,6 +264,10 @@ def test_clinical_presets_and_derived_indices(tmp_path: Path) -> None:
         dict[str, JsonValue], cast(dict[str, object], many_res["details"])["summary"],
     )
     assert many_summary["foci_count"] == 101
+    many_json = json.loads(
+        Path(cast(dict[str, str], many_res["outputs"])["measurements"]).read_text(encoding="utf-8")
+    )
+    assert not many_json["provenance"]["providers"]
     assert many_summary["abc2_volume_ml"] == pytest.approx(101 * 0.004, abs=1e-3)
 
     empty_path = _save_nifti(tmp_path / "empty.nii.gz", np.zeros((8, 8, 4), dtype=np.uint8), affine)
@@ -459,6 +465,62 @@ def measure_site(model_site: Path) -> Path:
     return model_site
 
 
+def test_volume_exchange_reuses_images_and_checks_grid(
+    measure_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preview and measurements should use the same admitted scan and label data."""
+    source = _save_nifti(
+        tmp_path / "scan.nii.gz", np.ones((16, 16, 8), dtype=np.float32), np.eye(4),
+    )
+    destination = tmp_path / "measurement"
+    reference = run(image_path=source, model_id="fake-seg", output_dir=destination)
+    # Keep the path recorded in the report identical for both executions.
+    reference_files = {
+        role: Path(cast(dict[str, str], reference["outputs"])[role]).read_bytes()
+        for role in ("measurements", "measurements_table", "report", "preview")
+    }
+    destination.rename(tmp_path / "reference")
+    volumes: dict[Path, nib.Nifti1Image] = {}
+    reads: list[Path] = []
+    original_load, original_save = nib.load, nib.save
+    misalign = False
+
+    def load(path: Path) -> nib.Nifti1Image:
+        reads.append(Path(path))
+        image = cast(nib.Nifti1Image, original_load(path))
+        volumes[Path(path).resolve()] = image
+        return image
+
+    def save(image: nib.Nifti1Image, path: Path) -> None:
+        original_save(image, path)
+        if misalign:
+            assert image.affine is not None
+            image.affine[0, 3] += 2.0
+        volumes[path.resolve()] = image
+
+    monkeypatch.setattr(nib, "load", load)
+    monkeypatch.setattr(nib, "save", save)
+    monkeypatch.setattr(
+        import_module("fakemlx"), "capture_volumes", lambda: nullcontext(volumes), raising=False,
+    )
+    result = run(image_path=source, model_id="fake-seg", output_dir=destination)
+    assert reads == [source]
+    for role, expected in reference_files.items():
+        memory = Path(cast(dict[str, str], result["outputs"])[role])
+        assert memory.read_bytes() == expected
+    # A provider that shares just one volume still has a usable published scan.
+    volumes.clear()
+    reads.clear()
+    monkeypatch.setattr(nib, "load", original_load)
+    partial = run(image_path=source, model_id="fake-seg", output_dir=tmp_path / "partial")
+    assert len(volumes) == 1
+    assert partial["details"] == reference["details"]
+    misalign = True
+    with pytest.raises(InvalidInputError, match="affine"):
+        run(image_path=source, model_id="fake-seg", output_dir=tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
+
+
 def test_segment_and_measure_outputs_csv_safety_multichannel_and_preview(
     measure_site: Path, tmp_path: Path,
 ) -> None:
@@ -485,6 +547,12 @@ def test_segment_and_measure_outputs_csv_safety_multichannel_and_preview(
 
     payload = json.loads(Path(outputs["measurements"]).read_text(encoding="utf-8"))
     assert payload["case_id"] == "=SUM(A1)"
+    history = payload["provenance"]
+    assert history == cast(dict[str, object], result["details"])["provenance"]
+    assert history["providers"]["fake-seg"]["parameters"]["classes"] == ["spleen"]
+    assert history["providers"]["fake-seg"]["parameters"]["mode"] == "fast"
+    assert history["transformations"]["affine_mm"] == affine.tolist()
+    assert str(tmp_path) not in json.dumps(history)
     assert payload["source"]["mode"] == "segment_and_measure"
     assert len(payload["structures"]) == 1
     spleen = payload["structures"][0]
@@ -579,13 +647,23 @@ def test_cohort_session_reuses_loaded_model_and_exports_csv(
     ) as cohort:
         finished = cohort.wait()
     assert [case.ok for case in finished.cases] == [True, True]
+    for case, expected in zip(finished.cases, ("case-a", "case-b"), strict=True):
+        assert case.case_id == expected
+        document = json.loads(Path(case.outputs["measurements"]).read_text())
+        assert document["case_id"] == expected
+        assert document["provenance"]["providers"]["fake-seg"]["version"]
+        with Path(case.outputs["measurements_table"]).open(newline="") as stream:
+            assert {row["case_id"] for row in csv.DictReader(stream)} == {expected}
+        assert Path(case.outputs["report"]).read_text().startswith(f"Case: {expected}")
     with cohort_csv.open(newline="", encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream))
     assert [row["case_id"] for row in rows] == ["case-a", "case-b"]
     assert float(rows[0]["details.summary.spleen_volume_ml"]) == pytest.approx(64 * 0.008, abs=1e-3)
 
 
-def test_check_run_validation_and_restricted_mcp(measure_site: Path, tmp_path: Path) -> None:
+def test_check_run_validation_and_restricted_mcp(
+    measure_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     affine = np.diag([2.0, 2.0, 2.0, 1.0])
     mask = np.zeros((10, 10, 6), dtype=np.uint8)
     mask[2:5, 2:5, 1:4] = 1
@@ -603,6 +681,26 @@ def test_check_run_validation_and_restricted_mcp(measure_site: Path, tmp_path: P
     )
     assert ok_check["arguments_valid"] is True
     assert ok_check["run_ready"] is True
+    assert not ok_check["weights"]["required"]
+
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path / "empty-cache"))
+    for options, target in [
+        ({"preset": "spleen"}, "totalsegmentator"),
+        ({"preset": "liver", "model_id": "nnunet-liver"}, "nnunet-liver"),
+    ]:
+        segmented = medmlx.check_run(
+            "measure", root=tmp_path, image_path="scan.nii.gz", output_dir="o", **options,
+        )
+        direct = medmlx.check_run(target, root=tmp_path, image_path="scan.nii.gz", output_dir="o")
+        assert segmented["weights"] == direct["weights"]
+        assert segmented["weights"]["required"]
+        assert segmented["weights"]["source"] == "download"
+        assert segmented["run_ready"] is None
+    local = medmlx.check_run(
+        "measure", root=tmp_path, image_path="scan.nii.gz", output_dir="o", preset="liver",
+        weights_path=".",
+    )
+    assert local["weights"] == {"required": True, "source": "argument", "path": str(tmp_path)}
 
     bad_cases: list[tuple[dict[str, JsonValue], str]] = [
         ({"mask_path": "mask.nii.gz", "preset": "spleen", "psa": 4.0, "output_dir": "o"}, "psa"),

@@ -14,7 +14,7 @@ import numpy as np
 from medmlx_core.files import write_atomic
 from medmlx_core.outputs import artifact
 
-from medmlx import registry
+from medmlx import provenance, registry
 from medmlx.payloads import JsonValue
 from medmlx.workflows.ct_contracts import (
     Action,
@@ -135,6 +135,14 @@ def _write_record(path: Path, record: dict[str, JsonValue]) -> None:
     write_atomic(path, lambda temporary: temporary.write_text(payload, encoding="utf-8"))
 
 
+def checked_window(hu_window: Sequence[float]) -> np.ndarray[tuple[int], np.dtype[np.float64]]:
+    """Check display and propagation bounds before loading any model."""
+    window = np.asarray(hu_window, dtype=np.float64)
+    if window.shape != (2,) or not np.isfinite(window).all() or window[0] >= window[1]:
+        raise ValueError("hu_window must contain finite increasing lower/upper HU bounds")
+    return window
+
+
 def execute(
     *,
     image_path: Path,
@@ -151,9 +159,7 @@ def execute(
     nested detached jobs are launched. Model text is only parsed as a bounded
     request; all paths, transforms, model IDs and measurements are host-owned.
     """
-    window = np.asarray(hu_window, dtype=np.float64)
-    if window.shape != (2,) or not np.isfinite(window).all() or window[0] >= window[1]:
-        raise ValueError("hu_window must contain finite increasing lower/upper HU bounds")
+    window = checked_window(hu_window)
     paths = [
         path.expanduser().resolve()
         for path in (
@@ -203,9 +209,23 @@ def execute(
     output_dir = output_dir.expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=False)
     events: list[JsonValue] = []
+    calls: dict[str, JsonValue] = {
+        "mlx-reason-ct": provenance.provider(
+            providers["mlx-reason-ct"].package, providers["mlx-reason-ct"].version,
+            {**provenance.parameters(session_options, load_reason),
+             "max_new_tokens": limits.max_new_tokens, "anatomy_region": "chest"},
+            weights_path=reason_weights_path,
+        ),
+    }
+    segment_calls: list[JsonValue] = []
     record: dict[str, JsonValue] = {
         "schema": "medmlx.reason_ct_tools.v1",
         "status": "running",
+        "provenance": provenance.workflow(
+            calls, provenance.parameters(limits.model_dump(mode="json")),
+            {"orientation": "RAS", "units": "mm", "mask_grid": "source",
+             "geometry": "geometry", "segmentation_calls": segment_calls},
+        ),
         "started_at": datetime.now(UTC).isoformat(),
         "source": str(image_path),
         "source_size": stamp.st_size,
@@ -320,11 +340,16 @@ def execute(
                 continue
             if isinstance(action, Detect):
                 directory = output_dir / "detection"
-                runners["lung-nodule"](
+                detection_result = runners["lung-nodule"](
                     image_path=scan.working_path,
                     weights_path=detector_weights_path,
                     output_dir=directory,
                     resample_raw_input=True,
+                )
+                calls["lung-nodule"] = provenance.provider(
+                    providers["lung-nodule"].package, providers["lung-nodule"].version,
+                    provenance.parameters({"resample_raw_input": True}, runners["lung-nodule"]),
+                    weights_path=detector_weights_path, result=detection_result,
                 )
                 candidates, outside = ground_candidates(
                     scan,
@@ -344,7 +369,7 @@ def execute(
             elif isinstance(action, Segment):
                 assert selected is not None
                 directory = output_dir / selected.candidate_id
-                runners["medsam2"](
+                segmentation = runners["medsam2"](
                     image_path=scan.working_path,
                     weights_path=medsam_weights_path,
                     output_dir=directory / "medsam2",
@@ -353,6 +378,20 @@ def execute(
                     propagation="both",
                     slice_range=selected.slice_range,
                     hu_window=window.tolist(),
+                )
+                settings = provenance.parameters({
+                    "box_xyxy_pixels": selected.box_xyxy, "frame_index": selected.frame_idx,
+                    "propagation": "both", "slice_range": selected.slice_range,
+                    "hu_window": window.tolist(),
+                }, runners["medsam2"])
+                segment_calls.append({
+                    "candidate_id": selected.candidate_id, "parameters": settings,
+                })
+                calls["medsam2"] = provenance.provider(
+                    providers["medsam2"].package, providers["medsam2"].version,
+                    {k: v for k, v in settings.items()
+                     if k not in {"box_xyxy_pixels", "slice_range", "frame_index"}},
+                    weights_path=medsam_weights_path, result=segmentation,
                 )
                 measurement = restore_mask(
                     scan,

@@ -489,6 +489,7 @@ def test_package_import_loads_no_mlx_or_reference_stack() -> None:
     code = (
         "import sys\n"
         "import medmlx.server\n"
+        "assert medmlx.list_models()['models']\n"
         "loaded = {name.split('.')[0] for name in sys.modules}\n"
         "assert not loaded & {'mlx', 'torch', 'monai'}, loaded\n"
     )
@@ -707,7 +708,12 @@ FAILING.update(task="correspondence", run="fakemlx:run", summary="CT registratio
 def test_mcp_list_models_pagination_compact_synonyms_filters_and_recommend(
     model_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from medmlx import memory
+    from importlib.metadata import distribution
+
+    from medmlx import memory, registry
+
+    # Installed segmentation models can fill the top five before either test model appears.
+    monkeypatch.setattr(registry, "entry_points", distribution("fakemlx").entry_points.select)
 
     provider = model_site / "fakemlx" / "__init__.py"
     with provider.open("a") as stream:
@@ -802,9 +808,7 @@ def train_model(*, dataset_dir: str, epochs: int = 5, progress=None, stop_reques
             RecommendationPayload,
         )
         ids = [item["id"] for item in rec["recommendations"]]
-        assert "threshold" in ids
-        if "sleeper" in ids:
-            assert ids.index("threshold") < ids.index("sleeper")
+        assert ids[0] == "threshold"
 
     _with_client(tmp_path, body)
 

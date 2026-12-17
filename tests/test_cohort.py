@@ -34,6 +34,8 @@ class Prepared:
             raise RuntimeError("Failed case is still retained")
         if image_path == "crash":
             os._exit(3)
+        if image_path == "bad-outputs":
+            return {"outputs": {"mask": 42}}
         if image_path == "invalid-result":
             class TensorOwner:
                 pass
@@ -471,7 +473,7 @@ def test_session_dispatches_named_methods_and_auto_unloads_on_idle(
         callbacks.append(callback)
         return Timer(interval, callback)
 
-    monkeypatch.setattr("medmlx.api.Timer", record_timer)
+    monkeypatch.setattr("medmlx.sessions.Timer", record_timer)
     closed_marker = tmp_path / "idle_closed"
     path = model_site / "fakemlx" / "__init__.py"
     path.write_text(
@@ -541,3 +543,25 @@ def test_session_dispatches_named_methods_and_auto_unloads_on_idle(
             session.step("run")
     finally:
         session.close()
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_invalid_metadata_fails_case_with_or_without_checkpoint(
+    model_site: Path, tmp_path: Path, checkpoint: bool,
+) -> None:
+    _provider(model_site)
+    (tmp_path / "weights.json").write_text("0")
+    for resume in ([False, True] if checkpoint else [False]):
+        with medmlx.start_cohort(
+            "threshold", root=tmp_path, checkpoint_dir="saved" if checkpoint else None,
+            preparation={"close_path": "closed", "weights_path": "weights.json"},
+            cases=[{"image_path": "bad-outputs", "output_path": "out.json", "case_id": "a"}],
+            resume=resume,
+        ) as job:
+            result = job.wait()
+        assert isinstance(result.result, dict)
+        assert result.result["failed"] == 1 and result.result["succeeded"] == 0
+        case, = result.cases
+        assert not case.ok and case.error and case.error["type"] == "InvalidOutput"
+        assert case.outputs_error and "outputs.mask" in case.outputs_error
+        assert case.outputs == {} and case.case_id == "a"
