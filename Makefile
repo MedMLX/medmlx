@@ -75,7 +75,7 @@ test-candidate: check-env
 	$(RUN) tools/check_compatibility.py --local-core
 
 LOCAL_PROVIDERS ?= nnunet-mlx totalsegmentator-mlx musclemap-mlx synthseg-mlx \
-	segresnet-mlx unest-mlx swin-unetr-mlx mlx-segment-ct
+	segresnet-mlx unest-mlx swin-unetr-mlx mlx-segment-ct mlx-radiomics
 
 test-all-candidates: check-env
 	@test -n "$(strip $(LOCAL_PROVIDERS))" || { echo "Set LOCAL_PROVIDERS to sibling provider repo names or paths" >&2; exit 1; }

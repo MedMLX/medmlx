@@ -72,6 +72,7 @@ for spec in registry.discover().models.values():
     arguments = registry.bound_arguments(spec, runner, spec.example())
     bound = inspect.signature(runner).bind(**arguments)
     bound.apply_defaults()
+    assert spec.validate_arguments, f"{spec.id} {spec.version} has no preflight validator"
     registry.resolve(spec.validate_arguments)(**bound.arguments)
     validation.estimate_peak_bytes(spec, bound.arguments, [], {})
 """], check=True)

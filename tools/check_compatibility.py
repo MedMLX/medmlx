@@ -20,6 +20,11 @@ from packaging.version import Version
 
 ROOT = Path(__file__).resolve().parents[1]
 _TEST_PACKAGES = ("pytest", "hypothesis")
+_WHEEL_TESTS = (
+    ROOT / "tests/test_dicom_run.py",
+    ROOT / "tests/test_providers.py",
+    ROOT / "tests/test_segment_radiomics.py",
+)
 
 _VERIFY_CANDIDATES_SCRIPT = """
 import importlib.metadata as meta
@@ -170,11 +175,7 @@ def _run_published_or_local_core(work: Path, python: Path, *, local_core: bool) 
     subprocess.run(["uv", "pip", "check", "--python", python], cwd=work, check=True)
     # Use an isolated interpreter and the wheel's distribution metadata even in workers.
     subprocess.run(
-        [
-            python, "-I", "-m", "pytest", "-q",
-            ROOT / "tests/test_dicom_run.py",
-            ROOT / "tests/test_providers.py",
-        ],
+        [python, "-I", "-m", "pytest", "-q", *_WHEEL_TESTS],
         cwd=work,
         check=True,
     )
@@ -231,11 +232,7 @@ def _run_local_candidates(work: Path, python: Path, provider_dirs: Sequence[Path
     )
     # Run declaration, contract and DICOM checks offline inside the isolated candidate venv.
     subprocess.run(
-        [
-            python, "-I", "-m", "pytest", "-q",
-            ROOT / "tests/test_dicom_run.py",
-            ROOT / "tests/test_providers.py",
-        ],
+        [python, "-I", "-m", "pytest", "-q", *_WHEEL_TESTS],
         cwd=work,
         env={**offline_env, "MEDMLX_CHECK_DECLARATIONS": "1"},
         check=True,

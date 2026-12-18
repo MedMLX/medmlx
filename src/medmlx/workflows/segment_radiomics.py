@@ -3,24 +3,26 @@
 from __future__ import annotations
 
 import csv
+import errno
 import json
 import os
-from dataclasses import replace
+import shutil
+import tempfile
 from importlib.util import find_spec
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal, cast
 
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
-from medmlx_core.outputs import CheckedOutputs, artifact
+from medmlx_core.outputs import CheckedOutputs, artifact, validate_outputs
+from packaging.version import Version
 
 from medmlx.cohort_files import csv_cell
-from medmlx.payloads import JsonValue
-from medmlx.provenance import radiomics
+from medmlx.grids import check_paths
+from medmlx.provenance import installed, radiomics
 
 if TYPE_CHECKING:
-    from mlxradiomics.imaging.spatial import LoadedCase
+    from mlxradiomics.contracts.types import RegionReport
 
 MODEL: ModelDeclaration = {
     "id": "segment-radiomics",
@@ -41,9 +43,13 @@ MODEL: ModelDeclaration = {
 def readiness() -> dict[str, object]:
     """Check for both independently installed providers before a run."""
     missing = [name for name in ("totalsegmentator_mlx", "mlxradiomics") if find_spec(name) is None]
+    reason = f"Missing {', '.join(missing)}" if missing else None
+    version = installed("mlxradiomics")
+    if not reason and version and Version(version) < Version("1.5.0"):
+        reason = "Multi-region extraction requires mlxradiomics 1.5.0 or later"
     return {
-        "ready": not missing, "reason": f"Missing {', '.join(missing)}" if missing else None,
-        "setup_hint": "Install medmlx[segment,vision]." if missing else None,
+        "ready": reason is None, "reason": reason,
+        "setup_hint": "Install medmlx[segment,vision]." if reason else None,
     }
 
 
@@ -90,93 +96,74 @@ def validate_arguments(
         _case_id(image_path, None)
 
 
-def _multi_region_features(
-    case: LoadedCase, labels: dict[str, int], case_id: str, params_path: str | Path | None,
-    stage: Path,
+def _write_regions(
+    extracted: dict[int, RegionReport], labels: dict[str, int], case_id: str, stage: Path,
 ) -> CheckedOutputs:
-    """Share source-grid preparation and collect ROI reports without per-label files."""
-    import numpy as np
-    from mlxradiomics import extract
-    from mlxradiomics.config.parameters import ExtractionParameters, load_params, parse_params
-    from mlxradiomics.config.settings import Settings
-    from mlxradiomics.config.spatial import ImageSettings
-    from mlxradiomics.config.transforms import TransformSettings
-    from mlxradiomics.contracts.json import json_safe
-    from mlxradiomics.contracts.metadata import file_metadata, report_details
-    from mlxradiomics.imaging.spatial import prepare_image_pair
-
-    try:
-        ndim = case.dimension()
-        params = (
-            parse_params(load_params(Path(params_path).expanduser()), ndim=ndim)
-            if params_path
-            else ExtractionParameters(Settings(), ImageSettings(), TransformSettings())
-        )
-        image, mask = case.volumes()
-    except (ValueError, RuntimeError, OSError, EOFError) as error:
-        raise InvalidInputError(str(error)) from error
-
-    rows: list[dict[str, str]] = []
+    """Keep provider reports intact and emit rows in the requested structure order."""
+    if list(extracted) != list(labels.values()):
+        raise ModelExecutionError("Radiomics returned unexpected labels or label order")
     reports: list[dict[str, object]] = []
-    pair = None
-    for name, label in labels.items():
-        settings = replace(params.settings, label=label)
-        try:
-            # Only the source-grid path returns the original mask. Crops and
-            # resampling depend on each label's bounds and must run separately.
-            if pair is None:
-                pair = prepare_image_pair(
-                    image, mask, settings=settings, image_settings=params.image_settings,
-                )
-            elif not np.any(mask.array == label):
-                raise ValueError("selected label is absent from mask")
-        except (ValueError, RuntimeError, OSError, EOFError) as error:
-            raise InvalidInputError(str(error)) from error
-        try:
-            result = extract(
-                pair.image.array, pair.mask.array, spacing=pair.image.spacing,
-                settings=replace(settings, normalize=False, remove_outliers=None),
-                transforms=params.transforms, mode="roi",
-            )
-        except ValueError as error:
-            raise InvalidInputError(str(error)) from error
-        except (RuntimeError, ImportError, MemoryError) as error:
-            raise ModelExecutionError(f"mlxradiomics extraction failed: {error}") from error
-        metadata = file_metadata(
-            result.metadata, pair.image, settings=settings, source_geometry=pair.source_geometry,
-            image_settings=params.image_settings,
-        )
-        if pair.mask is not mask:
-            pair = None
-        features = {key: json_safe(result.features[key]) for key in sorted(result.features)}
-        report = {
-            "details": json_safe(report_details(metadata, count=len(features))),
-            "features": features, "mode": "roi", "schema_version": 2,
-        }
-        key = {"case_id": case_id, "structure": name, "label": label}
-        reports.append({**key, "report": report})
-        csv_row = {
-            item_key: csv_cell(cast(JsonValue, item_value))
-            for item_key, item_value in {
-                **key,
-                **features,
-            }.items()
-        }
-        rows.append(csv_row)
-
     table = stage / "features.csv"
-    with table.open("w", newline="", encoding="utf-8") as stream:
-        columns = dict.fromkeys(key for row in rows for key in row)
-        writer = csv.DictWriter(stream, fieldnames=columns)
-        writer.writeheader()
-        writer.writerows(rows)
+    with table.open("x", newline="", encoding="utf-8") as stream:
+        columns = dict.fromkeys(k for report in extracted.values() for k in report["features"])
+        writer = csv.writer(stream)
+        writer.writerow(["case_id", "structure", "label", *columns])
+        for name, label in labels.items():
+            report = extracted[label]
+            if report["details"]["label"] != label:
+                raise ModelExecutionError(f"Radiomics report has the wrong label for {name!r}")
+            reports.append({
+                "case_id": case_id, "structure": name, "label": label, "report": report,
+            })
+            # Only identifiers are free text. Schema-2 numeric strings include "-Infinity".
+            values = report["features"]
+            for value in values.values():
+                if type(value) in (int, float):
+                    continue
+                if value not in ("NaN", "Infinity", "-Infinity"):
+                    raise ModelExecutionError(f"Invalid radiomics feature value for {name!r}")
+            writer.writerow([
+                csv_cell(case_id), csv_cell(name), label, *(values.get(k) for k in columns),
+            ])
     features = stage / "features.json"
-    features.write_text(json.dumps({"regions": reports}, allow_nan=False), encoding="utf-8")
+    with features.open("x", encoding="utf-8") as stream:
+        json.dump({"regions": reports}, stream, allow_nan=False)
     return CheckedOutputs(
         {"features": str(features), "features_table": str(table)},
         {"features": artifact(kind="report", coordinate_space="not_applicable"),
          "features_table": artifact(kind="measurement", coordinate_space="not_applicable")},
     )
+
+
+def _staged_file(stage: Path, paths: dict[str, str], role: str) -> Path:
+    """Require a complete, local file before making the result directory visible."""
+    path = Path(paths.get(role, ""))
+    if (
+        path.parent != stage or stage.is_symlink() or path.is_symlink()
+        or not path.is_file() or not path.stat().st_size
+    ):
+        raise ModelExecutionError(f"Missing or invalid staged {role} output")
+    return path
+
+
+def _publish_directory(stage: Path, destination: Path) -> None:
+    """Publish a staged directory atomically without replacing an existing destination."""
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(f"Output directory already exists: {destination}")
+    try:
+        os.rename(stage, destination)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        hidden = Path(tempfile.mkdtemp(prefix=".segment-radiomics-", dir=destination.parent))
+        try:
+            shutil.copytree(stage, hidden, dirs_exist_ok=True)
+            if destination.exists() or destination.is_symlink():
+                raise FileExistsError(f"Output directory already exists: {destination}")
+            os.rename(hidden, destination)
+        except BaseException:
+            shutil.rmtree(hidden, ignore_errors=True)
+            raise
 
 
 def run(
@@ -196,8 +183,6 @@ def run(
         params_path: Optional radiomics YAML. The selected structure sets the mask label.
         mode: TotalSegmentator segmentation resolution.
     """
-    from mlxradiomics.imaging.spatial import LoadedCase
-    from mlxradiomics.medmlx import extract_case
     from totalsegmentator_mlx.medmlx import run as segment
 
     names = _names(structure)
@@ -205,17 +190,31 @@ def run(
     destination = Path(output_dir).expanduser().absolute()
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"Output directory already exists: {destination}")
+    try:
+        from mlxradiomics.medmlx import extract_regions
+        from mlxradiomics.medmlx import run as extract_radiomics
+    except ImportError as error:
+        raise InvalidInputError(
+            "Install medmlx[segment,vision] with mlxradiomics 1.5.0 or later"
+        ) from error
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=destination.parent, prefix=".segment-radiomics-") as temporary:
+    # A supervised worker owns this directory and cleans it after cancellation.
+    control = os.environ.get("MEDMLX_WORKER_CONTROL_DIR")
+    with tempfile.TemporaryDirectory(
+        dir=control if control and Path(control).is_dir() else None, prefix="segment-radiomics-",
+    ) as temporary:
         # Providers can return canonical paths even when the output parent is a symlink.
         stage = Path(temporary).resolve() / "results"
         segmented = segment(
             image_path=image_path, output_dir=stage, weights_path=weights_path,
             classes=names, mode=mode,
         )
-        mask = segmented["artifacts"]["mask"]
-        mask_path = segmented["outputs"]["mask"]
-        case = LoadedCase(Path(image_path).expanduser(), Path(mask_path))
+        seg_paths, seg_artifacts = validate_outputs(segmented)
+        mask_path = _staged_file(stage, seg_paths, "mask")
+        mask = seg_artifacts.get("mask")
+        if not mask or mask["kind"] != "label_map" or mask.get("grid_of") != "image_path":
+            raise ModelExecutionError("Expected a TotalSegmentator label map on the input CT grid")
+        check_paths({"image_path": Path(image_path).expanduser(), "mask": mask_path})
         labels: dict[str, int] = {}
         for name in names:
             matches = [row["value"] for row in mask.get("labels") or () if row["name"] == name]
@@ -223,25 +222,37 @@ def run(
                 raise ValueError(f"Mask has no unique foreground label for {name!r}")
             labels[name] = matches[0]
         if isinstance(structure, str):
-            measured = extract_case(
-                case, output_dir=stage, params_path=params_path, label=labels[structure],
+            measured = extract_radiomics(
+                image_path=image_path, mask_path=mask_path, output_dir=stage,
+                params_path=params_path, label=labels[structure],
             )
-            paths, artifacts = measured["outputs"], measured["artifacts"]
+            if measured["details"]["label"] != labels[structure]:
+                raise ModelExecutionError(f"Radiomics report has the wrong label for {structure!r}")
+            paths, artifacts = validate_outputs(measured)
             details: dict[str, object] = {"structure": structure, "label": labels[structure],
                                           "mode": mode}
         else:
-            paths, artifacts = _multi_region_features(
-                case, labels, identifier, params_path, stage,
+            regions = extract_regions(
+                image_path=image_path, mask_path=mask_path,
+                labels=list(labels.values()), params_path=params_path,
             )
+            paths, artifacts = _write_regions(regions, labels, identifier, stage)
             details = {"case_id": identifier, "structures": names, "mode": mode}
-        paths = {"mask": mask_path, **paths}
-        artifacts = {"mask": mask, **artifacts}
-        outputs = {
-            role: str(destination / Path(path).relative_to(stage)) for role, path in paths.items()
-        }
+        # Radiomics shares the staging directory. Recheck the mask alongside its reports.
+        paths = {**paths, "mask": str(mask_path)}
+        artifacts = {**artifacts, "mask": mask}
+        outputs: dict[str, str] = {}
+        for role in ("mask", "features", "features_table"):
+            path = _staged_file(stage, paths, role)
+            if role not in artifacts:
+                raise ModelExecutionError(f"Missing {role} artifact")
+            outputs[role] = str(destination / path.name)
+        if len(set(outputs.values())) != len(outputs):
+            raise ModelExecutionError("Mask and radiomics results must use distinct files")
         details["provenance"] = radiomics(
             segmented, weights_path, labels, mode, multiple=not isinstance(structure, str),
             segment=segment,
         )
-        stage.rename(destination)
+        # Publish atomically by rename; across volumes, stage a hidden sibling copy first.
+        _publish_directory(stage, destination)
     return {"outputs": outputs, "artifacts": artifacts, "details": details}

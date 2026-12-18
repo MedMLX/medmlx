@@ -66,7 +66,7 @@ generate = [
 ]
 vision = [
   "merlin-mlx>=0.2.0,<0.3",
-  "mlxradiomics>=1.4.0,<1.5",
+  "mlxradiomics>=1.5.0,<1.6",
   "radimagenet-mlx>=0.5.0,<0.6",
   "lung-nodule-mlx>=0.4.0,<0.5",
   "biomedclip-mlx>=0.1.0,<0.2",
@@ -95,7 +95,7 @@ all = [
   "merlin-mlx>=0.2.0,<0.3",
   "mlx-generate-ctmr>=0.9.0,<0.10",
   "mlx-segment-ct>=0.5.0,<0.6",
-  "mlxradiomics>=1.4.0,<1.5",
+  "mlxradiomics>=1.5.0,<1.6",
   "nninteractive-mlx>=0.1.0,<0.2",
   "nnunet-mlx>=0.12.0,<0.13",
   "radimagenet-mlx>=0.5.0,<0.6",
