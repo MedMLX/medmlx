@@ -504,6 +504,58 @@ def test_export_via_run_result_and_cli(
     assert (tmp_path / "out/cli_seg.dcm").is_file()
 
 
+def test_export_uses_cohort_segmenter_only_for_an_unambiguous_mask(
+    tmp_path: Path, labelled_site: Path,
+) -> None:
+    """A workflow can report different segmenters per case, even for a reused path."""
+    add_distribution(labelled_site, "router-mlx", "[medmlx.models]\nrouter = fakemlx:ROUTER\n")
+    with (labelled_site / "fakemlx" / "__init__.py").open("a") as module:
+        module.write("""
+ROUTER = {"id": "router", "label": "Router", "task": "workflow",
+          "run": "fakemlx:route", "cohort": "fakemlx:load_router", "requires_weights": False}
+
+def route(*, mask_path, segmenter):
+    return {**segment_outputs(mask_path=mask_path), "details": {"model_id": segmenter}}
+
+def load_router():
+    return types.SimpleNamespace(route=route, close=lambda: None)
+""")
+    _write_ct_stack(tmp_path / "ct", num_slices=3, rows=8, cols=10)
+    medmlx.convert_dicom(tmp_path / "ct", tmp_path / "ct.nii.gz")
+    source = nib.load(tmp_path / "ct.nii.gz")
+    assert isinstance(source, nib.Nifti1Image)
+    for name in ("unique", "shared"):
+        nib.save(nib.Nifti1Image(np.ones((10, 8, 3), dtype=np.uint8), source.affine),
+                 tmp_path / f"{name}.nii.gz")
+
+    async def run() -> None:
+        async with Client(build_server(tmp_path)) as client:
+            started = tool_json(await client.call_tool("run_cohort", {
+                "model_id": "router", "preparation": {}, "cases": [
+                    {"mask_path": "unique.nii.gz", "segmenter": "labelled"},
+                    {"mask_path": "shared.nii.gz", "segmenter": "one"},
+                    {"mask_path": "./shared.nii.gz", "segmenter": "two"},
+                ],
+            }), JobPayload)
+            finished = tool_json(await client.call_tool("get_job", {
+                "job_id": started["job_id"], "wait_seconds": 10,
+            }), JobPayload)
+            assert finished["state"] == "completed", str(finished)
+            request = {"job_id": started["job_id"], "dicom_dir": "ct"}
+            unique = await client.call_tool("export_dicom_seg", {
+                **request, "mask_path": "unique.nii.gz", "output_path": "unique.dcm",
+            })
+            assert not unique.is_error, unique.content
+            assert _read_seg(tmp_path / "unique.dcm").ManufacturerModelName == "labelled"
+            shared = await client.call_tool("export_dicom_seg", {
+                **request, "mask_path": "shared.nii.gz", "output_path": "shared.dcm",
+            })
+            assert shared.is_error and "multiple cases" in str(shared.content)
+            assert not (tmp_path / "shared.dcm").exists()
+
+    anyio.run(run)
+
+
 def test_mcp_export_dicom_seg_restricted_and_job_provenance(
     tmp_path: Path, labelled_site: Path,
 ) -> None:
@@ -547,6 +599,25 @@ def test_mcp_export_dicom_seg_restricted_and_job_provenance(
             assert exported["names_from"] == "outputs"
             assert exported["segments"][0]["name"] == "aorta"
             assert exported["segments"][0]["type_meaning"] == "Aorta"
+
+            # A blank override must not erase the job's producer.
+            blank = await client.call_tool("export_dicom_seg", {
+                "mask_path": "mask.nii.gz", "dicom_dir": "dicom",
+                "output_path": "seg/blank.dcm", "job_id": started["job_id"], "model_id": " ",
+            })
+            assert blank.is_error and "model_id" in str(blank.content)
+
+            # A copied mask is a standalone file even when a job ID is given.
+            (root / "copied_mask.nii.gz").write_bytes(mask_path.read_bytes())
+            standalone = tool_json(await client.call_tool("export_dicom_seg", {
+                "mask_path": "copied_mask.nii.gz",
+                "dicom_dir": "dicom",
+                "output_path": "seg/standalone.dcm",
+                "job_id": started["job_id"],
+            }), ExportedDicomSeg)
+            assert standalone["algorithm_type"] == "MANUAL"
+            assert standalone["names_from"] is None
+            assert _read_seg(root / "seg/standalone.dcm").ManufacturerModelName != "labelled"
 
             # Existing destination is refused without overwriting
             existing_err = await client.call_tool("export_dicom_seg", {

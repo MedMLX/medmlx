@@ -11,7 +11,29 @@ from typing import cast
 
 from medmlx_core.weights import weights_revision
 
+from medmlx import registry
 from medmlx.payloads import JsonValue
+
+
+def segmentation_producer(model_id: str | None, details: JsonValue) -> str | None:
+    """Name the segmenter behind a mask, including masks produced by built-in workflows."""
+    info = details if isinstance(details, dict) else {}
+    reported = info.get("model_id")
+    inner = reported.strip() if isinstance(reported, str) else ""
+    if model_id == "measure":
+        return None if info.get("mode") == "mask_only" else (inner or None)
+    if model_id == "segment-radiomics":
+        # The workflow runs TotalSegmentator unless it reports a different producer.
+        return (inner or None) if "model_id" in info else "totalsegmentator"
+    if model_id and inner:
+        # Only workflows delegate segmentation. A provider may use model_id
+        # for a checkpoint or architecture unrelated to its registration.
+        try:
+            if registry.get_model(model_id).task == registry.WORKFLOW_TASK:
+                return inner
+        except LookupError:
+            pass
+    return model_id or None
 
 
 def installed(package: str) -> str | None:

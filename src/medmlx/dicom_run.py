@@ -19,7 +19,7 @@ from medmlx_core.files import publish, publish_new_files
 from medmlx_core.outputs import Artifact, OutputLabel, artifact, validate_outputs
 from medmlx_core.timing import measure_stage
 
-from medmlx import dicom_seg, inputs, outputs, registry
+from medmlx import dicom_seg, inputs, outputs, provenance, registry
 from medmlx._worker_memory import run_provider
 from medmlx.payloads import DicomSeries, ImageCheck, ImageGrid, JsonValue, OutputNamesFrom
 
@@ -350,21 +350,16 @@ def _match_dicom_source(
 
 def _resolve_model_metadata(
     model_id: str, result: Mapping[str, JsonValue], mask_artifact: Artifact | None,
-) -> tuple[str, Mapping[int, str] | None, OutputNamesFrom]:
-    """Prefer mask artifact labels and workflow-reported underlying model ID."""
-    effective_model_id = model_id
-    details = result.get("details")
-    if isinstance(details, dict):
-        reported = details.get("model_id")
-        if isinstance(reported, str) and reported.strip():
-            effective_model_id = reported.strip()
+) -> tuple[str | None, Mapping[int, str] | None, OutputNamesFrom]:
+    """Prefer the output artifact's labels and identify the segmenter that produced it."""
+    producer = provenance.segmentation_producer(model_id, result.get("details"))
 
     if mask_artifact is not None:
         assigned = outputs.artifact_names(mask_artifact)
         if assigned is not None:
-            return effective_model_id, assigned, "outputs"
+            return producer, assigned, "outputs"
 
-    for candidate in (effective_model_id, model_id):
+    for candidate in (producer, model_id):
         if not candidate:
             continue
         try:
@@ -372,8 +367,8 @@ def _resolve_model_metadata(
         except LookupError:
             continue
         if declared:
-            return effective_model_id, declared, "declaration"
-    return effective_model_id, None, None
+            return producer, declared, "declaration"
+    return producer, None, None
 
 
 def _is_segmentation_model(model_id: str) -> bool:
@@ -519,7 +514,7 @@ def _export_run_segs(
                     if Path(raw_path).is_absolute()
                     else (Path(raw_path).parent / seg_name).as_posix()
                 )
-                effective_model_id, labels, names_from = _resolve_model_metadata(
+                producer, labels, names_from = _resolve_model_metadata(
                     model_id, result, entry,
                 )
                 artifact_kind = entry["kind"] if entry is not None else None
@@ -539,7 +534,7 @@ def _export_run_segs(
                         labels=labels,
                         names_from=names_from,
                         artifact_kind=artifact_kind,
-                        algorithm_name=effective_model_id or None,
+                        algorithm_name=producer,
                     )
                 except dicom_seg.EmptyMaskError as error:
                     skipped_reasons[seg_role] = str(error)

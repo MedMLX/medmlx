@@ -9,7 +9,7 @@ from typing import Self, cast
 
 from medmlx_core.outputs import Artifact, validate_outputs
 
-from medmlx import dicom_seg, output_runner, outputs, registry
+from medmlx import dicom_seg, output_runner, outputs, provenance, registry
 from medmlx.jobs import Jobs
 from medmlx.payloads import (
     ExportedDicomSeg,
@@ -63,28 +63,33 @@ def _role_output(
 
 def _job_metadata(
     jobs: Jobs, path: str | Path, *, job_id: str | None, model_id: str | None,
-) -> tuple[Mapping[int, str] | None, OutputNamesFrom, str | None]:
-    """Use the matching artifact type and names, or the declaration names for an unmatched file.
-
-    Run outputs and ``path`` both resolve against the session root, so a
-    symlink or ``./`` spelling still matches its artifact. A job that has not
-    completed, or whose outputs failed validation, supplies no names.
-    """
+) -> tuple[Mapping[int, str] | None, OutputNamesFrom, str | None, str | None]:
+    """Return names, kind and producer for one resolved, validated job output."""
     if job_id is not None:
         job = jobs.get(job_id).to_payload()
-        result = job.get("result")
-        if job["state"] == "completed" and "outputs_error" not in job and isinstance(result, dict):
-            paths, artifacts = validate_outputs(result)
+        if job["state"] == "completed" and "outputs_error" not in job:
+            run = RunResult.from_job(job, jobs.root)
             file = (jobs.root / Path(path).expanduser()).resolve()
-            for role, entry in artifacts.items():
-                names = outputs.artifact_names(entry)
-                candidate = (jobs.root / Path(paths[role]).expanduser()).resolve()
-                if candidate == file:
-                    if names is not None:
-                        return names, "outputs", entry["kind"]
-                    return None, None, entry["kind"]
+            match: tuple[RunResult | CaseResult, str] | None = None
+            for result in (run, *run.cases):
+                # Prefer the documented role if multiple roles name the same file.
+                for role in dict.fromkeys((*result.artifacts, *result.outputs)):
+                    candidate = Path(result.outputs[role]).expanduser()
+                    if (jobs.root / candidate).resolve() != file:
+                        continue
+                    if match is not None:
+                        raise ValueError("Output path belongs to multiple cases")
+                    match = result, role
+                    break
+            if match is not None:
+                result, role = match
+                _, names, source, kind = _role_output(result.outputs, result.artifacts, role)
+                if kind is None:
+                    names, source = _declared_names(model_id, None)
+                producer = provenance.segmentation_producer(job["model_id"], result.details)
+                return names, source, kind, producer
     names, source = _declared_names(model_id, None)
-    return names, source, None
+    return names, source, None, None
 
 
 def summarize_job_output(
@@ -103,7 +108,7 @@ def summarize_job_output(
         FileNotFoundError: ``path`` does not exist.
         ImportError: nibabel is not installed.
     """
-    names, source, kind = _job_metadata(jobs, path, job_id=job_id, model_id=model_id)
+    names, source, kind, _ = _job_metadata(jobs, path, job_id=job_id, model_id=model_id)
     return output_runner.summarize_output(
         path if _read_path is None else _read_path,
         labels=names,
@@ -122,7 +127,7 @@ def preview_job_output_with_summary(
     focus_label: int | None = None, grid_overlay: bool = False,
 ) -> tuple[bytes, OutputSummary]:
     """Render the job preview and its structured report from the same volume and label map."""
-    names, source, kind = _job_metadata(jobs, path, job_id=job_id, model_id=model_id)
+    names, source, kind, _ = _job_metadata(jobs, path, job_id=job_id, model_id=model_id)
     return output_runner.preview_with_summary(
         path if _read_path is None else _read_path,
         image_path=image_path if _read_path is None else _read_image_path,
@@ -271,8 +276,9 @@ def export_job_dicom_seg(
     _write_output_path: str | Path | None = None,
 ) -> ExportedDicomSeg:
     """Export a NIfTI mask as DICOM SEG in the supervised parser process for MCP callers."""
-    names, source, kind = _job_metadata(jobs, mask_path, job_id=job_id, model_id=model_id)
-    algorithm_name = model_id or (jobs.get(job_id).model_id if job_id is not None else None)
+    if model_id is not None and not model_id.strip():
+        raise ValueError("model_id must be a nonempty model ID")
+    names, source, kind, producer = _job_metadata(jobs, mask_path, job_id=job_id, model_id=model_id)
     return output_runner.export_dicom_seg(
         mask_path if _read_mask_path is None else _read_mask_path,
         dicom_dir if _read_dicom_dir is None else _read_dicom_dir,
@@ -282,7 +288,7 @@ def export_job_dicom_seg(
         names_from=source,
         artifact_kind=kind,
         series_description=series_description,
-        algorithm_name=algorithm_name,
+        algorithm_name=model_id if model_id is not None else producer,
         algorithm_type=algorithm_type,
         root=jobs.root if _read_mask_path is None else None,
     )
@@ -384,7 +390,7 @@ class CaseResult:
             names_from=source,
             artifact_kind=kind,
             series_description=series_description,
-            algorithm_name=self.model_id,
+            algorithm_name=provenance.segmentation_producer(self.model_id, self.details),
             algorithm_type=algorithm_type,
             root=self.root,
         )
@@ -506,8 +512,8 @@ class RunResult:
         """Export the mask file of ``role`` as a bit-packed ``BINARY`` DICOM SEG file.
 
         Label names come from this run's ``artifacts`` entry for the role, with
-        ``names_from`` set to ``outputs`` and ``algorithm_type`` defaulting to
-        ``"AUTOMATIC"``. Relative paths resolve against ``root``. See
+        ``names_from`` set to ``outputs``. The algorithm defaults to ``"AUTOMATIC"``
+        when the run identifies the segmenter. Relative paths resolve against ``root``. See
         ``export_dicom_seg`` for alignment and output rules.
 
         Raises:
@@ -528,7 +534,7 @@ class RunResult:
             names_from=source,
             artifact_kind=kind,
             series_description=series_description,
-            algorithm_name=self.job["model_id"],
+            algorithm_name=provenance.segmentation_producer(self.job["model_id"], self.details),
             algorithm_type=algorithm_type,
             root=self.root,
         )
