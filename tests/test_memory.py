@@ -332,42 +332,6 @@ class _FakeMlx(ModuleType):
         self.peak = 0
 
 
-@pytest.mark.parametrize(
-    ("loader_peak", "case_peaks", "expected_peak"),
-    [
-        (1_000_000_000, (8_000_000_000, 2_000_000_000), 8_000_000_000),
-        (1_000_000_000, (2_000_000_000, 8_000_000_000), 8_000_000_000),
-        (7_000_000_000, (2_000_000_000, 3_000_000_000), 7_000_000_000),
-        (1_000_000_000, (5_000_000_000, 0), 5_000_000_000),
-    ],
-)
-def test_worker_memory_high_water_mark_is_order_independent_across_case_resets(
-    monkeypatch: pytest.MonkeyPatch,
-    loader_peak: int,
-    case_peaks: tuple[int, ...],
-    expected_peak: int,
-) -> None:
-    fake_mlx = _FakeMlx()
-    monkeypatch.setitem(sys.modules, "mlx.core", fake_mlx)
-    measurements = WorkerMemory()
-    measurements.start()
-    try:
-        fake_mlx.peak = loader_peak
-        assert capture_case_peak() == loader_peak
-        for case_peak in case_peaks:
-            fake_mlx.reset_peak_memory()
-            fake_mlx.peak = case_peak
-            fake_mlx.active = case_peak // 2
-            fake_mlx.cache = case_peak // 4
-            assert capture_case_peak() == case_peak
-    finally:
-        metrics = measurements.finish()
-    assert metrics.get("mlx_peak_bytes") == expected_peak
-    assert metrics.get("mlx_active_bytes") == case_peaks[-1] // 2
-    assert metrics.get("mlx_cache_bytes") == case_peaks[-1] // 4
-    assert metrics["worker_peak_rss_bytes"] > 0
-
-
 def test_worker_memory_does_not_leak_peaks_or_import_mlx_across_runs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -399,10 +363,14 @@ def test_worker_memory_does_not_leak_peaks_or_import_mlx_across_runs(
         assert capture_case_peak() == 6_000_000_000
         fake_mlx.reset_peak_memory()
         fake_mlx.peak = 1_000_000_000
+        fake_mlx.active = 500_000_000
+        fake_mlx.cache = 250_000_000
         assert capture_case_peak() == 1_000_000_000
     finally:
         first_metrics = first.finish()
     assert first_metrics.get("mlx_peak_bytes") == 6_000_000_000
+    assert first_metrics.get("mlx_active_bytes") == 500_000_000
+    assert first_metrics.get("mlx_cache_bytes") == 250_000_000
 
     second = WorkerMemory()
     second.start()
@@ -440,7 +408,7 @@ def test_fresh_worker_reports_order_independent_mlx_high_water_mark(
         "multicase", peaks=[1_500_000_000, 6_000_000_000], fail_index=1, root=tmp_path,
     ).job
     smaller_run = medmlx.run(
-        "multicase", peaks=[1_000_000_000], loader_peak=2_000_000_000, root=tmp_path,
+        "multicase", peaks=[1_000_000_000, 0], loader_peak=2_000_000_000, root=tmp_path,
     ).job
 
     for job in (high_first, low_first):
