@@ -6,7 +6,13 @@ import json
 import os
 import threading
 from collections.abc import AsyncGenerator, Callable, Generator
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import (
+    AbstractContextManager,
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from pathlib import Path
 from typing import Annotated, cast
 from uuid import uuid4
@@ -52,7 +58,7 @@ from medmlx.payloads import (
     WorkerError,
 )
 from medmlx.probe import runtime_info as probe_runtime
-from medmlx.restricted import RestrictedSessionWorkspace
+from medmlx.restricted import RestrictedRequest, RestrictedSessionWorkspace
 
 _MAX_WAIT_SECONDS = 60.0
 _WAIT_SLICE_SECONDS = 0.25
@@ -172,6 +178,11 @@ def _tool_errors(
         raise _failure(code, message) from error
 
 
+def _staged_path(request: RestrictedRequest | None, key: str) -> str | None:
+    """Read a path from staging when restricted, requiring its key to be present."""
+    return None if request is None else cast(str, request.arguments[key])
+
+
 def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]:
     """Build the stdio MCP server whose runs use ``root`` as working directory.
 
@@ -193,6 +204,14 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
             raise _failure(
                 "path_outside_root", "Paths outside the server root: " + ", ".join(outside),
             )
+
+    def output_request(
+        jobs: Jobs, arguments: dict[str, JsonValue], *, exclusive_outputs: bool = False,
+    ) -> AbstractContextManager[RestrictedRequest | None]:
+        """Keep staged inputs and publication targets alive for a restricted output call."""
+        if restrict_paths:
+            return jobs.restricted_request(arguments, exclusive_outputs=exclusive_outputs)
+        return nullcontext()
 
     sessions: dict[str, api.ModelSession] = {}
     session_workspaces: dict[str, RestrictedSessionWorkspace] = {}
@@ -497,23 +516,20 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                 jobs.get(job_id)
 
         def _summarize() -> OutputSummary:
-            if restrict_paths:
-                stage_args: dict[str, JsonValue] = {"input_path": path}
-                if image_path is not None:
-                    stage_args["image_path"] = image_path
-                with jobs.restricted_request(stage_args) as request:
-                    read_path = cast(str, request.arguments["input_path"])
-                    read_image = cast(str | None, request.arguments.get("image_path"))
-                    summary = api.summarize_job_output(
-                        jobs, path, job_id=job_id, model_id=model_id, frame=frame,
-                        image_path=image_path,
-                        _read_path=read_path, _read_image_path=read_image,
-                    )
+            stage_args: dict[str, JsonValue] = {"input_path": path}
+            if image_path is not None:
+                stage_args["image_path"] = image_path
+            with output_request(jobs, stage_args) as request:
+                summary = api.summarize_job_output(
+                    jobs, path, job_id=job_id, model_id=model_id, frame=frame,
+                    image_path=image_path, _read_path=_staged_path(request, "input_path"),
+                    _read_image_path=None if image_path is None else _staged_path(
+                        request, "image_path",
+                    ),
+                )
+                if request is not None:
                     summary["path"] = cast(str, request.canonical_arguments["input_path"])
-                    return summary
-            return api.summarize_job_output(
-                jobs, path, job_id=job_id, model_id=model_id, frame=frame, image_path=image_path,
-            )
+                return summary
 
         with _tool_errors():
             return await to_thread.run_sync(_summarize)
@@ -539,28 +555,19 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                 jobs.get(job_id)
 
         def _preview() -> tuple[bytes, OutputSummary]:
-            if restrict_paths:
-                with jobs.restricted_request(
-                    {"input_path": path, "image_path": image_path},
-                ) as request:
-                    png, summary = api.preview_job_output_with_summary(
-                        jobs,
-                        path,
-                        job_id=job_id,
-                        model_id=model_id, frame=frame,
-                        image_path=image_path,
-                        axis=axis, slice_index=slice_index, montage=montage,
-                        window=window, focus_label=focus_label, grid_overlay=grid_overlay,
-                        _read_path=cast(str, request.arguments["input_path"]),
-                        _read_image_path=cast(str | None, request.arguments["image_path"]),
-                    )
+            with output_request(jobs, {"input_path": path, "image_path": image_path}) as request:
+                png, summary = api.preview_job_output_with_summary(
+                    jobs, path, job_id=job_id, model_id=model_id, frame=frame,
+                    image_path=image_path, axis=axis, slice_index=slice_index, montage=montage,
+                    window=window, focus_label=focus_label, grid_overlay=grid_overlay,
+                    _read_path=_staged_path(request, "input_path"),
+                    _read_image_path=None if image_path is None else _staged_path(
+                        request, "image_path",
+                    ),
+                )
+                if request is not None:
                     summary["path"] = cast(str, request.canonical_arguments["input_path"])
-                    return png, summary
-            return api.preview_job_output_with_summary(
-                jobs, path, job_id=job_id, model_id=model_id, frame=frame,
-                image_path=image_path, axis=axis, slice_index=slice_index, montage=montage,
-                window=window, focus_label=focus_label, grid_overlay=grid_overlay,
-            )
+                return png, summary
 
         with _tool_errors():
             png, summary = await to_thread.run_sync(_preview)
@@ -601,28 +608,23 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
 
         series_uid may be omitted when the folder holds one series.
         """
-        check_paths({"input_dir": directory, "output_path": output_path})
-        with _tool_errors():
-            if restrict_paths:
-                def _convert() -> ConvertedSeries:
-                    with _jobs(ctx).restricted_request(
-                        {"input_dir": directory, "output_path": output_path},
-                        exclusive_outputs=True,
-                    ) as request:
-                        converted = output_runner.convert_dicom(
-                            cast(str, request.arguments["input_dir"]),
-                            cast(str, request.arguments["output_path"]),
-                            series_uid=series_uid,
-                        )
-                        request.publish()
-                        converted["output_path"] = cast(
-                            str, request.canonical_arguments["output_path"],
-                        )
-                        return converted
+        arguments: dict[str, JsonValue] = {"input_dir": directory, "output_path": output_path}
+        check_paths(arguments)
 
-                return await to_thread.run_sync(_convert)
-            return await to_thread.run_sync(lambda: output_runner.convert_dicom(
-                directory, output_path, series_uid=series_uid, root=root))
+        def _convert() -> ConvertedSeries:
+            with output_request(_jobs(ctx), arguments, exclusive_outputs=True) as request:
+                paths = arguments if request is None else request.arguments
+                converted = output_runner.convert_dicom(
+                    cast(str, paths["input_dir"]), cast(str, paths["output_path"]),
+                    series_uid=series_uid, root=root if request is None else None,
+                )
+                if request is not None:
+                    request.publish()
+                    converted["output_path"] = cast(str, request.canonical_arguments["output_path"])
+                return converted
+
+        with _tool_errors():
+            return await to_thread.run_sync(_convert)
 
     async def export_dicom_seg(
         ctx: Context[Jobs, object],
@@ -639,8 +641,9 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
 
         The mask must match the source DICOM series voxel-for-voxel in physical space without
         resampling. Pass job_id for this run's label names, or model_id for declared names.
-        algorithm_type defaults to AUTOMATIC with job_id or model_id and MANUAL for standalone
-        masks. series_uid may be omitted when dicom_dir holds one series.
+        algorithm_type defaults to AUTOMATIC with an explicit model_id or when the mask matches
+        a completed job output from a known segmenter. It defaults to MANUAL otherwise.
+        series_uid may be omitted when dicom_dir holds one series.
         """
         check_paths({"mask_path": mask_path, "input_dir": dicom_dir, "output_path": output_path})
         jobs = _jobs(ctx)
@@ -651,41 +654,22 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         def _export() -> ExportedDicomSeg:
             if not Path(output_path).name.lower().endswith(".dcm"):
                 raise ValueError("output_path must end in .dcm")
-            if restrict_paths:
-                with jobs.restricted_request(
-                    {"input_path": mask_path, "input_dir": dicom_dir, "output_path": output_path},
-                    exclusive_outputs=True,
-                ) as request:
-                    exported = api.export_job_dicom_seg(
-                        jobs,
-                        mask_path,
-                        dicom_dir,
-                        output_path,
-                        job_id=job_id,
-                        model_id=model_id,
-                        series_uid=series_uid,
-                        series_description=series_description,
-                        algorithm_type=algorithm_type,
-                        _read_mask_path=cast(str, request.arguments["input_path"]),
-                        _read_dicom_dir=cast(str, request.arguments["input_dir"]),
-                        _write_output_path=cast(str, request.arguments["output_path"]),
-                    )
+            with output_request(
+                jobs, {"input_path": mask_path, "input_dir": dicom_dir, "output_path": output_path},
+                exclusive_outputs=True,
+            ) as request:
+                exported = api.export_job_dicom_seg(
+                    jobs, mask_path, dicom_dir, output_path,
+                    job_id=job_id, model_id=model_id, series_uid=series_uid,
+                    series_description=series_description, algorithm_type=algorithm_type,
+                    _read_mask_path=_staged_path(request, "input_path"),
+                    _read_dicom_dir=_staged_path(request, "input_dir"),
+                    _write_output_path=_staged_path(request, "output_path"),
+                )
+                if request is not None:
                     request.publish()
-                    exported["output_path"] = cast(
-                        str, request.canonical_arguments["output_path"],
-                    )
-                    return exported
-            return api.export_job_dicom_seg(
-                jobs,
-                mask_path,
-                dicom_dir,
-                output_path,
-                job_id=job_id,
-                model_id=model_id,
-                series_uid=series_uid,
-                series_description=series_description,
-                algorithm_type=algorithm_type,
-            )
+                    exported["output_path"] = cast(str, request.canonical_arguments["output_path"])
+                return exported
 
         with _tool_errors():
             return await to_thread.run_sync(_export)
