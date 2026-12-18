@@ -43,7 +43,7 @@ def default_full_float32() -> None:
     reference implementations. MLX reads the variable when the process first runs such an
     operation and keeps that choice for the life of the process. This sets it to
     ``"0"`` only when it is unset; an explicit value, including ``"1"``, is kept.
-    Importing ``medmlx_core`` calls it, so it is process-wide like
+    Importing ``medmlx_core`` on macOS calls it, so it is process-wide like
     :func:`import_mlx`'s device selection.
     """
 

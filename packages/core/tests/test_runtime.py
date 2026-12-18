@@ -2,6 +2,7 @@
 
 import json
 import os
+import platform
 import subprocess
 import sys
 from collections.abc import Generator
@@ -122,6 +123,34 @@ def test_reduced_float32_is_refused_without_opt_in(
             runtime.require_full_float32()
 
 
+@pytest.mark.parametrize("initial", [None, "1"])
+def test_linux_host_import_preserves_precision_environment(initial: str | None) -> None:
+    # Simulate the platform only after importing NumPy with its native configuration.
+    code = f"""
+import os
+import sys
+import numpy
+sys.platform = "linux"
+assert os.environ.get("MLX_ENABLE_TF32") == {initial!r}
+import medmlx_core.outputs
+import medmlx_core.geometry
+import medmlx_core.volumes
+import medmlx_core.transforms
+assert os.environ.get("MLX_ENABLE_TF32") == {initial!r}
+assert "mlx" not in sys.modules and "mlx.core" not in sys.modules
+"""
+    environment = dict(os.environ)
+    if initial is None:
+        environment.pop("MLX_ENABLE_TF32", None)
+    else:
+        environment["MLX_ENABLE_TF32"] = initial
+    subprocess.run([sys.executable, "-c", code], check=True, env=environment)
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or platform.machine() != "arm64",
+    reason="Requires MLX on Apple silicon",
+)
 def test_import_selects_full_float32_before_mlx_reads_it() -> None:
     # MLX fixes the setting at its first matmul, so each case needs a fresh process.
     code = """

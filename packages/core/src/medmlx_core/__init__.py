@@ -1,5 +1,6 @@
 """Shared MLX runtime for MedMLX model packages."""
 
+import sys as _sys
 from importlib.metadata import version as _distribution_version
 from typing import TYPE_CHECKING
 
@@ -79,7 +80,8 @@ from medmlx_core.runtime import default_full_float32
 
 # Set the default before this package runs MLX operations. An earlier MLX
 # operation elsewhere in the process may already have fixed its setting.
-default_full_float32()
+if _sys.platform == "darwin":
+    default_full_float32()
 
 __version__ = _distribution_version("medmlx-core")
 
