@@ -41,6 +41,8 @@ An optional ``cohort`` reference names the package's ``load_model`` factory, who
 returned object provides ``run(**case)`` as a method and
 ``close()`` in one supervised worker.
 Weights and configuration belong to preparation, not per-case arguments.
+Shared declarations can include ``devices`` and ``tensor_contract`` for external
+consumers. MedMLX does not use them to select devices or validate tensors.
 Other fields are ignored and reported as discovery warnings, so a declaration
 written for a newer MedMLX still loads.
 ``id`` uses lowercase letters, digits, ``.``, ``_``
@@ -71,6 +73,7 @@ from typing import cast, get_origin
 from medmlx_core.cli import argument_descriptions, evaluate_annotation
 
 from medmlx import inputs
+from medmlx._process import worker_command
 from medmlx.payloads import (
     DiscoveryError,
     DiscoveryWarning,
@@ -347,7 +350,7 @@ def _probe(entries: list[_DeclarationEntry], timeout: float) -> tuple[str, str |
     """Keep complete records even when subprocess.run kills and reaps a stalled child."""
     try:
         response = subprocess.run(
-            [sys.executable, "-I", "-m", "medmlx._declarations"],
+            worker_command("medmlx._declarations"),
             input=json.dumps([sys.path, entries]), capture_output=True, text=True,
             timeout=timeout, check=True, errors="replace",
         )
@@ -650,7 +653,7 @@ def _spec(
         set(raw) - set(_REQUIRED) - set(_OPTIONAL)
         - {
             "requires_weights", "setup_supported", "labels", "example_arguments",
-            "peak_memory_gb", "weights_from", "input_requirements",
+            "peak_memory_gb", "weights_from", "input_requirements", "devices", "tensor_contract",
         }
     )
     fields: dict[str, str | None] = {}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import faulthandler
 import json
 import sys
 import traceback
@@ -79,4 +80,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # A frozen application starts without Python's -X faulthandler flag.
+    if not faulthandler.is_enabled() and sys.stderr is not None:
+        faulthandler.enable()
     raise SystemExit(main())

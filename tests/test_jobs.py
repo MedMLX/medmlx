@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from typing import cast
 
 import pytest
 
+from medmlx import output_runner, probe, registry
 from medmlx.jobs import Jobs
 from medmlx.payloads import JsonValue
 from tests.conftest import BROKEN_MLX, set_mlx
@@ -58,10 +60,14 @@ def prepare():
 """
 
 _ENVIRONMENT_RUNNER = """
+import faulthandler
 import os
+import sys
 
 def run(*, allowed, denied):
     return {
+        "isolated": bool(sys.flags.isolated),
+        "fault_handler": faulthandler.is_enabled(),
         "allowed": os.environ.get(allowed),
         "denied_present": denied in os.environ,
         "control_configured": bool(os.environ.get("MEDMLX_WORKER_CONTROL_DIR")),
@@ -170,6 +176,36 @@ def test_restricted_request_pins_its_input_and_output_directory(tmp_path: Path) 
         jobs.close()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX launcher")
+def test_frozen_app_receives_module_switch_first(
+    tmp_path: Path, model_site: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A frozen app accepts "-m MODULE ..." and dispatches to its embedded Python.
+    launcher = tmp_path / "Test App"
+    launcher.write_text(
+        '#!/bin/sh\n[ "$1" = "-m" ] || exit 64\n'
+        f'exec {shlex.quote(sys.executable)} -I "$@"\n'
+    )
+    launcher.chmod(0o700)
+    monkeypatch.setattr(sys, "executable", str(launcher))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    runtime = probe.runtime_info()["mlx"]
+    assert runtime["usable"] or "requires macOS arm64" in runtime.get("reason", ""), runtime
+    assert "threshold" in registry.discover().models
+    with pytest.raises(NotADirectoryError):
+        output_runner.list_dicom_series(tmp_path / "absent")
+    (model_site / "handler.py").write_text(
+        'import faulthandler\ndef run(): return {"enabled": faulthandler.is_enabled()}\n'
+    )
+    jobs = Jobs(tmp_path)
+    try:
+        job = jobs.start("handler", "handler:run", {}, holds_memory=False)
+        result = jobs.get(job.job_id, wait_seconds=10).to_payload()
+        assert result.get("result") == {"enabled": True}, result
+    finally:
+        jobs.close()
+
+
 @pytest.mark.parametrize("cohort", [False, True])
 def test_worker_receives_runtime_configuration_without_unrelated_secrets(
     model_site: Path, tmp_path: Path, worker_site: Path, monkeypatch: pytest.MonkeyPatch,
@@ -197,6 +233,7 @@ def test_worker_receives_runtime_configuration_without_unrelated_secrets(
             result = cases[0]["result"]
         # A model held across cases must not keep freed large host blocks dirty.
         assert result == {
+            "isolated": True, "fault_handler": True,
             "allowed": "enabled", "denied_present": False, "control_configured": True,
             "malloc_large_cache": "0" if cohort else None,
         }

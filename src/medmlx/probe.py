@@ -11,6 +11,7 @@ from copy import deepcopy
 from importlib.metadata import PackageNotFoundError, version
 from typing import cast
 
+from medmlx._process import worker_command
 from medmlx.payloads import MlxProbe, RuntimePayload
 
 _TIMEOUT_SECONDS = 60
@@ -64,7 +65,7 @@ def runtime_info() -> RuntimePayload:
     }
     try:
         completed = subprocess.run(
-            [sys.executable, "-I", "-m", "medmlx.probe"],
+            worker_command("medmlx.probe"),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -129,5 +130,10 @@ def _version(name: str) -> str | None:
         return None
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """Write the runtime probe once when invoked by a worker launcher."""
     print(json.dumps(_probe()))
+
+
+if __name__ == "__main__":
+    main()

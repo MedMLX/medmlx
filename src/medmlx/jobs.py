@@ -21,6 +21,7 @@ from uuid import uuid4
 from medmlx_core.outputs import validate_outputs
 
 from medmlx import memory
+from medmlx._process import worker_command
 from medmlx.dicom_run import SeriesUid
 from medmlx.payloads import (
     CohortProgress,
@@ -107,7 +108,6 @@ def worker_environment(*, control_dir: Path, cwd: Path) -> dict[str, str]:
     environment.update({
         "MEDMLX_WORKER_CONTROL_DIR": str(control_dir),
         "PWD": str(cwd),
-        "PYTHONFAULTHANDLER": "1",
     })
     return environment
 
@@ -416,19 +416,13 @@ class Jobs:
             with (control_dir / "worker.log").open("wb") as log:
                 # The worker must never touch the server's stdio: it carries the MCP wire.
                 process = subprocess.Popen(
-                    [
-                        sys.executable,
-                        "-I",
-                        "-m",
-                        "medmlx.worker",
-                        str(request_path),
-                        str(control_dir / "response.json"),
-                    ],
+                    worker_command(
+                        "medmlx.worker", str(request_path), str(control_dir / "response.json"),
+                    ),
                     cwd=cwd,
                     stdin=subprocess.DEVNULL,
                     stdout=log,
                     stderr=subprocess.STDOUT,
-                    # A native crash in MLX or a model then leaves a traceback in worker.log.
                     env=environment,
                     start_new_session=os.name != "nt",
                     pass_fds=tuple(fd for fd in (lock, channel_fd) if fd is not None),

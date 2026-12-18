@@ -8,7 +8,6 @@ import json
 import os
 import stat
 import subprocess
-import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -21,6 +20,7 @@ import psutil
 from medmlx_core.files import publish_new
 
 from medmlx import dicom_seg, jobs, outputs
+from medmlx._process import worker_command
 from medmlx.payloads import (
     ConvertedSeries,
     DicomSeries,
@@ -113,8 +113,7 @@ def _invoke_one(request: dict[str, JsonValue]) -> object:
         log_path = control / "worker.log"
         request_path.write_text(json.dumps(request, allow_nan=False), encoding="utf-8")
         with log_path.open("wb") as log, subprocess.Popen(
-            [sys.executable, "-I", "-B", "-m", "medmlx._output_worker",
-             str(request_path), str(response_path)],
+            worker_command("medmlx._output_worker", str(request_path), str(response_path)),
             cwd=control, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             env=jobs.worker_environment(control_dir=control, cwd=control),
             start_new_session=os.name != "nt",

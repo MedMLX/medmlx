@@ -118,6 +118,20 @@ THRESHOLD["input_requirements"] = [{"images": {"image_path": {"modality": "MRI",
         api.list_models(available_inputs=[])
 
 
+def test_shared_metadata_is_allowed_but_unknown_fields_still_warn(model_site: Path) -> None:
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+THRESHOLD.update(devices=["mlx"], tensor_contract={"schema_version": "example.tensor_contract.v1"},
+                 future_field=True)
+""")
+    discovery = registry.discover()
+    assert "threshold" in discovery.models
+    assert [warning["warning"] for warning in discovery.warnings
+            if warning["entry_point"] == "threshold = fakemlx:THRESHOLD"] == [
+        "Ignored unknown field(s): future_field",
+    ]
+
+
 def test_optional_train_reference_is_discovered_without_warnings(model_site: Path) -> None:
     module = model_site / "fakemlx" / "__init__.py"
     module.write_text(

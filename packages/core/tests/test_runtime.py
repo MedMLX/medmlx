@@ -168,7 +168,8 @@ def test_evaluate_and_apple_gpu_generation_helpers() -> None:
 
     backend = SimpleNamespace(
         metal=SimpleNamespace(is_available=lambda: True),
-        device_info=lambda: {"architecture": "applegpu_g17s"},
+        gpu="gpu",
+        device_info={"gpu": {"architecture": "applegpu_g17s"}}.__getitem__,
         eval=_record_eval,
     )
     typed_backend = cast(MlxRuntime, backend)
@@ -185,7 +186,8 @@ def test_evaluate_and_apple_gpu_generation_helpers() -> None:
         MlxRuntime,
         SimpleNamespace(
             metal=SimpleNamespace(is_available=lambda: True),
-            device_info=lambda: {"architecture": "applegpu_g15g"},
+            gpu="gpu",
+            device_info={"gpu": {"architecture": "applegpu_g15g"}}.__getitem__,
         ),
     )
     with patch.object(runtime, "_macos_release", return_value=(26, 2)):
@@ -345,6 +347,9 @@ def test_reduced_float32_matmul_skips_probe_without_metal_and_uses_gpu_stream() 
         "    expected_fp32 = 2.0 + 3.0 * eps\n"
         "    rounded = abs(cell - expected_fp32) > eps * 0.5\n"
         "    gen = apple_gpu_generation(mx)\n"
+        "    assert mx.default_device() == mx.cpu\n"
+        "    mx.set_default_device(mx.gpu)\n"
+        "    assert gen == apple_gpu_generation(mx)\n"
         "    if gen is not None and gen >= 15:\n"
         "        assert active is True and rounded is True\n"
         "    else:\n"

@@ -429,7 +429,8 @@ def apple_gpu_generation(mx: MlxRuntime | None = None) -> int | None:
     runtime = import_mlx() if mx is None else mx
     if not runtime.metal.is_available():
         return None
-    architecture = str(runtime.device_info().get("architecture", ""))
+    # The caller can select the CPU as default while running Metal kernels.
+    architecture = str(runtime.device_info(runtime.gpu).get("architecture", ""))
     match = re.fullmatch(r"applegpu_g(\d+)\w*", architecture)
     return None if match is None else int(match.group(1))
 
