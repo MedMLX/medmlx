@@ -7,7 +7,7 @@ import inspect
 import math
 import os
 import struct
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -107,6 +107,23 @@ def check_run(
     return check_run_arguments(model_id, arguments, root=root)
 
 
+def bind_run_arguments(
+    spec: registry.ModelSpec,
+    runner: Callable[..., object],
+    arguments: Mapping[str, JsonValue],
+    *,
+    series_uid: dicom_run.SeriesUidInput = None,
+) -> tuple[registry.ProviderCall, dict[str, JsonValue], dicom_run.SeriesUid]:
+    """Bind a direct run and retain the caller's options for DICOM inspection."""
+    supplied, resolved_series_uid = dicom_run.extract_series_uid(
+        arguments, series_uid, declared_params=inspect.signature(runner).parameters,
+    )
+    plan = registry.ProviderCall.bind(
+        spec, runner, registry.bound_arguments(spec, runner, supplied),
+    )
+    return plan, supplied, resolved_series_uid
+
+
 def check_run_arguments(
     model_id: str,
     arguments: Mapping[str, JsonValue],
@@ -155,12 +172,8 @@ def check_run_arguments(
     }
     try:
         runner = registry.resolve(spec.run)
-        declared_params = inspect.signature(runner).parameters
-        runner_args, resolved_series_uid = dicom_run.extract_series_uid(
-            arguments, series_uid, declared_params=declared_params,
-        )
-        plan = registry.ProviderCall.bind(
-            spec, runner, registry.bound_arguments(spec, runner, runner_args),
+        plan, runner_args, resolved_series_uid = bind_run_arguments(
+            spec, runner, arguments, series_uid=series_uid,
         )
         if plan.nested is not None:
             plan = plan.nested

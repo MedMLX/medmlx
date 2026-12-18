@@ -53,6 +53,24 @@ def test_python_and_cli_execute_the_same_runner_and_report_failures(
     assert failed.returncode == 1
 
 
+def test_preflight_and_start_reject_invalid_runner_options(
+    model_site: Path, tmp_path: Path,
+) -> None:
+    """A runner annotation is checked before launch even without a provider validator."""
+    (tmp_path / "image.json").write_text("[0.1]")
+    arguments: dict[str, JsonValue] = {
+        "image_path": "image.json", "output_path": "mask.json", "level": "bad",
+    }
+    check = medmlx.check_run("threshold", root=tmp_path, **arguments)
+    assert check["arguments_valid"] is False
+    assert "level must be a finite number" in (check["reason"] or "")
+    with (
+        pytest.raises(ValueError, match="level must be a finite number"),
+        medmlx.start("threshold", root=tmp_path, **arguments),
+    ):
+        pytest.fail("An invalid request reached worker launch")
+
+
 def test_training_worker_streams_progress_and_stops_cooperatively(
     model_site: Path, tmp_path: Path,
 ) -> None:

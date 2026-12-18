@@ -15,7 +15,14 @@ from medmlx.payloads import MAX_COHORT_BATCH_SIZE, CohortProgress, JobPayload, J
 from medmlx.probe import runtime_info
 from medmlx.results import ModelRunError, RunResult
 from medmlx.setup import setup_plan
-from medmlx.validation import MLX_HINT, root_directory
+from medmlx.validation import MLX_HINT, bind_run_arguments, root_directory
+
+
+def _require_mlx() -> None:
+    """Require a usable Metal runtime before launching a model worker."""
+    mlx = runtime_info()["mlx"]
+    if not mlx["usable"]:
+        raise RuntimeError(f"MLX is not usable: {mlx.get('reason')}. {MLX_HINT}")
 
 
 def start_setup(jobs: Jobs, model_id: str) -> JobPayload:
@@ -64,24 +71,16 @@ def start_model(
     """
     spec = registry.get_model(model_id)
     runner = registry.resolve(spec.run)
-    declared_params = inspect.signature(runner).parameters
-    runner_args, resolved_series_uid = dicom_run.extract_series_uid(
-        arguments, series_uid, declared_params=declared_params,
-    )
-    bound_args = registry.bound_arguments(spec, runner, runner_args)
     try:
-        if spec.validate_arguments:
-            registry.ProviderCall.bind(spec, runner, bound_args)
-        else:
-            inspect.signature(runner).bind(**bound_args)
+        plan, _, resolved_series_uid = bind_run_arguments(
+            spec, runner, arguments, series_uid=series_uid,
+        )
     except TypeError as error:
         raise ValueError(f"Invalid arguments for {model_id}: {error}") from error
-    mlx = runtime_info()["mlx"]
-    if not mlx["usable"]:
-        raise RuntimeError(f"MLX is not usable: {mlx.get('reason')}. {MLX_HINT}")
+    _require_mlx()
     job = jobs.start(
-        model_id, spec.run, bound_args, peak_memory_gb=spec.peak_memory_gb, version=spec.version,
-        series_uid=resolved_series_uid, dicom_wrap=True,
+        model_id, spec.run, plan.arguments, peak_memory_gb=spec.peak_memory_gb,
+        version=spec.version, series_uid=resolved_series_uid, dicom_wrap=True,
     )
     return job.to_payload()
 
@@ -200,9 +199,7 @@ def start_training(
         inspect.signature(trainer).bind(**arguments, progress=None, stop_requested=None)
     except TypeError as error:
         raise ValueError(f"Invalid training arguments for {model_id}: {error}") from error
-    mlx = runtime_info()["mlx"]
-    if not mlx["usable"]:
-        raise RuntimeError(f"MLX is not usable: {mlx.get('reason')}. {MLX_HINT}")
+    _require_mlx()
     jobs = Jobs(root_directory(root))
     try:
         job = jobs.start(
@@ -346,9 +343,7 @@ def prepared_arguments(
         inspect.signature(loader).bind(**bound_preparation)
     except TypeError as error:
         raise ValueError(f"Invalid preparation for {model_id}: {error}") from error
-    mlx = runtime_info()["mlx"]
-    if not mlx["usable"]:
-        raise RuntimeError(f"MLX is not usable: {mlx.get('reason')}. {MLX_HINT}")
+    _require_mlx()
     return spec, {
         "prepare": spec.cohort, "operation": registry.operation(spec),
         "preparation": bound_preparation,
