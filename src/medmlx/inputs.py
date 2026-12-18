@@ -32,12 +32,16 @@ def _image(value: object, field: str) -> ImageInput:
     return cast(ImageInput, image)
 
 
-def requirements(value: object) -> str | None:
+def requirements(value: object, example: object = None) -> str | None:
     """Freeze validated alternatives as JSON so callers never share mutable declarations."""
     if value is None:
         return None
     if not isinstance(value, list) or not value:
         raise ValueError("input_requirements must be a non-empty list of alternatives")
+    paths = cast(Mapping[str, object], example).get("image_paths") if isinstance(
+        example, Mapping
+    ) else None
+    options: list[dict[str, object]] = []
     for index, item in enumerate(cast(list[object], value)):
         field = f"input_requirements[{index}]"
         option = _object(item, field)
@@ -58,31 +62,42 @@ def requirements(value: object) -> str | None:
             for key, arg in arguments.items():
                 if not key.isidentifier() or not isinstance(arg, str | bool):
                     raise ValueError(f"Invalid argument {key!r} in {field}")
-    return json.dumps(value, allow_nan=False)
+        # Disambiguate legacy bare channels from independent runner parameters
+        # only when the provider itself supplies the corresponding mapping.
+        if isinstance(paths, Mapping) and images.keys() == paths.keys():
+            option = {**option, "images": {f"image_paths.{k}": v for k, v in images.items()}}
+        options.append(option)
+    return json.dumps(options, allow_nan=False)
 
 
-def check_channels(options: list[InputOption], image_paths: object) -> bool:
-    """Validate named channels and return whether they must share one grid."""
+def _channels(option: InputOption) -> dict[str, ImageInput]:
+    """Canonical mapping keys for named image_paths, including older bare declarations."""
+    channels = {key.removeprefix("image_paths."): im for key, im in option["images"].items()}
+    if len(channels) != len(option["images"]):
+        raise ValueError("Duplicate bare and qualified image channel names")
+    return channels
+
+
+def _channel_options(options: list[InputOption], image_paths: object) -> list[InputOption]:
+    """Keep *all* complete alternatives until the actual acquisitions are known."""
+    matched: list[InputOption] = []
     errors: list[str] = []
     for option in options:
-        channels = [key.removeprefix("image_paths.") for key in option["images"]
-                    if key.startswith("image_paths.")]
-        if not channels:
-            # Some declarations name the channels directly. Only treat them
-            # as a map when they match the supplied image_paths keys.
-            if (option.get("same_grid") and isinstance(image_paths, Mapping)
-                    and option["images"].keys() == image_paths.keys()):
-                return True
-            continue
+        channels = _channels(option)
         try:
-            check_channel_names(cast(object, image_paths), channels)
+            check_channel_names(image_paths, list(channels))
         except ValueError as error:
             errors.append(str(error))
         else:
-            return option.get("same_grid", False)
-    if errors:
+            matched.append(option)
+    if not matched and errors:
         raise ValueError(" or ".join(errors))
-    return False
+    return matched
+
+
+def check_channels(options: list[InputOption], image_paths: object) -> bool:
+    """Validate named channels and return the grid constraint for file-only inputs."""
+    return any(option.get("same_grid") for option in _channel_options(options, image_paths))
 
 
 type Facts = frozenset[tuple[str, str]]
@@ -91,6 +106,11 @@ type Facts = frozenset[tuple[str, str]]
 def _facts(image: ImageInput) -> Facts:
     return frozenset((key, value.strip().casefold()) for key, value in
                      cast(dict[str, str], image).items())
+
+
+def _compatible(required: Facts, acquired: Facts) -> bool:
+    """A missing fact is not evidence that a required acquisition matches."""
+    return required <= acquired
 
 
 def inventory(value: object) -> list[Facts] | None:
@@ -118,7 +138,10 @@ def _candidates(option: InputOption, available: list[Facts]) -> list[list[int]] 
     if len(option["images"]) > len(available):
         return None
     required = [_facts(image) for image in option["images"].values()]
-    candidates = [[i for i, scan in enumerate(available) if need <= scan] for need in required]
+    candidates = [
+        [i for i, scan in enumerate(available) if _compatible(need, scan)]
+        for need in required
+    ]
     assigned: dict[int, int] = {}
 
     def assign(channel: int, seen: set[int]) -> bool:
@@ -144,7 +167,7 @@ def unmet(
     """List unmet channels by alternative, retaining the exact requested acquisition."""
     missing = [
         {key: image for key, image in option["images"].items()
-         if not any(_facts(image) <= scan for scan in scans)}
+         if not any(_compatible(_facts(image), scan) for scan in scans)}
         for option in options
     ]
     return {
@@ -194,6 +217,21 @@ def _missing_ctmr_mode(model_id: str, option: InputOption) -> bool:
     return model_id == "mlx-segment-ctmr" and "modality" not in option.get("arguments", {})
 
 
+_PET_REQUIREMENTS_MISSING = (
+    "The installed nnunet-mlx lacks FDG and SUV requirements for the pet channel. "
+    "Upgrade nnunet-mlx or supply a verified SUV NIfTI."
+)
+
+
+def _missing_pet_requirements(model_id: str, option: InputOption) -> bool:
+    # Published AutoPET II describes a quantitative input but declares only PET.
+    # Never infer a tracer or scale on behalf of an older provider.
+    if model_id not in {"nnunet-autopet", "nnunet-autopet2023"}:
+        return False
+    pet = _channels(option).get("pet")
+    return pet is None or "tracer" not in pet or "units" not in pet
+
+
 def dicom_matches(
     options: list[InputOption], groups: Studies, *, model_id: str,
 ) -> tuple[list[InputOption], list[DicomMatch]]:
@@ -239,6 +277,9 @@ def dicom_matches(
         if len(choices) > 1:
             plan["review"].append("Choose the segmentation modality for this acquisition")
             plan["input_arguments"] = None
+        elif _missing_pet_requirements(model_id, accepted[plan["option_index"]]):
+            plan["review"].append(_PET_REQUIREMENTS_MISSING)
+            plan["input_arguments"] = None
         elif _missing_ctmr_mode(model_id, accepted[plan["option_index"]]):
             plan["review"].append(_CTMR_MODE_REQUIRED)
             plan["input_arguments"] = None
@@ -254,12 +295,13 @@ def dicom_mode(
         (option["images"]["image_path"]["modality"], defaults)
         for option in options
         if set(option["images"]) == {"image_path"} and (defaults := option.get("arguments"))
-        and {"ct", "modality"}.intersection(defaults)
     ]
     acquired = "MRI" if modality == "MR" else modality
+    # The loader's interactive flag preloads point weights. Only prompts on
+    # this scan suppress the all-classes vocabulary.
     prompted = any(arguments.get(key) is not None for key in (
         "classes", "points", "point_labels", "previous_logits_path",
-    )) or arguments.get("interactive")
+    ))
     if not modes:
         if not any(_missing_ctmr_mode(model_id, option) for option in options):
             return {}
@@ -289,3 +331,76 @@ def dicom_mode(
     if any(values != compatible[0] for values in compatible[1:]):
         raise ValueError("Choose an explicit modality for this MRI acquisition")
     return dict(compatible[0])
+
+
+def bind_acquisitions(
+    options: list[InputOption], rows: Mapping[str, DicomSeries], arguments: Mapping[str, object],
+    supplied: Mapping[str, object], *, model_id: str,
+) -> tuple[bool, dict[str, JsonValue]]:
+    """Validate the caller's exact binding without reassigning scans as discovery can.
+
+    NIfTI channels have no DICOM acquisition evidence. They still participate in
+    channel and grid checks. Only an option that fits *all* DICOM slots can set
+    defaults or require a shared grid.
+    """
+    names: dict[str, str] = {}
+    scans: dict[str, Facts] = {}
+    for key, row in rows.items():
+        uid = row["series_uid"]
+        if uid in names:
+            raise ValueError(f"{names[uid]} and {key} require distinct DICOM series (same UID)")
+        names[uid] = key
+        if row["image_input"] is None:
+            raise ValueError(f"{key}: {'; '.join(row['review'])}")
+        scans[key] = _facts(row["image_input"])
+
+    if arguments.get("image_paths") is not None:
+        options = _channel_options(options, arguments["image_paths"])
+    else:
+        options = [opt for opt in options if rows.keys() <= opt["images"].keys()
+                   and all(arguments.get(name) is not None for name in opt["images"])]
+    compatible: list[InputOption] = []
+    errors: list[str] = []
+    for option in options:
+        channels = _channels(option)
+        if not scans.keys() <= channels.keys():
+            continue
+        if "pet" in scans and _missing_pet_requirements(model_id, option):
+            errors.append(_PET_REQUIREMENTS_MISSING)
+            continue
+        for key, facts in scans.items():
+            need = _facts(channels[key])
+            if not _compatible(need, facts):
+                actual = dict(facts)
+                expected = cast(dict[str, str], channels[key])
+                reason = ", ".join(
+                    f"requires {field} {expected[field]} (found {actual[field].upper()})"
+                    if field in actual else f"requires {field} {expected[field]} (unconfirmed)"
+                    for field, _ in sorted(need - facts)
+                )
+                review = "; ".join(rows[key]["review"])
+                errors.append(f"{key} {reason}" + (f"; {review}" if review else ""))
+                break
+        else:
+            compatible.append(option)
+    if not compatible:
+        reason = " or ".join(dict.fromkeys(errors)) or "No complete declared input option"
+        raise ValueError(f"{model_id}: {reason}")
+
+    mode: dict[str, JsonValue]
+    if "image_path" in rows:
+        mode = dicom_mode(compatible, rows["image_path"]["modality"], supplied, model_id=model_id)
+    else:
+        compatible = [
+            opt for opt in compatible
+            if all(supplied.get(k) in (None, v) for k, v in opt.get("arguments", {}).items())
+        ]
+        if not compatible:
+            raise ValueError(f"{model_id}: runner options conflict with DICOM acquisitions")
+        mode = dict(compatible[0].get("arguments", {}))
+        if any(opt.get("arguments", {}) != mode for opt in compatible[1:]):
+            raise ValueError(f"{model_id}: choose explicit options for these DICOM acquisitions")
+    same_grid = compatible[0].get("same_grid", False)
+    if any(opt.get("same_grid", False) != same_grid for opt in compatible[1:]):
+        raise ValueError(f"{model_id}: ambiguous DICOM grid requirements")
+    return same_grid, mode

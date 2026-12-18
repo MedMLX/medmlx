@@ -10,7 +10,8 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from medmlx_core.outputs import Artifact, CheckedOutputs, artifact, validate_outputs
+from medmlx_core.errors import InvalidInputError
+from medmlx_core.outputs import Artifact, artifact, validate_outputs
 
 from medmlx import dicom_run, provenance
 from medmlx.cohort_files import csv_cell
@@ -280,6 +281,13 @@ def publish_measurements(
     from medmlx.workflows.measure_geometry import load_canonical_volumes, measure_structures
 
     loaded = load_canonical_volumes(mask_path, image_path=image_path, volumes=volumes)
+    if model_id and model_id.startswith("nnunet-") and label_names:
+        unknown = [value for value, _ in loaded.counts if value and value not in label_names]
+        if unknown:
+            raise InvalidInputError(
+                f"{model_id} has no labels for foreground values {unknown}. "
+                "Check the mask and model ID or supply explicit labels."
+            )
     structures = measure_structures(
         loaded, label_names=label_names, per_component=per_component,
     )
@@ -377,8 +385,7 @@ def publish_measurements(
         role: (destination / path.relative_to(stage)).as_posix()
         for role, path in stage_paths.items()
     }
-    checked = CheckedOutputs(outputs, artifacts)
-    validate_outputs({"outputs": checked.paths, "artifacts": checked.artifacts})
+    checked = validate_outputs({"outputs": outputs, "artifacts": artifacts})
     stage.rename(destination)
 
     details: dict[str, object] = {

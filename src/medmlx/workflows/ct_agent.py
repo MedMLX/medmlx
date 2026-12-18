@@ -14,6 +14,7 @@ from medmlx_core.files import write_atomic
 from medmlx_core.outputs import artifact
 
 from medmlx import provenance, registry
+from medmlx._worker_memory import capture_case_peak
 from medmlx.payloads import JsonValue
 from medmlx.workflows.ct_contracts import (
     Action,
@@ -290,6 +291,8 @@ def execute(
                 {"step": step + 1, "event": "reason_requested", "allowed_calls": list(choices)}
             )
             _write_record(journal, record)
+            # The decoder resets its counter on each turn, including after a tool.
+            capture_case_peak()
             response, details = _answer(
                 reason.run(
                     **ct,
@@ -301,6 +304,7 @@ def execute(
                     max_new_tokens=limits.max_new_tokens,
                 )
             )
+            capture_case_peak()
             history.append({"role": "assistant", "content": response})
             events.append({"step": step + 1, "event": "model_response", "text": response})
             selected: Candidate | None = None

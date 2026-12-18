@@ -20,7 +20,8 @@ from medmlx_core.outputs import Artifact, OutputLabel, artifact, validate_output
 from medmlx_core.timing import measure_stage
 
 from medmlx import dicom_seg, inputs, outputs, registry
-from medmlx.payloads import ImageCheck, ImageGrid, JsonValue, OutputNamesFrom
+from medmlx._worker_memory import run_provider
+from medmlx.payloads import DicomSeries, ImageCheck, ImageGrid, JsonValue, OutputNamesFrom
 
 type SeriesUid = str | dict[str, str] | None
 type SeriesUidInput = str | Mapping[str, str] | None
@@ -359,13 +360,9 @@ def _resolve_model_metadata(
             effective_model_id = reported.strip()
 
     if mask_artifact is not None:
-        assigned = mask_artifact.get("labels")
-        if assigned:
-            return (
-                effective_model_id,
-                {row["value"]: row["name"] for row in assigned},
-                "outputs",
-            )
+        assigned = outputs.artifact_names(mask_artifact)
+        if assigned is not None:
+            return effective_model_id, assigned, "outputs"
 
     for candidate in (effective_model_id, model_id):
         if not candidate:
@@ -623,16 +620,13 @@ def _dicom_provider(
         if target is None:
             return None
         model_id = target
-    try:
-        return registry.get_model(model_id)
-    except LookupError:
-        return None
+    return registry.get_model(model_id) if model_id else None
 
 
 def checkpoint_requirements(
     model_id: str, preparation: dict[str, JsonValue], cases: list[dict[str, JsonValue]],
 ) -> dict[str, str]:
-    """Bind directory inputs to the declarations used for mode and shared-grid checks."""
+    """Bind directory inputs to the acquisitions and modes enforced on replay."""
     declarations: dict[str, str] = {}
     root = Path.cwd()
     for case in cases:
@@ -640,31 +634,41 @@ def checkpoint_requirements(
             continue
         spec = _dicom_provider(model_id, case, preparation)
         if spec and spec.input_requirements and spec.id not in declarations:
-            options = json.loads(spec.input_requirements)
-            if spec.id == "mlx-segment-ctmr" or any(
-                option.get("arguments") or option.get("same_grid") for option in options
-            ):
-                declarations[spec.id] = spec.input_requirements
+            declarations[spec.id] = spec.input_requirements
     return declarations
 
 
-def _apply_dicom_mode(
-    spec: registry.ModelSpec, modality: str | None, arguments: dict[str, JsonValue],
-    *, nested: bool,
+def _validate_acquisitions(
+    model_id: str, arguments: Mapping[str, JsonValue], preparation: Mapping[str, JsonValue] | None,
+    selected: list[tuple[_DirectorySlot, str | None]],
+) -> tuple[dict[_DirectorySlot, DicomSeries], dict[str, JsonValue]]:
+    """Check the whole request before conversion and retain the exact headers for decoding."""
+    spec = _dicom_provider(model_id, arguments, preparation)
+    if spec is None or not spec.input_requirements:
+        return {}, {}
+    supplied = {**(preparation or {}), **arguments}
+    if model_id == "measure":
+        for key in ("preparation_arguments", "model_arguments"):
+            extra = supplied.get(key)
+            if isinstance(extra, dict):
+                supplied.update(extra)
+    checks, reasons, rows, mode = _inspect_inputs(
+        arguments, Path.cwd(), selected, spec=spec, supplied=supplied,
+    )
+    reasons.extend(c["reason"] for c in checks if c["reason"])
+    if reasons:
+        raise ValueError("; ".join(reasons))
+    return rows, mode
+
+
+def validate_case_acquisitions(
+    model_id: str, case: Mapping[str, JsonValue], preparation: Mapping[str, JsonValue],
+    *, series_uid: SeriesUid,
 ) -> None:
-    if spec.input_requirements is None:
-        return
-    options = json.loads(spec.input_requirements)
-    if nested:
-        extra = arguments.get("model_arguments") or {}
-        if isinstance(extra, dict):
-            resolved = inputs.dicom_mode(
-                options, modality, {**arguments, **extra}, model_id=spec.id,
-            )
-            if resolved:
-                arguments["model_arguments"] = {**extra, **resolved}
-    else:
-        arguments.update(inputs.dicom_mode(options, modality, arguments, model_id=spec.id))
+    """Reject a known acquisition mismatch before loading a batch or reusing a receipt."""
+    selected = _select_dicom_slots(case, Path.cwd(), series_uid)
+    if selected:
+        _validate_acquisitions(model_id, case, preparation, selected)
 
 
 def run_with_dicom(
@@ -679,23 +683,18 @@ def run_with_dicom(
     root = Path.cwd()
     selected = _select_dicom_slots(arguments, root, series_uid)
     if not selected:
-        return runner(**arguments)
+        return run_provider(model_id, runner, arguments)
 
-    spec = _dicom_provider(model_id, arguments, preparation)
-    if spec and spec.input_requirements and "image_paths" in arguments:
-        options = json.loads(spec.input_requirements)
-        if inputs.check_channels(options, arguments["image_paths"]):
-            # NIfTI conversion loses the DICOM frame of reference. Check the
-            # selected acquisitions together while their headers are available.
-            checks, reasons = check_dicom_inputs(
-                arguments, root, series_uid=series_uid, same_grid=True,
-            )
-            reasons.extend(c["reason"] for c in checks if c["reason"])
-            if reasons:
-                raise ValueError("; ".join(reasons))
-
+    rows, mode = _validate_acquisitions(model_id, arguments, preparation, selected)
     total_image_inputs = _count_image_inputs(arguments)
     call_arguments = dict(arguments)
+    if mode and model_id == "measure":
+        extra = arguments.get("model_arguments") or {}
+        if not isinstance(extra, dict):
+            raise ValueError("model_arguments must be a mapping")
+        call_arguments["model_arguments"] = {**extra, **mode}
+    else:
+        call_arguments.update(mode)
     converted: list[_ConvertedInput] = []
     source_map: dict[Path, _ConvertedInput] = {}
 
@@ -706,7 +705,12 @@ def run_with_dicom(
                 slot_dir = scratch_root / f"in-{idx}"
                 slot_dir.mkdir()
                 nifti_path = slot_dir / f"{_nifti_stem(slot.folder)}.nii.gz"
-                info = outputs.convert_dicom(slot.folder, nifti_path, series_uid=slot_uid)
+                expected = rows.get(slot)
+                info = outputs.convert_dicom(
+                    slot.folder, nifti_path,
+                    series_uid=expected["series_uid"] if expected else slot_uid,
+                    expected_series=expected,
+                )
                 _replace_slot(call_arguments, slot, nifti_path)
                 converted_input = _ConvertedInput(
                     param=slot.param,
@@ -719,14 +723,10 @@ def run_with_dicom(
                 )
                 converted.append(converted_input)
                 source_map[converted_input.nifti_path] = converted_input
-                if slot.param == "image_path" and spec:
-                    _apply_dicom_mode(
-                        spec, info["modality"], call_arguments, nested=model_id == "measure",
-                    )
 
         token = _ACTIVE_DICOM_SOURCES.set(source_map)
         try:
-            raw_result = runner(**call_arguments)
+            raw_result = run_provider(model_id, runner, call_arguments)
         finally:
             _ACTIVE_DICOM_SOURCES.reset(token)
 
@@ -766,137 +766,96 @@ def check_dicom_inputs(
     if not selected:
         return [], []
 
+    spec = registry.get_model(model_id) if model_id else None
+    checks, reasons, _, _ = _inspect_inputs(
+        arguments, root, selected, spec=spec,
+        supplied=arguments if supplied is None else supplied, same_grid=same_grid,
+    )
+    return checks, reasons
+
+
+def _inspect_inputs(
+    arguments: Mapping[str, object], root: Path, selected: list[tuple[_DirectorySlot, str | None]],
+    *, spec: registry.ModelSpec | None, supplied: Mapping[str, object], same_grid: bool = False,
+) -> tuple[list[ImageCheck], list[str], dict[_DirectorySlot, DicomSeries], dict[str, JsonValue]]:
+    """Inspect only selected series, then check their roles and physical grids together."""
+    from medmlx.dicom_inputs import inspect_series, require_same_patient
+
     checks: list[ImageCheck] = []
     reasons: list[str] = []
-    channel_grids: dict[str, ImageGrid] = {}
-
+    rows: dict[_DirectorySlot, DicomSeries] = {}
+    patient_ids: set[str] = set()
+    mode: dict[str, JsonValue] = {}
+    grids: dict[str, ImageGrid] = {}
     for slot, slot_uid in selected:
+        key = slot.uid_keys[0]
+        entry: ImageCheck = {
+            "parameter": slot.param, "path": slot.folder.as_posix(),
+            "shape": None, "valid": False, "reason": None,
+        }
+        checks.append(entry)
         try:
             uid, files, info, ordered = outputs.select_dicom_series(slot.folder, slot_uid)
-        except (ValueError, OSError, ImportError) as error:
-            checks.append({
-                "parameter": slot.param,
-                "path": slot.folder.as_posix(),
-                "shape": None,
-                "valid": False,
-                "reason": str(error),
-            })
-            continue
-
-        shape: list[int] | None = None
-        spacing: list[float] | None = None
-        grid_error: str | None = None
-        try:
-            from medmlx.dicom_inputs import inspect_series
-
-            row = inspect_series(info, files, ordered.index(uid) + 1)
-            if slot.param == "image_path" and model_id:
-                spec = registry.get_model(model_id)
-                if spec.input_requirements:
-                    inputs.dicom_mode(
-                        json.loads(spec.input_requirements), info["modality"], supplied or {},
-                        model_id=spec.id,
-                    )
-            grid_error = row.get("grid_error")
+            row = inspect_series(info, files, ordered.index(uid) + 1, patient_ids=patient_ids)
+            rows[slot] = row
+            if "grid_error" in row:
+                raise ValueError(row["grid_error"])
             grid = row.get("grid")
             if grid is not None:
-                shape = list(grid["shape"])
+                grids[key] = _lps_grid_to_ras(grid)
+                entry["shape"] = list(grid["shape"])
                 affine = grid["affine_mm"]
                 norms = [
                     math.sqrt(sum(affine[r][axis] ** 2 for r in range(3)))
                     for axis in range(3)
                 ]
                 if all(math.isfinite(val) and val > 0 for val in norms):
-                    spacing = norms
-                if slot.channel is not None:
-                    channel_grids[slot.channel] = _lps_grid_to_ras(grid)
-                elif slot.list_index is not None:
-                    channel_grids[f"[{slot.list_index}]"] = _lps_grid_to_ras(grid)
+                    entry["spacing_mm"] = norms
+            entry["valid"] = True
         except (ValueError, OSError, ImportError) as error:
-            checks.append({
-                "parameter": slot.param,
-                "path": slot.folder.as_posix(),
-                "shape": None,
-                "valid": False,
-                "reason": str(error),
-            })
-            continue
+            entry["reason"] = f"{key}: {error}"
 
-        if grid_error is not None:
-            checks.append({
-                "parameter": slot.param,
-                "path": slot.folder.as_posix(),
-                "shape": None,
-                "valid": False,
-                "reason": grid_error,
-            })
-            continue
+    if not all(c["valid"] for c in checks):
+        return checks, reasons, rows, mode
+    try:
+        if spec and spec.input_requirements:
+            required, mode = inputs.bind_acquisitions(
+                json.loads(spec.input_requirements),
+                {slot.uid_keys[0]: row for slot, row in rows.items()},
+                arguments, supplied, model_id=spec.id,
+            )
+            same_grid = same_grid or required
+        if same_grid:
+            require_same_patient(patient_ids)
+            if len({row["study_uid"] for row in rows.values()}) > 1:
+                from pydicom.uid import UID
 
-        entry: ImageCheck = {
-            "parameter": slot.param,
-            "path": slot.folder.as_posix(),
-            "shape": shape,
-            "valid": True,
-            "reason": None,
-        }
-        if spacing is not None:
-            entry["spacing_mm"] = spacing
-        checks.append(entry)
+                frames = {grid.get("frame_uid", "") for grid in grids.values()}
+                if len(grids) != len(rows) or len(frames) != 1 or not UID(frames.pop()).is_valid:
+                    raise ValueError("Different DICOM studies require a shared FrameOfReferenceUID")
+            _check_grids(arguments, root, grids)
+    except (ImportError, OSError, ValueError) as error:
+        reasons.append(str(error))
+    return checks, reasons, rows, mode
 
-    if same_grid and "image_paths" in arguments:
-        raw_paths = arguments["image_paths"]
-        combined_grids: dict[str, ImageGrid] = dict(channel_grids)
-        expected_count = 0
-        if isinstance(raw_paths, Mapping):
-            from medmlx.grids import nifti_grid
 
-            items = cast(Mapping[object, object], raw_paths)
-            expected_count = len(items)
-            for key, raw in items.items():
-                if (
-                    not isinstance(key, str)
-                    or key in combined_grids
-                    or not isinstance(raw, str | Path)
-                ):
-                    continue
-                candidate = Path(raw).expanduser()
-                path = (
-                    candidate.resolve()
-                    if candidate.is_absolute()
-                    else (root / candidate).resolve()
-                )
-                if path.is_file():
-                    try:
-                        combined_grids[key] = nifti_grid(path)
-                    except (ImportError, ValueError, OSError) as error:
-                        reasons.append(str(error))
-        elif isinstance(raw_paths, list | tuple):
-            from medmlx.grids import nifti_grid
+def _check_grids(
+    arguments: Mapping[str, object], root: Path, grids: dict[str, ImageGrid],
+) -> None:
+    """Compare DICOM frames before conversion, including NIfTI peers in RAS coordinates."""
+    from medmlx.grids import check_paths
 
-            seq = cast(list[object] | tuple[object, ...], raw_paths)
-            expected_count = len(seq)
-            for idx, raw in enumerate(seq):
-                key = f"[{idx}]"
-                if key in combined_grids or not isinstance(raw, str | Path):
-                    continue
-                candidate = Path(raw).expanduser()
-                path = (
-                    candidate.resolve()
-                    if candidate.is_absolute()
-                    else (root / candidate).resolve()
-                )
-                if path.is_file():
-                    try:
-                        combined_grids[key] = nifti_grid(path)
-                    except (ImportError, ValueError, OSError) as error:
-                        reasons.append(str(error))
-
-        if expected_count > 1 and len(combined_grids) == expected_count:
-            from medmlx.grids import require_same
-
-            try:
-                require_same(combined_grids)
-            except ValueError as error:
-                reasons.append(str(error))
-
-    return checks, reasons
+    raw = arguments.get("image_paths")
+    if isinstance(raw, Mapping):
+        paths = cast(Mapping[str, object], raw)
+    elif isinstance(raw, list | tuple):
+        paths = {f"image_paths[{i}]": path for i, path in enumerate(cast(list[object], raw))}
+    else:
+        paths = {key: arguments[key] for key in IMAGE_INPUT_KEYS if arguments.get(key) is not None}
+    peers: dict[str, Path] = {}
+    for key, value in paths.items():
+        if key not in grids:
+            if not isinstance(value, str | Path):
+                raise ValueError(f"Cannot verify grid for {key}")
+            peers[key] = root / Path(value).expanduser()
+    check_paths(peers, known=grids)

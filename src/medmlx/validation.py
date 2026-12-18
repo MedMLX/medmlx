@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import gzip
 import inspect
-import json
 import math
 import os
 import struct
@@ -15,7 +14,7 @@ from typing import cast
 from medmlx_core.declarations import EstimateImage, physical_extent_mm
 from medmlx_core.weights import cached_weights, weights_repo
 
-from medmlx import dicom_run, inputs, memory, registry
+from medmlx import dicom_run, memory, registry
 from medmlx.payloads import (
     ImageCheck,
     JsonValue,
@@ -175,11 +174,6 @@ def check_run_arguments(
                 reasons.append(f"{spec.id}: {child['reason']}")
             check["memory"] = child["memory"]
         values = plan.effective
-        same_grid = False
-        if spec.input_requirements is not None and "image_paths" in values:
-            same_grid = inputs.check_channels(
-                json.loads(spec.input_requirements), values["image_paths"],
-            )
         check["path_checks"] = _check_paths(values, directory)
         check["weights"] = weights_check(spec, values, directory)
         check["image_checks"] = _check_images(
@@ -187,14 +181,14 @@ def check_run_arguments(
         )
         if _inspect_dicom:
             dicom_checks, dicom_reasons = dicom_run.check_dicom_inputs(
-                values, directory, series_uid=resolved_series_uid, same_grid=same_grid,
+                values, directory, series_uid=resolved_series_uid,
                 model_id=spec.id, supplied=runner_args,
             )
             check["image_checks"].extend(dicom_checks)
             if dicom_reasons:
                 reasons.extend(dicom_reasons)
                 check["run_ready"] = False
-        if same_grid:
+        if plan.same_grid:
             from medmlx.grids import check_paths
 
             channels = cast(dict[str, str | Path], values["image_paths"])

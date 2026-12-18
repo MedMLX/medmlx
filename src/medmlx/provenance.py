@@ -67,6 +67,7 @@ def provider(
     for key in (
         "precision", "folds", "backend", "mode", "chunk_size", "patch_size",
         "source_profile", "configuration", "step_fraction", "use_mirroring",
+        "training_labels", "regions_class_order",
     ):
         if key in details:
             effective[key] = _setting(details[key])

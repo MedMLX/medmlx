@@ -1,19 +1,20 @@
-"""Load installed model declarations without importing providers in the supervisor."""
+"""Stream completed declarations so a stalled import cannot hide its siblings."""
 
 import json
 import sys
 from contextlib import redirect_stdout
 
-from medmlx.registry import load_declarations
+from medmlx.registry import load_declaration
 
 
 def main() -> None:
-    """Match the caller's distribution search path and keep provider prints off the wire."""
+    """Keep provider prints off the wire and flush before starting each new import."""
     paths, entries = json.load(sys.stdin)
     sys.path[:] = paths
+    wire = sys.stdout
     with redirect_stdout(sys.stderr):
-        payload = load_declarations(entries)
-    sys.stdout.write(payload)
+        for entry in entries:
+            print(load_declaration(*entry), file=wire, flush=True)
 
 
 if __name__ == "__main__":

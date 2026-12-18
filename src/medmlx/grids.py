@@ -148,11 +148,13 @@ def require_same(grids: Mapping[str, ImageGrid]) -> None:
         raise ValueError(f"Grid mismatch between {reference} and {name}: {', '.join(differences)}")
 
 
-def check_paths(paths: Mapping[str, Path]) -> None:
-    """Compare converted volumes or preflight inputs by their channel names."""
+def check_paths(
+    paths: Mapping[str, Path], *, known: Mapping[str, ImageGrid] | None = None,
+) -> None:
+    """Compare NIfTI channels with each other and any preflight DICOM grids in RAS mm."""
     from nibabel.spatialimages import HeaderDataError
 
-    grids: dict[str, ImageGrid] = {}
+    grids = dict(known or {})
     for channel, path in paths.items():
         try:
             grids[channel] = nifti_grid(path)

@@ -247,6 +247,11 @@ def list_dicom_series(
     return cast(list[DicomSeries], series)
 
 
+def check_dicom_pairing(sources: list[tuple[str, str]]) -> None:
+    """Keep cross-folder patient comparisons in a single bounded parser."""
+    _invoke({"action": "check_pairing", "sources": [list(pair) for pair in sources]})
+
+
 def convert_dicom(
     directory: str | Path, output_path: str | Path, *, series_uid: str | None,
     root: str | Path | None = None, expected_series: DicomSeries | None = None,

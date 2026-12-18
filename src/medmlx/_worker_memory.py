@@ -7,7 +7,8 @@ import resource
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from typing import cast
 
 import psutil
@@ -86,6 +87,51 @@ def capture_case_peak() -> int | None:
     if peak is not None:
         _PEAK_TRACKER.observe(peak)
     return peak
+
+
+def run_provider(
+    model_id: str, runner: Callable[..., object], arguments: Mapping[str, object],
+) -> object:
+    """Observe pre-reset peaks even if a later stage raises and returns no metrics."""
+    module = sys.modules.get(getattr(runner, "__module__", ""))
+    observe = cast(object, getattr(module, "observe_memory_resets", None))
+    if callable(observe):
+        with cast(AbstractContextManager[None], observe(capture_case_peak)):
+            return runner(**arguments)
+    result = runner(**arguments)
+    if model_id == "siam-v4":
+        _capture_siam_peak(result)
+    return result
+
+
+def _capture_siam_peak(result: object) -> None:
+    """Recover SIAM's MLX allocation maximum across per-stage counter resets.
+
+    Only this provider defines the metric as the maximum of these stage bytes.
+    Never infer allocations from arbitrary result fields, estimates or RSS.
+    """
+    if not isinstance(result, Mapping):
+        return
+    details = cast(Mapping[str, object], result).get("details")
+    if not isinstance(details, Mapping):
+        return
+    info = cast(Mapping[str, object], details)
+    stages, metrics = info.get("stages"), info.get("metrics")
+    if not isinstance(stages, list) or not stages or not isinstance(metrics, Mapping):
+        return
+    maximum = cast(Mapping[str, object], metrics).get("peak_memory_bytes")
+    if type(maximum) is not int or not 0 <= maximum <= sys.maxsize:
+        return
+    observed = 0
+    for stage in cast(list[object], stages):
+        if not isinstance(stage, Mapping):
+            return
+        peak = cast(Mapping[str, object], stage).get("peak_memory_bytes")
+        if type(peak) is not int or peak < 0:
+            return
+        observed = max(observed, peak)
+    if maximum == observed:
+        _PEAK_TRACKER.observe(maximum)
 
 
 class WorkerMemory:

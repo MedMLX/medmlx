@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from pydicom.dataset import Dataset
 
 _TAGS = [
-    "StudyInstanceUID", "SeriesInstanceUID", "Modality", "SOPClassUID", "ImageType",
+    "StudyInstanceUID", "SeriesInstanceUID", "PatientID", "Modality", "SOPClassUID", "ImageType",
     "SeriesDescription", "NumberOfFrames", "AcquisitionContrast", "ContrastBolusAgent",
     "ContrastBolusAgentPhase", "ContrastBolusUsageSequence", "RescaleType",
     "MultienergyCTAcquisition", "Units", "RadiopharmaceuticalInformationSequence",
@@ -207,7 +207,15 @@ def _image(header: Dataset) -> ImageInput:
     return image
 
 
-def inspect_series(info: DicomHeader, files: tuple[str, ...], ordinal: int) -> DicomSeries:
+def require_same_patient(patient_ids: set[str]) -> None:
+    """A shared study or frame cannot overrule contradictory subject identifiers."""
+    if len(patient_ids) > 1:
+        raise ValueError("Conflicting DICOM PatientID across channels")
+
+
+def inspect_series(
+    info: DicomHeader, files: tuple[str, ...], ordinal: int, *, patient_ids: set[str] | None = None,
+) -> DicomSeries:
     """Compare acquisition facts across instances without returning patient tags."""
     from pydicom.errors import InvalidDicomError
     from pydicom.filereader import dcmread
@@ -215,6 +223,7 @@ def inspect_series(info: DicomHeader, files: tuple[str, ...], ordinal: int) -> D
     row: DicomSeries = {
         **info, "study_uid": None, "image_input": None, "review": [], "suggested_path": None,
     }
+    patient = ""
     first: ImageInput | None = None
     stack = SliceStack()
     for path in files:
@@ -223,6 +232,13 @@ def inspect_series(info: DicomHeader, files: tuple[str, ...], ordinal: int) -> D
         except InvalidDicomError:
             row["review"].append("Cannot verify DICOM file metadata")
             return row
+        # Compare nonempty IDs in memory only. Never include them in discovery rows or errors.
+        current = str(header.get("PatientID") or "").strip()
+        if current:
+            if patient and current != patient:
+                row["review"].append("Conflicting DICOM PatientID across slices")
+                return row
+            patient = current
         study = _text(header, "StudyInstanceUID")
         if (not study or _text(header, "SeriesInstanceUID") != info["series_uid"]
                 or _text(header, "Modality") != info["modality"]
@@ -247,6 +263,8 @@ def inspect_series(info: DicomHeader, files: tuple[str, ...], ordinal: int) -> D
                 row["grid_error"] = str(error)
     if first is None:
         raise ValueError("DICOM series contains no files")
+    if patient and patient_ids is not None:
+        patient_ids.add(patient)
     row["image_input"] = first
     if "grid_error" not in row:
         try:

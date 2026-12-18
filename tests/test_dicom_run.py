@@ -1044,6 +1044,20 @@ def test_dicom_automatic_modes_and_prompts_reach_runner(
     args: dict[str, JsonValue] = {"image_path": str(ct)}
     assert dicom_run.run_with_dicom(run, args, model_id="automatic") == "CT_BODY"
     assert dicom_run.run_with_dicom(run, args, model_id="brain") is True
+    # Preloading the point decoder does not make an unprompted scan interactive.
+    assert dicom_run.run_with_dicom(
+        run, args, model_id="automatic", preparation={"interactive": True},
+    ) == "CT_BODY"
+    prepared: dict[str, JsonValue] = {
+        "model_id": "automatic", "preparation_arguments": {"interactive": True},
+    }
+    nested = dicom_run.run_with_dicom(dict, args, model_id="measure", preparation=prepared)
+    assert isinstance(nested, dict) and nested["model_arguments"] == {"modality": "CT_BODY"}
+    prompted: dict[str, JsonValue] = {"points": [[3, 2, 1]], "interactive": True}
+    nested = dicom_run.run_with_dicom(
+        dict, {**args, "model_arguments": prompted}, model_id="measure", preparation=prepared,
+    )
+    assert isinstance(nested, dict) and nested["model_arguments"] == prompted
     prompts: list[dict[str, JsonValue]] = [{"classes": "liver"}, {"points": [[3, 2, 1]]}]
     for prompt in prompts:
         assert dicom_run.run_with_dicom(
@@ -1056,3 +1070,151 @@ def test_dicom_automatic_modes_and_prompts_reach_runner(
     assert inputs.dicom_mode(json.loads(json.dumps(modes)), "MR", {"modality": "MRI_BRAIN"}) == {
         "modality": "MRI_BRAIN",
     }
+
+
+def test_quantitative_channels_are_bound_before_conversion(
+    dicom_model_site: Path, tmp_path: Path,
+) -> None:
+    """Do not rematch user slots or infer PET units from a file name or description."""
+    from unittest.mock import patch
+
+    from medmlx import api, dicom_run, outputs
+    from tests.dicom import write_series
+
+    with (dicom_model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+DICOM_MULTI["input_requirements"] = [{"images": {
+    "image_paths.ct": {"modality": "CT", "units": "HU"},
+    "image_paths.pet": {"modality": "PET", "units": "SUV", "tracer": "FDG"},
+}, "same_grid": True}]
+""")
+
+    def pet(
+        number: int, units: str = "GML", tracer: str = "FDG", *, study: int = 1, **tags: object,
+    ) -> Path:
+        agent = Dataset()
+        agent.Radiopharmaceutical = tracer
+        folder = tmp_path / str(number)
+        value = 1144 if units == "BQML" else 3
+        write_series(
+            folder, number, "PT", "FDG PET SUV", study=study, Units=units, **tags,
+            RadiopharmaceuticalInformationSequence=[agent], PixelSpacing=[1, 1],
+            PixelData=np.full((2, 2), value, dtype="<u2").tobytes(),
+        )
+        return folder
+
+    ct, second, copy = tmp_path / "ct", tmp_path / "second", tmp_path / "copy"
+    for folder, number in ((ct, 1), (second, 2), (copy, 1)):
+        write_series(
+            folder, number, "CT", "CT", PixelSpacing=[1, 1],
+            PixelData=np.full((2, 2), 120, dtype="<u2").tobytes(),
+        )
+    valid = pet(3)
+    registered = tmp_path / "registered"
+    write_series(
+        registered, 10, "CT", "CT", FrameOfReferenceUID="1.2.77", PatientID="synthetic-a",
+        PixelSpacing=[1, 1], PixelData=np.full((2, 2), 120, dtype="<u2").tobytes(),
+    )
+    registered_pet = pet(11, study=2, FrameOfReferenceUID="1.2.77", PatientID="synthetic-a")
+    other = pet(12, FrameOfReferenceUID="1.2.77", PatientID="synthetic-b")
+    mixed = pet(13, PatientID="synthetic-a")
+    mixed_slice = mixed / "13-1.dcm"
+    changed = dcmread(mixed_slice)
+    changed.PatientID = "synthetic-b"
+    changed.save_as(mixed_slice)
+    missing_frame = pet(14, study=2)
+    conflict = pet(4)
+    slice_path = conflict / "4-1.dcm"
+    header = dcmread(slice_path)
+    header.Units = "BQML"
+    header.save_as(slice_path)
+    out = tmp_path / "result"
+
+    def run(*, image_paths: dict[str, str], output_dir: str) -> dict[str, float]:
+        return {
+            key: float(cast(nib.Nifti1Image, nib.load(path)).get_fdata().mean())
+            for key, path in image_paths.items()
+        }
+
+    def case(a: Path, b: Path) -> dict[str, JsonValue]:
+        return {"image_paths": {"ct": str(a), "pet": str(b)}, "output_dir": str(out)}
+
+    truncated = tmp_path / "pet.nii.gz"
+    truncated.write_bytes(b"\x1f\x8b\x08")
+    for a, b, reason in (
+        (ct, truncated, "Cannot verify grid for pet"),
+        (ct, second, "pet requires modality PET (found CT)"),
+        (ct, ct, "ct and pet require distinct DICOM series"),
+        (ct, copy, "ct and pet require distinct DICOM series"),
+        (valid, ct, "ct requires modality CT (found PET)"),
+        (ct, pet(5, "BQML"), "pet requires units SUV (found BQML)"),
+        (ct, pet(6, "CNTS"), "pet requires units SUV (found CNTS)"),
+        (ct, pet(7, ""), "pet requires units SUV (unconfirmed)"),
+        (ct, pet(8, tracer="PSMA"), "pet requires tracer FDG"),
+        (ct, pet(9, tracer=""), "PET tracer unconfirmed"),
+        (ct, conflict, "Acquisition metadata differs across instances"),
+        (ct, missing_frame, "Different DICOM studies require a shared FrameOfReferenceUID"),
+        (registered, missing_frame, "Different DICOM studies require a shared FrameOfReferenceUID"),
+        (ct, registered_pet, "Different DICOM studies require a shared FrameOfReferenceUID"),
+        (registered, other, "Conflicting DICOM PatientID"),
+        (ct, mixed, "Conflicting DICOM PatientID"),
+    ):
+        args = case(a, b)
+        with patch.object(outputs, "convert_dicom", side_effect=AssertionError("converted")):
+            check = api.check_run_arguments("dicom-multi", args)
+            assert check["run_ready"] is False and reason in (check["reason"] or "")
+            with pytest.raises(ValueError) as exc:
+                dicom_run.run_with_dicom(run, args, model_id="dicom-multi")
+            assert reason in str(exc.value)
+            with pytest.raises(ValueError) as nested:
+                dicom_run.run_with_dicom(
+                    run, args, model_id="measure", preparation={"model_id": "dicom-multi"},
+                )
+            assert str(nested.value) == str(exc.value)
+            assert "synthetic-" not in str(exc.value) + json.dumps(check)
+    assert not out.exists()
+    for paths in (
+        {"ct": str(ct), "pet": str(valid)}, {"pet": str(valid), "ct": str(ct)},
+        {"pet": str(registered_pet), "ct": str(registered)},
+    ):
+        result = dicom_run.run_with_dicom(
+            run, {"image_paths": {**paths}, "output_dir": str(out)}, model_id="dicom-multi",
+        )
+        assert result == {"ct": 120.0, "pet": 3.0}
+
+
+def test_incomplete_pet_provider_never_recommends_or_runs_unverified_dicom(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from medmlx_core.declarations import InputOption
+
+    from medmlx import dicom_run, inputs, registry
+    from tests.dicom import write_series
+
+    options: list[InputOption] = [{"images": {
+        "image_paths.ct": {"modality": "CT", "units": "HU"},
+        "image_paths.pet": {"modality": "PET"},
+    }, "same_grid": True}]
+    spec = registry.ModelSpec(
+        id="nnunet-autopet2023", label="AutoPET II", task="segmentation", run="test:run",
+        package="nnunet-mlx", version="0.12.0", summary=None, readiness=None,
+        entry_point="test", input_requirements=json.dumps(options),
+    )
+    def lookup(model_id: str) -> registry.ModelSpec:
+        assert model_id == spec.id
+        return spec
+
+    monkeypatch.setattr(registry, "get_model", lookup)
+    write_series(tmp_path, 1, "CT", "CT", PixelSpacing=[1, 1])
+    write_series(tmp_path, 2, "PT", "PET", Units="BQML", PixelSpacing=[1, 1])
+    rows = medmlx.list_dicom_series(tmp_path)
+    _, plans = inputs.dicom_matches(options, inputs.studies(rows), model_id=spec.id)
+    assert plans[0]["input_arguments"] is None
+    assert any("Upgrade nnunet-mlx" in issue for issue in plans[0]["review"])
+    with pytest.raises(ValueError, match="Upgrade nnunet-mlx"):
+        dicom_run.run_with_dicom(
+            dict, {"image_paths": {"ct": str(tmp_path), "pet": str(tmp_path)}},
+            model_id=spec.id, series_uid={"ct": "1.2.1.1", "image_paths.pet": "1.2.1.2"},
+        )
+    paths: dict[str, JsonValue] = {"image_paths": {"ct": "ct.nii", "pet": "suv.nii"}}
+    assert dicom_run.run_with_dicom(dict, paths, model_id=spec.id) == paths

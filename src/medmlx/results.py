@@ -22,16 +22,6 @@ from medmlx.payloads import (
 )
 
 
-def _artifact_names(entry: Artifact) -> dict[int, str] | None:
-    """Return an artifact's label names by value, or None when it assigns none.
-
-    An empty ``labels`` list is a run that named no labels, so it gives an
-    empty mapping rather than None.
-    """
-    assigned = entry.get("labels")
-    return None if assigned is None else {row["value"]: row["name"] for row in assigned}
-
-
 def _declared_names(
     model_id: str | None, labels: Mapping[int, str] | None,
 ) -> tuple[Mapping[int, str] | None, OutputNamesFrom]:
@@ -66,7 +56,7 @@ def _role_output(
         available = ", ".join(sorted(paths)) or "none"
         raise LookupError(f"No output role {role!r}; available roles: {available}")
     entry = artifacts.get(role)
-    names = None if entry is None else _artifact_names(entry)
+    names = None if entry is None else outputs.artifact_names(entry)
     kind = entry["kind"] if entry else None
     return paths[role], names, None if names is None else "outputs", kind
 
@@ -87,7 +77,7 @@ def _job_metadata(
             paths, artifacts = validate_outputs(result)
             file = (jobs.root / Path(path).expanduser()).resolve()
             for role, entry in artifacts.items():
-                names = _artifact_names(entry)
+                names = outputs.artifact_names(entry)
                 candidate = (jobs.root / Path(paths[role]).expanduser()).resolve()
                 if candidate == file:
                     if names is not None:

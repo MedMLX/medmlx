@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import math
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,12 +13,14 @@ from typing import Literal, cast
 
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
-from medmlx_core.outputs import Artifact, OutputLabel, artifact, validate_outputs
+from medmlx_core.outputs import Artifact, artifact, validate_outputs
 
-from medmlx import provenance, registry
+from medmlx import outputs, provenance, registry
+from medmlx._worker_memory import run_provider
+from medmlx.cohort import prepared_runner
 from medmlx.composition import capture_volumes
 from medmlx.payloads import JsonValue
-from medmlx.workflows.measure_presets import PRESETS
+from medmlx.workflows.measure_presets import PRESETS, measurement_model
 from medmlx.workflows.measure_presets import MeasurePreset as MeasurePreset
 from medmlx.workflows.measure_reports import publish_measurements
 
@@ -91,29 +94,6 @@ def _parse_classes(classes: object) -> list[str] | None:
     return names
 
 
-def _parse_labels(labels: object) -> dict[int, str] | None:
-    if labels is None:
-        return None
-    if not isinstance(labels, Mapping):
-        raise ValueError("labels must map integer label values to names")
-    parsed: dict[int, str] = {}
-    for key, name in cast(Mapping[object, object], labels).items():
-        if (
-            isinstance(key, bool)
-            or not isinstance(key, int | str)
-            or (isinstance(key, int) and key < 0)
-            or (isinstance(key, str) and (not key.isascii() or not key.isdigit()))
-        ):
-            raise ValueError("labels keys must be non-negative integers")
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError("labels names must be non-empty strings")
-        value = int(key)
-        if value in parsed:
-            raise ValueError(f"Duplicate integer label key {value}")
-        parsed[value] = name.strip()
-    return parsed
-
-
 def _parse_optional_float(
     name: str, value: object, *, minimum: float, maximum: float | None = None, hint: str = "",
 ) -> float | None:
@@ -170,7 +150,7 @@ def _resolve_segmentation_call(
     mode: SegmentationMode | None,
     model_arguments: dict[str, JsonValue],
     output_dir: str | Path,
-    resident_runner: Callable[..., object] | None = None,
+    preparation: dict[str, JsonValue] | None,
 ) -> registry.ProviderCall:
     """Build and bind runner arguments for the selected segmentation model."""
     spec = registry.get_model(target_model_id)
@@ -178,9 +158,8 @@ def _resolve_segmentation_call(
         raise ValueError(
             f"{target_model_id!r} has task {spec.task!r}; measure requires a segmentation model"
         )
-    runner = registry.resolve(spec.run) if resident_runner is None else resident_runner
-    sig = inspect.signature(runner)
-    params = sig.parameters
+    runner = registry.resolve(spec.run)
+    params = inspect.signature(runner).parameters
 
     call_args: dict[str, JsonValue] = {
         **model_arguments,
@@ -192,7 +171,7 @@ def _resolve_segmentation_call(
         call_args["image_paths"] = {
             str(channel): str(path) for channel, path in image_paths.items()
         }
-    if weights_path is not None and resident_runner is None:
+    if weights_path is not None and preparation is None:
         call_args["weights_path"] = str(weights_path)
 
     # TotalSegmentator accepts either a cropped subset or a class filter.
@@ -219,17 +198,11 @@ def _resolve_segmentation_call(
             raise ValueError(f"{target_model_id} does not support the mode argument")
         call_args["mode"] = mode
 
-    bound_args = (
-        registry.bound_arguments(spec, runner, call_args)
-        if resident_runner is None
-        else call_args
-    )
     try:
-        if resident_runner is None:
-            return registry.ProviderCall.bind(spec, runner, bound_args)
-        bound = sig.bind(**bound_args)
-        bound.apply_defaults()
-        return registry.ProviderCall(spec, bound_args, dict(bound.arguments))
+        if preparation is not None:
+            return registry.bind_prepared(spec, preparation, call_args)
+        bound = registry.bound_arguments(spec, runner, call_args)
+        return registry.ProviderCall.bind(spec, runner, bound)
     except TypeError as error:
         raise ValueError(
             f"Invalid segmentation arguments for {target_model_id}: {error}"
@@ -263,53 +236,9 @@ def validate_arguments(
     per_component: bool = False,
     preview: bool = True,
     mode: Literal["standard", "fast", "coarse"] | None = None,
+    _preparation: dict[str, JsonValue] | None = None,
 ) -> registry.ProviderCall | None:
     """Return the selected segmentation call, or None for an existing mask."""
-    return _validate_invocation(
-        output_dir=output_dir,
-        image_path=image_path,
-        image_paths=image_paths,
-        intensity_channel=intensity_channel,
-        seg_channel=seg_channel,
-        mask_path=mask_path,
-        preset=preset,
-        model_id=model_id,
-        classes=classes,
-        weights_path=weights_path,
-        model_arguments=model_arguments,
-        labels=labels,
-        case_id=case_id,
-        psa=psa,
-        height_cm=height_cm,
-        per_component=per_component,
-        preview=preview,
-        mode=mode,
-        resident_runner=None,
-    )
-
-
-def _validate_invocation(
-    *,
-    output_dir: str | Path,
-    image_path: str | Path | None,
-    image_paths: dict[str, str | Path] | None,
-    intensity_channel: str | None,
-    seg_channel: str | None,
-    mask_path: str | Path | None,
-    preset: MeasurePreset | None,
-    model_id: str | None,
-    classes: str | list[str] | None,
-    weights_path: str | Path | None,
-    model_arguments: dict[str, JsonValue] | None,
-    labels: dict[str, str] | None,
-    case_id: str | None,
-    psa: float | None,
-    height_cm: float | None,
-    per_component: bool,
-    preview: bool,
-    mode: SegmentationMode | None,
-    resident_runner: tuple[registry.ModelSpec, Callable[..., object]] | None,
-) -> registry.ProviderCall | None:
     _require_nonempty_path("output_dir", output_dir)
     for key, channel in (("intensity_channel", intensity_channel), ("seg_channel", seg_channel)):
         if channel is not None and (not image_paths or channel not in image_paths):
@@ -327,7 +256,7 @@ def _validate_invocation(
         raise ValueError(f"mode must be one of: {', '.join(sorted(_MODES))}")
 
     parsed_classes = _parse_classes(classes)
-    _parse_labels(labels)
+    overrides = registry.label_map(labels)
     parsed_psa = _parse_optional_float("psa", psa, minimum=0.0, hint="ng/mL")
     parsed_height = _parse_optional_float(
         "height_cm", height_cm, minimum=30.0, maximum=300.0,
@@ -338,6 +267,15 @@ def _validate_invocation(
     if parsed_height is not None and parsed_preset != "kidneys":
         raise ValueError("height_cm requires preset='kidneys'")
     parsed_model_args = _parse_model_arguments(model_arguments, reserved=_RESERVED_MODEL_ARGS)
+
+    if (
+        model_id == "nnunet-kits2021" and parsed_preset == "kidneys" and 3 not in overrides
+        and registry.get_model(model_id).label_names().get(3) == "cyst"
+    ):
+        raise InvalidInputError(
+            "KiTS21 does not identify the organ for label 3. Upgrade nnunet-mlx or "
+            "supply labels for the exported values."
+        )
 
     if mask_path is not None:
         _require_nonempty_path("mask_path", mask_path)
@@ -381,11 +319,6 @@ def _validate_invocation(
         raise ValueError(
             "Specify preset or model_id to segment an image, or pass mask_path for an existing mask"
         )
-    resident = (
-        resident_runner[1]
-        if resident_runner is not None and resident_runner[0].id == target_model_id
-        else None
-    )
     return _resolve_segmentation_call(
         target_model_id,
         preset=parsed_preset,
@@ -397,7 +330,7 @@ def _validate_invocation(
         mode=mode,
         model_arguments=parsed_model_args,
         output_dir=output_dir,
-        resident_runner=resident,
+        preparation=_preparation,
     )
 
 
@@ -406,8 +339,9 @@ def _extract_mask_output(
     spec: registry.ModelSpec,
     image_path: str | Path | None,
     image_paths: Mapping[str, str | Path] | None,
-    *, intensity_channel: str | None = None, seg_channel: str | None = None,
-) -> tuple[Path, Artifact, dict[int, str], Path | None]:
+    *, overrides: Mapping[int, str] | None = None,
+    intensity_channel: str | None = None, seg_channel: str | None = None,
+) -> tuple[Path, Artifact, dict[int, str], str | None, Path | None]:
     if not isinstance(seg_result, Mapping):
         raise ModelExecutionError(f"{spec.id} did not return a result mapping")
     paths, artifacts = validate_outputs(cast(Mapping[str, object], seg_result))
@@ -429,11 +363,35 @@ def _extract_mask_output(
         coordinate_space="image_physical",
         labels=[{"value": value, "name": name} for value, name in spec.label_names().items()],
     )
-    label_names: dict[int, str] = dict(spec.label_names())
-    assigned = mask_artifact.get("labels")
-    if assigned is not None:
-        label_names = {row["value"]: row["name"] for row in assigned}
+    label_names = outputs.artifact_names(mask_artifact)
+    if mask_artifact["kind"] not in {"label_map", "binary_mask"}:
+        raise ModelExecutionError(f"{spec.id} returned a non-mask artifact for {role!r}")
+    if label_names is None:
+        label_names = spec.label_names()
+    overrides = overrides or {}
+    details = cast(Mapping[str, object], seg_result).get("details")
+    # Older fixed-label providers returned training regions as exported names.
+    # Other runners (including custom nnU-Net folders) can assign labels per case.
+    if spec.package == "nnunet-mlx" and (
+        (isinstance(details, Mapping) and "training_labels" in details)
+        or spec.id in {"nnunet-kits2021", "nnunet-kits2023", "nnunet-hepaticvessel",
+                       "nnunet-lld-mmri"}
+    ):
+        declared = spec.label_names()
+        for key in (declared.keys() | label_names.keys()) - overrides.keys() - {0}:
+            if declared.get(key) != label_names.get(key):
+                raise InvalidInputError(
+                    f"{spec.id} returned {label_names.get(key)!r} for label {key}, "
+                    f"declared as {declared.get(key)!r}. Upgrade nnunet-mlx or supply labels."
+                )
+    if overrides:
+        label_names.update(overrides)
+        mask_artifact = mask_artifact.copy()
+        mask_artifact["labels"] = [
+            {"value": value, "name": name} for value, name in sorted(label_names.items())
+        ]
 
+    registered_role: str | None = None
     ref_image: Path | None = None
     grid = mask_artifact.get("grid_of")
     if image_paths:
@@ -467,8 +425,9 @@ def _extract_mask_output(
             if len(registered) > 1:
                 raise InvalidInputError("Multiple registered images for the measurement mask")
             if registered:
-                ref_image = Path(paths[registered[0]]).expanduser()
-    return mask_path, mask_artifact, label_names, ref_image
+                registered_role = registered[0]
+                ref_image = Path(paths[registered_role]).expanduser()
+    return mask_path, mask_artifact, label_names, registered_role, ref_image
 
 
 def _execute(
@@ -491,11 +450,10 @@ def _execute(
     per_component: bool,
     preview: bool,
     mode: SegmentationMode | None,
-    preparation: Mapping[str, JsonValue] | None = None,
-    prepared_weights: str | Path | None = None,
-    loaded_runner: tuple[registry.ModelSpec, Callable[..., object]] | None = None,
+    preparation: dict[str, JsonValue] | None = None,
+    load: Callable[[], Callable[..., object]] | None = None,
 ) -> dict[str, object]:
-    call = _validate_invocation(
+    call = validate_arguments(
         output_dir=output_dir,
         image_path=image_path,
         image_paths=image_paths,
@@ -514,10 +472,10 @@ def _execute(
         per_component=per_component,
         preview=preview,
         mode=mode,
-        resident_runner=loaded_runner,
+        _preparation=preparation,
     )
     parsed_preset = _parse_preset(preset)
-    parsed_labels = _parse_labels(labels)
+    parsed_labels = registry.label_map(labels)
     parsed_psa = _parse_optional_float("psa", psa, minimum=0.0)
     parsed_height = _parse_optional_float("height_cm", height_cm, minimum=30.0, maximum=300.0)
     identifier = (
@@ -531,7 +489,7 @@ def _execute(
         scans = [image_path] if image_path is not None else list((image_paths or {}).values())
         for scan_path in scans:
             path = Path(scan_path).expanduser()
-            if path.is_file() and path.name.lower().endswith((".nii", ".nii.gz")):
+            if path.name.lower().endswith((".nii", ".nii.gz")):
                 try:
                     open_nifti(path, measurement=True)
                 except ValueError as error:
@@ -552,8 +510,7 @@ def _execute(
             label_names: dict[int, str] = {}
             if model_id is not None:
                 label_names.update(registry.get_model(model_id).label_names())
-            if parsed_labels is not None:
-                label_names.update(parsed_labels)
+            label_names.update(parsed_labels)
             return publish_measurements(
                 stage=stage,
                 destination=destination,
@@ -572,45 +529,20 @@ def _execute(
 
         assert call is not None
         spec = call.spec
-        if loaded_runner is not None:
-            registry.validate_prepared(spec, preparation or {}, call.arguments)
         bound_args = {**call.arguments, "output_dir": str(stage / "_seg")}
-        runner = (
-            loaded_runner[1] if loaded_runner and loaded_runner[0].id == spec.id
-            else registry.resolve(spec.run)
-        )
+        runner = load() if load else registry.resolve(spec.run)
         with capture_volumes(spec) as volumes:
-            seg_result = runner(**bound_args)
+            seg_result = run_provider(spec.id, runner, bound_args)
 
-        seg_mask_path, mask_artifact, label_names, ref_image = _extract_mask_output(
-            seg_result, spec, image_path, image_paths,
+        mask, mask_artifact, label_names, registered_role, ref_image = _extract_mask_output(
+            seg_result, spec, image_path, image_paths, overrides=parsed_labels,
             intensity_channel=intensity_channel, seg_channel=seg_channel,
         )
         source_image = Path(image_path).expanduser() if image_path is not None else ref_image
-        registered_role: str | None = None
-        if ref_image is not None and ref_image != source_image:
-            paths, _ = validate_outputs(cast(Mapping[str, object], seg_result))
-            registered_role = next(k for k, v in paths.items() if Path(v).expanduser() == ref_image)
         grid = mask_artifact.get("grid_of")
         if image_paths and grid:
             seg_channel = grid.removeprefix("image_paths.")
             intensity_channel = intensity_channel or seg_channel
-        if parsed_labels is not None:
-            label_names.update(parsed_labels)
-        out_labels: list[OutputLabel] = [
-            {"value": value, "name": name} for value, name in sorted(label_names.items())
-        ]
-        if out_labels:
-            updated_artifact: Artifact = {
-                "kind": mask_artifact["kind"],
-                "coordinate_space": mask_artifact["coordinate_space"],
-                "labels": out_labels,
-            }
-            if "grid_of" in mask_artifact:
-                updated_artifact["grid_of"] = mask_artifact["grid_of"]
-            if "units" in mask_artifact:
-                updated_artifact["units"] = mask_artifact["units"]
-            mask_artifact = updated_artifact
 
         return publish_measurements(
             stage=stage,
@@ -618,17 +550,17 @@ def _execute(
             case_id=identifier,
             preset=parsed_preset,
             model_id=spec.id,
-            mask_path=seg_mask_path,
+            mask_path=mask,
             image_path=ref_image,
             source_image=source_image, registered_role=registered_role,
             intensity_channel=intensity_channel, seg_channel=seg_channel,
             seg_image=Path(image_paths[seg_channel]) if image_paths and seg_channel else None,
             label_names=label_names,
-            segmented_mask=(seg_mask_path, mask_artifact),
+            segmented_mask=(mask, mask_artifact),
             providers={spec.id: provenance.provider(
                 spec.package, spec.version,
-                {**(preparation or {}), **provenance.parameters(bound_args, runner)},
-                weights_path=prepared_weights or weights_path, result=seg_result,
+                provenance.parameters(call.effective),
+                weights_path=weights_path, result=seg_result,
             )},
             volumes=volumes,
             psa=parsed_psa,
@@ -733,51 +665,65 @@ class MeasureSession:
         weights_path: str | Path | None = None,
         preparation_arguments: dict[str, JsonValue] | None = None,
     ) -> None:
-        self._preset = _parse_preset(preset)
+        self._preset: MeasurePreset | None = _parse_preset(preset)
         self._explicit_model_id = model_id
         self._weights_path = weights_path
-        self._preparation: dict[str, JsonValue] = {}
         self._closed = False
-        self._loaded_object: object | None = None
-        self._loaded_runner: tuple[registry.ModelSpec, Callable[..., object]] | None = None
-
-        prep_args = _parse_model_arguments(
+        self._resources = ExitStack()
+        self._runner: Callable[..., object] | None = None
+        self._options = _parse_model_arguments(
             preparation_arguments, reserved=frozenset({"weights_path", "model"}),
         )
-        target_model_id = (
-            model_id
-            if model_id is not None
-            else (PRESETS[self._preset].default_model if self._preset is not None else None)
-        )
-        if target_model_id is None:
-            if weights_path is not None or prep_args:
-                raise ValueError(
-                    "weights_path and preparation_arguments require preset or model_id"
-                )
-            return
+        self._target = measurement_model({"preset": self._preset, "model_id": model_id}, {})
+        if self._target is None and (weights_path is not None or self._options):
+            raise ValueError("weights_path and preparation_arguments require preset or model_id")
 
-        spec = registry.get_model(target_model_id)
-        if spec.task != "segmentation":
-            raise ValueError(
-                f"{target_model_id!r} has task {spec.task!r}; measure requires a segmentation model"
+    def _case(
+        self, preset: MeasurePreset | None, model_id: str | None, mask_path: str | Path | None,
+    ) -> tuple[MeasurePreset | None, str | None, str | Path | None, dict[str, JsonValue] | None]:
+        """Use the same defaults and fixed model identity before launch and in the worker."""
+        preset = self._preset if preset is None else _parse_preset(preset)
+        model_id = self._explicit_model_id if model_id is None else model_id
+        if mask_path is not None or self._target is None:
+            return preset, model_id, None, None
+
+        target = measurement_model({"preset": preset, "model_id": model_id}, {})
+        if target != self._target:
+            raise ValueError(f"Session for {self._target!r} cannot switch to {target!r}")
+        spec = registry.get_model(self._target)
+        if spec.cohort is None:
+            if self._options:
+                raise ValueError(f"{target} does not support cohort preparation_arguments")
+            return preset, model_id, self._weights_path, None
+        options = dict(self._options)
+        if self._weights_path is not None:
+            options["weights_path"] = str(self._weights_path)
+        bound = registry.bound_arguments(spec, registry.resolve(spec.cohort), options)
+        return preset, model_id, self._weights_path, bound
+
+    def _load(self, preparation: dict[str, JsonValue]) -> Callable[..., object]:
+        """Open the shared provider context once, after all scan checks have passed."""
+        if self._runner is None:
+            assert self._target is not None
+            spec = registry.get_model(self._target)
+            assert spec.cohort is not None
+            self._runner = self._resources.enter_context(
+                prepared_runner(spec.cohort, registry.operation(spec), preparation)
             )
-        if spec.cohort is not None:
-            loader = registry.resolve(spec.cohort)
-            loader_args: dict[str, JsonValue] = dict(prep_args)
-            if weights_path is not None:
-                loader_args["weights_path"] = str(weights_path)
-            bound_prep = registry.bound_arguments(spec, loader, loader_args)
-            inspect.signature(loader).bind(**bound_prep)
-            self._preparation = provenance.parameters(bound_prep, loader)
-            loaded = loader(**bound_prep)
-            operation_name = registry.operation(spec)
-            runner = cast(Callable[..., object], getattr(loaded, operation_name))
-            self._loaded_object = loaded
-            self._loaded_runner = (spec, runner)
-        elif prep_args:
-            raise ValueError(
-                f"{target_model_id} does not support cohort preparation_arguments"
+        return self._runner
+
+    @classmethod
+    def validate_prepared(
+        cls, preparation: Mapping[str, JsonValue], case: Mapping[str, JsonValue],
+    ) -> None:
+        """Check a measurement case with its segmenter configuration before launch."""
+        setup = inspect.signature(cls).bind(**preparation)
+        with cls(**setup.arguments) as session:
+            args = inspect.signature(session.run).bind(**case).arguments
+            args["preset"], args["model_id"], args["weights_path"], options = session._case(
+                args.get("preset"), args.get("model_id"), args.get("mask_path"),
             )
+            validate_arguments(**args, _preparation=options)
 
     def run(
         self,
@@ -805,23 +751,7 @@ class MeasureSession:
         """Measure one case using the session's resident segmentation model when loaded."""
         if self._closed:
             raise RuntimeError("MeasureSession is closed")
-        effective_preset = _parse_preset(self._preset if preset is None else preset)
-        effective_model_id = self._explicit_model_id if model_id is None else model_id
-        if self._loaded_runner is not None and mask_path is None:
-            effective_target = (
-                effective_model_id
-                if effective_model_id is not None
-                else (
-                    PRESETS[effective_preset].default_model
-                    if effective_preset is not None
-                    else None
-                )
-            )
-            if effective_target is not None and effective_target != self._loaded_runner[0].id:
-                raise ValueError(
-                    f"Session loaded {self._loaded_runner[0].id!r}; cannot switch to "
-                    f"{effective_target!r} per case"
-                )
+        preset, model_id, weights_path, preparation = self._case(preset, model_id, mask_path)
         return _execute(
             output_dir=output_dir,
             image_path=image_path,
@@ -829,13 +759,10 @@ class MeasureSession:
             intensity_channel=intensity_channel,
             seg_channel=seg_channel,
             mask_path=mask_path,
-            preset=effective_preset,
-            model_id=effective_model_id,
+            preset=preset,
+            model_id=model_id,
             classes=classes,
-            weights_path=(
-                None if (mask_path is not None or self._loaded_runner is not None)
-                else self._weights_path
-            ),
+            weights_path=weights_path,
             model_arguments=model_arguments,
             labels=labels,
             case_id=case_id,
@@ -844,9 +771,8 @@ class MeasureSession:
             per_component=per_component,
             preview=preview,
             mode=mode,
-            preparation=self._preparation,
-            prepared_weights=self._weights_path,
-            loaded_runner=self._loaded_runner,
+            preparation=preparation,
+            load=(lambda: self._load(preparation)) if preparation is not None else None,
         )
 
     def close(self) -> None:
@@ -854,13 +780,8 @@ class MeasureSession:
         if self._closed:
             return
         self._closed = True
-        loaded = self._loaded_object
-        self._loaded_object = None
-        self._loaded_runner = None
-        if loaded is not None:
-            close_fn = cast(Callable[[], None] | None, getattr(loaded, "close", None))
-            if callable(close_fn):
-                close_fn()
+        self._runner = None
+        self._resources.close()
 
     def __enter__(self) -> MeasureSession:
         return self
@@ -880,8 +801,8 @@ def load_model(
 ) -> MeasureSession:
     """Prepare a reusable measurement session for a cohort or interactive MedMLX session.
 
-    Supply ``preset`` or ``model_id`` to load the underlying segmentation model once
-    across all cases, or omit both to batch-measure existing NIfTI masks.
+    Supply ``preset`` or ``model_id`` to load the segmenter on the first scan and reuse
+    it across cases. Existing masks never trigger model loading.
     """
     return MeasureSession(
         preset=preset,

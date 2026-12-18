@@ -107,6 +107,9 @@ def _run(request: dict[str, JsonValue]) -> object:
         )
     if action == "list_dicom":
         return {"series": outputs.list_dicom_series(_string(request, "directory"), root=root)}
+    if action == "check_pairing":
+        outputs.check_dicom_pairing(cast(list[tuple[str, str]], request["sources"]))
+        return {}
     if action == "convert_dicom":
         return outputs.convert_dicom(
             _string(request, "directory"), _string(request, "output_path"),

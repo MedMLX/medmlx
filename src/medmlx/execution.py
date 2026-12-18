@@ -308,14 +308,14 @@ def start_cohort_job(
             registry.case_arguments(case, case_params),
             declared_params=case_params,
         )
-        if case_sig is not None:
-            try:
+        try:
+            if case_sig is not None:
                 case_sig.bind(**case_args)
-                registry.validate_prepared(spec, preparation, case_args)
-            except TypeError as error:
-                raise ValueError(
-                    f"Invalid arguments for {model_id} case {index}: {error}"
-                ) from error
+            registry.validate_prepared(spec, preparation, case_args)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"Invalid arguments for {model_id} case {index}: {error}"
+            ) from error
     arguments["cases"] = [dict(case) for case in cases]
     arguments["model_id"] = spec.id
     arguments["version"] = spec.version

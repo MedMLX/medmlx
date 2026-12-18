@@ -6,7 +6,7 @@ import inspect
 import json
 from collections import Counter, defaultdict
 from collections.abc import Generator
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -71,9 +71,26 @@ def _inventory(
     return studies
 
 
+def _case_folders(
+    stack: ExitStack, selection: _Selection, restricted: RestrictedRoot | None, supervised: bool,
+) -> dict[Path, Path]:
+    """Compare selected channels on the same restricted snapshots used for conversion."""
+    folders = {
+        path: stack.enter_context(_folder(path, restricted))
+        for path in dict.fromkeys(source.folder for source in selection.sources.values())
+    }
+    if selection.option.get("same_grid") and len(selection.sources) > 1:
+        parser = output_runner if supervised else outputs
+        parser.check_dicom_pairing([
+            (str(folders[source.folder]), source.row["series_uid"])
+            for source in selection.sources.values()
+        ])
+    return folders
+
+
 def _select(
     spec: registry.ModelSpec, options: list[InputOption], study: StudyPlan, sources: list[_Source],
-    duplicates: set[str],
+    duplicates: set[str], *, restricted: RestrictedRoot | None = None, supervised: bool = False,
 ) -> _Selection | None:
     from medmlx.grids import require_same
 
@@ -135,8 +152,18 @@ def _select(
     except TypeError as error:
         study["reasons"].append(f"Additional runner requirements: {error}")
         return None
+    selection = _Selection(study, option, chosen)
+    if option.get("same_grid") and len(chosen) > 1:
+        try:
+            with ExitStack() as stack:
+                _case_folders(stack, selection, restricted, supervised)
+        except (RestrictedPathError, output_runner.OutputBusyError):
+            raise
+        except (ValueError, OSError, RuntimeError) as error:
+            study["reasons"].append(str(error))
+            return None
     study["status"] = "ready"
-    return _Selection(study, option, chosen)
+    return selection
 
 
 def _convert(
@@ -148,18 +175,14 @@ def _convert(
 
     convert = output_runner.convert_dicom if supervised else outputs.convert_dicom
     case_id = selection.study["case_id"]
-    grouped: dict[Path, list[tuple[str, _Source]]] = defaultdict(list)
-    for key, source in selection.sources.items():
-        grouped[source.folder].append((key, source))
-    with TemporaryDirectory(prefix=".case-", dir=stage) as work:
+    with TemporaryDirectory(prefix=".case-", dir=stage) as work, ExitStack() as stack:
         files: dict[str, Path] = {}
-        for path, channels in grouped.items():
-            with _folder(path, restricted) as folder:
-                for key, source in channels:
-                    uid = source.row["series_uid"]
-                    file = Path(work) / f"image-{len(files) + 1}.nii.gz"
-                    convert(folder, file, series_uid=uid, expected_series=source.row)
-                    files[key] = file
+        folders = _case_folders(stack, selection, restricted, supervised)
+        for key, source in selection.sources.items():
+            uid = source.row["series_uid"]
+            file = Path(work) / f"image-{len(files) + 1}.nii.gz"
+            convert(folders[source.folder], file, series_uid=uid, expected_series=source.row)
+            files[key] = file
         if selection.option.get("same_grid"):
             check_paths(files)
         Path(work).rename(stage / case_id)
@@ -230,7 +253,10 @@ def plan(
             "candidates": {}, "missing": [], "reasons": [],
         }
         report["studies"].append(study)
-        selection = _select(spec, options, study, groups[uid], duplicates)
+        selection = _select(
+            spec, options, study, groups[uid], duplicates,
+            restricted=restricted, supervised=supervised,
+        )
         if selection:
             selected.append(selection)
     if output_dir is not None and selected:

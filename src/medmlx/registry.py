@@ -64,7 +64,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from importlib.metadata import EntryPoint, entry_points
 from typing import cast, get_origin
 
@@ -173,6 +173,7 @@ class ProviderCall:
     arguments: dict[str, JsonValue]
     effective: dict[str, object]
     nested: ProviderCall | None = None
+    same_grid: bool = False
 
     @classmethod
     def bind(
@@ -185,38 +186,80 @@ class ProviderCall:
         validate_options(runner, bound)
         bound.apply_defaults()
         values = dict(bound.arguments)
+        same_grid = False
+        if spec.input_requirements and values.get("image_paths") is not None:
+            same_grid = inputs.check_channels(
+                json.loads(spec.input_requirements), values["image_paths"],
+            )
         nested = None
         if spec.validate_arguments:
             checked = resolve(spec.validate_arguments)(**values)
             if isinstance(checked, ProviderCall):
                 nested = checked
-        return cls(spec, arguments, values, nested)
+        return cls(spec, arguments, values, nested, same_grid)
 
 
 def validate_prepared(
     spec: ModelSpec, preparation: Mapping[str, JsonValue], case: Mapping[str, JsonValue],
 ) -> None:
-    """Apply a provider's pure check to the matching preparation and case options."""
-    if not spec.validate_arguments:
-        return
+    """Validate the call the prepared provider will actually execute."""
+    if spec.id == "measure":
+        from medmlx.workflows.measure import MeasureSession
+
+        MeasureSession.validate_prepared(preparation, case)
+    elif spec.validate_arguments or (spec.input_requirements and "image_paths" in case):
+        bind_prepared(spec, preparation, dict(case))
+
+
+def bind_prepared(
+    spec: ModelSpec, preparation: Mapping[str, JsonValue], case: dict[str, JsonValue],
+) -> ProviderCall:
+    """Validate the effective direct call while dispatching only the case keywords.
+
+    Case options include their own defaults (for example VISTA's interactive
+    mode). A None default on a shared option inherits its prepared value, as
+    in SIAM's regroup_regions.
+    """
+    from medmlx.arguments import validate_options
+
+    if spec.cohort is None:
+        raise ValueError(f"{spec.id} does not declare a prepared cohort adapter")
+    loader = resolve(spec.cohort)
+    options = dict(preparation)
+    if binds_model(loader):
+        options.setdefault(MODEL_ARGUMENT, spec.id)
+        if options[MODEL_ARGUMENT] != spec.id:
+            raise ValueError(f"{spec.id} sets model itself; remove the model argument")
+    bound = inspect.signature(loader).bind(**options)
+    validate_options(loader, bound)
+    bound.apply_defaults()
+    values = dict(bound.arguments)
+    signature = case_signature(spec)
+    if signature is not None:
+        operation = signature.bind(**case)
+        operation.apply_defaults()
+        for name, value in operation.arguments.items():
+            if value is not None or signature.parameters[name].default is not None:
+                values[name] = value
+    else:
+        values.update(case)
+
     runner = resolve(spec.run)
     params = inspect.signature(runner).parameters
     combined = {
-        k: v for k, v in {**preparation, **case}.items()
-        if k in params and k != MODEL_ARGUMENT
+        name: cast(JsonValue, value) for name, value in values.items()
+        if name in params and name != MODEL_ARGUMENT
     }
-    if spec.id == "measure" and case.get("mask_path") is not None:
-        combined.pop("weights_path", None)
     arguments = bound_arguments(spec, runner, combined)
-    # Some prepared adapters replace a required one-shot input with resident state.
-    # In that case the adapter owns the operation's validation.
+    # A resident adapter may replace a required one-shot input with internal state.
     if any(
         param.default is inspect.Parameter.empty and name not in arguments
         and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
         for name, param in params.items()
     ):
-        return
-    ProviderCall.bind(spec, runner, arguments)
+        return ProviderCall(spec, case, values)
+    checked = ProviderCall.bind(spec, runner, arguments)
+    return replace(checked, arguments=case, effective={**values, **checked.effective})
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,62 +343,104 @@ def _discovery_cache_key() -> _DiscoveryKey:
     return tuple(stamps)
 
 
-def _probe(entries: list[_DeclarationEntry], timeout: float) -> str:
-    response = subprocess.run(
-        [sys.executable, "-I", "-m", "medmlx._declarations"],
-        input=json.dumps([sys.path, entries]), capture_output=True, text=True, timeout=timeout,
-        check=True,
-    )
-    if not response.stdout.strip():
-        raise subprocess.CalledProcessError(0, response.args)
-    return response.stdout
+def _probe(entries: list[_DeclarationEntry], timeout: float) -> tuple[str, str | None]:
+    """Keep complete records even when subprocess.run kills and reaps a stalled child."""
+    try:
+        response = subprocess.run(
+            [sys.executable, "-I", "-m", "medmlx._declarations"],
+            input=json.dumps([sys.path, entries]), capture_output=True, text=True,
+            timeout=timeout, check=True, errors="replace",
+        )
+    except subprocess.TimeoutExpired as error:
+        # TimeoutExpired preserves bytes even in text mode. A partial final line
+        # belongs to the interrupted import, never to the next provider.
+        return (error.stdout or b"").decode(errors="replace"), "Declaration probe timed out"
+    except subprocess.CalledProcessError as error:
+        return error.stdout or "", f"Declaration probe exited with code {error.returncode}"
+    return response.stdout, None
 
 
-def _isolated_declarations(
-    entries: list[_DeclarationEntry],
-) -> tuple[str, list[DiscoveryError]]:
-    """Bisect an abnormal exit, then check all survivors together for duplicate IDs."""
+def _declaration(line: str, label: str) -> tuple[ModelSpec | str, str]:
+    """Restore a single provider's frozen fields across the private JSON boundary."""
+    entry, fields, unknown = json.loads(line)
+    if entry != label or not isinstance(unknown, list):
+        raise ValueError("Mismatched declaration record")
+    if isinstance(fields, str):
+        return fields, ""
+    if fields["entry_point"] != label or not isinstance(fields["id"], str):
+        raise ValueError("Mismatched declaration identity")
+    for key in ("labels", "weights_from"):
+        fields[key] = tuple((k, v) for k, v in fields[key])
+    names = ", ".join(cast(list[str], unknown))
+    return ModelSpec(**fields), f"Ignored unknown field(s): {names}" if names else ""
+
+
+def load_declaration(name: str, value: str, package: str | None, version: str | None) -> str:
+    """Import one declaration in the probe process, keeping failures local to its entry."""
+    entry = EntryPoint(name=name, value=value, group=ENTRY_POINT_GROUP)
+    label = _entry_point_label(entry)
+    try:
+        spec, unknown = _spec(entry, package, version)
+    except (Exception, SystemExit) as error:
+        return json.dumps([label, f"{type(error).__name__}: {error}", []])
+    return json.dumps([label, asdict(spec), unknown], allow_nan=False)
+
+
+def _isolated_declarations(entries: list[_DeclarationEntry]) -> tuple[Discovery, bool]:
+    """Retry only the unvisited suffix. Resolve ID conflicts once across all replies."""
     deadline = time.monotonic() + _PROBE_TIMEOUT_SECONDS
-    remaining = _MAX_ISOLATION_PROBES
-    failures: list[DiscoveryError] = []
-    survivors: list[_DeclarationEntry] = []
-
-    def probe(batch: list[_DeclarationEntry]) -> str | None:
-        nonlocal remaining
-        timeout = deadline - time.monotonic()
-        if remaining <= 0 or timeout <= 0:
-            reason = "Declaration probe isolation budget exhausted"
-        else:
-            remaining -= 1
+    models: dict[str, ModelSpec] = {}
+    errors: list[DiscoveryError] = []
+    warnings: list[DiscoveryWarning] = []
+    duplicates: set[str] = set()
+    complete = True
+    index = 0
+    for attempt in range(_MAX_ISOLATION_PROBES):
+        remaining = deadline - time.monotonic()
+        if index == len(entries) or remaining <= 0:
+            break
+        # Reserve time to resume after slow imports. The healthy path takes one child.
+        timeout = remaining / 2 if index + 1 < len(entries) and attempt < 2 else remaining
+        output, reason = _probe(entries[index:], timeout)
+        if reason is not None:
+            complete = False
+        lines = iter(output.splitlines())
+        while index < len(entries):
+            name, value, _, _ = entries[index]
+            index += 1
+            label = f"{name} = {value}"
+            line = next(lines, None)
             try:
-                payload = _probe(batch, timeout)
-                json.loads(payload)
-            except subprocess.TimeoutExpired:
-                reason = "Declaration probe timed out"
-            except subprocess.CalledProcessError as error:
-                reason = f"Declaration probe exited with code {error.returncode}"
-            except json.JSONDecodeError:
-                reason = "Invalid declaration probe response"
+                spec, warning = _declaration(line or "", label)
+            except (KeyError, TypeError, ValueError, RecursionError):
+                if line is not None:
+                    reason = "Invalid declaration probe response"
+                errors.append({
+                    "entry_point": label,
+                    "error": reason or "Declaration probe exited with code 0 without a reply",
+                })
+                complete = False
+                break
+            if warning:
+                warnings.append({"entry_point": label, "warning": warning})
+            if isinstance(spec, str):
+                errors.append({"entry_point": label, "error": spec})
+            elif spec.id in duplicates or spec.id in models:
+                duplicates.add(spec.id)
+                errors.append({"entry_point": label, "error": _duplicate_error(spec.id)})
             else:
-                survivors.extend(batch)
-                return payload
-            if len(batch) > 1:
-                middle = len(batch) // 2
-                probe(batch[:middle])
-                probe(batch[middle:])
-                return None
-        for name, value, _, _ in batch:
-            failures.append({"entry_point": f"{name} = {value}", "error": reason})
-        return None
+                models[spec.id] = spec
+    for name, value, _, _ in entries[index:]:
+        errors.append({"entry_point": f"{name} = {value}",
+                       "error": "Declaration probe isolation budget exhausted"})
+    for model_id in sorted(duplicates):
+        first = models.pop(model_id)
+        errors.append({"entry_point": first.entry_point, "error": _duplicate_error(model_id)})
+    return Discovery(models, errors, warnings), complete and index == len(entries)
 
-    result = probe(entries)
-    if result is None:
-        # Do not merge independently validated declarations: an ID collision
-        # across the split must disable every provider of that ID.
-        if not survivors:
-            return json.dumps(asdict(Discovery({}, []))), failures
-        result = _probe(survivors, _PROBE_TIMEOUT_SECONDS)
-    return result, failures
+
+def _duplicate_error(model_id: str) -> str:
+    return f"Model id {model_id!r} is declared more than once"
 
 
 def discover() -> Discovery:
@@ -378,16 +463,9 @@ def discover() -> Discovery:
     # Even a third-party declaration can import a native runtime at module scope.
     # Only the child loads provider modules. One probe covers the entire cache miss.
     request = [(entry.name, entry.value, *_distribution(entry)) for entry in entries]
-    decoded, failures = _isolated_declarations(request)
-    payload = json.loads(decoded)
-    payload["errors"].extend(failures)
-    models: dict[str, ModelSpec] = {}
-    for name, fields in payload["models"].items():
-        # Restore the frozen tuple fields across the JSON boundary.
-        for key in ("labels", "weights_from"):
-            fields[key] = tuple(tuple(pair) for pair in fields[key])
-        models[name] = ModelSpec(**fields)
-    discovery = Discovery(models, payload["errors"], payload["warnings"])
+    discovery, complete = _isolated_declarations(request)
+    if not complete:
+        return discovery
     if len(_DISCOVERY_CACHE) >= _DISCOVERY_CACHE_LIMIT:
         _DISCOVERY_CACHE.pop(next(iter(_DISCOVERY_CACHE)))
     _DISCOVERY_CACHE[cache_key] = discovery.copy()
@@ -397,45 +475,6 @@ def discover() -> Discovery:
 def _distribution(entry: EntryPoint) -> tuple[str | None, str | None]:
     dist = entry.dist
     return (None, None) if dist is None else (dist.name, dist.version)
-
-
-def load_declarations(entries: list[tuple[str, str, str | None, str | None]]) -> str:
-    """Validate declarations inside the probe, including duplicate IDs and aliases."""
-    models: dict[str, ModelSpec] = {}
-    errors: list[DiscoveryError] = []
-    warnings: list[DiscoveryWarning] = []
-    duplicates: set[str] = set()
-    for name, value, package, version in entries:
-        entry_point = EntryPoint(name=name, value=value, group=ENTRY_POINT_GROUP)
-        label = _entry_point_label(entry_point)
-        try:
-            spec, unknown = _spec(entry_point, package, version)
-        except (Exception, SystemExit) as error:
-            errors.append({"entry_point": label, "error": f"{type(error).__name__}: {error}"})
-            continue
-        if unknown:
-            warnings.append({
-                "entry_point": label,
-                "warning": f"Ignored unknown field(s): {', '.join(unknown)}",
-            })
-        if spec.id in models or spec.id in duplicates:
-            duplicates.add(spec.id)
-            errors.append(
-                {"entry_point": label, "error": f"Model id {spec.id!r} is declared more than once"}
-            )
-            continue
-        models[spec.id] = spec
-    for model_id in duplicates:
-        first = models.pop(model_id, None)
-        if first is not None:
-            errors.append(
-                {
-                    "entry_point": first.entry_point,
-                    "error": f"Model id {model_id!r} is declared more than once",
-                }
-            )
-    discovery = Discovery(models=models, errors=errors, warnings=warnings)
-    return json.dumps(asdict(discovery), allow_nan=False)
 
 
 def get_model(model_id: str) -> ModelSpec:
@@ -648,8 +687,10 @@ def _spec(
     if weights_from and not requires_weights:
         raise ValueError("field 'weights_from' requires weights; remove requires_weights=False")
     spec = ModelSpec(
-        input_requirements=inputs.requirements(raw.get("input_requirements")),
-        labels=_labels(raw.get("labels")),
+        input_requirements=inputs.requirements(
+            raw.get("input_requirements"), raw.get("example_arguments"),
+        ),
+        labels=tuple(sorted(label_map(raw.get("labels")).items())),
         example_arguments=_example(raw.get("example_arguments")),
         peak_memory_gb=_peak(raw.get("peak_memory_gb")),
         id=model_id,
@@ -715,14 +756,13 @@ def bound_arguments(
     return values
 
 
-def _labels(value: object) -> tuple[tuple[int, str], ...]:
+def label_map(value: object) -> dict[int, str]:
     """Validate an optional ``labels`` mapping of integer values to names."""
     if value is None:
-        return ()
+        return {}
     if not isinstance(value, Mapping):
         raise ValueError("field 'labels' must map integer label values to names")
-    labels: list[tuple[int, str]] = []
-    seen: set[int] = set()
+    labels: dict[int, str] = {}
     for key, name in cast(Mapping[object, object], value).items():
         if (
             isinstance(key, bool)
@@ -732,13 +772,12 @@ def _labels(value: object) -> tuple[tuple[int, str], ...]:
         ):
             raise ValueError("field 'labels' keys must be non-negative integers")
         parsed = int(key)
-        if parsed in seen:
+        if parsed in labels:
             raise ValueError(f"field 'labels' has duplicate integer key {parsed}")
         if not isinstance(name, str) or not name.strip():
             raise ValueError("field 'labels' names must be non-empty text")
-        seen.add(parsed)
-        labels.append((parsed, name))
-    return tuple(sorted(labels))
+        labels[parsed] = name.strip()
+    return labels
 
 
 def _peak(value: object) -> float | None:

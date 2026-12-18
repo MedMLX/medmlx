@@ -183,6 +183,7 @@ def _measure_dependencies(preparation: Row, cases: list[Row]) -> Row:
             "package": spec.package, "version": spec.version,
             "revision": pinned_revision(target) if not preparation.get("weights_path") else None,
             "run": spec.run, "cohort": spec.cohort,
+            "labels": _argument_key(spec.label_names()),
         }
     return dependencies
 

@@ -29,6 +29,7 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from medmlx_core.files import publish_new
+from medmlx_core.outputs import Artifact
 
 from medmlx.payloads import (
     ConvertedSeries,
@@ -239,6 +240,16 @@ def millimetres_per_unit(image: nibabel.Nifti1Image) -> float:
     return {"meter": 1000.0, "mm": 1.0, "micron": 0.001, "unknown": 1.0}[
         image.header.get_xyzt_units()[0]
     ]
+
+
+def artifact_names(entry: Artifact) -> dict[int, str] | None:
+    """Return an artifact's label names by value, or None when it assigns none.
+
+    An empty ``labels`` list is a run that named no labels, so it gives an
+    empty mapping rather than None.
+    """
+    assigned = entry.get("labels")
+    return None if assigned is None else {row["value"]: row["name"] for row in assigned}
 
 
 def label_counts(data: NDArray[np.generic]) -> list[tuple[int, int]] | None:
@@ -1618,6 +1629,19 @@ def select_dicom_series(
             "choose an image series from list_dicom_series"
         )
     return series_uid, files, info, ordered_series
+
+
+def check_dicom_pairing(sources: list[tuple[str, str]]) -> None:
+    """Compare selected series in one process without returning any patient identifiers."""
+    from medmlx.dicom_inputs import inspect_series, require_same_patient
+
+    patient_ids: set[str] = set()
+    for folder, uid in sources:
+        _, files, info, ordered = select_dicom_series(Path(folder), uid)
+        row = inspect_series(info, files, ordered.index(uid) + 1, patient_ids=patient_ids)
+        if row["image_input"] is None:
+            raise ValueError("; ".join(row["review"]))
+    require_same_patient(patient_ids)
 
 
 def convert_dicom(

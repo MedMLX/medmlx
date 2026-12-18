@@ -31,7 +31,7 @@ from medmlx.cohort_files import (
     restore_measurement,
     validate_destinations,
 )
-from medmlx.dicom_run import extract_series_uid, run_with_dicom
+from medmlx.dicom_run import extract_series_uid, run_with_dicom, validate_case_acquisitions
 from medmlx.payloads import MAX_COHORT_BATCH_SIZE, CohortProgress, JsonValue
 from medmlx.registry import case_arguments, operation_signature, resolve
 from medmlx.restricted import relative_values
@@ -115,12 +115,13 @@ def run(
     inferred_params = None if inferred_sig is None else inferred_sig.parameters
     inputs = [case_arguments(case, inferred_params) for case in cases]
     for index, case in enumerate(inputs):
-        runner_case, _ = extract_series_uid(case, declared_params=inferred_params)
+        runner_case, case_uid = extract_series_uid(case, declared_params=inferred_params)
         if inferred_sig is not None:
             try:
                 inferred_sig.bind(**runner_case)
             except TypeError as error:
                 raise ValueError(f"Invalid arguments for case {index}: {error}") from error
+        validate_case_acquisitions(model_id, runner_case, preparation, series_uid=case_uid)
     validate_destinations(inputs, preparation, directory, table)
     replace = check_table(table, directory, resume) if table else False
     store = None
@@ -165,7 +166,7 @@ def run(
 
         report(0, None, None)
         for batch, indices in enumerate(batched(pending, batch_size, strict=False), 1):
-            with _prepared(prepare, operation, preparation) as call:
+            with prepared_runner(prepare, operation, preparation) as call:
                 if batch == 1:
                     # A malformed later batch must not leave partial provider outputs.
                     signature = inspect.signature(call)
@@ -231,7 +232,7 @@ def _prepared_model(
 
 
 @contextmanager
-def _prepared(
+def prepared_runner(
     prepare: str, operation: str, preparation: dict[str, JsonValue],
 ) -> Generator[Callable[..., object]]:
     """Own exactly one provider model until its last case leaves scope."""

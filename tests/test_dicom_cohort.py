@@ -232,3 +232,113 @@ def test_nifti2_shape_spacing_and_sform_priority(tmp_path: Path) -> None:
     nib.save(second, paths["second"])
     with pytest.raises(ValueError, match=r"dimensions .*spacing"):
         check_paths(paths)
+
+
+def test_cohort_acquisitions_are_checked_before_initialization(
+    scans: Path, model_site: Path, tmp_path: Path,
+) -> None:
+    from medmlx.payloads import JsonValue
+
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+class Guarded:
+    def __init__(self):
+        raise AssertionError("loader invoked before validating all scans")
+    pair = staticmethod(pair)
+
+THRESHOLD.update(cohort="fakemlx:Guarded", example_arguments={
+    "image_paths": {"t1": "t1.nii", "t2": "t2.nii"}, "output_dir": "out",
+})
+THRESHOLD["input_requirements"] = [{"images": {
+    "t1": {"modality": "MRI", "sequence": "t1"},
+    "t2": {"modality": "MRI", "sequence": "t2"},
+}, "same_grid": True}]
+""")
+    _pair(scans, 1)
+    valid: dict[str, JsonValue] = {"t1": str(scans / "a1"), "t2": str(scans / "b1")}
+    swapped: dict[str, JsonValue] = {"t1": valid["t2"], "t2": valid["t1"]}
+    assert medmlx.discover_cohort("threshold", scans)["counts"] == {"ready": 1}
+    output = tmp_path / "output"
+    cases: list[dict[str, JsonValue]] = [
+        {"image_paths": files, "output_dir": str(output / str(index))}
+        for index, files in enumerate((valid, swapped))
+    ]
+    with (
+        pytest.raises(medmlx.ModelRunError, match="t1 requires sequence t1"),
+        medmlx.start_cohort("threshold", cases=cases, batch_size=1) as job,
+    ):
+        job.wait()
+    assert not output.exists()
+
+
+def test_single_series_requires_complete_acquisition_and_explicit_selection(
+    scans: Path, tmp_path: Path,
+) -> None:
+    from medmlx.api import check_run_arguments
+    from medmlx.dicom_run import run_with_dicom
+    from medmlx.payloads import JsonValue
+
+    folder = scans / "contrast"
+    for index, phase in enumerate(("Arterial", "Excretory", "Unknown"), 1):
+        _series(folder, index, "CT", phase, PixelSpacing=[1, 1])
+    args: dict[str, JsonValue] = {"image_path": str(folder), "output_dir": str(tmp_path / "out")}
+
+    def predict(**kwargs: JsonValue) -> bool:
+        return True
+
+    with pytest.raises(ValueError, match="series_uid"):
+        run_with_dicom(predict, args, model_id="sleeper")
+    for i, expected in ((2, "found EXCRETORY"), (3, "CT phase unspecified")):
+        uid = f"1.2.1.{i}"
+        with pytest.raises(ValueError, match=expected):
+            run_with_dicom(predict, args, model_id="sleeper", series_uid=uid)
+        check = check_run_arguments("sleeper", args, series_uid=uid)
+        assert check["run_ready"] is False and expected in (check["reason"] or "")
+    assert run_with_dicom(predict, args, model_id="sleeper", series_uid="1.2.1.1")
+
+
+@pytest.mark.parametrize("supervised", [False, True])
+def test_same_study_cannot_join_conflicting_patients(
+    scans: Path, tmp_path: Path, supervised: bool,
+) -> None:
+    from contextlib import closing, nullcontext
+
+    from medmlx import dicom_cohort
+    from medmlx.restricted import RestrictedRoot
+
+    _series(scans / "first", 1, "MR", "T1", PixelSpacing=[1, 1], PatientID="synthetic-a")
+    _series(scans / "second", 2, "MR", "T2", PixelSpacing=[1, 1], PatientID="synthetic-b")
+    output = tmp_path / "out"
+    with closing(RestrictedRoot(tmp_path)) if supervised else nullcontext() as restricted:
+        for destination in (None, output):
+            plan = dicom_cohort.plan(
+                "threshold", scans, destination, supervised=supervised, restricted=restricted,
+            )
+            assert plan["counts"] == {"review": 1}
+            reasons = plan["studies"][0]["reasons"]
+            assert reasons == ["Conflicting DICOM PatientID across channels"]
+            assert "synthetic-" not in json.dumps(plan)
+            assert not output.exists()
+
+
+def test_pairing_rechecked_before_the_first_conversion(
+    scans: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from medmlx import outputs
+
+    _series(scans / "first", 1, "MR", "T1", PixelSpacing=[1, 1], PatientID="synthetic-a")
+    _series(scans / "second", 2, "MR", "T2", PixelSpacing=[1, 1], PatientID="synthetic-a")
+    verify = outputs.check_dicom_pairing
+
+    def change_after_selection(sources: list[tuple[str, str]]) -> None:
+        verify(sources)
+        _series(scans / "second", 2, "MR", "T2", PixelSpacing=[1, 1], PatientID="synthetic-b")
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        raise AssertionError("unverified inputs reached conversion")
+
+    monkeypatch.setattr(outputs, "check_dicom_pairing", change_after_selection)
+    monkeypatch.setattr(outputs, "convert_dicom", unexpected)
+    plan = medmlx.prepare_cohort("threshold", scans, tmp_path / "prepared")
+    assert plan["counts"] == {"failed": 1} and not plan["cases"]
+    assert plan["studies"][0]["reasons"] == ["Conflicting DICOM PatientID across channels"]

@@ -137,7 +137,7 @@ def test_installed_contract(spec: registry.ModelSpec, tmp_path: Path) -> None:
             if os.environ.get("MEDMLX_CHECK_DECLARATIONS"):
                 assert smaller and larger and larger > smaller, spec.id
     if spec.cohort:
-        _, case = _split(spec, example)
+        preparation, case = _split(spec, example)
         operation = registry.case_signature(spec)
         if operation is not None:
             if spec.id == "lesiondiffusion" and "lesion_mask_path" in operation.parameters:
@@ -145,6 +145,7 @@ def test_installed_contract(spec: registry.ModelSpec, tmp_path: Path) -> None:
                 case.pop("bbox_size_mm", None)
                 case["lesion_mask_path"] = "lesion.nii.gz"
             operation.bind(**case)
+            registry.validate_prepared(spec, preparation, case)
             close = registry.operation_signature(spec.cohort, "close")
             assert close is not None
             close.bind()
@@ -510,6 +511,32 @@ def test_series_directory_preflight(model: str, key: str) -> None:
     assert spec.validate_arguments
     example = {**(spec.example() or {}), key: "dicom/series"}
     registry.resolve(spec.validate_arguments)(**example)
+
+
+def test_siam_preparation_and_zoom_are_validated_together() -> None:
+    """The same provider check must reject incompatible direct and nested options."""
+    siam = registry.discover().models.get("siam-v4")
+    if siam is None:
+        pytest.skip("SIAM v4 is not installed")
+    if not siam.cohort or not siam.validate_arguments:
+        if os.environ.get("MEDMLX_CHECK_DECLARATIONS"):
+            pytest.fail("SIAM v4 candidate must support prepared option validation")
+        pytest.skip("Installed SIAM v4 lacks prepared option validation")
+    measure = registry.get_model("measure")
+    scan: dict[str, JsonValue] = {"image_path": "input.nii", "output_dir": "out"}
+    options: dict[str, JsonValue] = {"zoom": 2, "zoom_highres_only": True}
+    case = {**scan, "model_arguments": options}
+    with pytest.raises(ValueError, match="zoom_highres_only") as direct:
+        registry.validate_prepared(siam, {"lowres": True}, {**scan, **options})
+    with pytest.raises(ValueError) as nested:
+        registry.validate_prepared(
+            measure, {"model_id": siam.id, "preparation_arguments": {"lowres": True}}, case,
+        )
+    assert str(nested.value) == str(direct.value)
+    registry.validate_prepared(siam, {"lowres": False}, {**scan, **options})
+    registry.validate_prepared(
+        measure, {"model_id": siam.id, "preparation_arguments": {"lowres": False}}, case,
+    )
 
 
 def test_siam_requires_the_requested_subset_in_an_explicit_folder(
