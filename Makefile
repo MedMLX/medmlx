@@ -3,7 +3,7 @@
 TESTS ?= tests
 CORE_TESTS ?= packages/core/tests
 PYTEST_ARGS ?=
-SOURCE_DIRS ?= src tests tools/readme_memory.py tools/extraction/tests
+SOURCE_DIRS ?= src tests tools/readme_memory.py tools/provider_index.py tools/extraction/tests
 export PYTHONNOUSERSITE := 1
 PYTHON ?= .venv/bin/python
 
@@ -19,12 +19,12 @@ check-env:
 	@command -v "$(PYTHON)" >/dev/null || { echo "Missing project Python: run make env explicitly, or set PYTHON to its existing interpreter" >&2; exit 1; }
 
 lint: check-env
-	$(RUN) -m ruff check src tests tools/check_compatibility.py tools/readme_memory.py tools/extraction/tests
+	$(RUN) -m ruff check src tests tools/check_compatibility.py tools/readme_memory.py tools/provider_index.py tools/extraction/tests
 
 typecheck: check-env
 	@command -v node >/dev/null || { echo "Maintained host Node is required for Pyright" >&2; exit 1; }
 	PYRIGHT_PYTHON_NODEJS_WHEEL=0 PYRIGHT_PYTHON_GLOBAL_NODE=1 $(PYTHON) -m pyright --project . --warnings --pythonpath "$(PYTHON)"
-	$(RUN) -m ruff check --select TID251,ANN401 --ignore-noqa src tests typings tools/readme_memory.py tools/extraction/tests
+	$(RUN) -m ruff check --select TID251,ANN401 --ignore-noqa src tests typings tools/readme_memory.py tools/provider_index.py tools/extraction/tests
 
 test: check-env
 	$(RUN) -m pytest $(TESTS) $(PYTEST_ARGS)
@@ -65,6 +65,15 @@ clean:
 # Rebuild the memory table in docs/models.md from the versions uv.lock resolves.
 readme-memory:
 	uv run --locked --isolated --extra all --extra mcp python tools/readme_memory.py
+
+# Only the locked provider distributions supply offline install hints.
+.PHONY: provider-index check-provider-index
+PROVIDER_INDEX = uv run --locked --isolated --no-dev --extra all python tools/provider_index.py
+provider-index:
+	$(PROVIDER_INDEX)
+
+check-provider-index:
+	$(PROVIDER_INDEX) --check
 
 # Install wheels outside the workspace. The published check gates the minimum core.
 .PHONY: test-published test-candidate test-all-candidates

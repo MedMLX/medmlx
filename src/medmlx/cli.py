@@ -15,7 +15,7 @@ from typing import Literal, NoReturn, cast
 from medmlx_core.declarations import ImageInput
 from medmlx_core.files import write_atomic
 
-from medmlx import api, outputs
+from medmlx import api, families, outputs
 from medmlx.payloads import MAX_COHORT_BATCH_SIZE, JsonValue
 
 DEFAULT_HTTP_PORT = 8765
@@ -162,7 +162,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     models = commands.add_parser("models", help="List installed model declarations.")
     models.add_argument("--task")
-    models.add_argument("--family", choices=("segment", "generate", "vision"))
+    models.add_argument("--family", choices=families.FAMILIES)
     models.add_argument("--query", help="Search metadata and declared labels by keyword.")
     models.add_argument("--output-label", help="Match a full label name in any word order.")
     models.add_argument("--cohort", action=argparse.BooleanOptionalAction,
@@ -179,6 +179,12 @@ def _parser() -> argparse.ArgumentParser:
                        help="JSON array of available images, one object per scan.")
     scans.add_argument("--dicom-dir", type=Path,
                        help="Match headers in one DICOM folder by study, without conversion.")
+    models.add_argument("--tier", choices=("primary", "specialist", "benchmark"),
+                        help="Filter by the tier declared by the model package.")
+    models.add_argument(
+        "--all", action="store_true",
+        help="Include non-human models in the table.",
+    )
     _add_format_option(models)
 
     recommend = commands.add_parser(
@@ -506,7 +512,7 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
                 dicom_series=(outputs.list_dicom_series(options.dicom_dir)
                               if options.dicom_dir is not None else None),
                 fits_memory=options.fits_memory, cached=options.cached,
-                trainable=options.trainable,
+                trainable=options.trainable, tier=options.tier,
             )
             return payload, int(bool(payload["discovery_errors"]))
         case "recommend":
@@ -667,13 +673,28 @@ def _align_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     return "\n".join([header_line, rule_line, *body])
 
 
-def _format_output(command: str, payload: object, mode: OutputFormat) -> str:
+def _format_output(
+    command: str,
+    payload: object,
+    mode: OutputFormat,
+    *,
+    show_all_models: bool = False,
+) -> str:
+    """Render one command's payload as JSON, an aligned table, or tab-separated lines.
+
+    Keep the API order in every format. The default table shows human models.
+    """
     if mode == "json" or command not in _FORMAT_COMMANDS:
         return json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
     compact = mode == "compact"
     if command == "models":
         data = cast(Mapping[str, object], payload)
-        models = cast(list[Mapping[str, object]], data["models"])
+        all_models = cast(list[Mapping[str, object]], data["models"])
+        models = all_models
+        hidden_count = 0
+        if not compact and not show_all_models:
+            models = [m for m in all_models if m.get("species", "human") == "human"]
+            hidden_count = len(all_models) - len(models)
         if compact:
             return "\n".join(
                 f"{m['id']}\t{m['task']}\t{m.get('family') or '-'}\t"
@@ -691,6 +712,11 @@ def _format_output(command: str, payload: object, mode: OutputFormat) -> str:
             for m in models
         ]
         out = _align_table(("ID", "TASK", "FAMILY", "COHORT", "SUMMARY"), rows)
+        if hidden_count:
+            out += (
+                f"\nHidden non-human models: {hidden_count}. "
+                f"Run `medmlx models --all` for all {len(all_models)}."
+            )
         errors = cast(list[object], data.get("discovery_errors", []))
         if errors:
             out += f"\n({len(errors)} discovery error(s))"
@@ -867,7 +893,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"medmlx: {error}", file=sys.stderr)
         return 1
     if payload is not None:
-        print(_format_output(options.command, payload, _output_format(options)))
+        show_all_models = options.command == "models" and bool(
+            options.all or options.query or options.output_label
+        )
+        print(
+            _format_output(
+                options.command,
+                payload,
+                _output_format(options),
+                show_all_models=show_all_models,
+            )
+        )
     return code
 
 

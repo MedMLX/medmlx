@@ -49,6 +49,10 @@ is returned as `instructions`.
 | `peak_memory_gb` | Measured peak memory in GB; readiness reports fit without blocking runs. |
 | `cohort` | The package's `load_model`, for prepared cohorts; see [Reusing a loaded model](#reusing-a-loaded-model). |
 | `weights_from` | Map workflow weight arguments to model IDs, such as `{"detector_weights_path": "lung-nodule"}`. Setup prepares each model; resolve omitted paths with `medmlx_core.weights.weights_dir(model_id)`. |
+| `tier` | Optional `"primary"`, `"specialist"` or `"benchmark"`. Tier filters match only declared values. Tier does not affect ranking. |
+| `superseded_by` | Optional replacement model ID. Recommendations show the replacement without changing the score. |
+| `species` | Target species (for example `"human"` or `"mouse"`). Defaults to `"human"` in search ranking. |
+| `license` | Optional SPDX or license summary string surfaced in listings and descriptions. |
 
 Use the runtime's own labels, examples and measurements. Readiness checks runtime
 availability; input and checkpoint validation happen during execution.

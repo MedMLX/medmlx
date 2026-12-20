@@ -615,8 +615,12 @@ def test_list_packages_shows_families_sub_packages_and_their_models(
             client, "list_models", {"family": "segment", "limit": 200}, ModelListPagePayload,
         )
         assert sorted(model["id"] for model in listed["models"]) == _SERVED
+        assert (await client.call_tool("list_models", {"family": "segmnet"})).is_error
 
     _with_client(tmp_path, body)
+    with pytest.raises(SystemExit) as invalid:
+        cli.main(["models", "--family", "segmnet"])
+    assert invalid.value.code == 2
 
 
 def test_checkpoint_catalog_does_not_register_or_qualify_research_sources(tmp_path: Path) -> None:

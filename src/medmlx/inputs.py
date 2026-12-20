@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from typing import cast
 
@@ -102,10 +103,35 @@ def check_channels(options: list[InputOption], image_paths: object) -> bool:
 
 type Facts = frozenset[tuple[str, str]]
 
+MODALITY_SYNONYMS: dict[str, frozenset[str]] = {
+    "ct": frozenset({"ct", "cta", "ctpa", "cbct"}),
+    "mri": frozenset({"mri", "mr", "mra"}),
+    "pet": frozenset({"pet", "fdg"}),
+    "radiograph": frozenset({"xray", "cxr", "radiograph", "radiographs"}),
+    # In a radiology goal "pathology" means disease ("brain pathology on MRI"), so the bare
+    # word is no modality cue. A declared "pathology" modality still canonicalizes to itself.
+    "pathology": frozenset({"histopathology", "wsi"}),
+    "ultrasound": frozenset({"ultrasound"}),
+    "endoscopy": frozenset({"endoscopy", "endoscopic"}),
+}
+MODALITY_TO_CANONICAL: dict[str, str] = {
+    word: canonical
+    for canonical, aliases in MODALITY_SYNONYMS.items()
+    for word in aliases
+}
+
+
+def canonical_modality(value: str) -> str:
+    """Canonicalize scan modality strings across goals, declarations and available scans."""
+    normalized = re.sub(r"\bx[- ]ray\b", "xray", value.strip().casefold())
+    return MODALITY_TO_CANONICAL.get(normalized, normalized)
+
 
 def _facts(image: ImageInput) -> Facts:
-    return frozenset((key, value.strip().casefold()) for key, value in
-                     cast(dict[str, str], image).items())
+    return frozenset(
+        (key, canonical_modality(value) if key == "modality" else value.strip().casefold())
+        for key, value in cast(dict[str, str], image).items()
+    )
 
 
 def _compatible(required: Facts, acquired: Facts) -> bool:
@@ -123,13 +149,8 @@ def inventory(value: object) -> list[Facts] | None:
             for i, item in enumerate(cast(list[object], value))]
 
 
-def matches(option: InputOption, modality: str | None, available: list[Facts] | None) -> bool:
+def matches(option: InputOption, available: list[Facts] | None) -> bool:
     """Match every required channel to a distinct scan in any order."""
-    images = option["images"].values()
-    if modality is not None and not any(
-        image["modality"].strip().casefold() == modality for image in images
-    ):
-        return False
     return available is None or _candidates(option, available) is not None
 
 

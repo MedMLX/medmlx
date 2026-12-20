@@ -67,13 +67,15 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
+from difflib import get_close_matches
 from importlib.metadata import EntryPoint, entry_points
 from typing import cast, get_origin
 
 from medmlx_core.cli import argument_descriptions, evaluate_annotation
 
-from medmlx import inputs
+from medmlx import families, inputs
 from medmlx._process import worker_command
+from medmlx.curation import ModelTier, default_species, default_superseded_by
 from medmlx.payloads import (
     DiscoveryError,
     DiscoveryWarning,
@@ -102,6 +104,7 @@ WORKFLOW_TASK = "workflow"
 MODEL_ARGUMENT = "model"
 _OPTIONAL = (
     "run", "readiness", "summary", "cohort", "train", "validate_arguments", "estimate_peak_bytes",
+    "tier", "superseded_by", "species", "license",
     "missing_cached_files",
 )
 
@@ -134,6 +137,18 @@ class ModelSpec:
     estimate_peak_bytes: str | None = None
     missing_cached_files: str | None = None
     input_requirements: str | None = None
+    tier: ModelTier | None = None
+    superseded_by: str | None = None
+    species: str | None = None
+    license: str | None = None
+
+    def effective_species(self) -> str:
+        """Return normalized declared species, curated default species, or ``human``."""
+        return default_species(self.id, self.species)
+
+    def effective_superseded_by(self) -> str | None:
+        """Return declared or curated replacement model ID when superseded."""
+        return default_superseded_by(self.id, self.superseded_by)
 
     def label_names(self) -> dict[int, str]:
         """Return the declared output label names by integer value."""
@@ -158,7 +173,15 @@ class ModelSpec:
             "readiness": self.readiness,
             "entry_point": self.entry_point,
             "requires_weights": self.requires_weights,
+            "species": self.effective_species(),
         }
+        if self.tier is not None:
+            payload["tier"] = self.tier
+        superseded_by = self.effective_superseded_by()
+        if superseded_by is not None:
+            payload["superseded_by"] = superseded_by
+        if self.license is not None:
+            payload["license"] = self.license
         if self.cohort is not None:
             payload["cohort"] = self.cohort
         if self.train is not None:
@@ -279,9 +302,39 @@ class Discovery:
                          [row.copy() for row in self.warnings])
 
     def get_model(self, model_id: str) -> ModelSpec:
-        """Look up an id among the models found by this discovery."""
+        """Look up an id among the models found by this discovery.
+
+        Raises:
+            LookupError: No valid declaration serves ``model_id``. When an entry
+                point named ``model_id`` failed to load or validate, or several
+                entry points declare the id, the message gives those discovery
+                errors; otherwise it gives an install hint or the installed ids.
+        """
         if model_id not in self.models:
-            known = ", ".join(sorted(self.models)) or "none installed"
+            duplicate = _duplicate_error(model_id)
+            failures = [
+                f"{row['entry_point']}: {row['error']}" for row in self.errors
+                if row["entry_point"].partition(" = ")[0] == model_id or row["error"] == duplicate
+            ]
+            if failures:
+                raise LookupError(
+                    f"MedMLX model {model_id!r} is installed but cannot be used: "
+                    + "; ".join(failures)
+                )
+            installed_ids = tuple(sorted(self.models))
+            known = ", ".join(installed_ids) or "none installed"
+            if target := families.install_target(model_id):
+                package, extra = target
+                raise LookupError(
+                    f"Unknown MedMLX model {model_id!r} (not installed). Install {package} "
+                    f'(uv pip install {package} or uv pip install "medmlx[{extra}]"). '
+                    f"Installed models: {known}"
+                )
+            if matches := get_close_matches(model_id, installed_ids, n=3, cutoff=0.6):
+                raise LookupError(
+                    f"Unknown MedMLX model {model_id!r}. Did you mean: {', '.join(matches)}? "
+                    f"Installed models: {known}"
+                )
             raise LookupError(f"Unknown MedMLX model {model_id!r}; known models: {known}")
         return self.models[model_id]
 
@@ -481,8 +534,12 @@ def _distribution(entry: EntryPoint) -> tuple[str | None, str | None]:
 
 
 def get_model(model_id: str) -> ModelSpec:
-    """Return one discovered model, or raise ``LookupError`` naming the known ids."""
+    """Return one discovered model; see ``Discovery.get_model`` for the errors.
 
+    This runs full discovery (cached per process): only loading every
+    declaration finds another entry point that declares the same id, which
+    makes the id ambiguous and unservable.
+    """
     return discover().get_model(model_id)
 
 
@@ -674,7 +731,7 @@ def _spec(
     if not _ID.match(model_id):
         raise ValueError(f"id {model_id!r} must be lowercase letters, digits, '.', '_', or '-'")
     for key in _OPTIONAL:
-        if key == "summary":
+        if key in ("summary", "tier", "superseded_by", "species", "license"):
             continue
         reference = fields[key]
         if reference is not None and not _REFERENCE.match(reference):
@@ -686,6 +743,19 @@ def _spec(
     setup_supported = raw.get("setup_supported", True)
     if not isinstance(setup_supported, bool):
         raise ValueError("field 'setup_supported' must be a boolean")
+    tier: ModelTier | None
+    match fields["tier"]:
+        case None | "primary" | "specialist" | "benchmark" as tier:
+            pass
+        case _:
+            raise ValueError("field 'tier' must be one of: primary, specialist, benchmark")
+    superseded_by = fields["superseded_by"]
+    if superseded_by is not None and not _ID.match(superseded_by):
+        raise ValueError(
+            f"superseded_by {superseded_by!r} must be lowercase letters, digits, '.', '_', or '-'"
+        )
+    species = fields["species"]
+    normalized_species = None if species is None else species.strip().lower()
     weights_from = _weights_from(raw.get("weights_from"))
     if weights_from and not requires_weights:
         raise ValueError("field 'weights_from' requires weights; remove requires_weights=False")
@@ -712,6 +782,10 @@ def _spec(
         train=fields["train"],
         validate_arguments=fields["validate_arguments"],
         estimate_peak_bytes=fields["estimate_peak_bytes"],
+        tier=tier,
+        superseded_by=superseded_by,
+        species=normalized_species,
+        license=fields["license"],
         missing_cached_files=fields["missing_cached_files"],
     )
     return spec, unknown

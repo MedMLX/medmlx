@@ -157,6 +157,99 @@ def test_optional_train_reference_is_discovered_without_warnings(model_site: Pat
     )
 
 
+def test_curation_metadata_and_broken_providers(model_site: Path) -> None:
+    module = model_site / "fakemlx" / "__init__.py"
+    module.write_text(
+        module.read_text()
+        + '\nCURATED = {"id": "curated-primary", "label": "Curated", "task": "segmentation",'
+        ' "run": "fakemlx:run", "requires_weights": False, "tier": "primary",'
+        ' "species": "Mouse", "license": "Apache-2.0", "superseded_by": "threshold"}\n'
+        'BAD_TIER = {"id": "bad-tier", "label": "BadTier", "task": "segmentation",'
+        ' "run": "fakemlx:run", "tier": "gold"}\n'
+    )
+    add_distribution(
+        model_site,
+        "curated-mlx",
+        "[medmlx.models]\ncurated-primary = fakemlx:CURATED\nbad-tier = fakemlx:BAD_TIER\n"
+        "nnunet-broken-provider = missing_provider_module:MODEL\n",
+    )
+    registry.clear_cache()
+    spec = registry.get_model("curated-primary")
+    assert spec.license == "Apache-2.0"
+    assert spec.effective_superseded_by() == "threshold"
+
+    listed = api.list_models()
+    found = {row["id"]: row for row in listed["models"]}
+    assert found["curated-primary"].get("tier") == "primary"
+    assert "threshold" not in {row["id"] for row in api.list_models(tier="specialist")["models"]}
+    assert found["curated-primary"]["species"] == "mouse"
+    assert "bad-tier" not in found
+    assert any("field 'tier'" in err["error"] for err in listed["discovery_errors"])
+
+    # An installed provider that fails to load reports its error, not an install command.
+    for model_id, cause in (
+        ("nnunet-broken-provider", "No module named 'missing_provider_module'"),
+        ("bad-tier", "field 'tier' must be one of"),
+    ):
+        with pytest.raises(LookupError, match="installed but cannot be used") as failure:
+            registry.get_model(model_id)
+        assert cause in str(failure.value) and "uv pip install" not in str(failure.value)
+
+
+def test_missing_model_installation_requires_an_exact_registration() -> None:
+    empty = registry.Discovery({}, [])
+    with pytest.raises(LookupError) as missing:
+        empty.get_model("nnunet-btcv")
+    assert "uv pip install nnunet-mlx" in str(missing.value)
+    assert "medmlx[segment]" in str(missing.value)
+
+    for unknown in ("nnunet-typo", "totalsegmentator-mrr", "medgemma-private"):
+        with pytest.raises(LookupError) as typo:
+            empty.get_model(unknown)
+        assert "uv pip install" not in str(typo.value)
+
+
+def test_misspelling_suggests_an_installed_model(model_site: Path) -> None:
+    with pytest.raises(LookupError, match="Did you mean: threshold") as typo:
+        registry.get_model("thresholdd")
+    assert "uv pip install" not in str(typo.value)
+
+
+def test_get_model_and_discover_agree_across_aliases_and_collisions(
+    model_site: Path,
+) -> None:
+    module = model_site / "fakemlx" / "__init__.py"
+    module.write_text(
+        module.read_text()
+        + '\nALIAS_TARGET = {"id": "alias-target", "label": "Alias", "task": "segmentation",'
+        ' "run": "fakemlx:run", "requires_weights": False}\n'
+        'MISMATCH = {"id": "actual-id", "label": "Mismatch", "task": "segmentation",'
+        ' "run": "fakemlx:run", "requires_weights": False}\n'
+        'DUP_A = {"id": "dup-model", "label": "Provider A", "task": "segmentation",'
+        ' "run": "fakemlx:run", "requires_weights": False}\n'
+        'DUP_B = dict(DUP_A, label="Provider B")\n'
+    )
+    add_distribution(
+        model_site,
+        "alias-mlx",
+        "[medmlx.models]\nep_alias = fakemlx:ALIAS_TARGET\n"
+        "wrong_ep = fakemlx:MISMATCH\nsleeper2 = fakemlx:SLEEPER\n"
+        "dup-model = fakemlx:DUP_A\nlegacy-name = fakemlx:DUP_B\n",
+    )
+    # Two entry points declaring one id serve neither, even before full discovery ran.
+    registry.clear_cache()
+    with pytest.raises(LookupError, match="declared more than once"):
+        registry.get_model("dup-model")
+    disc = registry.discover()
+    assert registry.get_model("alias-target") == disc.get_model("alias-target")
+    assert registry.get_model("actual-id") == disc.get_model("actual-id")
+    for missing_or_dup in ("wrong_ep", "sleeper", "sleeper2", "dup-model"):
+        with pytest.raises(LookupError):
+            disc.get_model(missing_or_dup)
+        with pytest.raises(LookupError):
+            registry.get_model(missing_or_dup)
+
+
 def _count_probe_runs(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     real_run = subprocess.run
     counts = [0]

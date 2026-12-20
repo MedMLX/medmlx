@@ -6,10 +6,11 @@ import inspect
 import re
 from pathlib import Path
 
-from medmlx_core.declarations import ImageInput
+from medmlx_core.declarations import ImageInput, InputOption
 from packaging.utils import canonicalize_name
 
-from medmlx import catalog, families, inputs, memory, registry
+from medmlx import catalog, curation, families, inputs, memory, registry
+from medmlx.curation import ModelTier
 from medmlx.dicom_cohort import plan as plan_dicom_cohort
 from medmlx.payloads import (
     CheckpointListPayload,
@@ -85,8 +86,7 @@ _SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"brain", "cerebral"}),
     frozenset({"interactive", "promptable", "prompted", "prompt", "prompts"}),
     frozenset({"pulmonary", "lung", "lungs"}),
-    frozenset({"tumor", "tumors", "tumour", "tumours"}),
-    frozenset({"lesion", "lesions"}),
+    frozenset({"tumor", "tumors", "tumour", "tumours", "lesion", "lesions"}),
     frozenset({"nodule", "nodules"}),
     frozenset({"rib", "ribs"}),
     frozenset({"muscle", "muscles"}),
@@ -100,6 +100,8 @@ _SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"prostate", "prostatic"}),
     frozenset({"pancreas", "pancreatic"}),
     frozenset({"mri", "mr"}),
+    frozenset({"histopathology", "pathology", "wsi"}),
+    frozenset({"endoscopy", "endoscopic"}),
 )
 _SYNONYMS: dict[str, frozenset[str]] = {
     word: group for group in _SYNONYM_GROUPS for word in group
@@ -152,33 +154,53 @@ _TASK_HINTS: dict[str, str] = {
 _GOAL_STOPWORDS = frozenset({
     "a", "an", "and", "best", "clinical", "find", "for", "from", "i", "image", "images", "in",
     "into", "me", "model", "models", "my", "need", "of", "on", "or", "run", "scan", "scans",
-    "show", "that", "the", "to", "two", "use", "volume", "volumes", "want", "which", "with",
-    "3d", "2d",
+    "show", "that", "the", "to", "two", "use", "volume", "volumes", "want", "which", "whole",
+    "with", "3d", "2d",
 })
 _REGION_MODIFIERS = frozenset({
     "abdomen", "abdominal", "body", "chest", "head", "neck", "pelvic", "pelvis", "thoracic",
-    "torso", "whole",
+    "torso",
 })
+_ABDOMINAL_ANATOMY_MARKERS = frozenset({
+    "liver", "spleen", "kidney", "pancreas", "stomach", "colon", "duodenum", "gallbladder",
+})
+_VISCERAL_ORGAN_MARKERS = _ABDOMINAL_ANATOMY_MARKERS | frozenset({
+    "heart", "lung", "aorta", "esophagus", "trachea", "bladder",
+})
+_SPECIES_HINTS: dict[str, str] = {
+    "mouse": "mouse",
+    "mice": "mouse",
+    "murine": "mouse",
+    "rat": "rat",
+    "rats": "rat",
+    "human": "human",
+    "patient": "human",
+    "patients": "human",
+}
+# Keep fdg as a PET metadata token without turning standalone "fdg" into a mandatory PET filter
+# unless matched as modality, while mapping x-ray / alias forms uniformly.
 _MODALITY_HINTS: dict[str, str] = {
-    "ct": "ct",
-    "cta": "ct",
-    "ctpa": "ct",
-    "cbct": "ct",
-    "mri": "mri",
-    "mr": "mri",
-    "mra": "mri",
-    "pet": "pet",
-    "xray": "radiograph",
-    "cxr": "radiograph",
-    "radiograph": "radiograph",
-    "radiographs": "radiograph",
+    alias: canonical
+    for alias, canonical in inputs.MODALITY_TO_CANONICAL.items()
+    if alias != "fdg"
 }
-_MODALITY_SYNONYMS: dict[str, frozenset[str]] = {
-    "ct": frozenset({"ct", "cta", "ctpa", "cbct"}),
-    "mri": frozenset({"mri", "mr", "mra"}),
-    "pet": frozenset({"pet", "fdg"}),
-    "radiograph": frozenset({"xray", "cxr", "radiograph", "radiographs"}),
-}
+_SPECIALIST_MODALITY_TERMS = frozenset({
+    word
+    for canonical in ("radiograph", "pathology", "endoscopy", "ultrasound")
+    for word in inputs.MODALITY_SYNONYMS[canonical]
+})
+
+
+def _has_modality(option: InputOption, modality: str | None) -> bool:
+    """Whether an image of ``option`` has the canonical ``modality``; any option when None.
+
+    Both sides are canonical, so a ``MR`` filter matches a declared ``MRI`` channel and
+    ``xray`` matches ``X-ray``.
+    """
+    return modality is None or any(
+        inputs.canonical_modality(image["modality"]) == modality
+        for image in option["images"].values()
+    )
 
 
 def _words(text: str) -> set[str]:
@@ -289,21 +311,22 @@ def list_models(
     modality: str | None = None, available_inputs: list[ImageInput] | None = None,
     dicom_series: list[DicomSeries] | None = None,
     fits_memory: bool | None = None, cached: bool | None = None,
-    trainable: bool | None = None,
+    trainable: bool | None = None, tier: ModelTier | None = None,
 ) -> ModelListPayload:
     """List installed model declarations and every failed declaration.
 
     Args:
         task: Keep only models whose declared ``task`` equals this string.
-        family: Keep only models whose runtime belongs to this extra
-            (``segment``, ``generate`` or ``vision``). Models outside every
-            family have ``family`` of ``None`` and never match a family filter.
+        family: Keep only models whose runtime belongs to this extra, one of
+            ``families.FAMILIES``. Models outside every family have ``family`` of
+            ``None`` and never match a family filter.
         query: Match all words (with clinical synonym expansion) across ID, title,
             task, package, summary and at most one declared output label. Word order,
             case and separators are ignored.
         output_label: Require the same set of words as one complete declared label.
         cohort: True selects models with a cohort loader, False those without one.
         modality: Require this modality in an input option, including multi-image options.
+            Aliases match, so ``MR`` selects ``MRI`` inputs and ``xray`` selects ``X-ray``.
         available_inputs: One description per available image. Each declared channel
             needs a distinct image with all the declared facts. Extra images are allowed.
             This compares metadata only. The runner checks the actual files and grid.
@@ -315,26 +338,35 @@ def list_models(
         cached: True keeps models whose automatic weights are cached locally (or
             that require no weights); False keeps models without cached weights.
         trainable: True keeps models declaring a trainer; False keeps non-trainable ones.
+        tier: Keep only models whose declared tier equals this value.
 
     Returns:
-        ``models`` contains one row per matching declaration, ranked by relevance when
+        ``models`` contains one row per matching declaration in ID order, ranked by relevance when
         ``query`` or ``output_label`` is provided. Text searches include ``matched_labels``
         keyed by label value, empty for a metadata-only match.
         Input filters return only matching options. Models without declared image
         requirements appear only when neither input filter is set. With a query
         or output label, ``unmatched_inputs`` lists unmet alternatives by study.
         Discovery errors and warnings are always returned unfiltered.
+
+    Raises:
+        ValueError: ``family`` is not a known family, a text filter has no words, or
+            both ``available_inputs`` and ``dicom_series`` are provided.
     """
     terms = _search_terms("query", query)
     label_terms = _search_terms("output_label", output_label)
+    if family is not None and family not in families.FAMILIES:
+        raise ValueError(
+            f"Unknown family {family!r}; choose one of {', '.join(families.FAMILIES)}"
+        )
     if dicom_series is not None and available_inputs is not None:
         raise ValueError("Choose either dicom_series or available_inputs")
     groups = inputs.studies(dicom_series) if dicom_series is not None else None
     available = inputs.inventory(available_inputs)
     if modality is not None:
-        modality = modality.strip().casefold()
-        if not modality:
+        if not modality.strip():
             raise ValueError("modality must be non-empty text")
+        modality = inputs.canonical_modality(modality)
     discovery = registry.discover()
     members = families.family_index(families.families())
     mem_snapshot = memory.ReadinessMemory() if fits_memory is not None else None
@@ -342,6 +374,8 @@ def list_models(
     unmatched: list[UnmatchedInputs] = []
     for spec in discovery.models.values():
         if task is not None and spec.task != task:
+            continue
+        if tier is not None and spec.tier != tier:
             continue
         if cohort is not None and (spec.cohort is not None) != cohort:
             continue
@@ -366,7 +400,7 @@ def list_models(
             row["matched_labels"] = labels
         if modality is not None or available is not None or groups is not None:
             options = [option for option in row.get("input_requirements", [])
-                       if inputs.matches(option, modality, None)]
+                       if _has_modality(option, modality)]
             if not options:
                 continue
             explain = bool(terms or label_terms)
@@ -381,7 +415,7 @@ def list_models(
                             ))
                 options, row["dicom_matches"] = accepted, plans
             elif available is not None:
-                accepted = [option for option in options if inputs.matches(option, None, available)]
+                accepted = [option for option in options if inputs.matches(option, available)]
                 if explain and not accepted:
                     unmatched.append(inputs.unmet(spec.id, options, None, available))
                 options = accepted
@@ -390,8 +424,7 @@ def list_models(
             row["input_requirements"] = options
         score = _relevance_score(spec, matched, terms, label_terms) if (terms or label_terms) else 0
         scored_rows.append((score, spec.id, row))
-    if terms or label_terms:
-        scored_rows.sort(key=lambda item: (-item[0], item[1]))
+    scored_rows.sort(key=lambda item: (-item[0], item[1]))
     rows = [item[2] for item in scored_rows]
     result: ModelListPayload = {
         "models": rows,
@@ -412,6 +445,7 @@ def recommend_models(
     available_inputs: list[ImageInput] | None = None,
     dicom_series: list[DicomSeries] | None = None,
     task: str | None = None,
+    species: str | None = None,
     fits_memory: bool = False,
     cached_only: bool = False,
     limit: int = 5,
@@ -420,10 +454,16 @@ def recommend_models(
 
     Args:
         goal: Plain-English clinical description, such as ``"segment HCC on abdominal CT"``.
-        modality: Optional required input modality (e.g. ``"CT"``, ``"MRI"``).
+            A goal naming several modalities ("CT or MRI") keeps models for any of them
+            and scores those covering every named modality higher; registration needs
+            all named modalities in one input alternative.
+        modality: Optional required input modality (e.g. ``"CT"``, ``"MRI"``); aliases
+            such as ``"MR"`` match as in ``list_models``.
         available_inputs: Optional available scans to filter compatible input requirements.
         dicom_series: Optional rows from ``list_dicom_series`` to match by study.
         task: Optional required model task.
+        species: Keep only models for this species. By default the species the goal
+            names (mouse, rat or human), otherwise human.
         fits_memory: When True, exclude models whose peak exceeds available memory.
         cached_only: When True, include only locally cached (or weight-free) models.
         limit: Maximum number of top recommendations to return (1 to 25).
@@ -441,9 +481,9 @@ def recommend_models(
     available = inputs.inventory(available_inputs)
     norm_modality: str | None = None
     if modality is not None:
-        norm_modality = modality.strip().casefold()
-        if not norm_modality:
+        if not modality.strip():
             raise ValueError("modality must be non-empty text")
+        norm_modality = inputs.canonical_modality(modality)
 
     # Separate clinical content terms from natural-language filler words.
     # Keep radiograph/xray/cxr in clinical terms because radiograph models declare no CT/MRI reqs.
@@ -456,12 +496,11 @@ def recommend_models(
     # General registration models can align scans without naming the anatomy in their labels.
     registration = hinted_tasks == {"correspondence"}
     hinted_modalities = {_MODALITY_HINTS[w] for w in goal_words if w in _MODALITY_HINTS}
-    radiograph_words = _MODALITY_SYNONYMS["radiograph"]
     clinical_terms = {
         w for w in goal_words
         if w not in _GOAL_STOPWORDS
         and (w not in _TASK_HINTS or w in {"report", "reports", "radiomics"})
-        and (w not in _MODALITY_HINTS or w in radiograph_words)
+        and (w not in _MODALITY_HINTS or w in _SPECIALIST_MODALITY_TERMS)
     }
     if {"radiomics", "mask"} <= goal_words:
         clinical_terms.add("mask")
@@ -472,7 +511,7 @@ def recommend_models(
     def _term_weight(term: str) -> float:
         if term in _PHRASE_SYNONYMS:
             return 2.0
-        if term in radiograph_words:
+        if term in _SPECIALIST_MODALITY_TERMS:
             return 1.8
         if term in _REGION_MODIFIERS:
             return 0.4
@@ -486,9 +525,24 @@ def recommend_models(
     avail_bytes = memory.available_bytes()
     available_gb = None if avail_bytes is None else round(avail_bytes / 1e9, 1)
 
+    if species is not None:
+        norm_species = species.strip().lower()
+        if not norm_species:
+            raise ValueError("species must be non-empty text")
+        target_species = {norm_species}
+    else:
+        target_species = {
+            _SPECIES_HINTS[w] for w in goal_words if w in _SPECIES_HINTS
+        } or {"human"}
+    want_generation = "generation" in hinted_tasks or bool(goal_words & _GENERATION_INTENT)
+
     ranked: list[tuple[float, str, ModelRecommendation]] = []
     for spec in discovery.models.values():
         if task is not None and spec.task != task:
+            continue
+        if task is None and spec.task == "generation" and not want_generation:
+            continue
+        if spec.effective_species() not in target_species:
             continue
         if (
             task is None and hinted_tasks and spec.task not in hinted_tasks
@@ -506,7 +560,7 @@ def recommend_models(
         options = spec.to_payload().get("input_requirements", [])
         dicom_plans = None
         if norm_modality is not None or available is not None or groups is not None:
-            options = [option for option in options if inputs.matches(option, norm_modality, None)]
+            options = [option for option in options if _has_modality(option, norm_modality)]
             if not options:
                 continue
             if groups is not None:
@@ -514,13 +568,71 @@ def recommend_models(
                 if not options:
                     continue
             elif available is not None:
-                options = [option for option in options if inputs.matches(option, None, available)]
+                options = [option for option in options if inputs.matches(option, available)]
                 if not options:
                     continue
 
-        meta_words = _words(
+        meta_words_raw = _words(
             f"{spec.id} {spec.label} {spec.task} {spec.package or ''} {spec.summary or ''}"
         )
+        covered_modalities: set[str] = set()
+        if hinted_modalities:
+            if options:
+                option_modalities = [
+                    {
+                        inputs.canonical_modality(img["modality"])
+                        for img in opt["images"].values()
+                    }
+                    for opt in options
+                ]
+                if registration:
+                    # CT-to-MRI registration needs both modalities in one alternative.
+                    if not any(hinted_modalities <= mods for mods in option_modalities):
+                        continue
+                    covered_modalities = set(hinted_modalities)
+                else:
+                    # Separate CT and MRI alternatives serve "CT or MRI". A model for one
+                    # named modality stays a candidate and scores below full coverage.
+                    covered_modalities = hinted_modalities & {
+                        mod for mods in option_modalities for mod in mods
+                    }
+                    if not covered_modalities:
+                        continue
+            else:
+                if registration and len(hinted_modalities) > 1:
+                    if spec.id in curation.SINGLE_MODAL_REGISTRATION_MODELS:
+                        continue
+                    has_cross_signal = (
+                        spec.id in curation.CROSS_MODAL_REGISTRATION_MODELS
+                        or bool(meta_words_raw & {"multimodal", "cross"})
+                    )
+                    if not (
+                        has_cross_signal
+                        and all(
+                            meta_words_raw & inputs.MODALITY_SYNONYMS[m]
+                            for m in hinted_modalities
+                        )
+                    ):
+                        continue
+                    covered_modalities = set(hinted_modalities)
+                else:
+                    # Without declared inputs, modalities named in the metadata stand in for
+                    # them. Metadata that names none keeps the model, without the modality score.
+                    declared_mods = {
+                        mod for mod, words in inputs.MODALITY_SYNONYMS.items()
+                        if meta_words_raw & words
+                    }
+                    covered_modalities = hinted_modalities & declared_mods
+                    if declared_mods and not covered_modalities:
+                        continue
+
+        all_label_words = {word for _, label_name in spec.labels for word in _words(label_name)}
+        atlas_terms: set[str] = set()
+        if len(all_label_words & _ABDOMINAL_ANATOMY_MARKERS) >= 3:
+            atlas_terms.update({"abdominal", "abdomen", "organ", "organs"})
+        if len(all_label_words & _VISCERAL_ORGAN_MARKERS) >= 3:
+            atlas_terms.update({"organ", "organs"})
+        meta_words = meta_words_raw | atlas_terms
         id_label_words = _words(f"{spec.id} {spec.label}")
         hit_terms = [t for t in search_terms if _satisfies_token(meta_words, t)]
         matched_labels: dict[str, str] = {}
@@ -559,8 +671,6 @@ def recommend_models(
                 for name in matched_labels.values()
             )
             score += 20.0 if exact else 5.0
-            if exact and len(spec.labels) <= 10:
-                score += 5.0
             sample = ", ".join(list(matched_labels.values())[:3])
             reasons.append(f"declares matching labels ({sample})")
         elif hit_terms:
@@ -571,26 +681,9 @@ def recommend_models(
                 reasons.append(f"task is {spec.task}")
             else:
                 score -= 35.0
-        elif spec.task == "generation" and not (goal_words & _GENERATION_INTENT):
-            score -= 35.0
-        if hinted_modalities:
-            # Both modalities have to occur in one alternative for CT-to-MRI registration.
-            matches_scan = any(
-                hinted_modalities <= {img["modality"].casefold() for img in opt["images"].values()}
-                for opt in options
-            ) if options else all(
-                meta_words & _MODALITY_SYNONYMS[mod] for mod in hinted_modalities
-            )
-            if matches_scan:
-                score += 18.0
-                reasons.append("matches modality")
-            elif registration and options:
-                continue
-            elif options or any(
-                meta_words & words
-                for mod, words in _MODALITY_SYNONYMS.items() if mod not in hinted_modalities
-            ):
-                score -= 30.0
+        if covered_modalities:
+            score += 18.0 * len(covered_modalities) / len(hinted_modalities)
+            reasons.append("matches modality")
         if model_fits is True:
             score += 5.0
             reasons.append("fits available memory")
@@ -618,7 +711,12 @@ def recommend_models(
             "weights_cached": is_cached,
             "cohort_supported": spec.cohort is not None,
             "trainable": spec.train is not None,
+            "species": spec.effective_species(),
         }
+        if spec.tier is not None:
+            rec["tier"] = spec.tier
+        if (superseded_by := spec.effective_superseded_by()) is not None:
+            rec["superseded_by"] = superseded_by
         if dicom_plans is not None:
             rec["dicom_matches"] = dicom_plans
         ranked.append((score, spec.id, rec))

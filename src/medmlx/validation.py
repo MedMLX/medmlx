@@ -80,9 +80,10 @@ def model_readiness(model_ids: Sequence[str] | None = None) -> ReadinessPayload:
         LookupError: A requested id is not discovered.
     """
     discovery = registry.discover()
-    specs = [discovery.get_model(model_id) for model_id in model_ids] if model_ids else (
-        discovery.models.values()
-    )
+    if model_ids:
+        specs = [discovery.get_model(model_id) for model_id in model_ids]
+    else:
+        specs = sorted(discovery.models.values(), key=lambda item: item.id)
     mlx = runtime_info()["mlx"]
     rows: list[ModelReadiness] = []
     if specs:

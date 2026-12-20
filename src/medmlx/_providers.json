@@ -1,0 +1,193 @@
+{
+  "biomedclip-mlx": [
+    "biomedclip"
+  ],
+  "biomedparse-mlx": [
+    "biomedparse-v2"
+  ],
+  "fdg-pet-ct-mlx": [
+    "fdg-pet-ct"
+  ],
+  "flexible-unet-mlx": [
+    "flexible-unet"
+  ],
+  "flexray-mlx": [
+    "flexray"
+  ],
+  "lesiondiffusion-mlx": [
+    "lesiondiffusion"
+  ],
+  "lung-nodule-mlx": [
+    "lung-nodule"
+  ],
+  "medsam2-mlx": [
+    "medsam2"
+  ],
+  "merlin-mlx": [
+    "merlin",
+    "merlin-five-year",
+    "merlin-report",
+    "merlin-text"
+  ],
+  "mlx-generate-ctmr": [
+    "mlx-generate-ctmr-ct",
+    "mlx-generate-ctmr-mr",
+    "mlx-generate-ctmr-mr-brain"
+  ],
+  "mlx-reason-ct": [
+    "mlx-reason-ct"
+  ],
+  "mlx-segment-ct": [
+    "mlx-segment-ct",
+    "mlx-segment-ctmr"
+  ],
+  "mlxradiomics": [
+    "mlxradiomics"
+  ],
+  "musclemap-mlx": [
+    "musclemap"
+  ],
+  "nninteractive-mlx": [
+    "nninteractive"
+  ],
+  "nnunet-mlx": [
+    "mrsegmentator",
+    "nnunet",
+    "nnunet-acdc",
+    "nnunet-adrenal-acc-ki67",
+    "nnunet-aeropath",
+    "nnunet-aiib2023",
+    "nnunet-amos2022",
+    "nnunet-aortaseg2024",
+    "nnunet-atlas2022-stroke",
+    "nnunet-atlas2023-liver",
+    "nnunet-atm2022",
+    "nnunet-atriaseg2018",
+    "nnunet-autopet",
+    "nnunet-autopet2023",
+    "nnunet-brain-mets-lung-mri",
+    "nnunet-brats2021",
+    "nnunet-brats2024-africa",
+    "nnunet-brats2024-gli",
+    "nnunet-brats2024-goat",
+    "nnunet-brats2024-men-rt",
+    "nnunet-brats2024-met",
+    "nnunet-brats2024-ped",
+    "nnunet-btcv",
+    "nnunet-care2025-whs",
+    "nnunet-cc-tumor-heterogeneity",
+    "nnunet-chaos-mri",
+    "nnunet-cirrmri600",
+    "nnunet-covid-19-20",
+    "nnunet-crossmoda2022-cet1",
+    "nnunet-ctspine1k",
+    "nnunet-curvas",
+    "nnunet-duke-liver",
+    "nnunet-emidec",
+    "nnunet-enhance-pet-1-6k-ct",
+    "nnunet-fedbca",
+    "nnunet-flare2022",
+    "nnunet-hanseg-ct",
+    "nnunet-hepaticvessel",
+    "nnunet-imagecas",
+    "nnunet-isles2022",
+    "nnunet-kipa2022",
+    "nnunet-kits2019",
+    "nnunet-kits2021",
+    "nnunet-kits2023",
+    "nnunet-lidc-idri",
+    "nnunet-liver",
+    "nnunet-lld-mmri",
+    "nnunet-mama-mia",
+    "nnunet-mnms",
+    "nnunet-mouse-tumor-ct",
+    "nnunet-mrbrains2018",
+    "nnunet-mre-bowel",
+    "nnunet-msd-braintumour",
+    "nnunet-msd-colon",
+    "nnunet-msd-heart",
+    "nnunet-msd-hippocampus",
+    "nnunet-msd-lung",
+    "nnunet-msd-prostate",
+    "nnunet-msd-spleen",
+    "nnunet-nci-isbi2013",
+    "nnunet-nih-pancreas-ct",
+    "nnunet-nsclc-radiomics",
+    "nnunet-pancreas",
+    "nnunet-panorama",
+    "nnunet-parse2022",
+    "nnunet-pddca",
+    "nnunet-promise12",
+    "nnunet-ribfrac",
+    "nnunet-segthor",
+    "nnunet-soft-tissue-sarcoma",
+    "nnunet-spider",
+    "nnunet-tom500",
+    "nnunet-toothfairy2",
+    "nnunet-toothfairy3",
+    "nnunet-topcow2024",
+    "nnunet-trials2025-task3",
+    "nnunet-upenn-gbm",
+    "nnunet-veela",
+    "nnunet-verse2019",
+    "nnunet-verse2020",
+    "nnunet-wmh2017",
+    "nnunet-word",
+    "siam",
+    "siam-v4"
+  ],
+  "radimagenet-mlx": [
+    "radimagenet-densenet121",
+    "radimagenet-inceptionresnetv2",
+    "radimagenet-inceptionv3",
+    "radimagenet-resnet50"
+  ],
+  "sam3-mlx": [
+    "sam3"
+  ],
+  "segresnet-mlx": [
+    "segresnet-renal-cect"
+  ],
+  "swin-unetr-mlx": [
+    "swin-unetr"
+  ],
+  "synthseg-mlx": [
+    "synthseg"
+  ],
+  "totalsegmentator-mlx": [
+    "totalsegmentator",
+    "totalsegmentator-abdominal-muscles",
+    "totalsegmentator-body",
+    "totalsegmentator-body-mr",
+    "totalsegmentator-breasts",
+    "totalsegmentator-cerebral-bleed",
+    "totalsegmentator-craniofacial-structures",
+    "totalsegmentator-head-glands-cavities",
+    "totalsegmentator-head-muscles",
+    "totalsegmentator-headneck-bones-vessels",
+    "totalsegmentator-headneck-muscles",
+    "totalsegmentator-hip-implant",
+    "totalsegmentator-kidney-cysts",
+    "totalsegmentator-liver-lesions",
+    "totalsegmentator-liver-lesions-mr",
+    "totalsegmentator-liver-segments",
+    "totalsegmentator-liver-segments-mr",
+    "totalsegmentator-lung-nodules",
+    "totalsegmentator-lung-vessels",
+    "totalsegmentator-mr",
+    "totalsegmentator-oculomotor-muscles",
+    "totalsegmentator-pleural-effusion",
+    "totalsegmentator-teeth",
+    "totalsegmentator-trunk-cavities",
+    "totalsegmentator-ventricle-parts",
+    "totalsegmentator-vertebrae-body",
+    "totalsegmentator-vertebrae-mr"
+  ],
+  "unest-mlx": [
+    "unest"
+  ],
+  "unigradicon-mlx": [
+    "multigradicon",
+    "unigradicon"
+  ]
+}

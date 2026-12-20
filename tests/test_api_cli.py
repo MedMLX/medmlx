@@ -16,9 +16,10 @@ from medmlx_core import _download_progress
 from tqdm.auto import tqdm
 
 import medmlx
-from medmlx import cli, registry
+from medmlx import api, cli, registry
 from medmlx.cli import read_arguments
 from medmlx.payloads import JsonValue
+from tests.conftest import add_distribution
 
 
 def test_python_and_cli_execute_the_same_runner_and_report_failures(
@@ -302,3 +303,193 @@ def test_cli_formats_table_compact_json_and_siam_checkpoint(
     cli.main(["memory"])
     tty_out = capsys.readouterr().out
     assert tty_out.startswith("Memory:")
+
+
+def test_cli_model_table_species_and_tier_filters(
+    model_site: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Tier is an explicit filter. The default table only hides non-human models.
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+THRESHOLD["tier"] = "primary"
+SLEEPER["tier"] = "benchmark"
+MOUSE_SEG = {
+    "id": "mouse-seg", "label": "Mouse Seg", "task": "segmentation",
+    "run": "fakemlx:run", "requires_weights": False, "species": "mouse", "tier": "specialist",
+}
+""")
+    add_distribution(model_site, "mouse-mlx", "[medmlx.models]\nmouse-seg = fakemlx:MOUSE_SEG\n")
+    registry.clear_cache()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys.stdout, "isatty", lambda: True)
+        cli.main(["models"])
+        tty_models = capsys.readouterr().out
+        assert "threshold" in tty_models
+        assert "sleeper" in tty_models
+        assert "mouse-seg" not in tty_models
+        assert "medmlx models --all" in tty_models
+
+        cli.main(["models", "--tier", "benchmark"])
+        benchmarks = capsys.readouterr().out
+        assert "sleeper" in benchmarks and "threshold" not in benchmarks
+
+        cli.main(["models", "--tier", "specialist"])
+        assert "mouse-seg" not in capsys.readouterr().out
+        cli.main(["models", "--tier", "specialist", "--all"])
+        assert "mouse-seg" in capsys.readouterr().out
+
+        cli.main(["models", "--all"])
+        all_models = capsys.readouterr().out
+        assert "threshold" in all_models and "sleeper" in all_models and "mouse-seg" in all_models
+
+        cli.main(["models", "--family", "segment", "--format", "json"])
+        json_models = json.loads(capsys.readouterr().out)
+        assert {"threshold", "sleeper"} <= {row["id"] for row in json_models["models"]}
+
+
+
+def test_recommendations_match_modalities_and_species(
+    model_site: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+SPEC_PATHO = {
+    "id": "patho-vlm", "label": "Pathology VLM", "task": "report-generation",
+    "run": "fakemlx:run", "requires_weights": False, "summary": "WSI histopathology",
+    "input_requirements": [{"images": {"image_path": {"modality": "histopathology"}}}],
+}
+SPEC_XRAY = {
+    "id": "cxr-seg", "label": "Radiograph Seg", "task": "segmentation",
+    "run": "fakemlx:run", "requires_weights": False, "summary": "Radiographs analyzer",
+    "input_requirements": [{"images": {"image_path": {"modality": "x-ray"}}}],
+}
+SPEC_ENDO = {
+    "id": "endo-seg", "label": "Endoscopy Seg", "task": "segmentation",
+    "run": "fakemlx:run", "requires_weights": False, "summary": "Endoscopic polyp finder",
+    "input_requirements": [{"images": {"image_path": {"modality": "endoscopic"}}}],
+}
+MOUSE_MODEL = {
+    "id": "mouse-liver", "label": "Mouse Liver", "task": "segmentation",
+    "run": "fakemlx:run", "requires_weights": False, "species": "mouse", "summary": "Liver",
+    "input_requirements": [{"images": {"image_path": {"modality": "CT"}}}],
+}
+HUMAN_MODEL = {
+    "id": "human-liver", "label": "Human Liver", "task": "segmentation",
+    "run": "fakemlx:run", "requires_weights": False, "species": "human", "summary": "Liver",
+    "input_requirements": [{"images": {"image_path": {"modality": "CT"}}}],
+}
+CTMR_MODEL = {
+    "id": "ctmr-liver", "label": "Liver", "task": "segmentation",
+    "run": "fakemlx:run", "requires_weights": False, "summary": "Liver",
+    "input_requirements": [
+        {"images": {"image_path": {"modality": "CT"}}},
+        {"images": {"image_path": {"modality": "MRI"}}},
+    ],
+}
+MRI_LIVER = {
+    "id": "mri-liver", "label": "MRI Liver Tumor", "task": "segmentation",
+    "run": "fakemlx:run", "requires_weights": False, "summary": "HCC liver tumor",
+    "input_requirements": [{"images": {"image_path": {"modality": "MRI"}}}],
+}
+""")
+    add_distribution(
+        model_site,
+        "extra-ux-mlx",
+        "[medmlx.models]\npatho-vlm = fakemlx:SPEC_PATHO\ncxr-seg = fakemlx:SPEC_XRAY\n"
+        "endo-seg = fakemlx:SPEC_ENDO\nmouse-liver = fakemlx:MOUSE_MODEL\n"
+        "human-liver = fakemlx:HUMAN_MODEL\nctmr-liver = fakemlx:CTMR_MODEL\n"
+        "mri-liver = fakemlx:MRI_LIVER\n",
+    )
+    registry.clear_cache()
+
+    assert "ctmr-liver" in [row["id"] for row in api.list_models(modality="MR")["models"]]
+    assert "ctmr-liver" in [
+        row["id"] for row in api.list_models(available_inputs=[{"modality": "MR"}])["models"]
+    ]
+    assert "cxr-seg" in [
+        row["id"] for row in api.list_models(available_inputs=[{"modality": "xray"}])["models"]
+    ]
+    ct_hcc = api.recommend_models("segment HCC liver tumor on CT", limit=10)
+    assert "mri-liver" not in [r["id"] for r in ct_hcc["recommendations"]]
+    radiology_ids = {
+        "threshold", "cxr-seg", "endo-seg", "mouse-liver", "human-liver", "ctmr-liver", "mri-liver",
+    }
+    discovered = registry.discover()
+    radiology_only = registry.Discovery(
+        {mid: spec for mid, spec in discovered.models.items() if mid in radiology_ids},
+        [],
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, "discover", lambda: radiology_only)
+        assert (
+            api.recommend_models("histopathology whole slide image", limit=10)["total_matches"] == 0
+        )
+    # Separate CT and MRI alternatives serve "CT or MRI" and outrank a CT-only model.
+    either = [
+        r["id"] for r in
+        api.recommend_models("segment the liver on CT or MRI", limit=25)["recommendations"]
+    ]
+    assert either.index("ctmr-liver") < either.index("human-liver")
+    patho = api.recommend_models("pathology report", limit=25)["recommendations"]
+    assert "patho-vlm" in [r["id"] for r in patho]
+    wsi = api.recommend_models("wsi report", limit=25)["recommendations"]
+    assert "patho-vlm" in [r["id"] for r in wsi]
+    xray = api.recommend_models("segment radiographs", limit=25)["recommendations"]
+    assert "cxr-seg" in [r["id"] for r in xray]
+    xray2 = api.recommend_models("segment x-ray", limit=25)["recommendations"]
+    assert "cxr-seg" in [r["id"] for r in xray2]
+    endo = api.recommend_models("segment endoscopy lesion", limit=25)["recommendations"]
+    assert "endo-seg" in [r["id"] for r in endo]
+
+    both_species = {
+        r["id"]
+        for r in api.recommend_models(
+            "segment mouse and human liver on CT", limit=25,
+        )["recommendations"]
+    }
+    assert {"mouse-liver", "human-liver"} <= both_species
+    mouse_only = {
+        r["id"]
+        for r in api.recommend_models("segment mouse liver on CT", limit=25)["recommendations"]
+    }
+    assert "mouse-liver" in mouse_only and "human-liver" not in mouse_only
+    human_only = {
+        r["id"]
+        for r in api.recommend_models("segment liver on CT", limit=25)["recommendations"]
+    }
+    assert "human-liver" in human_only and "mouse-liver" not in human_only
+
+
+def test_cli_formats_preserve_query_ranking_and_declared_tiers(
+    model_site: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+TITLE_MATCH = {"id": "zz-zebrafin", "label": "Zebrafin segmentation", "task": "segmentation",
+               "run": "fakemlx:run", "requires_weights": False}
+LABEL_MATCH = {"id": "aa-multi", "label": "Multi organ", "task": "segmentation",
+               "run": "fakemlx:run", "requires_weights": False,
+               "labels": {"1": "zebrafin", "2": "spleen"}}
+BENCH = dict(TITLE_MATCH, id="bb-zebrafin", tier="benchmark", superseded_by="zz-zebrafin")
+""")
+    add_distribution(model_site, "zebrafin-mlx", (
+        "[medmlx.models]\nzz-zebrafin = fakemlx:TITLE_MATCH\naa-multi = fakemlx:LABEL_MATCH\n"
+        "bb-zebrafin = fakemlx:BENCH\n"
+    ))
+    registry.clear_cache()
+    # Text formats keep the API's relevance order for a query.
+    ranked = [row["id"] for row in api.list_models(query="zebrafin")["models"]]
+    assert ranked.index("zz-zebrafin") < ranked.index("aa-multi")
+    for mode in ("compact", "table"):
+        cli.main(["models", "--query", "zebrafin", "--format", mode])
+        lines = capsys.readouterr().out.splitlines()
+        listed = [word for line in lines for word in line.split()[:1] if word in ranked]
+        assert listed == ranked
+    # Equally relevant matches keep the same score regardless of tier or replacement.
+    recs = {
+        row["id"]: row for row in api.recommend_models("zebrafin")["recommendations"]
+    }
+    assert recs["bb-zebrafin"]["score"] == recs["zz-zebrafin"]["score"]
+    assert recs["bb-zebrafin"].get("superseded_by") == "zz-zebrafin"
+    cli.main(["models", "--format", "compact"])
+    assert "bb-zebrafin" in {line.split("\t")[0] for line in capsys.readouterr().out.splitlines()}
