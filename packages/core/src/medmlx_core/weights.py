@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, BinaryIO, Protocol, TypedDict, cast
 
 from httpx import HTTPError
 
-from medmlx_core.errors import AssetNotReadyError, MissingDependencyError
+from medmlx_core.errors import AssetNotReadyError, InvalidInputError, MissingDependencyError
 from medmlx_core.files import write_atomic
 
 if TYPE_CHECKING:
@@ -74,7 +74,7 @@ class _Hub(Protocol):
     def HfApi(self) -> _HubApi: ...
     def snapshot_download(
         self, repo_id: str, *, revision: str, local_dir: Path, force_download: bool = False,
-        allow_patterns: list[str] | None = None, tqdm_class: type[object],
+        allow_patterns: list[str] | None = None, tqdm_class: type[object] | None = None,
     ) -> str: ...
 
 
@@ -1182,8 +1182,30 @@ def _complete(source: _HubSource, cache: Path, target: Path, folder: Path) -> bo
     )
 
 
+def download_weights(repo: str, revision: str, model_dir: Path) -> dict[str, str]:
+    """Download a pinned Hub snapshot to the given folder and record its commit.
+
+    Return the absolute model directory, repository, and revision for CLI output.
+    """
+    if not _REVISION.fullmatch(revision):
+        raise InvalidInputError("must be a full 40-character lowercase commit hash")
+    hub = cast(_Hub, import_module("huggingface_hub"))
+    folder = model_dir.expanduser().absolute()
+    marker = folder / _REVISION_FILE
+    # A failed or interrupted update must not leave the old revision recorded.
+    marker.unlink(missing_ok=True)
+    try:
+        hub.snapshot_download(repo, revision=revision, local_dir=folder)
+    except (HTTPError, OSError) as error:
+        raise AssetNotReadyError(
+            f"Could not download {repo}@{revision}: {error}", hint="Rerun to resume."
+        ) from error
+    write_atomic(marker, lambda staged: staged.write_text(revision + "\n", encoding="utf-8"))
+    return {"model_dir": folder.as_posix(), "repo": repo, "revision": revision}
+
+
 def weights_revision(directory: str | Path) -> str | None:
-    """Return a managed folder's downloaded commit, or ``None`` for local weights.
+    """Return the folder's recorded Hub commit, or ``None`` without a valid marker.
 
     This is a local read only. It does not contact the Hub, resolve user paths,
     inspect tensors, or assert checkpoint compatibility.

@@ -27,6 +27,7 @@ from medmlx_core.typing import MlxRuntime
 from medmlx_core.weights import (
     DownloadProgress,
     cached_weights,
+    download_weights,
     load_tensors,
     pinned_revision,
     weights_dir,
@@ -58,6 +59,23 @@ BUNDLE_LAYOUTS = {
     "radimagenet-resnet50": ("", "RadImageNet-ResNet50_notop.safetensors"),
 }
 type Download = Callable[..., str]
+
+
+def test_failed_explicit_download_clears_previous_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / ".medmlx-revision").write_text("b" * 40 + "\n", encoding="utf-8")
+
+    def interrupted(repo_id: str, *, revision: str, local_dir: Path) -> str:
+        assert weights_revision(local_dir) is None
+        raise TimeoutException("connection lost")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", interrupted)
+    with pytest.raises(AssetNotReadyError, match="connection lost") as raised:
+        download_weights("MedMLX/test-model", REVISION, tmp_path)
+
+    assert raised.value.hint == "Rerun to resume."
+    assert weights_revision(tmp_path) is None
 
 
 @pytest.fixture(autouse=True)
