@@ -77,6 +77,18 @@ test-candidate: check-env
 LOCAL_PROVIDERS ?= nnunet-mlx totalsegmentator-mlx musclemap-mlx synthseg-mlx \
 	segresnet-mlx unest-mlx swin-unetr-mlx mlx-segment-ct mlx-radiomics
 
+# Generate offline references from the provider checkout, using the candidate core.
+NNUNET_DIR ?= ../nnunet-mlx
+EXPORT_CATALOG = PYTHONPATH="$(NNUNET_DIR)/src:packages/core/src" "$(PYTHON)" \
+    "$(NNUNET_DIR)/scripts/export_checkpoints.py" src/medmlx/_nnunet.json
+
+.PHONY: catalog check-catalog
+catalog:
+	$(EXPORT_CATALOG)
+
+check-catalog:
+	$(EXPORT_CATALOG) --check
+
 test-all-candidates: check-env
 	@test -n "$(strip $(LOCAL_PROVIDERS))" || { echo "Set LOCAL_PROVIDERS to sibling provider repo names or paths" >&2; exit 1; }
 	$(RUN) tools/check_compatibility.py --local-providers $(LOCAL_PROVIDERS)

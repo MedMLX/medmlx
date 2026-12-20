@@ -29,6 +29,7 @@ _WHEEL_TESTS = (
 _VERIFY_CANDIDATES_SCRIPT = """
 import importlib.metadata as meta
 import json
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
@@ -39,7 +40,7 @@ from packaging.version import Version
 
 payload = json.loads(sys.argv[1])
 expected = payload["expected"]
-allowed_providers = set(payload["allowed_providers"])
+allowed_providers = set(payload["provider_dirs"])
 
 for name, info in expected.items():
     dist = meta.distribution(name)
@@ -67,6 +68,14 @@ provider_dists = {
 }
 unexpected = sorted(provider_dists - {"medmlx"} - allowed_providers)
 assert not unexpected, f"Unexpected model providers installed: {unexpected}"
+
+if "nnunet-mlx" in allowed_providers:
+    source = Path(payload["provider_dirs"]["nnunet-mlx"])
+    catalog = meta.distribution("medmlx").locate_file("medmlx/_nnunet.json")
+    subprocess.run(
+        [sys.executable, "-I", source / "scripts/export_checkpoints.py", catalog, "--check"],
+        check=True,
+    )
 """
 
 
@@ -216,7 +225,9 @@ def _run_local_candidates(work: Path, python: Path, provider_dirs: Sequence[Path
             item.name: {"version": item.version, "wheel": str(item.wheel)}
             for item in (hub, core, *providers)
         },
-        "allowed_providers": [item.name for item in providers],
+        "provider_dirs": {
+            item.name: str(path) for item, path in zip(providers, provider_dirs, strict=True)
+        },
     }
     subprocess.run(
         [python, "-I", "-c", _VERIFY_CANDIDATES_SCRIPT, json.dumps(verification)],

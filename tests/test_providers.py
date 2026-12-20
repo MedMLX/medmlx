@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Mapping
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
@@ -46,6 +47,21 @@ assert not index.errors, index.errors
 assert len(index.models) == len(entry_points(group='medmlx.models')) > 0
 assert not {'mlx', 'torch', 'monai', 'tensorflow', 'jax'} & sys.modules.keys()
 """], check=True)
+
+
+def test_candidate_checkpoint_coverage() -> None:
+    """Every installed named nnU-Net entry has exactly one offline reference."""
+    if not os.environ.get("MEDMLX_CHECK_DECLARATIONS"):
+        pytest.skip("Compare matching candidate wheels only")
+    try:
+        provider = distribution("nnunet-mlx")
+    except PackageNotFoundError:
+        pytest.skip("nnunet-mlx is outside this provider selection")
+    expected = {ep.name for ep in provider.entry_points.select(group="medmlx.models")}
+    expected.remove("nnunet")  # The generic folder runner takes a user-supplied checkpoint.
+    rows = medmlx.list_checkpoints()["checkpoints"]
+    assert sorted(row["model_id"] for row in rows) == sorted(expected)
+    assert all(row["runner_installed"] for row in rows)
 
 
 def test_lightweight_declarations() -> None:
