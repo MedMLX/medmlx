@@ -86,10 +86,9 @@ class Abc2Metrics(TypedDict):
     volume_ml: float
 
 
-class ComponentMeasurement(TypedDict):
-    """Morphometry for one 26-connected foreground component."""
+class _RoiGeometry(TypedDict):
+    """Geometric fields preceding the component summary in measurement reports."""
 
-    component_id: int
     voxels: int
     volume_mm3: float
     volume_ml: float
@@ -104,33 +103,28 @@ class ComponentMeasurement(TypedDict):
     max_axial_area_slice: int
     max_3d_diameter_mm: float
     centroid_ras_mm: list[float]
+
+
+class _RoiMetrics(_RoiGeometry):
+    """Measurements shared by whole labels and individual components."""
+
     abc2: Abc2Metrics
     intensity: IntensityMetrics | None
 
 
-class StructureMeasurement(TypedDict):
+class ComponentMeasurement(_RoiMetrics):
+    """Morphometry for one 26-connected foreground component."""
+
+    component_id: int
+
+
+class StructureMeasurement(_RoiMetrics):
     """Volumetric, linear and optional intensity metrics for one integer mask label."""
 
     label: int
     name: str | None
-    voxels: int
-    volume_mm3: float
-    volume_ml: float
-    equivalent_diameter_mm: float
-    extent_rl_mm: float
-    extent_ap_mm: float
-    extent_si_mm: float
-    axial_longest_diameter_mm: float
-    axial_short_diameter_mm: float
-    axial_longest_slice: int
-    max_axial_area_cm2: float
-    max_axial_area_slice: int
-    max_3d_diameter_mm: float
-    centroid_ras_mm: list[float]
     components: int
     largest_component_ml: float
-    abc2: Abc2Metrics
-    intensity: IntensityMetrics | None
     component_details: list[ComponentMeasurement] | None
 
 
@@ -525,9 +519,7 @@ def _measure_roi_with_components(
     voxel_ml = loaded.voxel_mm3 / 1000.0
     if num_components <= 1:
         largest_ml = whole["volume_ml"]
-        details: list[ComponentMeasurement] | None = (
-            [{**whole, "component_id": 1}] if per_component else None
-        )
+        details = [whole.copy()] if per_component else None
         return whole, int(num_components), largest_ml, details
 
     comp_counts = np.bincount(labeled.ravel())[1:]
@@ -596,23 +588,12 @@ def measure_structures(
         whole, n_comp, largest_ml, comp_details = _measure_roi_with_components(
             roi, box, loaded, voxels=count, per_component=per_component, ndimage=nd, spatial=sp,
         )
+        # Keep the component summary between geometry and ABC/2 in the JSON report.
+        geometry = {key: val for key, val in whole.items() if key in _RoiGeometry.__required_keys__}
         results.append({
             "label": value,
             "name": names.get(value),
-            "voxels": whole["voxels"],
-            "volume_mm3": whole["volume_mm3"],
-            "volume_ml": whole["volume_ml"],
-            "equivalent_diameter_mm": whole["equivalent_diameter_mm"],
-            "extent_rl_mm": whole["extent_rl_mm"],
-            "extent_ap_mm": whole["extent_ap_mm"],
-            "extent_si_mm": whole["extent_si_mm"],
-            "axial_longest_diameter_mm": whole["axial_longest_diameter_mm"],
-            "axial_short_diameter_mm": whole["axial_short_diameter_mm"],
-            "axial_longest_slice": whole["axial_longest_slice"],
-            "max_axial_area_cm2": whole["max_axial_area_cm2"],
-            "max_axial_area_slice": whole["max_axial_area_slice"],
-            "max_3d_diameter_mm": whole["max_3d_diameter_mm"],
-            "centroid_ras_mm": whole["centroid_ras_mm"],
+            **cast(_RoiGeometry, geometry),
             "components": n_comp,
             "largest_component_ml": largest_ml,
             "abc2": whole["abc2"],
