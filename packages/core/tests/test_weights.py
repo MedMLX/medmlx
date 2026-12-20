@@ -29,6 +29,7 @@ from medmlx_core.weights import (
     cached_weights,
     download_weights,
     load_tensors,
+    managed_tree_is_private,
     pinned_revision,
     weights_dir,
     weights_file,
@@ -1021,6 +1022,26 @@ def test_refresh_repairs_cache_and_failed_refresh_is_resumed(
     weights_dir("test-model")
     assert weights_revision(folder) == REVISION
     assert calls == [False, True, True, False]
+
+
+def test_cache_preflight_checks_existing_ancestors_without_creating_folders(tmp_path: Path) -> None:
+    parent = tmp_path / "shared"
+    parent.mkdir(mode=0o700)
+    cache = parent / "new" / "cache"
+    tree = cache / "model" / "weights"
+    assert not managed_tree_is_private(cache, tree)
+    assert managed_tree_is_private(cache, tree, allow_missing=True)
+    assert not cache.parent.exists()
+
+    parent.chmod(0o770)
+    try:
+        assert not managed_tree_is_private(cache, tree, allow_missing=True)
+    finally:
+        parent.chmod(0o700)
+
+    cache.mkdir(parents=True)
+    tree.parent.symlink_to(tmp_path / "missing")
+    assert not managed_tree_is_private(cache, tree, allow_missing=True)
 
 
 def test_offline_cache_requires_protected_weights(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -640,7 +640,7 @@ def weights_dir(
         raise _unsafe_cache(cache)
     lock_dir = cache / ".locks"
     lock_dir.mkdir(exist_ok=True, mode=0o700)
-    if not _managed_tree_is_private(cache, lock_dir):
+    if not managed_tree_is_private(cache, lock_dir):
         raise _unsafe_cache(cache)
     # Keep lock files: unlinking one can let concurrent processes lock different
     # inodes. A cancelled worker automatically releases its advisory lock.
@@ -659,7 +659,7 @@ def weights_dir(
         ):
             raise _unsafe_cache(cache)
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        if (target.exists() or target.is_symlink()) and not _managed_tree_is_private(
+        if (target.exists() or target.is_symlink()) and not managed_tree_is_private(
             cache, target,
         ):
             raise _unsafe_cache(cache)
@@ -692,7 +692,7 @@ def weights_dir(
                     notify(f"Checking cached files for {model_id}…")
                     info = hub.HfApi().model_info(repo, revision=revision, files_metadata=True)
                     _ensure_managed_parent(cache, target, Path())
-                    if not _managed_tree_is_private(cache, target):
+                    if not managed_tree_is_private(cache, target):
                         raise _unsafe_cache(cache)
                     touched_target = True
                     reused = _reuse_verified_files(info, revision, patterns, cache, target, legacy)
@@ -701,7 +701,7 @@ def weights_dir(
                 else:
                     notify(f"Downloading {repo}…")
                     _ensure_managed_parent(cache, target, Path())
-                    if not _managed_tree_is_private(cache, target):
+                    if not managed_tree_is_private(cache, target):
                         raise _unsafe_cache(cache)
                     # Invalidate completion immediately before files can change. An
                     # interrupted refresh resumes on the next ordinary call.
@@ -726,7 +726,7 @@ def weights_dir(
                 f"Could not download {repo}: {error}",
                 hint="Retry to resume the download, or pass your own weights_path folder.",
             ) from error
-        if not _managed_tree_is_private(cache, target):
+        if not managed_tree_is_private(cache, target):
             raise _unsafe_cache(cache)
         # The marker contains one commit, not a model manifest. Write it only
         # after downloading or verifying every selected file at that revision
@@ -986,20 +986,33 @@ def _unsafe_cache(cache: Path) -> AssetNotReadyError:
     )
 
 
-def _cache_root_is_private(cache: Path) -> bool:
+def _cache_root_is_private(cache: Path, *, allow_missing: bool = False) -> bool:
     """Whether the cache root and its ancestry exclude lower-trust writers."""
     try:
         uid = os.geteuid()
         root = Path(os.path.abspath(cache))
         parent = root.parent
+        missing = allow_missing and _path_is_missing(root)
+        if missing:
+            while parent != parent.parent and _path_is_missing(parent):
+                parent = parent.parent
         resolved_parent = parent.resolve(strict=True)
         return (
             _protected_ancestors(parent, uid)
             and _protected_ancestors(resolved_parent, uid)
-            and _owned_directory(root, uid)
+            and (missing or _owned_directory(root, uid))
         )
     except (AttributeError, OSError, RuntimeError):
         return False
+
+
+def _path_is_missing(path: Path) -> bool:
+    """Distinguish an absent entry from an unreadable path or dangling symlink."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
 
 
 def _protected_ancestors(path: Path, uid: int) -> bool:
@@ -1028,20 +1041,29 @@ def _owned_directory(path: Path, uid: int) -> bool:
     )
 
 
-def _managed_tree_is_private(cache: Path, tree: Path) -> bool:
-    """Whether a managed subtree has no lower-trust writer or redirectable entry."""
+def managed_tree_is_private(cache: Path, tree: Path, *, allow_missing: bool = False) -> bool:
+    """Check the ownership, permissions, and ancestry of a managed cache subtree.
+
+    Set ``allow_missing`` to check a prospective tree before creating directories.
+    All existing entries must pass the privacy checks. A dangling symlink counts
+    as an existing entry.
+    """
     try:
         uid = os.geteuid()
         root = Path(os.path.abspath(cache))
         managed = Path(os.path.abspath(tree))
         relative = managed.relative_to(root)
-        if not _cache_root_is_private(root):
+        if not _cache_root_is_private(root, allow_missing=allow_missing):
             return False
         parent = root
         for part in relative.parts[:-1]:
             parent /= part
+            if allow_missing and _path_is_missing(parent):
+                continue
             if not _owned_directory(parent, uid):
                 return False
+        if allow_missing and _path_is_missing(managed):
+            return True
         return _owned_tree(managed, uid, lock_folder=managed / ".cache/huggingface/download",
                            directory=True)
     except (AttributeError, OSError, RuntimeError, ValueError):
@@ -1172,7 +1194,7 @@ def _missing_weights(source: _HubSource, target: Path, folder: Path) -> str | No
 
 def _complete(source: _HubSource, cache: Path, target: Path, folder: Path) -> bool:
     """Whether a managed folder finished downloading the selected revision."""
-    if not _managed_tree_is_private(cache, target):
+    if not managed_tree_is_private(cache, target):
         return False
     cached_revision = weights_revision(folder)
     return (
@@ -1351,6 +1373,7 @@ __all__ = [
     "DownloadProgress",
     "cached_weights",
     "load_tensors",
+    "managed_tree_is_private",
     "model_folder",
     "pinned_revision",
     "weights_dir",
