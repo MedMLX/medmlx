@@ -1,5 +1,22 @@
 # medmlx-core release notes
 
+## 0.3.10 (unreleased)
+
+Volume size limits now come from the Mac's memory instead of fixed ceilings, so large CT scans that the runtimes can stream are no longer rejected before inference.
+
+### Highlights
+- **Memory-based size limits.** `read_volume` used to reject volumes over 256 million voxels, 1 GiB decoded or 1 GiB compressed. A decoded volume may now use half of physical memory (64 GiB on a 128 GiB Mac). Set `MEDMLX_MAX_VOLUME_BYTES` to a byte count such as `96G`, or to `unlimited`. The new `medmlx_core.budget` module applies the same limit for other packages.
+- **Header-only admission.** `inspect_volume` runs every check `read_volume` can decide from the header (container, 3D shape, voxel type, size, compression ratio, units, affine and voxel sizes) without decoding the voxels. Preflight uses it to accept exactly the inputs the runtimes will read.
+
+- **Faster volume I/O and resampling.** NIfTI compression, layout copies and NumPy resampling used at most 8 threads. They now use every CPU, which wrote a float32 CT 1.75x faster and resampled it 1.24x faster on an 18-core M5 Max, with byte-identical output.
+
+### Fixes
+- **Sheared grids.** `write_volume` used to code a qform that could not represent shear alongside the sheared sform, so strict readers saw two grids and rejected the file. A sheared affine now keeps only its sform, and `qform_code` is 0. The new `set_spatial_forms` helper applies the same rule for other writers.
+
+### Upgrade notes
+- **Malformed-file checks are unchanged.** The 32767 voxels per axis limit, the 16 MiB header limit and the 2048:1 gzip ratio limit still apply.
+- **Error text.** Size rejections now read `<role> decoded volume requires N bytes (...); the memory budget is ...`, so callers matching the old `voxels; limit is` text need updating.
+
 ## 0.3.9
 
 MedMLX runtimes can now save and replace outputs on exFAT and FAT drives that don’t support hard links.

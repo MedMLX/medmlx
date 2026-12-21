@@ -25,8 +25,9 @@ import struct
 import sys
 import zlib
 from collections import deque
-from collections.abc import Buffer, Iterator
+from collections.abc import Buffer, Generator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from importlib import import_module
@@ -37,6 +38,7 @@ from typing import BinaryIO, Protocol, cast, overload, runtime_checkable
 import numpy as np
 from numpy.typing import NDArray
 
+from medmlx_core.budget import check_budget, volume_budget_bytes
 from medmlx_core.errors import InvalidInputError, MissingDependencyError
 from medmlx_core.files import PathLike, input_file
 from medmlx_core.typing import HostArray
@@ -50,19 +52,22 @@ type StoredScalar = np.integer | np.floating
 _UNIT_TO_MM = {0: 1.0, 1: 1000.0, 2: 1.0, 3: 0.001}
 _DEFLATE_CHUNK = 1 << 20
 _DEFLATE_WINDOW = 1 << 15
-_VOLUME_WORKERS = min(8, os.cpu_count() or 1)
+# Every CPU: deflate chunks and strip copies are independent of the worker count, and
+# 18 workers wrote a float32 CT 1.75x faster than 8 on an 18-core M5 Max (perfkit).
+_VOLUME_WORKERS = os.cpu_count() or 1
 _WRITE_SLAB_BYTES = 16 << 20
 _READ_SLAB_BYTES = 4 << 20
 _READ_CHUNK_BYTES = 512 << 10
 _NIFTI1_MAGIC = b"n+1\x00"
 _NIFTI2_MAGIC = b"n+2\x00\r\n\x1a\n"
-# Admission bounds include a 512 x 512 x 1024 float32 clinical volume.
-_MAX_NIFTI_AXIS = 32767
-_MAX_NIFTI_VOXELS = 256 << 20
-_MAX_NIFTI_COMPRESSED_BYTES = 1024 << 20
+# Format safeguards against malformed or hostile headers. Decoded size is
+# admitted against ``medmlx_core.budget``, which scales with host memory.
+MAX_NIFTI_AXIS = 32767
+_MAX_NIFTI_AXIS = MAX_NIFTI_AXIS
 _MAX_NIFTI_HEADER_BYTES = 16 << 20
-_MAX_NIFTI_DECODED_BYTES = 1024 << 20
 _MAX_NIFTI_COMPRESSION_RATIO = 2048
+# Strict readers compare coded qform and sform rows to about this tolerance.
+_QFORM_TOLERANCE_MM = 1e-5
 
 type _NiftiStream = gzip.GzipFile | io.BufferedReader
 
@@ -260,7 +265,8 @@ def read_volume(
         MissingDependencyError: nibabel is not installed.
         InvalidInputError: The file is missing or unreadable, is not NIfTI-1 or
             NIfTI-2, is not a nonempty 3D volume of real integer or floating-point
-            voxels, exceeds the axis, voxel, decoded-byte, compressed-byte or
+            voxels, has an axis longer than 32767, needs more decoded memory than
+            ``medmlx_core.budget.volume_budget_bytes()``, exceeds the gzip
             compression-ratio limit, contains NaN or infinity, has voxels outside
             the float32 range when ``dtype`` is ``np.float32``, has a spatial unit
             other than unspecified, meter, millimeter or micron, has an affine that
@@ -268,12 +274,142 @@ def read_volume(
             has zooms that are not finite and positive. Every message starts with
             ``role``.
     """
+    file = input_file(role, path)
+    with _open_admitted(
+        file, role=role, dtype=dtype, allow_singleton_channel=allow_singleton_channel,
+    ) as (stream, admitted):
+        try:
+            values = _read_voxels(
+                stream,
+                shape=admitted.shape,
+                stored_dtype=admitted.stored_dtype,
+                slope=admitted.slope,
+                inter=admitted.inter,
+                role=role,
+                dtype=dtype,
+                compressed=admitted.compressed,
+                offset=admitted.offset,
+            )
+        except InvalidInputError:
+            raise
+        except _READ_ERRORS as error:
+            raise InvalidInputError(f"{role} voxels cannot be read: {file}: {error}") from error
+    return Volume(
+        data=values,
+        affine=admitted.affine,
+        path=file,
+        zooms=admitted.zooms,
+        sform=admitted.sform,
+        sform_code=int(admitted.header["sform_code"]),
+        qform=admitted.qform,
+        qform_code=int(admitted.header["qform_code"]),
+        header=admitted.header,
+    )
+
+
+@dataclass(frozen=True, eq=False)
+class VolumeInfo:
+    """What ``read_volume`` would return, from the header alone.
+
+    Attributes:
+        path: The file inspected.
+        shape: The 3D voxel shape ``(i, j, k)``.
+        stored_dtype: The voxel type stored in the file.
+        decoded_bytes: The peak bytes ``read_volume`` allocates with this ``dtype``,
+            the figure admitted against ``medmlx_core.budget``.
+        affine: As ``Volume.affine``, in millimeters.
+        zooms: As ``Volume.zooms``, in millimeters.
+        sform_code: NIfTI ``sform_code``.
+        qform_code: NIfTI ``qform_code``.
+    """
+
+    path: Path
+    shape: tuple[int, int, int]
+    stored_dtype: np.dtype[StoredScalar]
+    decoded_bytes: int
+    affine: Float64Array
+    zooms: tuple[float, float, float]
+    sform_code: int
+    qform_code: int
+
+
+def inspect_volume(
+    path: PathLike,
+    *,
+    role: str = "image_path",
+    dtype: type[np.float32] | type[np.float64] | None = np.float32,
+    allow_singleton_channel: bool = False,
+) -> VolumeInfo:
+    """Run every ``read_volume`` admission check that the header decides, without voxels.
+
+    Preflight and readiness checks call this so they accept exactly the files the
+    runtimes' reader accepts: container, NIfTI version, 3D shape, voxel type,
+    axis length, decoded size against the memory budget, gzip ratio, spatial unit,
+    affine and zooms. Only voxel values (non-finite, out of float32 range) and
+    truncated gzip data are left for ``read_volume``; a plain ``.nii`` is also
+    checked for its full voxel payload. Arguments match ``read_volume``.
+
+    Raises:
+        MissingDependencyError: nibabel is not installed.
+        InvalidInputError: As ``read_volume``, for every header-decidable reason.
+    """
+    file = input_file(role, path)
+    with _open_admitted(
+        file, role=role, dtype=dtype, allow_singleton_channel=allow_singleton_channel,
+    ) as (stream, admitted):
+        if not admitted.compressed:
+            remaining = os.fstat(stream.fileno()).st_size - stream.tell()
+            if remaining < prod(admitted.shape) * admitted.stored_dtype.itemsize:
+                raise InvalidInputError(
+                    f"{role} voxels cannot be read: {file}: Incomplete NIfTI voxel data"
+                )
+    return VolumeInfo(
+        path=file,
+        shape=admitted.shape,
+        stored_dtype=admitted.stored_dtype,
+        decoded_bytes=admitted.decoded_bytes,
+        affine=admitted.affine,
+        zooms=admitted.zooms,
+        sform_code=int(admitted.header["sform_code"]),
+        qform_code=int(admitted.header["qform_code"]),
+    )
+
+
+_READ_ERRORS: tuple[type[Exception], ...] = (
+    OSError, EOFError, OverflowError, ValueError, zlib.error,
+)
+
+
+@dataclass(frozen=True, eq=False)
+class _Admitted:
+    header: NiftiHeader
+    shape: tuple[int, int, int]
+    stored_dtype: np.dtype[StoredScalar]
+    slope: float
+    inter: float
+    offset: int
+    compressed: bool
+    decoded_bytes: int
+    affine: Float64Array
+    zooms: tuple[float, float, float]
+    sform: Float64Array
+    qform: Float64Array
+
+
+@contextmanager
+def _open_admitted(
+    file: Path,
+    *,
+    role: str,
+    dtype: type[np.float32] | type[np.float64] | None,
+    allow_singleton_channel: bool,
+) -> Generator[tuple[_NiftiStream, _Admitted]]:
+    """Open ``file``, admit its header and yield the stream positioned at the voxels."""
     nib = _nibabel()
     from nibabel.filebasedimages import ImageFileError
     from nibabel.spatialimages import HeaderDataError
 
-    read_errors = (OSError, EOFError, OverflowError, ValueError, zlib.error, ImageFileError)
-    file = input_file(role, path)
+    read_errors = (*_READ_ERRORS, ImageFileError)
     try:
         compressed_bytes = _compressed_nifti_bytes(role, file)
     except OSError as error:
@@ -303,7 +439,7 @@ def read_volume(
                 )
             slope = 1.0 if slope_raw is None else float(slope_raw)
             inter = 0.0 if inter_raw is None else float(inter_raw)
-            _validate_nifti_size(
+            decoded_bytes = _validate_nifti_size(
                 role, shape, stored_dtype, dtype, compressed_bytes,
                 offset=offset, slope=slope, inter=inter,
             )
@@ -327,43 +463,26 @@ def read_volume(
             _validate_affine(affine, role)
             if zooms.shape != (3,) or not np.isfinite(zooms).all() or (zooms <= 0.0).any():
                 raise InvalidInputError(f"{role} voxel sizes must be finite and positive")
-
-            try:
-                values = _read_voxels(
-                    stream,
-                    shape=shape[:3],
-                    stored_dtype=cast(np.dtype[StoredScalar], stored_dtype),
-                    slope=slope,
-                    inter=inter,
-                    role=role,
-                    dtype=dtype,
-                    compressed=compressed,
-                    offset=offset,
-                )
-            except InvalidInputError:
-                raise
-            except read_errors as error:
-                raise InvalidInputError(
-                    f"{role} voxels cannot be read: {file}: {error}"
-                ) from error
+            # An uncoded form can contain arbitrary offsets. Only the grid selected
+            # by the reader (or subsequently selected by MONAI) determines admission.
+            sform[:3] *= scale
+            qform[:3] *= scale
+            yield stream, _Admitted(
+                header=header,
+                shape=(int(shape[0]), int(shape[1]), int(shape[2])),
+                stored_dtype=cast(np.dtype[StoredScalar], stored_dtype),
+                slope=slope,
+                inter=inter,
+                offset=offset,
+                compressed=compressed,
+                decoded_bytes=decoded_bytes,
+                affine=affine,
+                zooms=(float(zooms[0]), float(zooms[1]), float(zooms[2])),
+                sform=sform,
+                qform=qform,
+            )
     except OSError as error:
         raise InvalidInputError(f"{role} is not a readable NIfTI file: {file}: {error}") from error
-
-    # An uncoded form can contain arbitrary offsets. Only the grid selected
-    # by the reader (or subsequently selected by MONAI) determines admission.
-    sform[:3] *= scale
-    qform[:3] *= scale
-    return Volume(
-        data=values,
-        affine=affine,
-        path=file,
-        zooms=(float(zooms[0]), float(zooms[1]), float(zooms[2])),
-        sform=sform,
-        sform_code=int(header["sform_code"]),
-        qform=qform,
-        qform_code=int(header["qform_code"]),
-        header=header,
-    )
 
 
 def _read_exact(stream: _NiftiStream, size: int) -> bytes:
@@ -429,19 +548,13 @@ def _read_nifti_header(
 
 
 def _compressed_nifti_bytes(role: str, file: Path) -> int | None:
-    """Admit only the documented containers and reject oversized gzip before parsing."""
+    """Admit only the documented containers; return the gzip size for the ratio check."""
     name = file.name.lower()
     if name.endswith(".nii"):
         return None
     if not name.endswith(".nii.gz"):
         raise InvalidInputError(f"{role} must use a .nii or .nii.gz file: {file}")
-    compressed_bytes = file.stat().st_size
-    if compressed_bytes > _MAX_NIFTI_COMPRESSED_BYTES:
-        raise InvalidInputError(
-            f"{role} compressed size is {compressed_bytes} bytes; "
-            f"limit is {_MAX_NIFTI_COMPRESSED_BYTES} bytes"
-        )
-    return compressed_bytes
+    return file.stat().st_size
 
 
 def _validate_nifti_size(
@@ -454,19 +567,14 @@ def _validate_nifti_size(
     offset: int,
     slope: float,
     inter: float,
-) -> None:
-    """Bound header-declared parser work before materializing the voxel proxy."""
+) -> int:
+    """Bound header-declared parser work; return the decoded peak in bytes."""
     spatial_shape = shape[:3]
     if max(spatial_shape) > _MAX_NIFTI_AXIS:
         raise InvalidInputError(
             f"{role} axis length exceeds {_MAX_NIFTI_AXIS}; got shape {shape}"
         )
     voxel_count = prod(spatial_shape)
-    if voxel_count > _MAX_NIFTI_VOXELS:
-        raise InvalidInputError(
-            f"{role} has {voxel_count} voxels; limit is {_MAX_NIFTI_VOXELS}"
-        )
-
     stored_bytes = voxel_count * stored_dtype.itemsize
     result_itemsize = stored_dtype.itemsize if dtype is None else np.dtype(dtype).itemsize
     # Nibabel promotes scaled reads to float64 only when dtype is None; explicit
@@ -474,27 +582,20 @@ def _validate_nifti_size(
     scaled = slope != 1.0 or inter != 0.0
     promoted_itemsize = 8 if (scaled and dtype is None) else 0
     peak_itemsize = max(stored_dtype.itemsize, result_itemsize, promoted_itemsize)
-    materialized_bytes = voxel_count * peak_itemsize
-    if materialized_bytes > _MAX_NIFTI_DECODED_BYTES:
-        raise InvalidInputError(
-            f"{role} decoded volume requires {materialized_bytes} bytes; "
-            f"limit is {_MAX_NIFTI_DECODED_BYTES} bytes"
-        )
+    # The stored payload never exceeds the peak, so one budget check covers both.
+    decoded_bytes = voxel_count * peak_itemsize
+    check_budget(role, decoded_bytes)
     if compressed_bytes is None:
-        return
+        return decoded_bytes
 
     if offset < 0 or offset > _MAX_NIFTI_HEADER_BYTES:
         raise InvalidInputError(f"{role} has an invalid NIfTI voxel offset")
-    if stored_bytes > _MAX_NIFTI_DECODED_BYTES:
-        raise InvalidInputError(
-            f"{role} decoded NIfTI payload requires {stored_bytes} bytes; "
-            f"limit is {_MAX_NIFTI_DECODED_BYTES} bytes"
-        )
     payload_bytes = offset + stored_bytes
     if payload_bytes > compressed_bytes * _MAX_NIFTI_COMPRESSION_RATIO:
         raise InvalidInputError(
             f"{role} NIfTI compression ratio exceeds {_MAX_NIFTI_COMPRESSION_RATIO}:1"
         )
+    return decoded_bytes
 
 
 def _voxel_slabs(
@@ -571,6 +672,10 @@ def _read_voxels(
                 raise EOFError("Incomplete NIfTI voxel data")
             filled += count
 
+    # Bound the gzip tail drained after the voxels: it allocates nothing, but a
+    # hostile stream could otherwise keep the reader decompressing.
+    budget = volume_budget_bytes()
+    tail_limit = None if budget is None else offset + budget
     with ThreadPoolExecutor(max_workers=1) as pool:
         for y, z, height, depth in _voxel_slabs(shape, itemsize):
             section = (slice(None), slice(y, y + height), slice(z, z + depth))
@@ -595,8 +700,8 @@ def _read_voxels(
                 store(block, target)
         # A voxel read can stop before gzip checks the CRC and uncompressed length.
         while compressed and stream.read(_READ_CHUNK_BYTES):
-            if stream.tell() > offset + _MAX_NIFTI_DECODED_BYTES:
-                raise ValueError("NIfTI data exceeds the decoded byte limit")
+            if tail_limit is not None and stream.tell() > tail_limit:
+                raise ValueError("NIfTI data exceeds the decoded memory budget")
     assert output is not None  # Admission requires a nonempty volume.
     return output
 
@@ -669,15 +774,33 @@ def _validate_affine(matrix: Float64Array, role: str) -> None:
         raise InvalidInputError(f"{role} affine must be invertible")
 
 
+def set_spatial_forms(header: NiftiHeader, affine: Float64Array, code: int = 1) -> None:
+    """Store ``affine`` as the coded sform, and as the coded qform when it can hold it.
+
+    A qform is a rotation, zooms and an offset, so nibabel strips shear when it
+    stores one. Coding both forms for a sheared grid would give readers two
+    different grids, which strict readers reject. A sheared affine therefore
+    keeps only its sform and ``qform_code`` 0; any other affine stores both
+    forms with ``code``.
+    """
+    header.set_sform(affine, code)
+    header.set_qform(affine, code)
+    if not np.allclose(
+        header.get_qform()[:3], header.get_sform()[:3], rtol=0.0, atol=_QFORM_TOLERANCE_MM,
+    ):
+        header.set_qform(affine, 0)
+
+
 def write_volume(
     path: PathLike, data: HostArray, affine: Float64Array, *, dtype: type[np.generic]
 ) -> None:
     """Write a new NIfTI-1 file from a 3D array and a millimeter affine.
 
     The voxels are cast to ``dtype`` without scaling. The affine (4x4, voxel to
-    world in millimeters) is written as sform and as qform, both with code 1
-    (scanner anatomical); the qform cannot represent shear, which nibabel removes
-    from it. The spatial unit is millimeter and the time unit unspecified. A
+    world in millimeters) is written as the scanner sform (code 1). The qform also
+    uses code 1 when it reproduces that grid and is uncoded for a sheared grid it
+    cannot represent; see ``set_spatial_forms``. The spatial unit is millimeter and
+    the time unit unspecified. A
     ``.gz`` suffix selects gzip compression. ``path`` is written directly; use a
     staging path from ``medmlx_core.files.publish`` to replace a file atomically.
 
@@ -701,8 +824,7 @@ def write_volume(
     _validate_affine(stored, "Output")
     image = nib.Nifti1Image(array, matrix, dtype=dtype)
     image.header.set_xyzt_units("mm")
-    image.header.set_sform(matrix, 1)
-    image.header.set_qform(matrix, 1)
+    set_spatial_forms(image.header, matrix)
     save_nifti(image, path)
 
 

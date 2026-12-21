@@ -93,9 +93,11 @@ def test_compressed_volume_respects_the_decoded_byte_budget(
     file = tmp_path / "ct.nii.gz"
     write_nifti(file, stored)
     file.write_bytes(gzip.compress(file.read_bytes()))
-    monkeypatch.setattr("medmlx_core.volumes._MAX_NIFTI_DECODED_BYTES", 100)
-    with pytest.raises(InvalidInputError, match="decoded volume"):
+    monkeypatch.setenv("MEDMLX_MAX_VOLUME_BYTES", "100")
+    with pytest.raises(InvalidInputError, match=r"decoded volume .* MEDMLX_MAX_VOLUME_BYTES"):
         read_volume(file)
+    monkeypatch.setenv("MEDMLX_MAX_VOLUME_BYTES", "unlimited")
+    np.testing.assert_array_equal(read_volume(file, dtype=None).data, stored)
 
 
 def raw_geometry(path: Path) -> dict[str, tuple[float, ...]]:
@@ -416,6 +418,20 @@ def test_write_volume_reads_back_with_the_same_voxels_and_millimeter_grid(
     assert (volume.sform_code, volume.qform_code) == (1, 1)
     assert int(raw_geometry(file)["xyzt_units"][0]) & 0x07 == 2
     assert raw_datatype(file) == _DATATYPES[np.uint8][0]
+
+
+def test_write_volume_preserves_shear_without_an_inconsistent_qform(tmp_path: Path) -> None:
+    affine = np.diag([0.7, 0.8, 2.5, 1.0])
+    affine[0, 2] = 0.25
+    file = tmp_path / "sheared.nii.gz"
+    labels = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)
+
+    write_volume(file, labels, affine, dtype=np.uint8)
+    volume = read_volume(file, dtype=None)
+
+    assert (volume.sform_code, volume.qform_code) == (1, 0)
+    np.testing.assert_allclose(volume.affine, affine, atol=1e-6)
+    np.testing.assert_array_equal(volume.data, labels)
 
 
 def test_write_large_mask_preserves_voxel_order_across_strips(tmp_path: Path) -> None:
@@ -767,9 +783,11 @@ def test_save_nifti_streams_c_order_volumes_above_128mib_without_cap(tmp_path: P
 
 
 def test_nifti_size_budget_admits_scaled_ct_and_documented_float32_ceiling(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rng = np.random.default_rng(0)
+    # A 1 GiB budget, as on a 2 GiB host, checks the per-dtype peak arithmetic.
+    monkeypatch.setenv("MEDMLX_MAX_VOLUME_BYTES", "1GiB")
 
     # Over-512-slice scaled int16 CT passes when streamed as float32, not implicit float64.
     scaled_ct = tmp_path / "scaled_ct.nii.gz"
@@ -783,7 +801,7 @@ def test_nifti_size_budget_admits_scaled_ct_and_documented_float32_ceiling(
     with pytest.raises(InvalidInputError, match="voxels cannot be read"):
         read_volume(scaled_ct, role="scan", dtype=np.float32)
 
-    # Documented 512 x 512 x 1024 float32 .nii.gz passes size admission despite 352-byte header.
+    # A 512 x 512 x 1024 float32 .nii.gz fills the budget exactly and passes admission.
     doc_max = tmp_path / "doc_max.nii.gz"
     write_nifti(doc_max, np.empty((0,), dtype=np.float32), dim=(512, 512, 1024))
     doc_max.write_bytes(gzip.compress(doc_max.read_bytes() + rng.bytes(530_000)))
@@ -793,13 +811,19 @@ def test_nifti_size_budget_admits_scaled_ct_and_documented_float32_ceiling(
     above_max = tmp_path / "above_max.nii.gz"
     write_nifti(above_max, np.empty((0,), dtype=np.float32), dim=(512, 512, 1025))
     above_max.write_bytes(gzip.compress(above_max.read_bytes() + rng.bytes(530_000)))
-    with pytest.raises(InvalidInputError, match="voxels; limit is"):
+    with pytest.raises(InvalidInputError, match="decoded volume"):
         read_volume(above_max, role="scan", dtype=np.float32)
 
     over_bytes = tmp_path / "over_bytes.nii.gz"
     write_nifti(over_bytes, np.empty((0,), dtype=np.float64), dim=(512, 512, 513))
     over_bytes.write_bytes(gzip.compress(over_bytes.read_bytes() + rng.bytes(530_000)))
     with pytest.raises(InvalidInputError, match="decoded volume"):
+        read_volume(over_bytes, role="scan", dtype=np.float32)
+    # Without a budget override those headers are admitted on any host with 4 GiB.
+    monkeypatch.setenv("MEDMLX_MAX_VOLUME_BYTES", "8G")
+    with pytest.raises(InvalidInputError, match="voxels cannot be read"):
+        read_volume(above_max, role="scan", dtype=np.float32)
+    with pytest.raises(InvalidInputError, match="voxels cannot be read"):
         read_volume(over_bytes, role="scan", dtype=np.float32)
 
     # End-to-end scaled int16 gzipped read as float32 applies scaling accurately.
@@ -856,7 +880,7 @@ def test_nifti_large_scaled_decode_extension_and_gzip_tail_limits(
     full_scaled.unlink()
 
     # Exact payload limit with nonzero extension header, +1 trailing byte, and bad gzip CRC.
-    monkeypatch.setattr("medmlx_core.volumes._MAX_NIFTI_DECODED_BYTES", 4096)
+    monkeypatch.setenv("MEDMLX_MAX_VOLUME_BYTES", "4096")
     monkeypatch.setattr("medmlx_core.volumes._MAX_NIFTI_HEADER_BYTES", 1024)
     ext_stub = tmp_path / "ext_stub.nii"
     arr = np.arange(16 * 16 * 4, dtype=np.float32).reshape(16, 16, 4)
