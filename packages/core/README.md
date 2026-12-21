@@ -8,7 +8,7 @@ Shared MLX building blocks for MedMLX medical imaging models on Apple Silicon.
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/medmlx-core.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
 [![MedMLX](https://img.shields.io/badge/MedMLX-core-A51C30)](https://github.com/MedMLX/medmlx)
 
-[MedMLX](https://github.com/MedMLX/medmlx) · [Browse models](https://medmlx.org/models/) · [Weights](https://huggingface.co/MedMLX)
+[MedMLX](https://github.com/MedMLX/medmlx) · [Get started](https://medmlx.org/get-started/) · [Browse models](https://medmlx.org/models/) · [Weights](https://huggingface.co/MedMLX)
 
 **Apple Silicon · Metal · Python 3.13 / 3.14** · [uv](https://docs.astral.sh/uv/)
 
