@@ -401,6 +401,19 @@ def _validate_arguments(
     return options, call
 
 
+@dataclass(frozen=True)
+class _MaskOutput:
+    """A segmentation mask with channels for intensity sampling and DICOM SEG."""
+
+    mask_path: Path
+    artifact: Artifact
+    label_names: dict[int, str]
+    registered_role: str | None
+    ref_image: Path | None
+    intensity_channel: str | None
+    seg_channel: str | None
+
+
 def _extract_mask_output(
     seg_result: object,
     spec: registry.ModelSpec,
@@ -408,7 +421,7 @@ def _extract_mask_output(
     image_paths: Mapping[str, str | Path] | None,
     *, overrides: Mapping[int, str] | None = None,
     intensity_channel: str | None = None, seg_channel: str | None = None,
-) -> tuple[Path, Artifact, dict[int, str], str | None, Path | None]:
+) -> _MaskOutput:
     if not isinstance(seg_result, Mapping):
         raise ModelExecutionError(f"{spec.id} did not return a result mapping")
     paths, artifacts = validate_outputs(cast(Mapping[str, object], seg_result))
@@ -473,15 +486,18 @@ def _extract_mask_output(
             raise InvalidInputError(f"seg_channel conflicts with the declared grid {grid!r}")
         if len(image_paths) == 1 and channel is None:
             channel = next(iter(image_paths))
-        source = intensity_channel or channel
-        reference = seg_channel or channel
-        if not source or source not in image_paths or reference not in image_paths:
+        intensity_channel = intensity_channel or channel
+        seg_channel = seg_channel or channel
+        if (
+            not intensity_channel or intensity_channel not in image_paths
+            or seg_channel not in image_paths
+        ):
             raise InvalidInputError(
                 "A shared grid does not select a series. Specify intensity_channel and seg_channel"
             )
-        ref_image = Path(image_paths[source]).expanduser()
+        ref_image = Path(image_paths[intensity_channel]).expanduser()
         mask_artifact = mask_artifact.copy()
-        mask_artifact["grid_of"] = f"image_paths.{reference}"
+        mask_artifact["grid_of"] = f"image_paths.{seg_channel}"
     elif image_path is not None:
         ref_image = Path(image_path).expanduser()
         if not grid:
@@ -494,7 +510,15 @@ def _extract_mask_output(
             if registered:
                 registered_role = registered[0]
                 ref_image = Path(paths[registered_role]).expanduser()
-    return mask_path, mask_artifact, label_names, registered_role, ref_image
+    return _MaskOutput(
+        mask_path=mask_path,
+        artifact=mask_artifact,
+        label_names=label_names,
+        registered_role=registered_role,
+        ref_image=ref_image,
+        intensity_channel=intensity_channel,
+        seg_channel=seg_channel,
+    )
 
 
 def _execute(
@@ -505,7 +529,6 @@ def _execute(
 ) -> dict[str, object]:
     options, call = _validate_arguments(args, preparation)
     image_path, image_paths, mask_path = args.image_path, args.image_paths, args.mask_path
-    intensity_channel, seg_channel = args.intensity_channel, args.seg_channel
     model_id, case_id = args.model_id, args.case_id
     identifier = (
         case_id if case_id is not None else _default_case_id(image_path, image_paths, mask_path)
@@ -563,15 +586,12 @@ def _execute(
         with capture_volumes(spec) as volumes:
             seg_result = run_provider(spec.id, runner, bound_args)
 
-        mask, mask_artifact, label_names, registered_role, ref_image = _extract_mask_output(
+        mask = _extract_mask_output(
             seg_result, spec, image_path, image_paths, overrides=options.labels,
-            intensity_channel=intensity_channel, seg_channel=seg_channel,
+            intensity_channel=args.intensity_channel, seg_channel=args.seg_channel,
         )
-        source_image = Path(image_path).expanduser() if image_path is not None else ref_image
-        grid = mask_artifact.get("grid_of")
-        if image_paths and grid:
-            seg_channel = grid.removeprefix("image_paths.")
-            intensity_channel = intensity_channel or seg_channel
+        source_image = Path(image_path).expanduser() if image_path is not None else mask.ref_image
+        seg_channel = mask.seg_channel
 
         return publish_measurements(
             stage=stage,
@@ -579,13 +599,13 @@ def _execute(
             case_id=identifier,
             preset=options.preset,
             model_id=spec.id,
-            mask_path=mask,
-            image_path=ref_image,
-            source_image=source_image, registered_role=registered_role,
-            intensity_channel=intensity_channel, seg_channel=seg_channel,
+            mask_path=mask.mask_path,
+            image_path=mask.ref_image,
+            source_image=source_image, registered_role=mask.registered_role,
+            intensity_channel=mask.intensity_channel, seg_channel=seg_channel,
             seg_image=Path(image_paths[seg_channel]) if image_paths and seg_channel else None,
-            label_names=label_names,
-            segmented_mask=(mask, mask_artifact),
+            label_names=mask.label_names,
+            segmented_mask=(mask.mask_path, mask.artifact),
             providers={spec.id: provenance.provider(
                 spec.package, spec.version,
                 provenance.parameters(call.effective),
