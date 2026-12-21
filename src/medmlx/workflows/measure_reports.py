@@ -8,7 +8,7 @@ import shutil
 from collections.abc import Mapping, Sequence
 from importlib.util import find_spec
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.outputs import Artifact, artifact, validate_outputs
@@ -24,10 +24,7 @@ if TYPE_CHECKING:
 
     from medmlx.workflows.measure_geometry import LoadedVolumes, StructureMeasurement
 
-_CSV_BASE_COLUMNS: tuple[str, ...] = (
-    "case_id",
-    "label",
-    "structure",
+_CSV_METRIC_KEYS: Final = (
     "voxels",
     "volume_ml",
     "equivalent_diameter_mm",
@@ -41,61 +38,38 @@ _CSV_BASE_COLUMNS: tuple[str, ...] = (
     "max_3d_diameter_mm",
     "components",
     "largest_component_ml",
-    "centroid_r_mm",
-    "centroid_a_mm",
-    "centroid_s_mm",
 )
-_CSV_INTENSITY_COLUMNS: tuple[str, ...] = (
-    "intensity_mean",
-    "intensity_median",
-    "intensity_std",
-    "intensity_iqr",
-    "intensity_p5",
-    "intensity_p95",
-    "intensity_min",
-    "intensity_max",
-)
+_CSV_CENTROID_COLUMNS = ("centroid_r_mm", "centroid_a_mm", "centroid_s_mm")
+_CSV_INTENSITY_KEYS: Final = ("mean", "median", "std", "iqr", "p5", "p95", "min", "max")
 
 
 def _write_csv(
     path: Path, case_id: str, structures: Sequence[StructureMeasurement], *, has_intensity: bool,
 ) -> None:
-    columns = (
-        (*_CSV_BASE_COLUMNS, *_CSV_INTENSITY_COLUMNS) if has_intensity else _CSV_BASE_COLUMNS
-    )
-    rows: list[dict[str, str]] = []
-    for item in structures:
-        raw: dict[str, JsonValue] = {
-            "case_id": case_id,
-            "label": item["label"],
-            "structure": item["name"] or f"label_{item['label']}",
-            "voxels": item["voxels"],
-            "volume_ml": item["volume_ml"],
-            "equivalent_diameter_mm": item["equivalent_diameter_mm"],
-            "extent_rl_mm": item["extent_rl_mm"],
-            "extent_ap_mm": item["extent_ap_mm"],
-            "extent_si_mm": item["extent_si_mm"],
-            "axial_longest_diameter_mm": item["axial_longest_diameter_mm"],
-            "axial_short_diameter_mm": item["axial_short_diameter_mm"],
-            "axial_longest_slice": item["axial_longest_slice"],
-            "max_axial_area_cm2": item["max_axial_area_cm2"],
-            "max_3d_diameter_mm": item["max_3d_diameter_mm"],
-            "components": item["components"],
-            "largest_component_ml": item["largest_component_ml"],
-            "centroid_r_mm": item["centroid_ras_mm"][0],
-            "centroid_a_mm": item["centroid_ras_mm"][1],
-            "centroid_s_mm": item["centroid_ras_mm"][2],
-        }
-        if has_intensity:
-            stats = item["intensity"]
-            for key in ("mean", "median", "std", "iqr", "p5", "p95", "min", "max"):
-                raw[f"intensity_{key}"] = None if stats is None else stats[key]
-        rows.append({col: csv_cell(raw.get(col)) for col in columns})
+    """Write one CSV row per structure in measurement column order."""
+    columns = ["case_id", "label", "structure", *_CSV_METRIC_KEYS, *_CSV_CENTROID_COLUMNS]
+    if has_intensity:
+        columns.extend(f"intensity_{key}" for key in _CSV_INTENSITY_KEYS)
 
     with path.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=columns)
-        writer.writeheader()
-        writer.writerows(rows)
+        writer = csv.writer(stream)
+        writer.writerow(columns)
+        for item in structures:
+            label = item["label"]
+            centroid = item["centroid_ras_mm"]
+            row: list[JsonValue] = [
+                case_id,
+                label,
+                item["name"] or f"label_{label}",
+                *(item[key] for key in _CSV_METRIC_KEYS),
+                centroid[0],
+                centroid[1],
+                centroid[2],
+            ]
+            if has_intensity:
+                stats = item["intensity"]
+                row.extend(None if stats is None else stats[key] for key in _CSV_INTENSITY_KEYS)
+            writer.writerow(csv_cell(value) for value in row)
 
 
 def _ml(value: object) -> str:
