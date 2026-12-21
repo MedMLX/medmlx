@@ -6,6 +6,7 @@ import inspect
 import math
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
+from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -239,34 +240,99 @@ def validate_arguments(
     _preparation: dict[str, JsonValue] | None = None,
 ) -> registry.ProviderCall | None:
     """Return the selected segmentation call, or None for an existing mask."""
-    _require_nonempty_path("output_dir", output_dir)
-    for key, channel in (("intensity_channel", intensity_channel), ("seg_channel", seg_channel)):
+    arguments = _MeasureArguments(
+        output_dir=output_dir, image_path=image_path, image_paths=image_paths,
+        intensity_channel=intensity_channel, seg_channel=seg_channel,
+        mask_path=mask_path, preset=preset, model_id=model_id,
+        classes=classes, weights_path=weights_path,
+        model_arguments=model_arguments, labels=labels, case_id=case_id,
+        psa=psa, height_cm=height_cm,
+        per_component=per_component, preview=preview, mode=mode,
+    )
+    _, call = _validate_arguments(arguments, _preparation)
+    return call
+
+
+@dataclass(frozen=True, kw_only=True)
+class _MeasureArguments:
+    """Inputs bound by the public run, preflight or session signature."""
+
+    output_dir: str | Path
+    image_path: str | Path | None
+    image_paths: dict[str, str | Path] | None
+    intensity_channel: str | None
+    seg_channel: str | None
+    mask_path: str | Path | None
+    preset: MeasurePreset | None
+    model_id: str | None
+    classes: str | list[str] | None
+    weights_path: str | Path | None
+    model_arguments: dict[str, JsonValue] | None
+    labels: dict[str, str] | None
+    case_id: str | None
+    psa: float | None
+    height_cm: float | None
+    per_component: bool
+    preview: bool
+    mode: SegmentationMode | None
+    # MeasureSession._case validates the preset before selecting a prepared model.
+    preset_validated: bool = False
+
+
+@dataclass(frozen=True)
+class _MeasurementOptions:
+    """Normalized values shared by segmentation and report generation."""
+
+    preset: MeasurePreset | None
+    labels: dict[int, str]
+    psa: float | None
+    height_cm: float | None
+
+
+def _validate_arguments(
+    args: _MeasureArguments,
+    preparation: dict[str, JsonValue] | None,
+) -> tuple[_MeasurementOptions, registry.ProviderCall | None]:
+    """Check the request once and retain the parsed options for execution."""
+    _require_nonempty_path("output_dir", args.output_dir)
+    image_path = args.image_path
+    image_paths = args.image_paths
+    mask_path = args.mask_path
+    model_id = args.model_id
+    mode = args.mode
+    weights_path = args.weights_path
+    for key, channel in (
+        ("intensity_channel", args.intensity_channel), ("seg_channel", args.seg_channel),
+    ):
         if channel is not None and (not image_paths or channel not in image_paths):
             raise InvalidInputError(f"{key} must name a supplied image_paths channel")
-    parsed_preset = _parse_preset(preset)
+    parsed_preset = args.preset if args.preset_validated else _parse_preset(args.preset)
     if model_id is not None and (
         not isinstance(cast(object, model_id), str) or not model_id.strip()
     ):
         raise ValueError("model_id must be a non-empty model ID")
+    case_id = args.case_id
     if case_id is not None and (not isinstance(cast(object, case_id), str) or not case_id.strip()):
         raise ValueError("case_id must be non-empty text")
-    if type(per_component) is not bool or type(preview) is not bool:
+    if type(args.per_component) is not bool or type(args.preview) is not bool:
         raise ValueError("per_component and preview must be booleans")
     if mode is not None and (not isinstance(cast(object, mode), str) or mode not in _MODES):
         raise ValueError(f"mode must be one of: {', '.join(sorted(_MODES))}")
 
-    parsed_classes = _parse_classes(classes)
-    overrides = registry.label_map(labels)
-    parsed_psa = _parse_optional_float("psa", psa, minimum=0.0, hint="ng/mL")
+    parsed_classes = _parse_classes(args.classes)
+    overrides = registry.label_map(args.labels)
+    parsed_psa = _parse_optional_float("psa", args.psa, minimum=0.0, hint="ng/mL")
     parsed_height = _parse_optional_float(
-        "height_cm", height_cm, minimum=30.0, maximum=300.0,
+        "height_cm", args.height_cm, minimum=30.0, maximum=300.0,
         hint="centimeters, e.g. 175 for 1.75 m",
     )
     if parsed_psa is not None and parsed_preset != "prostate":
         raise ValueError("psa requires preset='prostate'")
     if parsed_height is not None and parsed_preset != "kidneys":
         raise ValueError("height_cm requires preset='kidneys'")
-    parsed_model_args = _parse_model_arguments(model_arguments, reserved=_RESERVED_MODEL_ARGS)
+    parsed_model_args = _parse_model_arguments(args.model_arguments, reserved=_RESERVED_MODEL_ARGS)
+
+    options = _MeasurementOptions(parsed_preset, overrides, parsed_psa, parsed_height)
 
     if (
         model_id == "nnunet-kits2021" and parsed_preset == "kidneys" and 3 not in overrides
@@ -292,7 +358,7 @@ def validate_arguments(
             )
         if model_id is not None:
             registry.get_model(model_id)
-        return None
+        return options, None
 
     if image_path is not None and image_paths is not None:
         raise ValueError("Supply either image_path or image_paths, not both")
@@ -319,7 +385,7 @@ def validate_arguments(
         raise ValueError(
             "Specify preset or model_id to segment an image, or pass mask_path for an existing mask"
         )
-    return _resolve_segmentation_call(
+    call = _resolve_segmentation_call(
         target_model_id,
         preset=parsed_preset,
         explicit_model_id=model_id,
@@ -329,9 +395,10 @@ def validate_arguments(
         classes=parsed_classes,
         mode=mode,
         model_arguments=parsed_model_args,
-        output_dir=output_dir,
-        preparation=_preparation,
+        output_dir=args.output_dir,
+        preparation=preparation,
     )
+    return options, call
 
 
 def _extract_mask_output(
@@ -431,53 +498,15 @@ def _extract_mask_output(
 
 
 def _execute(
+    args: _MeasureArguments,
     *,
-    output_dir: str | Path,
-    image_path: str | Path | None,
-    image_paths: dict[str, str | Path] | None,
-    intensity_channel: str | None,
-    seg_channel: str | None,
-    mask_path: str | Path | None,
-    preset: MeasurePreset | None,
-    model_id: str | None,
-    classes: str | list[str] | None,
-    weights_path: str | Path | None,
-    model_arguments: dict[str, JsonValue] | None,
-    labels: dict[str, str] | None,
-    case_id: str | None,
-    psa: float | None,
-    height_cm: float | None,
-    per_component: bool,
-    preview: bool,
-    mode: SegmentationMode | None,
     preparation: dict[str, JsonValue] | None = None,
     load: Callable[[], Callable[..., object]] | None = None,
 ) -> dict[str, object]:
-    call = validate_arguments(
-        output_dir=output_dir,
-        image_path=image_path,
-        image_paths=image_paths,
-        intensity_channel=intensity_channel,
-        seg_channel=seg_channel,
-        mask_path=mask_path,
-        preset=preset,
-        model_id=model_id,
-        classes=classes,
-        weights_path=weights_path,
-        model_arguments=model_arguments,
-        labels=labels,
-        case_id=case_id,
-        psa=psa,
-        height_cm=height_cm,
-        per_component=per_component,
-        preview=preview,
-        mode=mode,
-        _preparation=preparation,
-    )
-    parsed_preset = _parse_preset(preset)
-    parsed_labels = registry.label_map(labels)
-    parsed_psa = _parse_optional_float("psa", psa, minimum=0.0)
-    parsed_height = _parse_optional_float("height_cm", height_cm, minimum=30.0, maximum=300.0)
+    options, call = _validate_arguments(args, preparation)
+    image_path, image_paths, mask_path = args.image_path, args.image_paths, args.mask_path
+    intensity_channel, seg_channel = args.intensity_channel, args.seg_channel
+    model_id, case_id = args.model_id, args.case_id
     identifier = (
         case_id if case_id is not None else _default_case_id(image_path, image_paths, mask_path)
     )
@@ -495,7 +524,7 @@ def _execute(
                 except ValueError as error:
                     raise InvalidInputError(str(error)) from error
 
-    destination = Path(output_dir).expanduser().absolute()
+    destination = Path(args.output_dir).expanduser().absolute()
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"Output directory already exists: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -510,21 +539,21 @@ def _execute(
             label_names: dict[int, str] = {}
             if model_id is not None:
                 label_names.update(registry.get_model(model_id).label_names())
-            label_names.update(parsed_labels)
+            label_names.update(options.labels)
             return publish_measurements(
                 stage=stage,
                 destination=destination,
                 case_id=identifier,
-                preset=parsed_preset,
+                preset=options.preset,
                 model_id=model_id,
                 mask_path=resolved_mask,
                 image_path=resolved_image,
                 label_names=label_names,
                 segmented_mask=None,
-                psa=parsed_psa,
-                height_cm=parsed_height,
-                per_component=per_component,
-                preview=preview,
+                psa=options.psa,
+                height_cm=options.height_cm,
+                per_component=args.per_component,
+                preview=args.preview,
             )
 
         assert call is not None
@@ -535,7 +564,7 @@ def _execute(
             seg_result = run_provider(spec.id, runner, bound_args)
 
         mask, mask_artifact, label_names, registered_role, ref_image = _extract_mask_output(
-            seg_result, spec, image_path, image_paths, overrides=parsed_labels,
+            seg_result, spec, image_path, image_paths, overrides=options.labels,
             intensity_channel=intensity_channel, seg_channel=seg_channel,
         )
         source_image = Path(image_path).expanduser() if image_path is not None else ref_image
@@ -548,7 +577,7 @@ def _execute(
             stage=stage,
             destination=destination,
             case_id=identifier,
-            preset=parsed_preset,
+            preset=options.preset,
             model_id=spec.id,
             mask_path=mask,
             image_path=ref_image,
@@ -560,13 +589,13 @@ def _execute(
             providers={spec.id: provenance.provider(
                 spec.package, spec.version,
                 provenance.parameters(call.effective),
-                weights_path=weights_path, result=seg_result,
+                weights_path=args.weights_path, result=seg_result,
             )},
             volumes=volumes,
-            psa=parsed_psa,
-            height_cm=parsed_height,
-            per_component=per_component,
-            preview=preview,
+            psa=options.psa,
+            height_cm=options.height_cm,
+            per_component=args.per_component,
+            preview=args.preview,
         )
 
 
@@ -632,26 +661,16 @@ def run(
         mode: Segmentation resolution tier (``standard``, ``fast`` or ``coarse``) for models
             that accept ``mode``.
     """
-    return _execute(
-        output_dir=output_dir,
-        image_path=image_path,
-        image_paths=image_paths,
-        intensity_channel=intensity_channel,
-        seg_channel=seg_channel,
-        mask_path=mask_path,
-        preset=preset,
-        model_id=model_id,
-        classes=classes,
-        weights_path=weights_path,
-        model_arguments=model_arguments,
-        labels=labels,
-        case_id=case_id,
-        psa=psa,
-        height_cm=height_cm,
-        per_component=per_component,
-        preview=preview,
-        mode=mode,
+    arguments = _MeasureArguments(
+        output_dir=output_dir, image_path=image_path, image_paths=image_paths,
+        intensity_channel=intensity_channel, seg_channel=seg_channel,
+        mask_path=mask_path, preset=preset, model_id=model_id,
+        classes=classes, weights_path=weights_path,
+        model_arguments=model_arguments, labels=labels, case_id=case_id,
+        psa=psa, height_cm=height_cm,
+        per_component=per_component, preview=preview, mode=mode,
     )
+    return _execute(arguments)
 
 
 class MeasureSession:
@@ -719,11 +738,13 @@ class MeasureSession:
         """Check a measurement case with its segmenter configuration before launch."""
         setup = inspect.signature(cls).bind(**preparation)
         with cls(**setup.arguments) as session:
-            args = inspect.signature(session.run).bind(**case).arguments
+            bound = inspect.signature(session.run).bind(**case)
+            bound.apply_defaults()
+            args = bound.arguments
             args["preset"], args["model_id"], args["weights_path"], options = session._case(
-                args.get("preset"), args.get("model_id"), args.get("mask_path"),
+                args["preset"], args["model_id"], args["mask_path"],
             )
-            validate_arguments(**args, _preparation=options)
+            _validate_arguments(_MeasureArguments(**args, preset_validated=True), options)
 
     def run(
         self,
@@ -752,25 +773,18 @@ class MeasureSession:
         if self._closed:
             raise RuntimeError("MeasureSession is closed")
         preset, model_id, weights_path, preparation = self._case(preset, model_id, mask_path)
+        arguments = _MeasureArguments(
+            output_dir=output_dir, image_path=image_path, image_paths=image_paths,
+            intensity_channel=intensity_channel, seg_channel=seg_channel,
+            mask_path=mask_path, preset=preset, model_id=model_id,
+            classes=classes, weights_path=weights_path,
+            model_arguments=model_arguments, labels=labels, case_id=case_id,
+            psa=psa, height_cm=height_cm,
+            per_component=per_component, preview=preview, mode=mode,
+            preset_validated=True,
+        )
         return _execute(
-            output_dir=output_dir,
-            image_path=image_path,
-            image_paths=image_paths,
-            intensity_channel=intensity_channel,
-            seg_channel=seg_channel,
-            mask_path=mask_path,
-            preset=preset,
-            model_id=model_id,
-            classes=classes,
-            weights_path=weights_path,
-            model_arguments=model_arguments,
-            labels=labels,
-            case_id=case_id,
-            psa=psa,
-            height_cm=height_cm,
-            per_component=per_component,
-            preview=preview,
-            mode=mode,
+            arguments,
             preparation=preparation,
             load=(lambda: self._load(preparation)) if preparation is not None else None,
         )
