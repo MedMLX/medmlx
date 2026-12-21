@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Self, cast
+from typing import TYPE_CHECKING, Self, cast
 
 from medmlx_core.outputs import Artifact, validate_outputs
 
@@ -319,147 +319,24 @@ class ModelRunError(RuntimeError):
         super().__init__(f"{self.model_id}: {message}")
 
 
-@dataclass(frozen=True)
-class CaseResult:
-    """One case of a cohort run, in input order.
+class _ResultOutputs:
+    """Output operations shared by completed runs and their individual cases."""
 
-    ``index`` is the case's position in the submitted ``cases``. ``ok`` is False
-    when the case raised; ``error`` then holds the worker's error packet (type,
-    message and, when known, category and hint) and ``outputs``, ``artifacts`` and
-    ``details`` are empty. For a successful case ``outputs`` and ``artifacts`` are
-    checked with ``validate_outputs`` exactly as for a single run, and ``result``
-    is the provider's raw case result. Invalid output metadata fails the case
-    with an InvalidOutput error and the reason in ``outputs_error``, even without
-    a checkpoint. ``root`` is the directory relative output paths resolve against.
-    """
+    # The frozen dataclasses own their fields and constructor order.
+    if TYPE_CHECKING:
+        outputs: dict[str, str]
+        artifacts: dict[str, Artifact]
+        details: JsonValue
+        root: Path
 
-    index: int
-    ok: bool
-    outputs: dict[str, str]
-    artifacts: dict[str, Artifact]
-    details: JsonValue
-    error: WorkerError | None
-    outputs_error: str | None
-    result: JsonValue
-    root: Path
-    stage_seconds: dict[str, float] = field(default_factory=dict[str, float])
-    case_id: str | None = None
-    model_id: str | None = None
-
-    def summarize(
-        self, role: str, *, frame: int = 0, image_path: str | Path | None = None,
-    ) -> OutputSummary:
-        """Summarize this case's output ``role``; see ``RunResult.summarize``."""
-        path, names, source, kind = _role_output(self.outputs, self.artifacts, role)
-        return _named_summary(
-            path, names, source, self.root, kind, frame=frame, image_path=image_path,
-        )
-
-    def preview(
-        self, role: str, image_path: str | Path | None = None, *, frame: int = 0,
-        axis: outputs.PreviewAxis = "axial", slice_index: int | None = None,
-        montage: int | None = None, window: outputs.PreviewWindow | None = None,
-        focus_label: int | None = None, grid_overlay: bool = False,
-    ) -> bytes:
-        """Render this case's output ``role``; see ``RunResult.preview``."""
-        path, names, source, kind = _role_output(self.outputs, self.artifacts, role)
-        return outputs.preview_output(
-            path, image_path=image_path, labels=names, names_from=source, root=self.root,
-            artifact_kind=kind, frame=frame, axis=axis, slice_index=slice_index,
-            montage=montage, window=window, focus_label=focus_label, grid_overlay=grid_overlay,
-        )
-
-    def export_dicom_seg(
-        self,
-        role: str,
-        dicom_dir: str | Path,
-        output_path: str | Path,
-        *,
-        series_uid: str | None = None,
-        series_description: str | None = None,
-        algorithm_type: SegmentAlgorithmType | None = None,
-    ) -> ExportedDicomSeg:
-        """Export this case's output ``role`` as a DICOM SEG file; see ``RunResult``."""
-        path, names, source, kind = _role_output(self.outputs, self.artifacts, role)
-        return dicom_seg.export_dicom_seg(
-            path,
-            dicom_dir,
-            output_path,
-            series_uid=series_uid,
-            labels=names,
-            names_from=source,
-            artifact_kind=kind,
-            series_description=series_description,
-            algorithm_name=provenance.segmentation_producer(self.model_id, self.details),
-            algorithm_type=algorithm_type,
-            root=self.root,
-        )
-
-    @classmethod
-    def from_entry(
-        cls, entry: Mapping[str, JsonValue], root: Path, *, model_id: str | None = None,
-    ) -> Self:
-        """Build a case from one ``cases`` entry of a cohort run rooted at ``root``.
-
-        The cohort worker already validated each successful case and recorded an
-        invalid one as ``outputs_error``, so validation here never raises for a
-        job that ``Jobs`` accepted; such cases keep empty outputs and artifacts.
-        """
-        index = cast(int, entry["index"])
-        error = cast("WorkerError | None", entry.get("error"))
-        outputs_error = cast("str | None", entry.get("outputs_error"))
-        result = entry.get("result")
-        paths: dict[str, str] = {}
-        artifacts: dict[str, Artifact] = {}
-        details: JsonValue = None
-        if isinstance(result, dict):
-            details = result.get("details")
-            if entry["ok"] is True and outputs_error is None:
-                paths, artifacts = validate_outputs(result)
-        return cls(
-            index, entry["ok"] is True, paths, artifacts, details, error, outputs_error, result,
-            root, cast(dict[str, float], entry.get("stage_seconds", {})),
-            cast(str | None, entry.get("case_id")), model_id,
-        )
-
-
-@dataclass(frozen=True)
-class RunResult:
-    """A completed model run: its output files by role and the full job record.
-
-    ``outputs`` maps each role to the path the provider wrote and ``artifacts``
-    maps the same roles to what each file holds (kind, coordinate space, labels).
-    ``details`` is the provider result's ``details`` value, or None when absent.
-    ``cases`` holds a cohort's per-case ``CaseResult`` entries in input order and
-    is empty for an ordinary run; a cohort has no top-level ``outputs``.
-    ``result`` is the whole provider result, for fields beyond those. ``job`` is
-    the final job payload with ``log_tail``, memory metrics and ``outputs_error``.
-    ``root`` is the run's root, which relative ``outputs`` paths resolve against.
-
-    A run whose provider reported invalid output metadata still completes: the job
-    carries ``outputs_error``, ``outputs`` and ``artifacts`` are empty, and the
-    unchecked values stay in ``result`` and ``job``.
-    """
-
-    outputs: dict[str, str]
-    artifacts: dict[str, Artifact]
-    details: JsonValue
-    cases: list[CaseResult]
-    result: JsonValue
-    job: JobPayload
-    root: Path
-
-    @property
-    def stage_seconds(self) -> dict[str, float]:
-        """Seconds spent in each measured provider stage."""
-        return self.job.get("stage_seconds", {})
+        def _output_model_id(self) -> str | None: ...
 
     def summarize(
         self, role: str, *, frame: int = 0, image_path: str | Path | None = None,
     ) -> OutputSummary:
         """Summarize the output file of ``role``, a key of ``outputs``.
 
-        Label names come from this run's ``artifacts`` entry for the role, with
+        Label names come from the result's ``artifacts`` entry for the role, with
         ``names_from`` set to ``outputs``; a role without artifact labels has
         unnamed labels and ``names_from`` None. See ``summarize_output`` for
         the summary itself.
@@ -511,9 +388,9 @@ class RunResult:
     ) -> ExportedDicomSeg:
         """Export the mask file of ``role`` as a bit-packed ``BINARY`` DICOM SEG file.
 
-        Label names come from this run's ``artifacts`` entry for the role, with
+        Label names come from the result's ``artifacts`` entry for the role, with
         ``names_from`` set to ``outputs``. The algorithm defaults to ``"AUTOMATIC"``
-        when the run identifies the segmenter. Relative paths resolve against ``root``. See
+        when the result identifies the segmenter. Relative paths resolve against ``root``. See
         ``export_dicom_seg`` for alignment and output rules.
 
         Raises:
@@ -534,10 +411,103 @@ class RunResult:
             names_from=source,
             artifact_kind=kind,
             series_description=series_description,
-            algorithm_name=provenance.segmentation_producer(self.job["model_id"], self.details),
+            algorithm_name=provenance.segmentation_producer(self._output_model_id(), self.details),
             algorithm_type=algorithm_type,
             root=self.root,
         )
+
+
+@dataclass(frozen=True)
+class CaseResult(_ResultOutputs):
+    """One case of a cohort run, in input order.
+
+    ``index`` is the case's position in the submitted ``cases``. ``ok`` is False
+    when the case raised; ``error`` then holds the worker's error packet (type,
+    message and, when known, category and hint) and ``outputs``, ``artifacts`` and
+    ``details`` are empty. For a successful case ``outputs`` and ``artifacts`` are
+    checked with ``validate_outputs`` exactly as for a single run, and ``result``
+    is the provider's raw case result. Invalid output metadata fails the case
+    with an InvalidOutput error and the reason in ``outputs_error``, even without
+    a checkpoint. ``root`` is the directory relative output paths resolve against.
+    """
+
+    index: int
+    ok: bool
+    outputs: dict[str, str]
+    artifacts: dict[str, Artifact]
+    details: JsonValue
+    error: WorkerError | None
+    outputs_error: str | None
+    result: JsonValue
+    root: Path
+    stage_seconds: dict[str, float] = field(default_factory=dict[str, float])
+    case_id: str | None = None
+    model_id: str | None = None
+
+    def _output_model_id(self) -> str | None:
+        return self.model_id
+
+    @classmethod
+    def from_entry(
+        cls, entry: Mapping[str, JsonValue], root: Path, *, model_id: str | None = None,
+    ) -> Self:
+        """Build a case from one ``cases`` entry of a cohort run rooted at ``root``.
+
+        The cohort worker already validated each successful case and recorded an
+        invalid one as ``outputs_error``, so validation here never raises for a
+        job that ``Jobs`` accepted; such cases keep empty outputs and artifacts.
+        """
+        index = cast(int, entry["index"])
+        error = cast("WorkerError | None", entry.get("error"))
+        outputs_error = cast("str | None", entry.get("outputs_error"))
+        result = entry.get("result")
+        paths: dict[str, str] = {}
+        artifacts: dict[str, Artifact] = {}
+        details: JsonValue = None
+        if isinstance(result, dict):
+            details = result.get("details")
+            if entry["ok"] is True and outputs_error is None:
+                paths, artifacts = validate_outputs(result)
+        return cls(
+            index, entry["ok"] is True, paths, artifacts, details, error, outputs_error, result,
+            root, cast(dict[str, float], entry.get("stage_seconds", {})),
+            cast(str | None, entry.get("case_id")), model_id,
+        )
+
+
+@dataclass(frozen=True)
+class RunResult(_ResultOutputs):
+    """A completed model run: its output files by role and the full job record.
+
+    ``outputs`` maps each role to the path the provider wrote and ``artifacts``
+    maps the same roles to what each file holds (kind, coordinate space, labels).
+    ``details`` is the provider result's ``details`` value, or None when absent.
+    ``cases`` holds a cohort's per-case ``CaseResult`` entries in input order and
+    is empty for an ordinary run; a cohort has no top-level ``outputs``.
+    ``result`` is the whole provider result, for fields beyond those. ``job`` is
+    the final job payload with ``log_tail``, memory metrics and ``outputs_error``.
+    ``root`` is the run's root, which relative ``outputs`` paths resolve against.
+
+    A run whose provider reported invalid output metadata still completes: the job
+    carries ``outputs_error``, ``outputs`` and ``artifacts`` are empty, and the
+    unchecked values stay in ``result`` and ``job``.
+    """
+
+    outputs: dict[str, str]
+    artifacts: dict[str, Artifact]
+    details: JsonValue
+    cases: list[CaseResult]
+    result: JsonValue
+    job: JobPayload
+    root: Path
+
+    @property
+    def stage_seconds(self) -> dict[str, float]:
+        """Seconds spent in each measured provider stage."""
+        return self.job.get("stage_seconds", {})
+
+    def _output_model_id(self) -> str:
+        return self.job["model_id"]
 
     @classmethod
     def from_job(cls, job: JobPayload, root: Path) -> Self:
