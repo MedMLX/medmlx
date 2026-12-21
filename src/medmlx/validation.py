@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import cast
 
 from medmlx_core.declarations import EstimateImage, physical_extent_mm
+from medmlx_core.errors import MissingDependencyError
 from medmlx_core.weights import cached_weights, weights_repo
 
 from medmlx import dicom_run, memory, registry
@@ -439,7 +440,14 @@ def weights_check(
 
 
 def _check_images(paths: list[PathCheck], *, measurement: bool = False) -> list[ImageCheck]:
-    """Read the header of every available NIfTI input; other formats are left unchecked."""
+    """Admit every available NIfTI input as the runtimes' reader would; skip other formats.
+
+    A 3D input (or one with a singleton fourth axis) goes through
+    ``medmlx_core.volumes.inspect_volume``, the header half of ``read_volume``, so
+    preflight and the run agree on container, geometry, voxel type and the memory
+    budget. The decoded size is taken at float64, the largest any runtime reads,
+    so a ready input is never rejected by the run's reader for size.
+    """
     checks: list[ImageCheck] = []
     for item in paths:
         if not item["available"] or not item["path"].lower().endswith(_NIFTI_SUFFIXES):
@@ -450,6 +458,8 @@ def _check_images(paths: list[PathCheck], *, measurement: bool = False) -> list[
 
                 open_nifti(Path(item["path"]), measurement=True)
             shape, spacing = _nifti_dimensions(item["path"])
+            if len(shape) == 3 or (len(shape) == 4 and shape[3] == 1):
+                _admit_volume(item["path"], item["parameter"])
         except (OSError, ValueError, EOFError, struct.error) as error:
             checks.append({"parameter": item["parameter"], "path": item["path"],
                            "shape": None, "valid": False, "reason": str(error)})
@@ -457,6 +467,17 @@ def _check_images(paths: list[PathCheck], *, measurement: bool = False) -> list[
         checks.append({"parameter": item["parameter"], "path": item["path"],
                        "shape": shape, "spacing_mm": spacing, "valid": True, "reason": None})
     return checks
+
+
+def _admit_volume(path: str, role: str) -> None:
+    """Run the shared reader's header admission; a missing nibabel leaves it to the run."""
+    import numpy as np
+    from medmlx_core.volumes import inspect_volume
+
+    try:
+        inspect_volume(path, role=role, dtype=np.float64, allow_singleton_channel=True)
+    except MissingDependencyError:
+        return
 
 
 def nifti_shape(path: str | Path) -> list[int]:

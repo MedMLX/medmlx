@@ -528,9 +528,9 @@ def test_restricted_clonefile_preserves_isolation_metadata_budget_and_fallback(
         assert published.stat().st_mtime_ns == out_mtime_ns
         assert (published.stat().st_mode & 0o777) == 0o640
 
-        # Exceeding byte budget is still rejected under clonefile.
-        with pytest.raises(restricted.RestrictedPathError, match="byte limit"):
-            root.prepare({"input_path": "out.bin"}, tmp_path / ".stage-budget", max_bytes=4)
+        # A clone shares the source's blocks, so it spends none of the byte budget.
+        cloned = root.prepare({"input_path": "out.bin"}, tmp_path / ".stage-budget", max_bytes=4)
+        cloned.close()
 
         # Fallback cleanly to streaming copy when fclonefileat reports EXDEV.
         def fake_exdev(_src: int, _dst_dir: int, _name: bytes, _flags: int) -> int:
@@ -551,6 +551,9 @@ def test_restricted_clonefile_preserves_isolation_metadata_budget_and_fallback(
         finally:
             req2.close()
         assert (tmp_path / "fallback.bin").read_bytes() == b"streamed-fallback"
+        # Streamed copies write new blocks and stay within the byte budget.
+        with pytest.raises(restricted.RestrictedPathError, match="free space"):
+            root.prepare({"input_path": "out.bin"}, tmp_path / ".stage-copy-budget", max_bytes=4)
     finally:
         root.close()
 
@@ -850,7 +853,7 @@ def test_restricted_session_workspace_confinement_cache_budget_and_serialization
                 os.chmod(ws_perm.mirror, 0o700)
             ws_perm.close()
 
-        # Cache hits enforce budget; failed prep rolls back root '.' clear, partial dirs & outputs.
+        # Cache hits count as entries; failed prep rolls back root '.', partial dirs & outputs.
         (root / "partial_dir").mkdir()
         (root / "partial_dir" / "a.bin").write_bytes(b"1234")
         (root / "partial_dir" / "b.bin").write_bytes(b"5678")
@@ -859,20 +862,20 @@ def test_restricted_session_workspace_confinement_cache_budget_and_serialization
             b_ws = restricted.RestrictedSessionWorkspace(tmp_path / "budget_ws")
             try:
                 for name in ("f1.bin", "f2.bin"):
-                    r_ok = b_ws.prepare_step(pinned, {"input_path": name}, max_bytes=4)
+                    r_ok = b_ws.prepare_step(pinned, {"input_path": name}, max_entries=1)
                     r_ok.publish()
                     r_ok.close()
-                with pytest.raises(restricted.RestrictedPathError, match="byte limit"):
+                with pytest.raises(restricted.RestrictedPathError, match="entry limit"):
                     b_ws.prepare_step(
-                        pinned, {"input_path": "f1.bin", "mask_path": "f2.bin"}, max_bytes=4,
+                        pinned, {"input_path": "f1.bin", "mask_path": "f2.bin"}, max_entries=1,
                     )
                 r_root_pre = b_ws.prepare_step(pinned, {"input_path": "scan.txt"})
                 r_root_pre.publish()
                 r_root_pre.close()
                 retained_scan_path = b_ws.mirror / "scan.txt"
                 retained_scan_ino = retained_scan_path.lstat().st_ino
-                with pytest.raises(restricted.RestrictedPathError, match="byte limit"):
-                    b_ws.prepare_step(pinned, {"input_dir": "."}, max_bytes=2)
+                with pytest.raises(restricted.RestrictedPathError, match="entry limit"):
+                    b_ws.prepare_step(pinned, {"input_dir": "."}, max_entries=2)
                 assert retained_scan_path.read_bytes() == b"abc"
                 assert retained_scan_path.lstat().st_ino != retained_scan_ino
             finally:
@@ -947,15 +950,15 @@ def test_restricted_session_workspace_confinement_cache_budget_and_serialization
 
             fail_ws = restricted.RestrictedSessionWorkspace(tmp_path / "fail_prep_ws")
             try:
-                with pytest.raises(restricted.RestrictedPathError, match="byte limit"):
+                with pytest.raises(restricted.RestrictedPathError, match="entry limit"):
                     fail_ws.prepare_step(
                         pinned, {"output_path": "existing.txt", "output_file": "existing2.txt"},
-                        max_bytes=6,
+                        max_entries=1,
                     )
                 assert not (fail_ws.mirror / "existing.txt").exists()
                 assert not (fail_ws.mirror / "existing2.txt").exists()
-                with pytest.raises(restricted.RestrictedPathError, match="byte limit"):
-                    fail_ws.prepare_step(pinned, {"input_dir": "partial_dir"}, max_bytes=6)
+                with pytest.raises(restricted.RestrictedPathError, match="entry limit"):
+                    fail_ws.prepare_step(pinned, {"input_dir": "partial_dir"}, max_entries=2)
                 assert not (fail_ws.mirror / "partial_dir").exists()
             finally:
                 fail_ws.close()

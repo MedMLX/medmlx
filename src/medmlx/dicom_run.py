@@ -33,6 +33,8 @@ IMAGE_INPUT_KEYS = frozenset({
     "moving_path",
     "fixed_path",
 })
+# Directory entries sampled when deciding whether a folder holds DICOM or raster frames.
+_SNIFF_ENTRIES = 4096
 _RASTER_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"})
 _NIFTI_SUFFIXES = (".nii", ".nii.gz")
 _MAGIC_PROBE_LIMIT = 16
@@ -148,7 +150,7 @@ def _is_dicom_dir(folder: Path, *, explicit_uid: bool) -> bool:
         with os.scandir(folder) as listing:
             for entry in listing:
                 entries += 1
-                if entries > outputs.MAX_DICOM_FILES:
+                if entries > _SNIFF_ENTRIES:
                     return not all_raster
                 if entry.name.startswith(".") or entry.is_dir(follow_symlinks=False):
                     continue

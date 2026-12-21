@@ -15,6 +15,7 @@ from pathlib import Path
 
 import nibabel as nib
 import numpy as np
+from medmlx_core.budget import check_budget
 from medmlx_core.geometry import same_grid
 from medmlx_core.volumes import save_nifti
 from mlx_reason_ct.nifti import load_ct
@@ -67,15 +68,6 @@ def _affine_mm(image: nib.Nifti1Image, assume_mm: bool) -> NDArray[np.float64]:
     return affine
 
 
-def _physical_extent(shape: tuple[int, int, int], affine: NDArray[np.float64]) -> float:
-    corners = np.asarray(
-        list(product(*((0, size - 1) for size in shape))),
-        dtype=np.float64,
-    )
-    world = apply_affine(affine, corners)
-    return float(np.max(np.ptp(world, axis=0)))
-
-
 def _validate_source_header(
     image: nib.Nifti1Image, *, assume_mm: bool,
 ) -> tuple[tuple[int, int, int], NDArray[np.float64]]:
@@ -86,21 +78,14 @@ def _validate_source_header(
     if any(size < 2 for size in shape):
         raise ValueError("A chest CT must have at least two voxels on each spatial axis")
     if any(size > RESOURCE_LIMITS.axis_voxels for size in shape):
-        raise ValueError("CT axis exceeds the workflow voxel limit")
-    voxels = prod(shape)
-    if voxels > RESOURCE_LIMITS.source_voxels:
-        raise ValueError("CT voxel count exceeds the workflow limit")
+        raise ValueError("CT axis exceeds the NIfTI-1 dimension limit")
     dtype = np.dtype(image.get_data_dtype())
     if dtype.kind not in "iuf":
         raise ValueError("A chest CT must use a real numeric voxel type")
-    decoded_bytes = voxels * max(dtype.itemsize, np.dtype(np.float32).itemsize)
-    if decoded_bytes > RESOURCE_LIMITS.decoded_bytes:
-        raise ValueError("CT decoded data exceeds the workflow byte limit")
+    check_budget("CT", prod(shape) * max(dtype.itemsize, np.dtype(np.float32).itemsize))
     affine = _affine_mm(image, assume_mm)
     if not np.isfinite(affine).all() or np.linalg.det(affine[:3, :3]) == 0:
         raise ValueError("CT spatial affine must be finite and invertible")
-    if _physical_extent(shape, affine) > RESOURCE_LIMITS.physical_extent_mm:
-        raise ValueError("CT physical extent exceeds the workflow millimetre limit")
     return shape, affine
 
 
@@ -120,15 +105,9 @@ def _validate_target_grid(canonical: nib.Nifti1Image, resampled: bool) -> tuple[
             int(canonical.shape[2]),
         )
     if any(size > RESOURCE_LIMITS.axis_voxels for size in shape):
-        raise ValueError("CT target grid axis exceeds the workflow voxel limit")
-    voxels = prod(shape)
-    if voxels > RESOURCE_LIMITS.target_grid_voxels:
-        raise ValueError("CT target grid voxel count exceeds the workflow limit")
-    if voxels * np.dtype(np.float32).itemsize > RESOURCE_LIMITS.target_grid_bytes:
-        raise ValueError("CT target grid exceeds the workflow byte limit")
-    source_voxels = prod(int(size) for size in canonical.shape)
-    if voxels > source_voxels * RESOURCE_LIMITS.resampling_amplification:
-        raise ValueError("CT target grid exceeds the resampling amplification limit")
+        raise ValueError("CT target grid axis exceeds the NIfTI-1 dimension limit")
+    # Bound the float32 target grid before SciPy allocates it.
+    check_budget("CT target grid", prod(shape) * np.dtype(np.float32).itemsize)
     return shape
 
 
@@ -139,16 +118,12 @@ def prepare_scan(source: Path, output: Path, *, assume_mm: bool = False) -> Scan
     Reason-CT loader enforces coded, consistent qform/sform, invertibility and
     finite scalar 3D voxels. HU calibration remains an input contract.
     """
-    if source.stat().st_size > RESOURCE_LIMITS.source_file_bytes:
-        raise ValueError("CT file size exceeds the workflow byte limit")
     original = read_nifti(source)
     source_shape, header_affine_mm = _validate_source_header(original, assume_mm=assume_mm)
     units = original.header.get_xyzt_units()[0]
     values, affine = load_ct(source)
-    if tuple(values.shape) != source_shape or values.nbytes > RESOURCE_LIMITS.decoded_bytes:
-        raise ValueError("CT decoded data differs from its bounded header geometry")
-    if _physical_extent(source_shape, affine) > RESOURCE_LIMITS.physical_extent_mm:
-        raise ValueError("CT decoded physical extent exceeds the workflow millimetre limit")
+    if tuple(values.shape) != source_shape:
+        raise ValueError("CT decoded data differs from its header geometry")
     if not np.allclose(affine, header_affine_mm, atol=1e-5, rtol=0):
         raise ValueError("CT decoded affine differs from its bounded header geometry")
     original_mm = nib.Nifti1Image(values, affine)

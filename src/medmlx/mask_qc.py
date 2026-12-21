@@ -41,7 +41,7 @@ def measure_labels(
     # can be far larger than the number of voxels or the number of structures.
     highest = foreground[-1][0]
     boxes = None
-    if foreground[0][0] > 0 and highest <= 4096:
+    if foreground[0][0] > 0 and highest <= np.iinfo(np.uint16).max:
         ids = data if data.dtype.kind in "iu" else data.astype(np.uint16)
         boxes = ndimage.find_objects(ids, max_label=highest)
     structure = np.ones((3, 3, 3), dtype=np.bool_)

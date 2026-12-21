@@ -239,6 +239,56 @@ def test_output_summary_counts_sparse_unsigned_labels(
     ]
 
 
+def test_instance_mask_summary_and_qc_do_not_drop_label_512(tmp_path: Path) -> None:
+    from medmlx.outputs import measure_mask
+
+    data = np.zeros((17, 17, 17), dtype=np.uint16)
+    data[1::2, 1::2, 1::2] = np.arange(1, 513, dtype=np.uint16).reshape(8, 8, 8)
+    path = tmp_path / "instances.nii"
+    nib.save(nib.Nifti1Image(data, np.eye(4)), path)
+
+    summary = medmlx.summarize_output(path)
+    qc = measure_mask(path, path)
+    for rows in (summary["labels"], qc["labels"]):
+        assert [row["value"] for row in rows] == list(range(1, 513))
+        assert all(row["voxels"] == 1 for row in rows)
+
+
+def test_declared_mask_accepts_sparse_ids_and_full_uint16_range(tmp_path: Path) -> None:
+    from medmlx.outputs import label_counts, summarize_output
+
+    counts = label_counts(np.arange(65536, dtype=np.uint16))
+    assert counts is not None and len(counts) == 65536 and counts[-1] == (65535, 1)
+    data = np.arange(600, dtype=np.uint32).reshape(6, 10, 10) * 100003
+    path = tmp_path / "instances.nii"
+    image = nib.Nifti1Image(data, np.eye(4))
+    nib.save(image, path)
+    explicit = summarize_output(path, artifact_kind="label_map")
+    assert len(explicit["labels"]) == 599
+    assert explicit["labels"][-1]["value"] == 599 * 100003
+    image.header.set_intent("label")
+    nib.save(image, path)
+    assert summarize_output(path) == explicit
+
+
+def test_undeclared_instance_ids_need_a_majority_background(tmp_path: Path) -> None:
+    # 600 consecutive IDs on background covering most voxels: an instance mask.
+    instances = np.zeros(27_000, dtype=np.uint16)
+    instances[:1200] = np.arange(1, 601, dtype=np.uint16).repeat(2)
+    instances = instances.reshape(30, 30, 30)
+    masks = tmp_path / "instances.nii"
+    nib.save(nib.Nifti1Image(instances, np.eye(4)), masks)
+    assert medmlx.summarize_output(masks)["kind"] == "labels"
+
+    # A padded unsigned scan has zero as its commonest value and every value up to
+    # its maximum, but the padding is not most of the volume.
+    scan = np.arange(27_000, dtype=np.uint16).reshape(30, 30, 30) % 900
+    scan[:6] = 0
+    scan_path = tmp_path / "padded-scan.nii"
+    nib.save(nib.Nifti1Image(scan, np.eye(4)), scan_path)
+    assert medmlx.summarize_output(scan_path)["kind"] == "image"
+
+
 def test_output_summary_treats_many_uint16_values_as_an_image(tmp_path: Path) -> None:
     data = (ct_crop((24, 24, 24)) + 2048).astype(np.uint16)
     assert np.unique(data).size > 512

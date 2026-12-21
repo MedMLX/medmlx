@@ -59,6 +59,27 @@ def test_measurement_rejects_flat_and_oversize_scaled_inputs(
         assert check["run_ready"] is False and reason in str(check["reason"])
 
 
+def test_measure_many_instances_in_one_mask(tmp_path: Path) -> None:
+    data = np.arange(600, dtype=np.uint16).reshape(6, 10, 10)
+    path = _save_nifti(tmp_path / "instances.nii", data, np.eye(4))
+    rows = measure_structures(load_canonical_volumes(path))
+    assert len(rows) == 599
+    assert all(row["volume_mm3"] == 1 for row in rows)
+
+
+def test_per_component_details_list_every_component(tmp_path: Path) -> None:
+    # 150 isolated single-voxel foci of one label, more than the former 100-row cap.
+    data = np.zeros((30, 30, 2), dtype=np.uint8)
+    data[::2, ::2, 0] = 1
+    assert np.count_nonzero(data) > 100
+    path = _save_nifti(tmp_path / "foci.nii", data, np.eye(4))
+    [row] = measure_structures(load_canonical_volumes(path), per_component=True)
+    details = row["component_details"]
+    assert row["components"] == np.count_nonzero(data)
+    assert details is not None and len(details) == row["components"]
+    assert [item["component_id"] for item in details] == list(range(1, len(details) + 1))
+
+
 def test_geometry_exact_on_anisotropic_oblique_coplanar_and_meter_grids(tmp_path: Path) -> None:
     # Anisotropic LPS-flipped box (3x4x5 voxels at 2x3x4 mm) stored in meters.
     mask = np.zeros((10, 12, 10), dtype=np.uint8)

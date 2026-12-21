@@ -36,6 +36,7 @@ from medmlx_core.postprocess import binary_mask_slices
 from numpy.typing import NDArray
 
 from medmlx.outputs import (
+    MAX_LABELS,
     canonical_scan_volume,
     label_counts,
     millimetres_per_unit,
@@ -46,7 +47,6 @@ from medmlx.payloads import RoiIntensityStats
 if TYPE_CHECKING:
     import nibabel
 
-_MAX_COMPONENTS_REPORTED = 100
 _PAIRWISE_BLOCK = 512
 
 
@@ -223,7 +223,7 @@ def load_canonical_volumes(
     counts = label_counts(data)
     if counts is None or any(value < 0 for value, _ in counts):
         raise InvalidInputError(
-            "Mask requires at most 512 nonnegative integral label values"
+            f"Mask requires at most {MAX_LABELS} nonnegative integral label values"
         )
 
     scan_data: NDArray[np.generic] | None = None
@@ -480,7 +480,7 @@ def measure_label_union(
     values: set[int],
     *,
     per_component: bool = False,
-    max_components: int | None = _MAX_COMPONENTS_REPORTED,
+    max_components: int | None = None,
 ) -> tuple[ComponentMeasurement, int, float, list[ComponentMeasurement] | None] | None:
     """Measure the union of one or more integer mask labels, plus 26-connected components."""
     if not values:
@@ -507,7 +507,7 @@ def _measure_roi_with_components(
     *,
     voxels: int | None = None,
     per_component: bool = False,
-    max_components: int | None = _MAX_COMPONENTS_REPORTED,
+    max_components: int | None = None,
     ndimage: _Ndimage | None = None,
     spatial: _SpatialModule | None = None,
 ) -> tuple[ComponentMeasurement, int, float, list[ComponentMeasurement] | None]:
@@ -566,7 +566,7 @@ def measure_structures(
 
     boxes: list[tuple[slice, ...] | None] | None = None
     highest = foreground[-1][0]
-    if foreground[0][0] > 0 and highest <= 4096:
+    if foreground[0][0] > 0 and highest < MAX_LABELS:
         ids = (
             loaded.mask_data
             if loaded.mask_data.dtype.kind in "iu"

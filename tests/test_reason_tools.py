@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -17,7 +16,6 @@ from numpy.typing import NDArray
 
 from medmlx import registry
 from medmlx.payloads import JsonValue
-from medmlx.workflows import ct_geometry
 from medmlx.workflows.ct_agent import TOOLS, read_action, tool_choice
 from medmlx.workflows.ct_contracts import Candidate
 from medmlx.workflows.ct_geometry import (
@@ -65,13 +63,12 @@ def image_fixture(
     return path, labels
 
 
-def test_scan_enforces_the_source_voxel_budget(
+def test_scan_enforces_the_shared_memory_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source, labels = image_fixture(tmp_path)
-    limits = replace(ct_geometry.RESOURCE_LIMITS, source_voxels=labels.size - 1)
-    monkeypatch.setattr(ct_geometry, "RESOURCE_LIMITS", limits)
-    with pytest.raises(ValueError, match="voxel count"):
+    monkeypatch.setenv("MEDMLX_MAX_VOLUME_BYTES", str(labels.size * 4 - 1))
+    with pytest.raises(ValueError, match=r"CT decoded volume .* MEDMLX_MAX_VOLUME_BYTES"):
         prepare_scan(source, tmp_path / "working.nii.gz")
 
 

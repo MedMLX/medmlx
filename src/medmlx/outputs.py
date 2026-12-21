@@ -8,9 +8,10 @@ Install ``medmlx[all]`` for all helpers or ``medmlx[dicom]`` for conversion.
 Nothing here interprets findings. Volumes are voxel counts times the affine's
 voxel volume, and previews are display renderings of one slice.
 
-Medical parsing admits at most 1 GiB of source and decoded data, 4096 DICOM
-files, 256 series, and 1 GiB converted outputs. Preview PNGs are capped at
-16 MiB. Inputs outside that supported envelope are rejected before full decode.
+Decoded volumes, DICOM series and converted outputs are admitted against the
+shared memory budget (``medmlx_core.budget``): half of this machine's memory
+unless ``MEDMLX_MAX_VOLUME_BYTES`` says otherwise. Sizes are checked from headers
+before anything is decoded. Preview PNGs are capped at 16 MiB.
 """
 
 from __future__ import annotations
@@ -28,6 +29,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
+from medmlx_core.budget import (
+    VOLUME_BUDGET_VARIABLE,
+    check_budget,
+    physical_memory_bytes,
+    volume_budget_bytes,
+)
 from medmlx_core.files import publish_new
 from medmlx_core.outputs import Artifact
 
@@ -90,8 +97,10 @@ _DECODE_TAGS = [
 ]
 
 # Integer masks with more distinct values than this are treated as images.
-MAX_LABELS = 512
-_MAX_LABELS = MAX_LABELS
+# The full uint16 domain includes background. Bound the sparse counter for
+# wider IDs without indexing by an arbitrary external label value.
+MAX_LABELS = 1 << 16
+_AUTO_LABEL_VALUES = 512
 MASK_KINDS = frozenset({"binary_mask", "label_map"})
 _MASK_KINDS = MASK_KINDS
 # Bound temporary arrays used to classify and count labels on strided volumes.
@@ -109,17 +118,11 @@ _AXIS_INDEX: dict[str, int] = {"sagittal": 0, "coronal": 1, "axial": 2}
 _AXIS_LETTER: tuple[str, str, str] = ("x", "y", "z")
 _GRID_STEPS_MM: tuple[int, ...] = (1, 2, 5, 10, 20, 25, 50, 100)
 _MIB = 1024 * 1024
-# Admission policy for medical data parsed on behalf of API and MCP callers.
-_MAX_INPUT_BYTES = 1024 * _MIB
-MAX_DECODED_BYTES = 1024 * _MIB
-_MAX_DECODED_BYTES = MAX_DECODED_BYTES
-MAX_OUTPUT_BYTES = 1024 * _MIB
-MAX_SPATIAL_AXIS = 16_384
+# Header sanity, not memory: the NIfTI-1 dimension field, as
+# ``medmlx_core.volumes.MAX_NIFTI_AXIS``. Sizes go through the memory budget.
+MAX_SPATIAL_AXIS = 32_767
 _MAX_SPATIAL_AXIS = MAX_SPATIAL_AXIS
 _MAX_NIFTI_AXES = 7
-MAX_DICOM_FILES = 4096
-_MAX_DICOM_FILES = MAX_DICOM_FILES
-_MAX_DICOM_SERIES = 256
 _MAX_LEGEND_CHARACTERS = 32_768
 _MAX_LEGEND_LINES = 512
 MAX_PREVIEW_BYTES = 16 * _MIB
@@ -135,6 +138,55 @@ _MISSING = "{name} is required; install medmlx[{extra}]"
 _NOT_IMAGES = frozenset(
     {"SEG", "RTSTRUCT", "RTPLAN", "RTDOSE", "RTRECORD", "SR", "PR", "KO", "REG"},
 )
+
+
+OUTPUT_TIMEOUT_VARIABLE = "MEDMLX_OUTPUT_TIMEOUT_SECONDS"
+# Converting or exporting a whole-body series takes minutes, not seconds.
+_DEFAULT_OUTPUT_TIMEOUT_SECONDS = 600
+
+
+def output_timeout_seconds() -> int:
+    """Wall and CPU seconds one output request may take.
+
+    ``MEDMLX_OUTPUT_TIMEOUT_SECONDS`` overrides the 600-second default.
+    """
+    raw = os.environ.get(OUTPUT_TIMEOUT_VARIABLE, "").strip()
+    if not raw:
+        return _DEFAULT_OUTPUT_TIMEOUT_SECONDS
+    if not (raw.isascii() and raw.isdigit()) or int(raw) <= 0:
+        raise ValueError(
+            f"{OUTPUT_TIMEOUT_VARIABLE} must be a positive whole number of seconds; got {raw!r}"
+        )
+    return int(raw)
+
+
+def output_memory_limit() -> int | None:
+    """Resident bytes the output worker may reach before it is stopped, None if unlimited.
+
+    Parsing holds a decoded volume plus a reoriented or converted copy, so three
+    volume budgets, but never more than physical memory: the limit exists to stop a
+    runaway parser before the host swaps.
+    """
+    budget = volume_budget_bytes()
+    total = physical_memory_bytes()
+    if budget is None:
+        return total
+    return 3 * budget if total is None else min(3 * budget, total)
+
+
+def output_byte_limit() -> int | None:
+    """Largest converted file or DICOM SEG: the memory budget, None when unlimited."""
+    return volume_budget_bytes()
+
+
+def check_output_bytes(label: str, size: int) -> None:
+    """Raise ``ValueError`` when an output of ``size`` bytes exceeds ``output_byte_limit()``."""
+    limit = output_byte_limit()
+    if limit is not None and size > limit:
+        raise ValueError(
+            f"{label} requires {size} bytes; outputs are limited to the memory budget of "
+            f"{limit} bytes. Set {VOLUME_BUDGET_VARIABLE} to change it."
+        )
 
 
 def resolve_path(path: str | Path, root: str | Path | None) -> Path:
@@ -161,11 +213,6 @@ def open_nifti(
         raise ImportError(_MISSING.format(name="nibabel", extra="all")) from error
     if not path.is_file():
         raise FileNotFoundError(path)
-    size = path.stat().st_size
-    if size > _MAX_INPUT_BYTES:
-        raise ValueError(
-            f"{path} is {size} bytes; NIfTI inputs are limited to {_MAX_INPUT_BYTES} bytes"
-        )
     try:
         image = nib.load(path) if loaded is None else loaded
     except ImageFileError as error:
@@ -198,12 +245,7 @@ def open_nifti(
         itemsize = max(itemsize, cast("NDArray[np.generic]", data).dtype.itemsize)
     elif (proxy.slope, proxy.inter) != (1.0, 0.0):
         itemsize = max(8, itemsize)
-    decoded_bytes = voxels * itemsize
-    if decoded_bytes > _MAX_DECODED_BYTES:
-        raise ValueError(
-            f"{path} would decode {voxels} voxels into at least {decoded_bytes} bytes; "
-            f"NIfTI decoded data is limited to {_MAX_DECODED_BYTES} bytes"
-        )
+    check_budget(str(path), voxels * itemsize)
     zooms = image.header.get_zooms()[:3]
     if not all(math.isfinite(size) and size > 0 for size in zooms):
         raise ValueError(f"{path} has invalid spatial zooms {zooms}")
@@ -253,7 +295,7 @@ def artifact_names(entry: Artifact) -> dict[int, str] | None:
 
 
 def label_counts(data: NDArray[np.generic]) -> list[tuple[int, int]] | None:
-    """Return sorted counts for at most 512 integral values, or None for an image."""
+    """Count integral mask values, including every possible uint16 label."""
     import numpy as np
 
     kind = data.dtype.kind
@@ -269,8 +311,6 @@ def label_counts(data: NDArray[np.generic]) -> list[tuple[int, int]] | None:
             counts = np.bincount(block)
             histogram[:counts.size] += counts
         values = np.flatnonzero(histogram)
-        if values.size > _MAX_LABELS:
-            return None
         return [(int(value), int(histogram[value])) for value in values]
 
     totals: Counter[int] = Counter()
@@ -280,13 +320,27 @@ def label_counts(data: NDArray[np.generic]) -> list[tuple[int, int]] | None:
         ):
             return None
         values, counts = np.unique(block, return_counts=True)
-        if values.size > _MAX_LABELS:
+        if values.size > MAX_LABELS:
             return None
         for value, count in zip(values.tolist(), counts.tolist(), strict=True):
             totals[int(value)] += count
-        if len(totals) > _MAX_LABELS:
+        if len(totals) > MAX_LABELS:
             return None
     return sorted(totals.items())
+
+
+def _instance_ids(data: NDArray[np.generic], counts: list[tuple[int, int]]) -> bool:
+    """Whether undeclared values look like instance IDs rather than an unsigned scan.
+
+    Instance masks number objects 0..n without gaps on a background that covers
+    most of the volume; a CT's padding value is common but never half the voxels
+    together with every intermediate value present.
+    """
+    total = sum(count for _, count in counts)
+    return (
+        data.dtype.kind == "u" and counts[0][0] == 0 and counts[-1][0] == len(counts) - 1
+        and 2 * counts[0][1] >= total
+    )
 
 
 def _qc_image(path: Path) -> tuple[nibabel.Nifti1Image, QCGeometry]:
@@ -326,7 +380,7 @@ def measure_mask(image_path: Path, mask_path: Path) -> QCMetrics:
         raise ValueError(f"Unreadable NIfTI input: {error}") from error
     counts = label_counts(data)
     if counts is None or any(value < 0 for value, _ in counts):
-        raise ValueError(f"Mask requires at most {_MAX_LABELS} nonnegative integral values")
+        raise ValueError(f"Mask requires at most {MAX_LABELS} nonnegative integral values")
     affine = np.asarray(grid["affine_mm"], dtype=np.float64)
     voxel_ml = abs(float(np.linalg.det(affine[:3, :3]))) / 1000.0
     if not math.isfinite(voxel_ml) or voxel_ml <= 0:
@@ -344,9 +398,10 @@ def summarize_output(
 ) -> OutputSummary:
     """Summarize NIfTI intensities, NIfTI mask volumes or PNG mask pixel counts.
 
-    A declared artifact kind selects the interpretation. Without one, integer-valued
-    volumes with at most 512 distinct values are treated as label
-    masks; every nonzero label is reported with its voxel count and volume in
+    A declared artifact kind selects the interpretation. A label map or NIfTI label
+    intent identifies a mask even when it contains many instances. Otherwise the
+    reader recognizes low-cardinality integer volumes and consecutive unsigned IDs
+    with dominant background. Every nonzero label has a voxel count and volume in
     millilitres from the affine's voxel volume. ``labels`` supplies names, such as
     a model's declared label map. Other volumes report their value range.
     Declared spatial units are converted to millimetres; unspecified units are
@@ -452,7 +507,7 @@ def _enrich_roi_stats(
     boxes: list[tuple[slice, ...] | None] | None = None
     highest = max(row["value"] for row in rows)
     lowest = min(row["value"] for row in rows)
-    if lowest > 0 and highest <= 4096:
+    if lowest > 0 and highest < MAX_LABELS:
         try:
             ndimage = import_module("scipy.ndimage")
             ids = data if data.dtype.kind in "iu" else data.astype(np.uint16)
@@ -547,8 +602,17 @@ def _summarize(
     if axes:
         summary["frame"] = frame
     counts = label_counts(data) if artifact_kind is None or artifact_kind in _MASK_KINDS else None
-    if artifact_kind in _MASK_KINDS and (counts is None or any(value < 0 for value, _ in counts)):
-        raise ValueError(f"Mask requires at most {_MAX_LABELS} nonnegative integral values")
+    declared_mask = artifact_kind in _MASK_KINDS or (
+        artifact_kind is None and (labels is not None or image.header.get_intent()[0] == "label")
+    )
+    if declared_mask and (counts is None or any(value < 0 for value, _ in counts)):
+        raise ValueError(f"Mask requires at most {MAX_LABELS} nonnegative integral values")
+    if (
+        not declared_mask and counts is not None and len(counts) > _AUTO_LABEL_VALUES
+        and not _instance_ids(data, counts)
+    ):
+        # Many values without a declaration: an intensity scan, not thousands of labels.
+        counts = None
     if counts is not None:
         names = labels or {}
         summary["kind"] = "labels"
@@ -1279,13 +1343,10 @@ def _open_raster(path: Path, *, mask: bool) -> Generator[Image.Image]:
 
     if not path.is_file():
         raise FileNotFoundError(path)
-    if path.stat().st_size > _MAX_INPUT_BYTES:
-        raise ValueError(f"Raster exceeds the input size limit: {path}")
     with Image.open(path, formats=("PNG",) if mask else ("PNG", "JPEG")) as picture:
-        if (max(picture.size) > _MAX_SPATIAL_AXIS
-                or picture.width * picture.height * 4 > _MAX_DECODED_BYTES
-                or getattr(picture, "n_frames", 1) != 1):
+        if max(picture.size) > _MAX_SPATIAL_AXIS or getattr(picture, "n_frames", 1) != 1:
             raise ValueError(f"Expected a single frame within the raster size limits: {path}")
+        check_budget(str(path), picture.width * picture.height * 4)
         if mask and picture.mode not in ("1", "L", "P", "I;16"):
             raise ValueError("Expected a single-channel integer PNG mask")
         yield picture
@@ -1302,7 +1363,7 @@ def _pixel_summary(
     data = np.asarray(image)
     counts = label_counts(data)
     if counts is None:
-        raise ValueError(f"Expected a PNG mask with at most {_MAX_LABELS} distinct labels")
+        raise ValueError(f"Expected a PNG mask with at most {MAX_LABELS} distinct labels")
     names = labels or {}
     return {
         "path": str(path), "shape": list(data.shape), "spacing_mm": [], "dtype": str(data.dtype),
@@ -1380,44 +1441,27 @@ def _series_info(uid: str, files: tuple[str, ...]) -> DicomHeader:
 
 
 def _admit_dicom_directory(folder: Path) -> None:
-    """Bound a nonrecursive DICOM scan before GDCM inspects directory entries."""
-    entries = 0
-    total_bytes = 0
+    """Reject FIFOs, sockets and devices, which GDCM would block on, before it scans.
+
+    Other files, however many or large, are left to GDCM: only the selected
+    series is decoded, and its size is admitted by ``_admit_dicom_decode``.
+    """
     with os.scandir(folder) as listing:
         for entry in listing:
-            entries += 1
-            if entries > _MAX_DICOM_FILES:
-                raise ValueError(
-                    f"DICOM folders are limited to {_MAX_DICOM_FILES} directory entries"
-                )
             if entry.is_dir(follow_symlinks=False):
                 continue
             details = entry.stat(follow_symlinks=True)
             if not stat.S_ISREG(details.st_mode):
                 raise ValueError(f"DICOM folder contains a non-regular file: {entry.path}")
-            total_bytes += details.st_size
-            if total_bytes > _MAX_INPUT_BYTES:
-                raise ValueError(
-                    f"DICOM folder inputs are limited to {_MAX_INPUT_BYTES} aggregate bytes"
-                )
 
 
 def _admit_dicom_files(files: tuple[str, ...]) -> None:
-    """Validate the bounded regular-file list returned by GDCM for one series."""
+    """Validate the regular-file list returned by GDCM for one series."""
     if not files:
         raise ValueError("DICOM series contains no files")
-    if len(files) > _MAX_DICOM_FILES:
-        raise ValueError(f"DICOM series are limited to {_MAX_DICOM_FILES} files")
-    total_bytes = 0
     for name in files:
-        details = Path(name).stat()
-        if not stat.S_ISREG(details.st_mode):
+        if not stat.S_ISREG(Path(name).stat().st_mode):
             raise ValueError(f"DICOM series contains a non-regular file: {name}")
-        total_bytes += details.st_size
-        if total_bytes > _MAX_INPUT_BYTES:
-            raise ValueError(
-                f"DICOM series inputs are limited to {_MAX_INPUT_BYTES} aggregate bytes"
-            )
 
 
 def _dicom_integer(
@@ -1475,6 +1519,7 @@ def _admit_dicom_decode(files: tuple[str, ...]) -> list[tuple[float, float, floa
     from pydicom.filereader import dcmread
 
     decoded_bytes = 0
+    budget = volume_budget_bytes()
     positions: list[tuple[float, float, float]] = []
     for name in files:
         try:
@@ -1491,11 +1536,8 @@ def _admit_dicom_decode(files: tuple[str, ...]) -> list[tuple[float, float, floa
                 f"DICOM spatial axes are limited to {_MAX_SPATIAL_AXIS}; got {rows}x{columns}"
             )
         decoded_bytes += rows * columns * frames * samples * ((bits + 7) // 8)
-        if decoded_bytes > _MAX_DECODED_BYTES:
-            raise ValueError(
-                f"DICOM series would decode at least {decoded_bytes} bytes; decoded data is "
-                f"limited to {_MAX_DECODED_BYTES} bytes"
-            )
+        if budget is not None and decoded_bytes > budget:
+            check_budget("DICOM series", decoded_bytes)
         if len(files) > 1 or frames > 1:
             positions.extend(_dicom_positions(header, frames))
     return positions
@@ -1513,7 +1555,7 @@ def _write_dicom_nifti(image: SimpleITK.Image, destination: Path) -> None:
     try:
         import nibabel as nib
         import numpy as np
-        from medmlx_core.volumes import save_nifti
+        from medmlx_core.volumes import NiftiHeader, save_nifti, set_spatial_forms
     except ImportError as error:
         raise ImportError(_MISSING.format(name="nibabel", extra="dicom")) from error
 
@@ -1536,8 +1578,7 @@ def _write_dicom_nifti(image: SimpleITK.Image, destination: Path) -> None:
         cast(_Nifti4DHeader, nifti.header).set_zooms(
             tuple(float(size) for size in sitk_image.GetSpacing()[:4])
         )
-    nifti.set_qform(affine, code=1)
-    nifti.set_sform(affine, code=1)
+    set_spatial_forms(cast(NiftiHeader, nifti.header), affine)
     save_nifti(nifti, destination)
 
 
@@ -1586,8 +1627,6 @@ def list_dicom_series(
     _admit_dicom_directory(folder)
     reader = _series_reader()
     series = reader.GetGDCMSeriesIDs(str(folder))
-    if len(series) > _MAX_DICOM_SERIES:
-        raise ValueError(f"DICOM folders are limited to {_MAX_DICOM_SERIES} series")
     result: list[DicomSeries] = []
     for uid in sorted(series):
         files = reader.GetGDCMSeriesFileNames(str(folder), uid)
@@ -1605,8 +1644,6 @@ def select_dicom_series(
     _admit_dicom_directory(folder)
     reader = _series_reader()
     series = reader.GetGDCMSeriesIDs(str(folder))
-    if len(series) > _MAX_DICOM_SERIES:
-        raise ValueError(f"DICOM folders are limited to {_MAX_DICOM_SERIES} series")
     if not series:
         raise ValueError(f"No DICOM series in {folder}")
     ordered_series = sorted(series)
@@ -1691,12 +1728,7 @@ def convert_dicom(
     with TemporaryDirectory(prefix=".medmlx-dicom-", dir=target.parent) as staging:
         temporary = Path(staging) / target.name
         _write_dicom_nifti(image, temporary)
-        size = temporary.stat().st_size
-        if size > MAX_OUTPUT_BYTES:
-            raise ValueError(
-                f"Converted NIfTI is {size} bytes; outputs are limited to "
-                f"{MAX_OUTPUT_BYTES} bytes"
-            )
+        check_output_bytes("Converted NIfTI", temporary.stat().st_size)
         publish_new(temporary, target)
     return {
         "output_path": target.as_posix(), "series_uid": series_uid,

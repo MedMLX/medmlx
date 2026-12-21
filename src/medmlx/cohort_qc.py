@@ -139,7 +139,7 @@ def _files(record: _Record, restricted: RestrictedRoot | None) -> Generator[tupl
         return
     with TemporaryDirectory(prefix="medmlx-qc-") as folder, closing(restricted.prepare(
         {"image_path": record.image_path, "mask_path": record.mask_path},
-        Path(folder) / "stage", max_bytes=2 * 1024**3, max_entries=4,
+        Path(folder) / "stage", max_entries=4,
     )) as request:
         source = Path(cast(str, request.arguments["image_path"]))
         mask = Path(cast(str, request.arguments["mask_path"]))

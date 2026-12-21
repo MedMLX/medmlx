@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 import struct
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -75,19 +76,32 @@ def agent_site(model_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
 
 def write_nifti(path: Path, shape: tuple[int, ...], *, version: int = 1, order: str = "<") -> Path:
-    """Write a header-only NIfTI file; readiness never reads voxel data."""
+    """Write a minimal valid int16 NIfTI file of zeros on a 1 mm grid.
+
+    Readiness reads only the header, but it admits inputs as the runtimes'
+    reader would, so the header must describe real voxels.
+    """
     dims = (len(shape), *shape, *([1] * (7 - len(shape))))
+    pixdim = (1.0,) * 8
     if version == 1:
         header = bytearray(348)
         struct.pack_into(f"{order}i", header, 0, 348)
         struct.pack_into(f"{order}8h", header, 40, *dims)
+        struct.pack_into(f"{order}2h", header, 70, 4, 16)  # int16 datatype, bitpix
+        struct.pack_into(f"{order}8f", header, 76, *pixdim)
+        struct.pack_into(f"{order}f", header, 108, 352.0)
+        header[123] = 2  # millimetres
         header[344:348] = b"n+1\0"
     else:
         header = bytearray(540)
         struct.pack_into(f"{order}i", header, 0, 540)
         header[4:12] = b"n+2\0\r\n\x1a\n"
+        struct.pack_into(f"{order}2h", header, 12, 4, 16)
         struct.pack_into(f"{order}8q", header, 16, *dims)
-    data = bytes(header) + bytes(4)
+        struct.pack_into(f"{order}8d", header, 104, *pixdim)
+        struct.pack_into(f"{order}q", header, 168, 544)
+        struct.pack_into(f"{order}i", header, 500, 2)
+    data = bytes(header) + bytes(4) + bytes(2 * math.prod(shape))
     if path.name.endswith(".gz"):
         with gzip.open(path, "wb") as stream:
             stream.write(data)

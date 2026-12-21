@@ -41,7 +41,6 @@ def _folder(path: Path, restricted: RestrictedRoot | None) -> Generator[Path]:
         return
     with TemporaryDirectory(prefix="medmlx-series-") as workspace, closing(restricted.prepare(
         {"input_dir": str(path)}, Path(workspace) / "stage", flat_inputs=True,
-        max_bytes=2 * 1024**3, max_entries=4098,
     )) as request:
         yield Path(cast(str, request.arguments["input_dir"]))
 

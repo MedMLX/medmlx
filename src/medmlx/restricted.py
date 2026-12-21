@@ -188,18 +188,36 @@ class _StageRollback:
     expect_tree: dict[Path, tuple[int, int, int, int, int] | int] | None = None
 
 
+# Guards against staging a whole home or volume by mistake; study folders,
+# multi-series DICOM and cohorts stay far below it.
+MAX_STAGED_ENTRIES = 1 << 20
+# Free space left on the workspace volume after copying staged inputs.
+_STAGING_RESERVE_BYTES = 1 << 30
+
+
+def staging_bytes(workspace: Path) -> int:
+    """Bytes a staging copy may write: the workspace volume's free space less a reserve."""
+    return max(0, shutil.disk_usage(workspace).free - _STAGING_RESERVE_BYTES)
+
+
 @dataclass(slots=True)
 class _CopyBudget:
-    """Bound private snapshot storage while traversing and copying open files."""
+    """Bound copied snapshot storage while traversing and copying open files.
+
+    Clones and reused stages share the source's blocks, so only byte copies spend
+    ``remaining_bytes``.
+    """
 
     remaining_bytes: int
     remaining_entries: int
 
     def copy(self, descriptor: int, parent_fd: int, name: str, size: int) -> None:
-        if size > self.remaining_bytes:
-            raise RestrictedPathError("Restricted input exceeds the staging byte limit")
         if self._clone(descriptor, parent_fd, name):
             return
+        if size > self.remaining_bytes:
+            raise RestrictedPathError(
+                "Restricted input does not fit in the free space of the staging volume"
+            )
         with suppress(FileNotFoundError):
             existing = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
             if stat.S_ISDIR(existing.st_mode):
@@ -218,7 +236,9 @@ class _CopyBudget:
             with os.fdopen(os.dup(descriptor), "rb") as source, writer:
                 while chunk := source.read(min(self.remaining_bytes + 1, 1024 * 1024)):
                     if len(chunk) > self.remaining_bytes:
-                        raise RestrictedPathError("Restricted input exceeds the staging byte limit")
+                        raise RestrictedPathError(
+                            "Restricted input does not fit in the free space of the staging volume"
+                        )
                     writer.write(chunk)
                     self.remaining_bytes -= len(chunk)
         except BaseException:
@@ -227,7 +247,7 @@ class _CopyBudget:
             raise
 
     def _clone(self, descriptor: int, parent_fd: int, name: str) -> bool:
-        """Clone a pinned input fd into ``parent_fd/name``, enforcing the byte budget."""
+        """Clone a pinned input fd into ``parent_fd/name``; a clone copies no blocks."""
         temp_name = f".clone-{uuid4().hex}"
         if not _clone_fd_to_dir(descriptor, parent_fd, temp_name):
             return False
@@ -237,8 +257,8 @@ class _CopyBudget:
             )
             try:
                 info = os.fstat(cloned_fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_size > self.remaining_bytes:
-                    raise RestrictedPathError("Restricted input exceeds the staging byte limit")
+                if not stat.S_ISREG(info.st_mode):
+                    raise RestrictedPathError(f"Staged input is not a regular file: {name}")
                 mode = stat.S_IMODE(info.st_mode) & 0o777
                 if (mode & 0o600) != 0o600:
                     os.fchmod(cloned_fd, mode | 0o600)
@@ -249,7 +269,6 @@ class _CopyBudget:
                 if stat.S_ISDIR(existing.st_mode):
                     raise RestrictedPathError(f"Staging destination is a directory: {name}")
             os.replace(temp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            self.remaining_bytes -= info.st_size
             return True
         except BaseException:
             with suppress(FileNotFoundError):
@@ -1071,7 +1090,8 @@ class RestrictedRoot:
     def prepare(
         self, arguments: dict[str, JsonValue], workspace: Path, *, stage_outputs: bool = True,
         exclusive_outputs: bool = False,
-        max_bytes: int = 32 * 1024**3, max_entries: int = 65536, flat_inputs: bool = False,
+        max_bytes: int | None = None, max_entries: int = MAX_STAGED_ENTRIES,
+        flat_inputs: bool = False,
         publish_gate: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> RestrictedRequest:
         """Stage one request and retain every selected output parent until publication."""
@@ -1102,8 +1122,8 @@ class RestrictedRoot:
         flat_inputs: bool = False,
         publish_gate: Callable[[], AbstractContextManager[object]] | None = None,
         on_corrupt: Callable[[], None] | None = None,
-        max_bytes: int = 2 * 1024**3,
-        max_entries: int = 4098,
+        max_bytes: int | None = None,
+        max_entries: int = MAX_STAGED_ENTRIES,
     ) -> RestrictedRequest:
         """Stage one interactive session step into a persistent workspace mirror."""
         return self._prepare_in_workspace(
@@ -1131,8 +1151,8 @@ class RestrictedRoot:
         *,
         stage_outputs: bool = True,
         exclusive_outputs: bool = False,
-        max_bytes: int = 32 * 1024**3,
-        max_entries: int = 65536,
+        max_bytes: int | None = None,
+        max_entries: int = MAX_STAGED_ENTRIES,
         flat_inputs: bool = False,
         cached_inputs: dict[Path, _CachedInput] | None = None,
         cached_dirs: set[Path] | None = None,
@@ -1143,7 +1163,9 @@ class RestrictedRoot:
     ) -> RestrictedRequest:
         if self._descriptor < 0:
             raise RuntimeError("Restricted root is closed")
-        budget = _CopyBudget(max_bytes, max_entries)
+        budget = _CopyBudget(
+            staging_bytes(workspace) if max_bytes is None else max_bytes, max_entries,
+        )
         occurrences: list[_Occurrence] = []
 
         def collect(text: str, output: bool) -> str:
@@ -1755,11 +1777,6 @@ class RestrictedRoot:
                                             "Restricted directory exceeds the staging entry limit"
                                         )
                                     budget.remaining_entries -= 1
-                                    if stage_info.st_size > budget.remaining_bytes:
-                                        raise RestrictedPathError(
-                                            "Restricted input exceeds the staging byte limit"
-                                        )
-                                    budget.remaining_bytes -= stage_info.st_size
                                     if on_cache_hit is not None:
                                         on_cache_hit(resolved, cached, stage_fd, stage_info)
                                     return
@@ -2489,8 +2506,8 @@ class RestrictedSessionWorkspace:
         arguments: dict[str, JsonValue],
         *,
         publish_gate: Callable[[], AbstractContextManager[object]] | None = None,
-        max_bytes: int = 2 * 1024**3,
-        max_entries: int = 4098,
+        max_bytes: int | None = None,
+        max_entries: int = MAX_STAGED_ENTRIES,
     ) -> RestrictedRequest:
         """Stage one interactive session step, reusing unchanged regular input files."""
         with self._state_lock:
@@ -2542,7 +2559,7 @@ def new_output_directory(
         return
     with TemporaryDirectory(prefix="medmlx-manifest-") as workspace, closing(restricted.prepare(
         {"output_dir": str(path)}, Path(workspace) / "stage",
-        exclusive_outputs=True, max_bytes=2 * 1024**3, max_entries=4098,
+        exclusive_outputs=True,
     )) as request:
         stage = Path(cast(str, request.arguments["output_dir"]))
         target = Path(cast(str, request.canonical_arguments["output_dir"]))

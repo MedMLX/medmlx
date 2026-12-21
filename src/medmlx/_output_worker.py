@@ -15,17 +15,16 @@ from medmlx import dicom_seg, outputs
 from medmlx.payloads import DicomSeries, JsonValue, OutputNamesFrom, SegmentAlgorithmType
 
 _PROTOCOL = 1
-_CPU_SECONDS = 120
 
 
 
 def _limits() -> None:
     """Keep a parser failure or expansion inside this disposable process."""
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_CPU, (_CPU_SECONDS, _CPU_SECONDS))
-    resource.setrlimit(
-        resource.RLIMIT_FSIZE, (outputs.MAX_OUTPUT_BYTES, outputs.MAX_OUTPUT_BYTES),
-    )
+    seconds = outputs.output_timeout_seconds()
+    resource.setrlimit(resource.RLIMIT_CPU, (seconds, seconds))
+    if (file_bytes := outputs.output_byte_limit()) is not None:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (file_bytes, file_bytes))
 
 
 

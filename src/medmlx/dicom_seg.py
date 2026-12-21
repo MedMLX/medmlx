@@ -29,6 +29,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
 
+from medmlx_core.budget import check_budget
 from medmlx_core.files import publish_new
 
 from medmlx import outputs
@@ -551,16 +552,10 @@ def _load_source_stack(folder: Path, series_uid: str | None) -> _SourceStack:
     )
     if is_enhanced:
         num_frames = frame_counts[0]
-        if num_frames > outputs.MAX_DICOM_FILES:
-            raise ValueError(
-                f"Enhanced multi-frame DICOMs are limited to {outputs.MAX_DICOM_FILES} frames; "
-                f"got {num_frames}"
-            )
         _uid_tag(first, "SOPInstanceUID")
-        if num_frames * rows * cols * 2 > outputs.MAX_DECODED_BYTES:
-            raise ValueError(
-                f"DICOM series grid ({num_frames}x{rows}x{cols}) exceeds decoded memory limit"
-            )
+        check_budget(
+            f"DICOM series grid ({num_frames}x{rows}x{cols})", num_frames * rows * cols * 2,
+        )
         shared = _sequence_first(first, "SharedFunctionalGroupsSequence")
         per_frame = cast("Sequence[Dataset]", first.get("PerFrameFunctionalGroupsSequence", ()))
         if len(per_frame) != num_frames:
@@ -657,10 +652,7 @@ def _load_source_stack(folder: Path, series_uid: str | None) -> _SourceStack:
 
     # Classic single-frame DICOM stack (1 or more slices).
     num_slices = len(datasets)
-    if num_slices * rows * cols * 2 > outputs.MAX_DECODED_BYTES:
-        raise ValueError(
-            f"DICOM series grid ({num_slices}x{rows}x{cols}) exceeds decoded memory limit"
-        )
+    check_budget(f"DICOM series grid ({num_slices}x{rows}x{cols})", num_slices * rows * cols * 2)
     seen_sops: set[str] = set()
     ref_spacing = _float_vector(first, "PixelSpacing", 2)
     ref_iop = _float_vector(first, "ImageOrientationPatient", 6)
@@ -956,13 +948,10 @@ def _check_packed_seg_budget(
         else:
             present = np.unique(plane)
             total_frames += int(np.count_nonzero(present))
-    min_bytes = total_frames * frame_bytes
-    if min_bytes > outputs.MAX_OUTPUT_BYTES:
-        raise ValueError(
-            f"Exported DICOM SEG would require at least {min_bytes} bytes of bit-packed pixel "
-            f"data across {total_frames} frames; outputs are limited to "
-            f"{outputs.MAX_OUTPUT_BYTES} bytes"
-        )
+    outputs.check_output_bytes(
+        f"Exported DICOM SEG bit-packed pixel data across {total_frames} frames",
+        total_frames * frame_bytes,
+    )
     return total_frames
 
 
@@ -1256,12 +1245,7 @@ def export_dicom_seg(
     with TemporaryDirectory(prefix=".medmlx-seg-", dir=anchor) as staging:
         temporary = Path(staging) / target.name
         segmentation.save_as(temporary, enforce_file_format=True)
-        size = temporary.stat().st_size
-        if size > outputs.MAX_OUTPUT_BYTES:
-            raise ValueError(
-                f"Exported DICOM SEG is {size} bytes; outputs are limited to "
-                f"{outputs.MAX_OUTPUT_BYTES} bytes"
-            )
+        outputs.check_output_bytes("Exported DICOM SEG", temporary.stat().st_size)
         target.parent.mkdir(parents=True, exist_ok=True)
         publish_new(temporary, target)
 

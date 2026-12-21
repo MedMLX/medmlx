@@ -301,7 +301,6 @@ class Jobs:
             request = root.prepare(
                 arguments, workspace, stage_outputs=stage_outputs,
                 exclusive_outputs=exclusive_outputs,
-                max_bytes=2 * 1024**3, max_entries=4098,
                 flat_inputs=stage_outputs and "input_dir" in arguments,
                 publish_gate=self.restricted_access,
             )

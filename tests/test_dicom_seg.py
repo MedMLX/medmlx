@@ -729,7 +729,7 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
     small_mask = tmp_path / "budget_mask.nii.gz"
     nib.save(nib.Nifti1Image(small_data, small_img.affine), small_mask)
     with monkeypatch.context() as patch:
-        patch.setattr(outputs, "MAX_OUTPUT_BYTES", 8)
+        patch.setattr(outputs, "output_byte_limit", lambda: 8)
         with pytest.raises(ValueError, match="bit-packed"):
             medmlx.export_dicom_seg(small_mask, small_dir, tmp_path / "too_big.dcm")
 

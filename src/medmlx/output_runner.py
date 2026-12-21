@@ -33,7 +33,6 @@ from medmlx.payloads import (
 )
 
 _PROTOCOL = 1
-_TIMEOUT_SECONDS = 120
 _LOG_TAIL_BYTES = 4000
 _MAX_RESPONSE_BYTES = 24 * 1024 * 1024
 _SLOT_WAIT_SECONDS = 30.0
@@ -122,13 +121,18 @@ def _invoke_one(request: dict[str, JsonValue]) -> object:
                 # Darwin cannot enforce a portable virtual-address limit. Observe
                 # resident bytes while the parser is alive, including native allocations.
                 monitor = psutil.Process(process.pid)
-                deadline = time.monotonic() + _TIMEOUT_SECONDS
+                timeout = outputs.output_timeout_seconds()
+                memory_limit = outputs.output_memory_limit()
+                deadline = time.monotonic() + timeout
                 while process.poll() is None:
-                    if _process_rss(monitor) > 3 * 1024**3:
-                        raise RuntimeError("Medical output worker exceeded its memory limit")
+                    if memory_limit is not None and _process_rss(monitor) > memory_limit:
+                        raise RuntimeError(
+                            f"Medical output worker exceeded its memory limit of "
+                            f"{memory_limit} bytes"
+                        )
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise subprocess.TimeoutExpired(process.args, _TIMEOUT_SECONDS)
+                        raise subprocess.TimeoutExpired(process.args, timeout)
                     with suppress(subprocess.TimeoutExpired):
                         process.wait(timeout=min(remaining, 0.1))
                 code = process.returncode
@@ -136,7 +140,8 @@ def _invoke_one(request: dict[str, JsonValue]) -> object:
                 jobs.stop_worker_group(process, kill=True)
                 process.wait()
                 raise RuntimeError(
-                    f"Medical output processing exceeded {_TIMEOUT_SECONDS} seconds"
+                    f"Medical output processing exceeded {error.timeout:g} seconds; set "
+                    f"{outputs.OUTPUT_TIMEOUT_VARIABLE} to allow longer"
                 ) from error
             except BaseException:
                 jobs.stop_worker_group(process, kill=True)
@@ -275,8 +280,8 @@ def convert_dicom(
         }), "DICOM conversion")
         if not staged.is_file():
             raise RuntimeError("Medical output worker did not create the converted NIfTI")
-        size = staged.stat().st_size
-        if size > outputs.MAX_OUTPUT_BYTES:
+        limit = outputs.output_byte_limit()
+        if limit is not None and staged.stat().st_size > limit:
             raise RuntimeError("Medical output worker returned an oversized NIfTI")
         publish_new(staged, target)
     result["output_path"] = target.as_posix()
@@ -337,7 +342,8 @@ def export_dicom_seg(
             info = os.fstat(descriptor)
             if not stat.S_ISREG(info.st_mode):
                 raise RuntimeError("Medical output worker did not create a regular DICOM SEG file")
-            if info.st_size > outputs.MAX_OUTPUT_BYTES:
+            limit = outputs.output_byte_limit()
+            if limit is not None and info.st_size > limit:
                 raise RuntimeError("Medical output worker returned an oversized DICOM SEG")
         finally:
             os.close(descriptor)

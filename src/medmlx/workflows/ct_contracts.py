@@ -26,16 +26,14 @@ class Contract(BaseModel):
 
 @dataclass(frozen=True)
 class ResourceLimits:
-    """Fixed workflow ceilings that providers and model responses cannot raise."""
+    """Ceilings on model-generated documents that providers and responses cannot raise.
 
-    source_file_bytes: int = 2 * 1024**3
-    source_voxels: int = 256 * 1024**2
-    decoded_bytes: int = 1024**3
-    axis_voxels: int = 2048
-    physical_extent_mm: float = 2000.0
-    target_grid_voxels: int = 256 * 1024**2
-    target_grid_bytes: int = 1024**3
-    resampling_amplification: float = 4.0
+    Scan and resampled-grid sizes are not listed: they are admitted against the
+    shared memory budget (``medmlx_core.budget``), like every other volume.
+    ``axis_voxels`` is the NIfTI-1 dimension field.
+    """
+
+    axis_voxels: int = 32_767
     detector_document_bytes: int = 1024**2
     detector_rows: int = 1000
     candidate_slices: int = 256
