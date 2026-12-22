@@ -1,4 +1,4 @@
-"""Transformers 5.10 SAM 3 surface used by medmlx-convert."""
+"""Transformers 5.25 SAM 3 surface used by medmlx-convert."""
 
 from os import PathLike
 from typing import Literal, overload
@@ -77,7 +77,7 @@ class Sam3VideoModel(torch.nn.Module):
         output_loading_info: Literal[False] = False,
     ) -> Sam3VideoModel: ...
 
-class Sam3Tokenizer:
+class CLIPTokenizer:
     def __call__(
         self,
         text: list[str],
@@ -89,7 +89,7 @@ class Sam3Tokenizer:
     ) -> dict[str, torch.Tensor]: ...
 
 class Sam3Processor:
-    tokenizer: Sam3Tokenizer
+    tokenizer: CLIPTokenizer
     @classmethod
     def from_pretrained(
         cls,

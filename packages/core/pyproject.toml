@@ -21,8 +21,7 @@ dependencies = [
   "mlx>=0.32.4,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "numpy>=2.0,<3",
   "packaging>=24",
-  "huggingface-hub>=0.34,<2",
-  "httpx>=0.23,<1",
+  "huggingface-hub>=1.33,<3",
 ]
 
 [project.urls]

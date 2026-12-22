@@ -17,8 +17,6 @@ from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
-from httpx import HTTPError
-
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, MissingDependencyError
 from medmlx_core.files import write_atomic
 
@@ -645,6 +643,9 @@ def weights_dir(
             notify(f"Using cached weights for {model_id}.")
             return cached
         try:
+            # Hub exposes its active HTTP client across the httpx to httpx2 transition.
+            from huggingface_hub.utils import httpx
+
             from medmlx_core._download_progress import download_progress_bar
 
             hub = cast(_Hub, import_module("huggingface_hub"))
@@ -678,7 +679,7 @@ def weights_dir(
                 raise FileNotFoundError(f"Missing {missing} in the downloaded model bundle")
         except AssetNotReadyError:
             raise
-        except (HTTPError, OSError) as error:
+        except (httpx.HTTPError, OSError) as error:
             raise AssetNotReadyError(
                 f"Could not download {repo}: {error}",
                 hint="Retry to resume the download, or pass your own weights_path folder.",
@@ -1047,6 +1048,8 @@ def download_weights(repo: str, revision: str, model_dir: Path) -> dict[str, str
     """
     if not _REVISION.fullmatch(revision):
         raise InvalidInputError("must be a full 40-character lowercase commit hash")
+    from huggingface_hub.utils import httpx
+
     hub = cast(_Hub, import_module("huggingface_hub"))
     folder = model_dir.expanduser().absolute()
     marker = folder / _REVISION_FILE
@@ -1055,7 +1058,7 @@ def download_weights(repo: str, revision: str, model_dir: Path) -> dict[str, str
         # A failed or interrupted update must not leave the old revision recorded.
         marker.unlink(missing_ok=True)
         hub.snapshot_download(repo, revision=revision, local_dir=folder)
-    except (HTTPError, OSError) as error:
+    except (httpx.HTTPError, OSError) as error:
         raise AssetNotReadyError(
             f"Could not download {repo}@{revision}: {error}", hint="Rerun to resume."
         ) from error

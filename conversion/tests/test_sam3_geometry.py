@@ -12,6 +12,7 @@ def test_text_export_matches_a_fully_masked_box() -> None:
     config = Sam3Config(
         vision_config={
             "backbone_config": {
+                "model_type": "sam3_vit_model",
                 "image_size": 56, "patch_size": 14, "pretrain_image_size": 56,
                 "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 2,
                 "num_attention_heads": 4, "window_size": 4, "global_attn_indexes": [1],

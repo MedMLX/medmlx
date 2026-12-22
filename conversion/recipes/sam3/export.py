@@ -12,7 +12,7 @@ from pathlib import Path
 from types import MethodType
 
 import torch
-from transformers import Sam3Processor, Sam3Tokenizer
+from transformers import CLIPTokenizer, Sam3Processor
 
 from medmlx_convert import export_and_check, recipe_args
 from medmlx_convert.boundary import as_sequence, as_tensor, hf_snapshot
@@ -31,7 +31,7 @@ PROMPT = "liver"
 OUTPUTS: list[str] = list(OUTPUT_NAMES)
 
 
-def tokenize(tokenizer: Sam3Tokenizer, padding: bool | str) -> tuple[torch.Tensor, torch.Tensor]:
+def tokenize(tokenizer: CLIPTokenizer, padding: bool | str) -> tuple[torch.Tensor, torch.Tensor]:
     """Encode the fixed prompt into int32 token IDs and an attention mask."""
     encoded = tokenizer(
         [PROMPT], return_tensors="pt", padding=padding, max_length=TEXT_TOKENS, truncation=True,

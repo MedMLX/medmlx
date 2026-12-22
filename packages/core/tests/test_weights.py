@@ -17,8 +17,8 @@ from typing import Protocol
 import huggingface_hub
 import mlx.core as mx
 import pytest
-from httpx import TimeoutException
 from huggingface_hub.hf_api import RepoFile
+from huggingface_hub.utils import httpx
 from tqdm.auto import tqdm
 
 from medmlx_core import _download_progress
@@ -69,7 +69,7 @@ def test_failed_explicit_download_clears_previous_revision(
 
     def interrupted(repo_id: str, *, revision: str, local_dir: Path) -> str:
         assert weights_revision(local_dir) is None
-        raise TimeoutException("connection lost")
+        raise httpx.TimeoutException("connection lost")
 
     hub(monkeypatch, interrupted)
     with pytest.raises(AssetNotReadyError, match="connection lost") as raised:
@@ -775,7 +775,7 @@ def test_interruption_resumes_partial_download_without_marking_it_complete(
 @pytest.mark.parametrize(
     ("error", "reported"),
     [(OSError("connection interrupted"), AssetNotReadyError),
-     (TimeoutException("timeout"), AssetNotReadyError),
+     (httpx.TimeoutException("timeout"), AssetNotReadyError),
      (ValueError("invalid download parameters"), ValueError)],
     ids=["connection", "timeout", "unexpected"],
 )
