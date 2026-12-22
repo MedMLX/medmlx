@@ -1,7 +1,7 @@
 # medmlx-convert
 
 Exports upstream PyTorch models to Core AI (`.aimodel`) and Core ML
-(`.mlpackage`), and captures native MLX graphs for `medmlx-core`.
+(`.mlpackage`).
 
 ## Rules
 
@@ -13,8 +13,6 @@ Exports upstream PyTorch models to Core AI (`.aimodel`) and Core ML
   fails.
 - Use fixed input shapes and FP32 unless the recipe documents why not. When a
   recipe lands or a verdict changes, update `README.md` and `docs/survey.md`.
-- Native capture is an experimental fixed-shape pilot: unknown operators
-  raise, with no CPU model fallback.
 - `torch` is pinned to 2.13 for its security fixes; requalify both converters
   before changing it. Update the conda prefix without `--prune`.
 - Never commit weights, `.aimodel`, `.mlpackage`, medical images or patient

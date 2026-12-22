@@ -191,8 +191,6 @@ in the shared exporter before conversion can continue.
 The shared Apple exporter calls `torch.export.export(..., strict=False)` with
 fixed examples and no `dynamic_shapes` declaration. Replay verifies those
 examples; it does not qualify unexecuted Python branches or other input shapes.
-The separate experimental native MLX path uses strict capture and has its own
-admission evidence.
 Arithmetic, scalar selection, boolean
 logic, and singleton/no-op squeeze cases have native round-trip properties.
 Integer bitwise operations are explicitly rejected: Core AI lacks the scalar

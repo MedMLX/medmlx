@@ -5,7 +5,7 @@ Export upstream models to Apple's Core AI (`.aimodel`) and Core ML
 saved exports with its source outputs.
 
 [Model survey](docs/survey.md) · [Toolchains and numerical criteria](docs/toolchains.md) ·
-[Runtime measurements](docs/runtime-tuning.html) · [Native MLX pilot](docs/native-conversion.html)
+[Runtime measurements](docs/runtime-tuning.html)
 
 ## Requirements
 
@@ -82,12 +82,6 @@ Full-volume pipelines and device placement need separate comparisons.
 
 **Verified** means both saved native exports met the recipe's tolerance.
 The [model survey](docs/survey.md) gives the measured differences for each model.
-
-The native MLX pilot uses graph schema 2 from `medmlx-core`; regenerate older
-bundles with the current recipes. It includes a BraTS fold-0 recipe and
-TensorFlow comparisons for SynthMorph geometry. Full SynthMorph and catalog-wide
-conversion are not covered. Runtime loading and execution live in
-`packages/core`; converters are separate from inference dependencies.
 
 ## Adding a recipe
 

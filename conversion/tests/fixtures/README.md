@@ -28,8 +28,4 @@ python scripts/record_keras_references.py synthseg --checkpoint PATH_TO_ORIGINAL
 ```
 
 Then run the affected conversion recipes to compare TensorFlow, Torch, Core AI
-and Core ML outputs. The independent SynthMorph geometry oracle uses HCC-TACE
-pixels and controlled displacement fields. Its recorder is
-`scripts/record_synthmorph_geometry.py`; write its `--out` to
-`../packages/core/tests/oracles/real-images/synthmorph-geometry-tensorflow.npz`
-for the core test. This image-bearing archive is ignored by Git.
+and Core ML outputs.

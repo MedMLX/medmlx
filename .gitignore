@@ -15,7 +15,6 @@ weights/
 *.safetensors
 *.npz
 !packages/core/tests/fixtures/*/*.npz
-!packages/core/tests/oracles/*.npz
 !conversion/tests/fixtures/*.npz
 *.pt
 *.pth

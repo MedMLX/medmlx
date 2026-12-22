@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "medmlx-convert"
 version = "0.1.0"
-description = "Source-model graph and weight conversion to MLX, Core ML and Core AI"
+description = "Source-model export to Core ML and Core AI"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 license = "Apache-2.0 AND BSD-3-Clause"

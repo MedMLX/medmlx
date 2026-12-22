@@ -318,13 +318,6 @@ here is in Git history (`git show 83f779f:conversion/scripts/reproduce_coreai_ov
 
 ## Notes that apply to every model
 
-- A separate experimental [native MLX pilot](native-conversion.html) now
-  converts the upstream Torch graph and tensor state for nnU-Net BraTS
-  fold 0. The BraTS run uses a 64-cube diagnostic patch, not its
-  planned image pipeline. SynthMorph has independently checked dense-warp and
-  velocity-integration adapters only; its learned affine/joint networks remain
-  unconverted. These results do not expand the Core AI/Core ML status table.
-
 - The MLX ports' custom FP32 Metal kernels (medmlx-core `Float32Operators`,
   nnunet's torch-order mode) exist to follow PyTorch's accumulation order as
   closely as possible. Exported models are compared within a tolerance instead.
