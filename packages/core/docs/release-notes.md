@@ -9,6 +9,7 @@ Volume size limits now come from the Mac's memory instead of fixed ceilings, so 
 - **Header-only admission.** `inspect_volume` runs every check `read_volume` can decide from the header (container, 3D shape, voxel type, size, compression ratio, units, affine and voxel sizes) without decoding the voxels. Preflight uses it to accept exactly the inputs the runtimes will read.
 
 - **Faster volume I/O and resampling.** NIfTI compression, layout copies and NumPy resampling used at most 8 threads. They now use every CPU, which wrote a float32 CT 1.75x faster and resampled it 1.24x faster on an 18-core M5 Max, with byte-identical output.
+- **One cache limit for every runtime.** `medmlx_core.runtime.bounded_cache_limit` caps MLX's cache of freed buffers for a run, keeps a stricter caller limit and restores it afterwards. `cache_limit_bytes` reads `MEDMLX_MLX_CACHE_LIMIT_MB` on its own.
 
 ### Fixes
 - **Sheared grids.** `write_volume` used to code a qform that could not represent shear alongside the sheared sform, so strict readers saw two grids and rejected the file. A sheared affine now keeps only its sform, and `qform_code` is 0. The new `set_spatial_forms` helper applies the same rule for other writers.

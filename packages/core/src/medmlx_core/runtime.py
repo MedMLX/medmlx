@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import platform
 import re
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import cache, lru_cache
 from typing import TYPE_CHECKING, Protocol, cast
@@ -14,6 +14,8 @@ from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from mlx.core import Device
 
     from medmlx_core.typing import ArrayTree, MlxRuntime
@@ -342,6 +344,54 @@ def recommended_cache_limit_bytes(total_memory_bytes: int | None = None) -> int:
     return 2 * _GIB
 
 
+def cache_limit_bytes(default_bytes: int | None = None) -> int | None:
+    """Return the MLX free-buffer cache cap in bytes, or None when it is turned off.
+
+    ``MEDMLX_MLX_CACHE_LIMIT_MB`` replaces ``default_bytes`` when set: a non-negative
+    integer in MiB, or ``off`` / ``unlimited`` / ``none`` for no cap. Without
+    ``default_bytes`` the default is :func:`recommended_cache_limit_bytes`.
+
+    Raises:
+        InvalidInputError: The variable holds any other value.
+    """
+    raw = os.environ.get(CACHE_LIMIT_VARIABLE)
+    if raw is None or not raw.strip():
+        return recommended_cache_limit_bytes() if default_bytes is None else default_bytes
+    text = raw.strip().casefold()
+    if text in {"off", "unlimited", "none"}:
+        return None
+    if not (text.isascii() and text.isdigit()):
+        raise InvalidInputError(
+            f"{CACHE_LIMIT_VARIABLE} must be a non-negative integer (MiB) or "
+            f"'unlimited'; got {raw!r}"
+        )
+    return int(text) * _MIB
+
+
+@contextmanager
+def bounded_cache_limit(
+    mx: MlxRuntime, default_bytes: int | None = None
+) -> Generator[int | None]:
+    """Cap MLX's free-buffer cache for one run and restore the caller's limit on exit.
+
+    The cap is :func:`cache_limit_bytes`. A stricter limit already in force is kept.
+    Yields the limit in effect, or None when the environment turns the cap off and
+    the current limit is left alone. The limit is process-global, so callers that
+    run on several threads must hold their own lock around this.
+    """
+    cap = cache_limit_bytes(default_bytes)
+    if cap is None:
+        yield None
+        return
+    previous = mx.set_cache_limit(cap)
+    try:
+        if previous < cap:
+            mx.set_cache_limit(previous)
+        yield min(previous, cap)
+    finally:
+        mx.set_cache_limit(previous)
+
+
 def apply_default_cache_limit(
     mx: MlxRuntime | None = None, *, limit_bytes: int | None = None
 ) -> int | None:
@@ -352,19 +402,9 @@ def apply_default_cache_limit(
     """
     target: int | None = limit_bytes
     if target is None:
-        raw = os.environ.get(CACHE_LIMIT_VARIABLE)
-        if raw is not None and raw.strip():
-            text = raw.strip().casefold()
-            if text in {"off", "unlimited", "none"}:
-                return None
-            if not (text.isascii() and text.isdigit()):
-                raise InvalidInputError(
-                    f"{CACHE_LIMIT_VARIABLE} must be a non-negative integer (MiB) or "
-                    f"'unlimited'; got {raw!r}"
-                )
-            target = int(text) * _MIB
-        else:
-            target = recommended_cache_limit_bytes()
+        target = cache_limit_bytes()
+        if target is None:
+            return None
     elif isinstance(target, bool) or target < 0:
         raise InvalidInputError(f"limit_bytes must be non-negative; got {target}")
     runtime = import_mlx() if mx is None else mx
@@ -465,6 +505,8 @@ __all__ = [
     "MlxHostReport",
     "apple_gpu_generation",
     "apply_default_cache_limit",
+    "bounded_cache_limit",
+    "cache_limit_bytes",
     "evaluate",
     "import_mlx",
     "mlx_default_device_name",

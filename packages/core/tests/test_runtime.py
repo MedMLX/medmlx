@@ -6,7 +6,7 @@ import platform
 import subprocess
 import sys
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -275,6 +275,73 @@ def test_apply_default_cache_limit_honors_env_overrides_and_rejects_invalid_valu
     assert limits[-1] == 64 << 20
     with pytest.raises(errors.InvalidInputError, match="limit_bytes"):
         runtime.apply_default_cache_limit(backend, limit_bytes=-1)
+
+
+@pytest.mark.parametrize(
+    ("setting", "caller", "inside"),
+    [
+        (None, 8 << 30, 2 << 30),
+        ("  ", 8 << 30, 2 << 30),
+        (None, 128 << 20, 128 << 20),
+        ("256", 8 << 30, 256 << 20),
+        (" 4096 ", 1 << 30, 1 << 30),
+        ("0", 8 << 30, 0),
+        ("OFF", 8 << 30, None),
+        ("unlimited", 1 << 30, None),
+    ],
+)
+@pytest.mark.parametrize("fails", [False, True])
+def test_bounded_cache_limit_keeps_stricter_limits_and_restores(
+    monkeypatch: pytest.MonkeyPatch,
+    setting: str | None,
+    caller: int,
+    inside: int | None,
+    fails: bool,
+) -> None:
+    from typing import cast
+
+    from medmlx_core.typing import MlxRuntime
+
+    limit = caller
+
+    def set_cache_limit(value: int) -> int:
+        nonlocal limit
+        previous, limit = limit, value
+        return previous
+
+    backend = cast(MlxRuntime, SimpleNamespace(set_cache_limit=set_cache_limit))
+    if setting is None:
+        monkeypatch.delenv(runtime.CACHE_LIMIT_VARIABLE, raising=False)
+    else:
+        monkeypatch.setenv(runtime.CACHE_LIMIT_VARIABLE, setting)
+    with (
+        pytest.raises(ZeroDivisionError) if fails else nullcontext(),
+        runtime.bounded_cache_limit(backend, 2 << 30) as applied,
+    ):
+        assert applied == inside
+        assert limit == (caller if inside is None else inside)
+        if fails:
+            raise ZeroDivisionError
+    assert limit == caller
+
+
+@pytest.mark.parametrize("setting", ["-1", "1.5", "1GiB", "\u0661\u0662"])
+def test_bounded_cache_limit_rejects_invalid_values_before_changing_mlx(
+    monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    from typing import cast
+
+    from medmlx_core.typing import MlxRuntime
+
+    limits: list[int] = []
+    backend = cast(MlxRuntime, SimpleNamespace(set_cache_limit=limits.append))
+    monkeypatch.setenv(runtime.CACHE_LIMIT_VARIABLE, setting)
+    with (
+        pytest.raises(errors.InvalidInputError, match=runtime.CACHE_LIMIT_VARIABLE),
+        runtime.bounded_cache_limit(backend, 2 << 30),
+    ):
+        pass
+    assert limits == []
 
 
 def test_import_mlx_applies_cache_limit_once_per_env_setting(
