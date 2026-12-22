@@ -7,7 +7,7 @@ import math
 import os
 import re
 import stat
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
@@ -56,8 +56,6 @@ class _DirectorySlot:
 @dataclass(frozen=True, slots=True)
 class _ConvertedInput:
     param: str
-    channel: str | None
-    list_index: int | None
     uid_keys: tuple[str, ...]
     dicom_dir: Path
     nifti_path: Path
@@ -182,11 +180,7 @@ def _is_dicom_dir(folder: Path, *, explicit_uid: bool) -> bool:
 
 
 def _resolve_dir(raw: str | Path, root: Path) -> Path | None:
-    text = os.fspath(raw)
-    stripped = text.strip()
-    if not stripped:
-        return None
-    candidate = Path(stripped).expanduser()
+    candidate = Path(os.fspath(raw).strip()).expanduser()
     if not candidate.is_absolute():
         candidate = root / candidate
     try:
@@ -196,55 +190,41 @@ def _resolve_dir(raw: str | Path, root: Path) -> Path | None:
     return resolved if resolved.is_dir() else None
 
 
-def _count_image_inputs(arguments: Mapping[str, object]) -> int:
-    count = 0
-    for key in IMAGE_INPUT_KEYS:
-        if key not in arguments:
-            continue
+def _image_inputs(
+    arguments: Mapping[str, object],
+) -> Iterator[tuple[str, str | None, int | None, str | Path]]:
+    """Yield ``(parameter, channel, list index, value)`` for every supplied image."""
+    for key in sorted(IMAGE_INPUT_KEYS & arguments.keys()):
         value = arguments[key]
-        if isinstance(value, str | Path) and os.fspath(value).strip():
-            count += 1
-        elif key == "image_paths" and isinstance(value, Mapping):
-            count += sum(
-                1 for item in cast(Mapping[object, object], value).values()
-                if isinstance(item, str | Path) and os.fspath(item).strip()
-            )
+        entries: list[tuple[str | None, int | None, object]] = [(None, None, value)]
+        if key == "image_paths" and isinstance(value, Mapping):
+            channels = cast(Mapping[object, object], value)
+            entries = [
+                (channel, None, item) for channel, item in channels.items()
+                if isinstance(channel, str)
+            ]
         elif key == "image_paths" and isinstance(value, list | tuple):
-            count += sum(
-                1 for item in cast(list[object] | tuple[object, ...], value)
-                if isinstance(item, str | Path) and os.fspath(item).strip()
-            )
-    return count
+            items = cast(Sequence[object], value)
+            entries = [(None, index, item) for index, item in enumerate(items)]
+        for channel, index, item in entries:
+            if isinstance(item, str | Path) and os.fspath(item).strip():
+                yield key, channel, index, item
 
 
 def _directory_slots(
     arguments: Mapping[str, object], root: Path,
 ) -> list[_DirectorySlot]:
     slots: list[_DirectorySlot] = []
-    for key in sorted(IMAGE_INPUT_KEYS):
-        if key not in arguments:
+    for key, channel, index, value in _image_inputs(arguments):
+        folder = _resolve_dir(value, root)
+        if folder is None:
             continue
-        value = arguments[key]
-        if isinstance(value, str | Path):
-            folder = _resolve_dir(value, root)
-            if folder is not None:
-                slots.append(_DirectorySlot(key, None, None, folder, (key,)))
-        elif key == "image_paths" and isinstance(value, Mapping):
-            for channel, item in cast(Mapping[object, object], value).items():
-                if isinstance(channel, str) and isinstance(item, str | Path):
-                    folder = _resolve_dir(item, root)
-                    if folder is not None:
-                        slots.append(_DirectorySlot(
-                            key, channel, None, folder, (channel, f"{key}.{channel}"),
-                        ))
-        elif key == "image_paths" and isinstance(value, list | tuple):
-            for idx, item in enumerate(cast(list[object] | tuple[object, ...], value)):
-                if isinstance(item, str | Path):
-                    folder = _resolve_dir(item, root)
-                    if folder is not None:
-                        slots.append(_DirectorySlot(
-                            key, None, idx, folder, (f"{key}[{idx}]", str(idx)),
-                        ))
+        uid_keys: tuple[str, ...] = (key,)
+        if channel is not None:
+            uid_keys = (channel, f"{key}.{channel}")
+        elif index is not None:
+            uid_keys = (f"{key}[{index}]", str(index))
+        slots.append(_DirectorySlot(key, channel, index, folder, uid_keys))
     return slots
 
 
@@ -336,16 +316,10 @@ def _match_dicom_source(
     total_image_inputs: int,
 ) -> _ConvertedInput | None:
     """Find the unambiguous converted DICOM source matching a mask artifact's grid."""
-    if not converted:
-        return None
-    if grid_of:
-        for item in converted:
-            if grid_of in item.uid_keys:
-                return item
-        if grid_of == "image_paths" and total_image_inputs == len(converted) == 1:
-            return converted[0]
-        return None
-    if len(converted) == 1 and total_image_inputs == 1:
+    for item in converted:
+        if grid_of in item.uid_keys:
+            return item
+    if grid_of in (None, "", "image_paths") and total_image_inputs == len(converted) == 1:
         return converted[0]
     return None
 
@@ -683,7 +657,7 @@ def run_with_dicom(
         return run_provider(model_id, runner, arguments)
 
     rows, mode = _validate_acquisitions(model_id, arguments, preparation, selected)
-    total_image_inputs = _count_image_inputs(arguments)
+    total_image_inputs = sum(1 for _ in _image_inputs(arguments))
     call_arguments = dict(arguments)
     if mode and model_id == "measure":
         extra = arguments.get("model_arguments") or {}
@@ -692,7 +666,6 @@ def run_with_dicom(
         call_arguments["model_arguments"] = {**extra, **mode}
     else:
         call_arguments.update(mode)
-    converted: list[_ConvertedInput] = []
     source_map: dict[Path, _ConvertedInput] = {}
 
     with TemporaryDirectory(prefix="medmlx-dicom-in-", dir=_scratch_parent()) as scratch:
@@ -709,17 +682,14 @@ def run_with_dicom(
                     expected_series=expected,
                 )
                 _replace_slot(call_arguments, slot, nifti_path)
-                converted_input = _ConvertedInput(
+                resolved = nifti_path.resolve()
+                source_map[resolved] = _ConvertedInput(
                     param=slot.param,
-                    channel=slot.channel,
-                    list_index=slot.list_index,
                     uid_keys=slot.uid_keys,
                     dicom_dir=slot.folder,
-                    nifti_path=nifti_path.resolve(),
+                    nifti_path=resolved,
                     series_uid=info["series_uid"],
                 )
-                converted.append(converted_input)
-                source_map[converted_input.nifti_path] = converted_input
 
         token = _ACTIVE_DICOM_SOURCES.set(source_map)
         try:
@@ -731,7 +701,7 @@ def run_with_dicom(
             return raw_result
         return _export_run_segs(
             cast(dict[str, JsonValue], raw_result),
-            converted,
+            list(source_map.values()),
             model_id=model_id,
             overwrite=call_arguments.get("overwrite") is True,
             total_image_inputs=total_image_inputs,

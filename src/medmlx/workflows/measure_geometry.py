@@ -23,7 +23,7 @@ Geometric conventions:
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from importlib import import_module
@@ -37,10 +37,14 @@ from numpy.typing import NDArray
 
 from medmlx.outputs import (
     MAX_LABELS,
+    SpatialModule,
     canonical_scan_volume,
     label_counts,
     millimetres_per_unit,
     open_nifti,
+    roi_centroid_ijk,
+    slice_hull_ij,
+    spatial_module,
 )
 from medmlx.payloads import RoiIntensityStats
 
@@ -58,15 +62,6 @@ class _Ndimage(Protocol):
     def label(
         self, input: NDArray[np.bool_], structure: NDArray[np.bool_],
     ) -> tuple[NDArray[np.int32], int]: ...
-
-
-class _ConvexHullResult(Protocol):
-    vertices: NDArray[np.int32]
-
-
-class _SpatialModule(Protocol):
-    QhullError: type[Exception]
-    def ConvexHull(self, points: NDArray[np.float64]) -> _ConvexHullResult: ...
 
 
 class IntensityMetrics(RoiIntensityStats):
@@ -163,12 +158,6 @@ def _ndimage() -> _Ndimage:
         raise ImportError("scipy is required for 3D measurement; install medmlx[all]") from error
 
 
-def _spatial() -> _SpatialModule | None:
-    with suppress(ImportError):
-        return cast(_SpatialModule, import_module("scipy.spatial"))
-    return None
-
-
 def load_canonical_volumes(
     mask_path: Path, *, image_path: Path | None = None,
     volumes: Mapping[Path, nibabel.Nifti1Image] | None = None,
@@ -262,26 +251,6 @@ def load_canonical_volumes(
     )
 
 
-def _slice_hull_ij(
-    plane: NDArray[np.bool_], spatial: _SpatialModule | None,
-) -> NDArray[np.float64]:
-    """Return 2D convex hull vertices (or row extremes when degenerate) in local (i, j)."""
-    ys = np.flatnonzero(plane.any(axis=0))
-    if ys.size == 0:
-        return np.empty((0, 2), dtype=np.float64)
-    sub = plane[:, ys]
-    first_x = np.argmax(sub, axis=0)
-    last_x = sub.shape[0] - 1 - np.argmax(sub[::-1, :], axis=0)
-    diff = last_x != first_x
-    xs = np.concatenate((first_x, last_x[diff]))
-    y_coords = np.concatenate((ys, ys[diff]))
-    pts = np.column_stack((xs, y_coords)).astype(np.float64)
-    if spatial is not None and pts.shape[0] >= 4:
-        with suppress(spatial.QhullError):
-            pts = pts[spatial.ConvexHull(pts).vertices]
-    return pts
-
-
 def _slice_long_and_short_mm(
     pts_ij: NDArray[np.float64], slice_r: NDArray[np.float64],
 ) -> tuple[float, float]:
@@ -305,7 +274,7 @@ def _slice_long_and_short_mm(
     return long_mm, short_mm
 
 
-def _max_pairwise_distance(pts_3d: NDArray[np.float64], spatial: _SpatialModule | None) -> float:
+def _max_pairwise_distance(pts_3d: NDArray[np.float64], spatial: SpatialModule | None) -> float:
     """Return the exact maximum 3D Euclidean distance between points using convex hull pruning."""
     if pts_3d.shape[0] < 2:
         return 0.0
@@ -371,10 +340,10 @@ def measure_binary_roi(
     loaded: LoadedVolumes,
     *,
     voxels: int | None = None,
-    spatial: _SpatialModule | None = None,
+    spatial: SpatialModule | None = None,
 ) -> ComponentMeasurement:
     """Measure one non-empty 3D binary ROI inside its tight canonical RAS bounding box."""
-    sx, sy, sz = box
+    sz = box[2]
     count = int(np.count_nonzero(roi)) if voxels is None else voxels
     if count <= 0:
         raise ValueError("ROI must contain at least one foreground voxel")
@@ -395,7 +364,7 @@ def measure_binary_roi(
     hull_chunks: list[NDArray[np.float64]] = []
     for k_raw in occupied_z.tolist():
         k = int(k_raw)
-        pts_ij = _slice_hull_ij(roi[:, :, k], spatial)
+        pts_ij = slice_hull_ij(roi[:, :, k], spatial)
         if pts_ij.size == 0:
             continue
         long_mm, short_mm = _slice_long_and_short_mm(pts_ij, loaded.slice_r)
@@ -430,17 +399,8 @@ def measure_binary_roi(
     volume_ml = volume_mm3 / 1000.0
     equiv_diam = 2.0 * (3.0 * volume_mm3 / (4.0 * math.pi)) ** (1.0 / 3.0)
 
-    # Marginal sums compute the exact centroid without allocating voxel coordinate arrays.
-    ci = sx.start + float(
-        np.dot(roi.sum(axis=(1, 2), dtype=np.float64), np.arange(roi.shape[0], dtype=np.float64))
-    ) / count
-    cj = sy.start + float(
-        np.dot(roi.sum(axis=(0, 2), dtype=np.float64), np.arange(roi.shape[1], dtype=np.float64))
-    ) / count
-    ck = sz.start + float(
-        np.dot(roi.sum(axis=(0, 1), dtype=np.float64), np.arange(roi.shape[2], dtype=np.float64))
-    ) / count
-    centroid_ras = linear @ np.array([ci, cj, ck], dtype=np.float64) + loaded.affine_mm[:3, 3]
+    centroid_ijk = np.array(roi_centroid_ijk(roi, box, count), dtype=np.float64)
+    centroid_ras = linear @ centroid_ijk + loaded.affine_mm[:3, 3]
 
     # Perpendicular slice thickness avoids inflating C with in-plane width on oblique scans.
     abc2_c_mm = int(occupied_z.size) * loaded.slice_thickness_mm
@@ -509,10 +469,10 @@ def _measure_roi_with_components(
     per_component: bool = False,
     max_components: int | None = None,
     ndimage: _Ndimage | None = None,
-    spatial: _SpatialModule | None = None,
+    spatial: SpatialModule | None = None,
 ) -> tuple[ComponentMeasurement, int, float, list[ComponentMeasurement] | None]:
     nd = _ndimage() if ndimage is None else ndimage
-    sp = _spatial() if spatial is None else spatial
+    sp = spatial_module() if spatial is None else spatial
     whole = measure_binary_roi(roi, box, loaded, voxels=voxels, spatial=sp)
     structure = np.ones((3, 3, 3), dtype=np.bool_)
     labeled, num_components = nd.label(roi, structure=structure)
@@ -561,7 +521,7 @@ def measure_structures(
     if not foreground:
         return []
     nd = _ndimage()
-    sp = _spatial()
+    sp = spatial_module()
     names = label_names or {}
 
     boxes: list[tuple[slice, ...] | None] | None = None
@@ -619,26 +579,22 @@ def split_right_left_ml(
     row_x = loaded.affine_mm[0, :3]
     offset_x = float(loaded.affine_mm[0, 3])
 
-    def _ras_x_bounds(mask_bool: NDArray[np.bool_]) -> tuple[float, float] | None:
+    def _ras_x(mask_bool: NDArray[np.bool_]) -> Iterator[NDArray[np.float64]]:
+        """Yield the RAS X of the foreground voxels on each occupied slice."""
         box = binary_mask_slices(mask_bool)
         if box is None or len(box) != 3:
-            return None
+            return
         sx, sy, sz = box
         sub = mask_bool[box]
-        low, high = math.inf, -math.inf
         for k in range(sub.shape[2]):
             ii, jj = np.nonzero(sub[:, :, k])
-            if ii.size == 0:
-                continue
-            xs = (
-                (ii.astype(np.float64) + sx.start) * row_x[0]
-                + (jj.astype(np.float64) + sy.start) * row_x[1]
-                + float(sz.start + k) * row_x[2]
-                + offset_x
-            )
-            low = min(low, float(xs.min()))
-            high = max(high, float(xs.max()))
-        return None if not math.isfinite(low) else (low, high)
+            if ii.size:
+                yield (
+                    (ii.astype(np.float64) + sx.start) * row_x[0]
+                    + (jj.astype(np.float64) + sy.start) * row_x[1]
+                    + float(sz.start + k) * row_x[2]
+                    + offset_x
+                )
 
     midline_source = "image_center"
     image_center_x = float(
@@ -647,34 +603,19 @@ def split_right_left_ml(
     midline_x = image_center_x
     if reference_labels:
         ref_mask = np.isin(loaded.mask_data, list(reference_labels))
-        bounds = _ras_x_bounds(ref_mask)
+        low, high = math.inf, -math.inf
+        for xs in _ras_x(ref_mask):
+            low, high = min(low, float(xs.min())), max(high, float(xs.max()))
         # Require bilateral lung coverage straddling the scan center so a unilateral lung
         # (post-pneumonectomy or complete collapse) does not place the midline inside one lung.
-        if bounds is not None and bounds[0] < image_center_x < bounds[1]:
-            midline_x = 0.5 * (bounds[0] + bounds[1])
+        if low < image_center_x < high:
+            midline_x = 0.5 * (low + high)
             midline_source = "lungs"
 
-    if not target_labels:
-        return 0.0, 0.0, midline_source
-    target_mask = np.isin(loaded.mask_data, list(target_labels))
-    box = binary_mask_slices(target_mask)
-    if box is None or len(box) != 3:
-        return 0.0, 0.0, midline_source
-    sx, sy, sz = box
-    sub = target_mask[box]
-    right_voxels = 0
-    total_voxels = 0
-    for k in range(sub.shape[2]):
-        ii, jj = np.nonzero(sub[:, :, k])
-        if ii.size == 0:
-            continue
-        xs = (
-            (ii.astype(np.float64) + sx.start) * row_x[0]
-            + (jj.astype(np.float64) + sy.start) * row_x[1]
-            + float(sz.start + k) * row_x[2]
-            + offset_x
-        )
-        total_voxels += int(ii.size)
-        right_voxels += int(np.count_nonzero(xs >= midline_x))
+    right_voxels = total_voxels = 0
+    if target_labels:
+        for xs in _ras_x(np.isin(loaded.mask_data, list(target_labels))):
+            total_voxels += int(xs.size)
+            right_voxels += int(np.count_nonzero(xs >= midline_x))
     left_voxels = total_voxels - right_voxels
     return round(right_voxels * voxel_ml, 3), round(left_voxels * voxel_ml, 3), midline_source

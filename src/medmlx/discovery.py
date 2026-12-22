@@ -305,7 +305,24 @@ def _relevance_score(
     return score
 
 
+def _input_filters(
+    available_inputs: list[ImageInput] | None, dicom_series: list[DicomSeries] | None,
+    modality: str | None,
+) -> tuple[inputs.Studies | None, list[inputs.Facts] | None, str | None]:
+    """Validate the input filters and return the studies, image inventory and modality."""
+    if dicom_series is not None and available_inputs is not None:
+        raise ValueError("Choose either dicom_series or available_inputs")
+    groups = inputs.studies(dicom_series) if dicom_series is not None else None
+    available = inputs.inventory(available_inputs)
+    if modality is not None:
+        if not modality.strip():
+            raise ValueError("modality must be non-empty text")
+        modality = inputs.canonical_modality(modality)
+    return groups, available, modality
+
+
 def list_models(
+
     task: str | None = None, family: str | None = None, *, query: str | None = None,
     output_label: str | None = None, cohort: bool | None = None,
     modality: str | None = None, available_inputs: list[ImageInput] | None = None,
@@ -359,14 +376,7 @@ def list_models(
         raise ValueError(
             f"Unknown family {family!r}; choose one of {', '.join(families.FAMILIES)}"
         )
-    if dicom_series is not None and available_inputs is not None:
-        raise ValueError("Choose either dicom_series or available_inputs")
-    groups = inputs.studies(dicom_series) if dicom_series is not None else None
-    available = inputs.inventory(available_inputs)
-    if modality is not None:
-        if not modality.strip():
-            raise ValueError("modality must be non-empty text")
-        modality = inputs.canonical_modality(modality)
+    groups, available, modality = _input_filters(available_inputs, dicom_series, modality)
     discovery = registry.discover()
     members = families.family_index(families.families())
     mem_snapshot = memory.ReadinessMemory() if fits_memory is not None else None
@@ -475,15 +485,7 @@ def recommend_models(
     goal_words = _search_terms("goal", goal)
     if type(limit) is not int or not 1 <= limit <= 25:
         raise ValueError("limit must be an integer between 1 and 25")
-    if dicom_series is not None and available_inputs is not None:
-        raise ValueError("Choose either dicom_series or available_inputs")
-    groups = inputs.studies(dicom_series) if dicom_series is not None else None
-    available = inputs.inventory(available_inputs)
-    norm_modality: str | None = None
-    if modality is not None:
-        if not modality.strip():
-            raise ValueError("modality must be non-empty text")
-        norm_modality = inputs.canonical_modality(modality)
+    groups, available, modality = _input_filters(available_inputs, dicom_series, modality)
 
     # Separate clinical content terms from natural-language filler words.
     # Keep radiograph/xray/cxr in clinical terms because radiograph models declare no CT/MRI reqs.
@@ -559,8 +561,8 @@ def recommend_models(
 
         options = spec.to_payload().get("input_requirements", [])
         dicom_plans = None
-        if norm_modality is not None or available is not None or groups is not None:
-            options = [option for option in options if _has_modality(option, norm_modality)]
+        if modality is not None or available is not None or groups is not None:
+            options = [option for option in options if _has_modality(option, modality)]
             if not options:
                 continue
             if groups is not None:

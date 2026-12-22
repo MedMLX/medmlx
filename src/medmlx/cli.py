@@ -110,6 +110,21 @@ def _arguments(model_id: str, path: Path | None, pairs: list[str]) -> dict[str, 
     }
 
 
+def _add_root_option(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
+        "--root", type=Path, default=Path.cwd(),
+        help="Resolve relative paths against this directory (default: current directory).",
+    )
+
+
+def _add_scan_options(command: argparse.ArgumentParser) -> None:
+    scans = command.add_mutually_exclusive_group()
+    scans.add_argument("--available-inputs", type=_available_inputs,
+                       help="JSON array of available images, one object per scan.")
+    scans.add_argument("--dicom-dir", type=Path,
+                       help="Match headers in one DICOM folder by study, without conversion.")
+
+
 def _add_argument_options(command: argparse.ArgumentParser, help_file: str) -> None:
     command.add_argument("model_id")
     command.add_argument(
@@ -122,10 +137,7 @@ def _add_argument_options(command: argparse.ArgumentParser, help_file: str) -> N
         "--series-uid",
         help="Series Instance UID when an image input is a DICOM folder with several series.",
     )
-    command.add_argument(
-        "--root", type=Path, default=Path.cwd(),
-        help="Resolve relative paths against this directory (default: current directory).",
-    )
+    _add_root_option(command)
 
 
 def _preview_window(text: str) -> outputs.PreviewWindow:
@@ -174,11 +186,7 @@ def _parser() -> argparse.ArgumentParser:
     models.add_argument("--trainable", action=argparse.BooleanOptionalAction,
                         help="Filter by support for training.")
     models.add_argument("--modality", help="Require a declared input modality, e.g. CT.")
-    scans = models.add_mutually_exclusive_group()
-    scans.add_argument("--available-inputs", type=_available_inputs,
-                       help="JSON array of available images, one object per scan.")
-    scans.add_argument("--dicom-dir", type=Path,
-                       help="Match headers in one DICOM folder by study, without conversion.")
+    _add_scan_options(models)
     models.add_argument("--tier", choices=("primary", "specialist", "benchmark"),
                         help="Filter by the tier declared by the model package.")
     models.add_argument(
@@ -199,11 +207,7 @@ def _parser() -> argparse.ArgumentParser:
                            help="Include only locally cached or weight-free models.")
     recommend.add_argument("--limit", type=int, default=5,
                            help="Maximum recommendations to return (1 to 25, default 5).")
-    rec_scans = recommend.add_mutually_exclusive_group()
-    rec_scans.add_argument("--available-inputs", type=_available_inputs,
-                           help="JSON array of available images, one object per scan.")
-    rec_scans.add_argument("--dicom-dir", type=Path,
-                           help="Match headers in one DICOM folder by study, without conversion.")
+    _add_scan_options(recommend)
     _add_format_option(recommend)
 
     checkpoints = commands.add_parser("checkpoints", help="List checkpoint sources; no downloads.")
@@ -281,20 +285,14 @@ def _parser() -> argparse.ArgumentParser:
                         help="Resume and retry saved failures once.")
     cohort.add_argument("--csv", help="Write one row per case to this CSV file.")
     cohort.add_argument("--progress", action="store_true", help="Stream JSON progress on stderr.")
-    cohort.add_argument(
-        "--root", type=Path, default=Path.cwd(),
-        help="Resolve relative paths against this directory (default: current directory).",
-    )
+    _add_root_option(cohort)
     summarize = commands.add_parser(
         "summarize", help="Summarize a NIfTI volume or count pixels in a PNG mask.",
     )
     summarize.add_argument("path", help="NIfTI volume or PNG mask.")
     summarize.add_argument("--image", help="Matching 3D NIfTI scan for per-label ROI statistics.")
     summarize.add_argument("--model-id", help="Model ID supplying declared label names.")
-    summarize.add_argument(
-        "--root", type=Path, default=Path.cwd(),
-        help="Resolve relative paths against this directory (default: current directory).",
-    )
+    _add_root_option(summarize)
     preview = commands.add_parser(
         "preview", help="Preview a NIfTI slice or PNG mask and print its summary.",
     )
@@ -312,10 +310,7 @@ def _parser() -> argparse.ArgumentParser:
     preview.add_argument("--grid-overlay", action="store_true",
                          help="Draw a millimeter coordinate grid over the preview.")
     preview.add_argument("--overwrite", action="store_true", help="Replace an existing PNG.")
-    preview.add_argument(
-        "--root", type=Path, default=Path.cwd(),
-        help="Resolve relative paths against this directory (default: current directory).",
-    )
+    _add_root_option(preview)
     for command in (summarize, preview):
         command.add_argument(
             "--frame", type=int, default=0, help="Zero-based NIfTI frame (default 0).",
@@ -324,10 +319,7 @@ def _parser() -> argparse.ArgumentParser:
         "dicom-series", help="List the DICOM series in a directory.",
     )
     dicom_series.add_argument("directory", help="Folder containing DICOM files.")
-    dicom_series.add_argument(
-        "--root", type=Path, default=Path.cwd(),
-        help="Resolve relative paths against this directory (default: current directory).",
-    )
+    _add_root_option(dicom_series)
     convert_dicom = commands.add_parser(
         "convert-dicom", help="Convert one DICOM image series to NIfTI (.nii.gz).",
     )
@@ -336,10 +328,7 @@ def _parser() -> argparse.ArgumentParser:
     convert_dicom.add_argument(
         "--series-uid", help="Series Instance UID when the folder contains several series.",
     )
-    convert_dicom.add_argument(
-        "--root", type=Path, default=Path.cwd(),
-        help="Resolve relative paths against this directory (default: current directory).",
-    )
+    _add_root_option(convert_dicom)
     export_seg = commands.add_parser(
         "export-dicom-seg",
         help="Export a 3D NIfTI label mask as a DICOM Segmentation (.dcm) file.",
@@ -361,10 +350,7 @@ def _parser() -> argparse.ArgumentParser:
         choices=("AUTOMATIC", "SEMIAUTOMATIC", "MANUAL"),
         help="DICOM SegmentAlgorithmType (defaults to AUTOMATIC with --model-id, MANUAL without).",
     )
-    export_seg.add_argument(
-        "--root", type=Path, default=Path.cwd(),
-        help="Resolve relative paths against this directory (default: current directory).",
-    )
+    _add_root_option(export_seg)
     serve = commands.add_parser(
         "serve",
         help="Serve MCP on stdio or loopback streamable HTTP (requires the mcp extra).",
@@ -687,6 +673,10 @@ def _format_output(
     if mode == "json" or command not in _FORMAT_COMMANDS:
         return json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
     compact = mode == "compact"
+
+    def table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
+        return "\n".join("\t".join(row) for row in rows) if compact else _align_table(headers, rows)
+
     if command == "models":
         data = cast(Mapping[str, object], payload)
         all_models = cast(list[Mapping[str, object]], data["models"])
@@ -759,9 +749,7 @@ def _format_output(
             for family in families
             for pkg in cast(list[Mapping[str, object]], family["packages"])
         ]
-        if compact:
-            return "\n".join("\t".join(row) for row in rows)
-        return _align_table(("FAMILY", "PACKAGE", "VERSION", "MODELS"), rows)
+        return table(("FAMILY", "PACKAGE", "VERSION", "MODELS"), rows)
     if command == "memory":
         data = cast(Mapping[str, object], payload)
         runs = cast(list[Mapping[str, object]], data["active_runs"])
@@ -807,12 +795,12 @@ def _format_output(
             ]
             for item in items
         ]
-        if compact:
-            return "\n".join("\t".join(row) for row in rows)
-        return _align_table(("ID", "MODEL", "DATASET", "INSTALLED", "CHANNELS"), rows)
+        return table(("ID", "MODEL", "DATASET", "INSTALLED", "CHANNELS"), rows)
     if command == "setup":
-        if isinstance(payload, list):
-            plans = cast(list[Mapping[str, object]], payload)
+        data = cast(Mapping[str, object], payload)
+        one_plan = "model_id" in data and "supported" in data
+        if one_plan or isinstance(payload, list):
+            plans = [data] if one_plan else cast(list[Mapping[str, object]], payload)
             rows = [
                 [
                     str(p["model_id"]),
@@ -823,39 +811,20 @@ def _format_output(
                 ]
                 for p in plans
             ]
-            if compact:
-                return "\n".join("\t".join(row) for row in rows)
-            return _align_table(("MODEL", "SUPPORTED", "CACHED", "RUNTIME", "SOURCE"), rows)
-        if isinstance(payload, Mapping):
-            data = cast(Mapping[str, object], payload)
-            if "model_id" in data and "supported" in data:
-                row = [
-                    str(data["model_id"]),
-                    "yes" if data["supported"] else "no",
-                    "-" if data["cached"] is None else ("yes" if data["cached"] else "no"),
-                    "yes" if data["runtime_installed"] else "no",
-                    str(data["source_url"] or "-"),
+            return table(("MODEL", "SUPPORTED", "CACHED", "RUNTIME", "SOURCE"), rows)
+        if "models" in data and "complete" in data:
+            models = cast(list[Mapping[str, object]], data["models"])
+            rows = [
+                [
+                    str(m["model_id"]),
+                    str(m.get("revision") or "-")[:12],
+                    json.dumps(m.get("arguments", {}), sort_keys=True),
                 ]
-                return "\t".join(row) if compact else _align_table(
-                    ("MODEL", "SUPPORTED", "CACHED", "RUNTIME", "SOURCE"), [row],
-                )
-            if "models" in data and "complete" in data:
-                models = cast(list[Mapping[str, object]], data["models"])
-                rows = [
-                    [
-                        str(m["model_id"]),
-                        str(m.get("revision") or "-")[:12],
-                        json.dumps(m.get("arguments", {}), sort_keys=True),
-                    ]
-                    for m in models
-                ]
-                if compact:
-                    return "\n".join("\t".join(row) for row in rows)
-                return _align_table(("MODEL", "REVISION", "ARGUMENTS"), rows)
-            rows = [[str(k), str(v)] for k, v in sorted(data.items())]
-            if compact:
-                return "\n".join("\t".join(row) for row in rows)
-            return _align_table(("ARGUMENT", "PATH"), rows)
+                for m in models
+            ]
+            return table(("MODEL", "REVISION", "ARGUMENTS"), rows)
+        rows = [[str(k), str(v)] for k, v in sorted(data.items())]
+        return table(("ARGUMENT", "PATH"), rows)
     return json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
 
 

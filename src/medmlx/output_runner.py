@@ -54,13 +54,6 @@ def _process_rss(monitor: psutil.Process) -> int:
     return total
 
 
-def _resolve(path: str | Path, root: str | Path | None) -> Path:
-    candidate = Path(path).expanduser()
-    if not candidate.is_absolute() and root is not None:
-        candidate = Path(root).expanduser() / candidate
-    return candidate.resolve()
-
-
 def _tail(path: Path) -> str:
     with path.open("rb") as stream:
         stream.seek(max(0, stream.seek(0, os.SEEK_END) - _LOG_TAIL_BYTES))
@@ -261,10 +254,10 @@ def convert_dicom(
     root: str | Path | None = None, expected_series: DicomSeries | None = None,
 ) -> ConvertedSeries:
     """Convert bounded DICOM data in a supervised staging directory, then publish once."""
-    folder = _resolve(directory, root)
+    folder = outputs.resolve_path(directory, root)
     if not folder.is_dir():
         raise NotADirectoryError(folder)
-    target = _resolve(output_path, root)
+    target = outputs.resolve_path(output_path, root)
     if not target.name.lower().endswith((".nii", ".nii.gz")):
         raise ValueError("output_path must end in .nii or .nii.gz")
     if target.exists():
@@ -303,10 +296,10 @@ def export_dicom_seg(
     root: str | Path | None = None,
 ) -> ExportedDicomSeg:
     """Export a NIfTI label mask to DICOM SEG in a supervised staging directory, then publish."""
-    mask_file = _resolve(mask_path, root)
+    mask_file = outputs.resolve_path(mask_path, root)
     if not mask_file.is_file():
         raise FileNotFoundError(mask_file)
-    folder = _resolve(dicom_dir, root)
+    folder = outputs.resolve_path(dicom_dir, root)
     if not folder.is_dir():
         raise NotADirectoryError(folder)
     target = dicom_seg.resolve_output_path(output_path, root)

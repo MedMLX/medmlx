@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -112,8 +112,6 @@ def worker_environment(*, control_dir: Path, cwd: Path) -> dict[str, str]:
     return environment
 
 
-_worker_environment = worker_environment
-
 # Workers that keep one model loaded across cases. libmalloc otherwise keeps freed
 # large host blocks dirty for reuse, so the footprint grows with each case and ends
 # above a one-shot run of the cohort's largest case.
@@ -191,31 +189,11 @@ class Job:
 
     def to_summary_payload(self) -> JobSummaryPayload:
         """Compact job record for MCP list_jobs without full result bodies or 4 KB log_tail."""
-        state = self.state
-        has_result = (
-            state != "running" and self.response is not None and bool(self.response.get("ok"))
-        )
-        payload: JobSummaryPayload = {
-            "job_id": self.job_id,
-            "model_id": self.model_id,
-            "state": state,
-            "pid": self.process.pid,
-            "started_at": self.started_at,
-            "finished_at": self.finished_at if state != "running" else None,
-            "exit_code": self.exit_code if state != "running" else None,
-            "has_result": has_result,
-        }
-        if self.is_cohort:
-            progress = _latest_cohort_progress(self.control_dir)
-            if progress is not None:
-                payload["progress"] = progress
-        if state != "running" and self.response is not None:
-            if self.response.get("ok"):
-                if "measured_peak_memory_gb" in self.response:
-                    payload["measured_peak_memory_gb"] = self.response["measured_peak_memory_gb"]
-            else:
-                payload["error"] = self.response.get("error")
-        return payload
+        full: dict[str, object] = {**self.to_payload()}
+        full["has_result"] = "result" in full
+        return cast(JobSummaryPayload, {
+            key: full[key] for key in JobSummaryPayload.__annotations__ if key in full
+        })
 
 
 class Jobs:
@@ -344,44 +322,27 @@ class Jobs:
                         f"MedMLX already has an active model run ({ids}); "
                         "wait for it to finish or cancel it before starting another."
                     )
-            return self._start(
-                model_id, run, arguments, holds_memory, peak_memory_gb, version, channel_fd,
-                series_uid=series_uid, dicom_wrap=dicom_wrap,
+            job_id = uuid4().hex[:12]
+            claim = (
+                memory.admit(job_id, model_id, peak_memory_gb, version=version)
+                if holds_memory else nullcontext()
             )
-
-    def _start(
-        self, model_id: str, run: str, arguments: dict[str, JsonValue], holds_memory: bool,
-        peak_memory_gb: float | None, version: str | None, channel_fd: int | None,
-        *, series_uid: SeriesUid = None, dicom_wrap: bool = False,
-    ) -> Job:
-        """Launch and register a worker while the session lock is held."""
-
-        job_id = uuid4().hex[:12]
-        if not holds_memory:
-            job = self._launch(
-                job_id, model_id, run, arguments, None, None, channel_fd,
-                holds_memory=False, start_watcher=False,
-                series_uid=series_uid, dicom_wrap=dicom_wrap,
-            )
+            with claim as lock:
+                job = self._launch(
+                    job_id, model_id, run, arguments, lock, version, channel_fd,
+                    series_uid=series_uid, dicom_wrap=dicom_wrap,
+                )
+                if holds_memory:
+                    memory.record_pid(job_id, job.process.pid)
             threading.Thread(target=self._wait, args=(job,), daemon=True).start()
             return job
-        with memory.admit(job_id, model_id, peak_memory_gb, version=version) as lock:
-            job = self._launch(
-                job_id, model_id, run, arguments, lock, version, channel_fd,
-                holds_memory=True, start_watcher=False,
-                series_uid=series_uid, dicom_wrap=dicom_wrap,
-            )
-            memory.record_pid(job_id, job.process.pid)
-        threading.Thread(target=self._wait, args=(job,), daemon=True).start()
-        return job
 
     def _launch(
         self, job_id: str, model_id: str, run: str, arguments: dict[str, JsonValue],
         lock: int | None, version: str | None, channel_fd: int | None,
-        *, holds_memory: bool = True, start_watcher: bool = True,
-        series_uid: SeriesUid = None, dicom_wrap: bool = False,
+        *, series_uid: SeriesUid, dicom_wrap: bool,
     ) -> Job:
-        """Start the worker; it inherits ``lock`` so the run's memory claim ends with it."""
+        """Register a worker that inherits ``lock``, so any memory claim ends with it."""
 
         control_dir = Path(self._control.name) / job_id
         control_dir.mkdir()
@@ -398,7 +359,7 @@ class Jobs:
             if is_cohort:
                 launch_arguments = {**launch_arguments, "restricted": True}
         request_path = control_dir / "request.json"
-        environment = _worker_environment(control_dir=control_dir, cwd=cwd)
+        environment = worker_environment(control_dir=control_dir, cwd=cwd)
         if run in _RESIDENT_RUNS:
             environment["MallocLargeCache"] = "0"
         try:
@@ -438,12 +399,10 @@ class Jobs:
             started_at=_now(),
             version=version,
             is_cohort=is_cohort,
-            holds_memory=holds_memory,
+            holds_memory=lock is not None,
             restricted_request=restricted_request,
         )
         self._jobs[job_id] = job
-        if start_watcher:
-            threading.Thread(target=self._wait, args=(job,), daemon=True).start()
         return job
 
     def _wait(self, job: Job) -> None:

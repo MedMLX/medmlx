@@ -109,12 +109,7 @@ class ModelSession:
         if not isinstance(cast(object, method), str) or method not in self._allowed_methods:
             allowed = ", ".join(sorted(self._allowed_methods))
             raise ValueError(f"Unsupported session method {method!r}; allowed: {allowed}")
-        envelope: dict[str, JsonValue] = {
-            "__medmlx_step__": True,
-            "method": method,
-            "arguments": dict(arguments),
-        }
-        packet = json.dumps(envelope, allow_nan=False).encode()
+        packet = json.dumps({"method": method, "arguments": arguments}, allow_nan=False).encode()
         with self._lock:
             if self._channel.closed or self._closed:
                 suffix = f" ({self.closed_reason})" if self.closed_reason else ""
@@ -230,26 +225,18 @@ def open_session_in_jobs(
             )
             job_id = job.job_id
         try:
-            handshake: object = json.loads(parent.recv_bytes())
+            handshake = cast(dict[str, object], json.loads(parent.recv_bytes()))
         except (EOFError, ConnectionError) as error:
             failed = jobs.get(job_id, wait_seconds=None)
             raise ModelRunError(failed.to_payload()) from error
-        if isinstance(handshake, dict):
-            raw_handshake = cast(dict[str, object], handshake)
-            load_seconds = float(cast(int | float, raw_handshake["load_seconds"]))
-            raw_methods = cast(list[str], raw_handshake.get("methods", [default_method]))
-            methods = tuple(raw_methods)
-        else:
-            load_seconds = float(cast(int | float, handshake))
-            methods = (default_method,)
         return ModelSession(
             jobs,
             job_id,
             parent,
-            load_seconds,
+            cast(float, handshake["load_seconds"]),
             model_id=spec.id,
             default_method=default_method,
-            methods=methods,
+            methods=cast(list[str], handshake["methods"]),
             idle_timeout_seconds=timeout,
             owns_jobs=owns_jobs,
             on_close=on_close,

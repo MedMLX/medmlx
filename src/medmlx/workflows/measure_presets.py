@@ -12,7 +12,11 @@ from medmlx_core.errors import InvalidInputError
 from medmlx.payloads import JsonValue
 
 if TYPE_CHECKING:
-    from medmlx.workflows.measure_geometry import LoadedVolumes, StructureMeasurement
+    from medmlx.workflows.measure_geometry import (
+        ComponentMeasurement,
+        LoadedVolumes,
+        StructureMeasurement,
+    )
 
 type MeasurePreset = Literal["prostate", "kidneys", "hemorrhage", "effusion", "spleen", "liver"]
 
@@ -223,6 +227,14 @@ def build_clinical_summary(
     def _exact_ml(label_ids: set[int]) -> float:
         return sum(by_label[v]["voxels"] for v in label_ids if v in by_label) * voxel_ml
 
+    def _whole(present: set[int]) -> StructureMeasurement | ComponentMeasurement:
+        """Measure present labels as one region, reusing the row of a single label."""
+        if len(present) == 1:
+            return by_label[next(iter(present))]
+        union = measure_label_union(loaded, present)
+        assert union is not None
+        return union[0]
+
     if preset == "prostate":
         ids = _single_fallback_ids(
             structures,
@@ -250,26 +262,14 @@ def build_clinical_summary(
             label for label in _matching_ids(structures, all_labels, _is_prostate_lesion)
             if label in by_label
         }
-        if len(present) == 1:
-            gland = by_label[next(iter(present))]
-            exact_vol = gland["voxels"] * voxel_ml
-            vol = gland["volume_ml"]
-            rl, ap, si = gland["extent_rl_mm"], gland["extent_ap_mm"], gland["extent_si_mm"]
-            max_3d = gland["max_3d_diameter_mm"]
-        else:
-            union = measure_label_union(loaded, present)
-            assert union is not None
-            whole = union[0]
-            exact_vol = whole["voxels"] * voxel_ml
-            vol = whole["volume_ml"]
-            rl, ap, si = whole["extent_rl_mm"], whole["extent_ap_mm"], whole["extent_si_mm"]
-            max_3d = whole["max_3d_diameter_mm"]
+        gland = _whole(present)
+        exact_vol = gland["voxels"] * voxel_ml
         summary = {
-            "prostate_volume_ml": vol,
-            "extent_rl_mm": rl,
-            "extent_ap_mm": ap,
-            "extent_si_mm": si,
-            "max_3d_diameter_mm": max_3d,
+            "prostate_volume_ml": gland["volume_ml"],
+            "extent_rl_mm": gland["extent_rl_mm"],
+            "extent_ap_mm": gland["extent_ap_mm"],
+            "extent_si_mm": gland["extent_si_mm"],
+            "max_3d_diameter_mm": gland["max_3d_diameter_mm"],
         }
         pz_ids = _matching_ids(structures, all_labels, lambda t: _zone_name(t) in _PZ_NAMES)
         tz_ids = _matching_ids(structures, all_labels, lambda t: _zone_name(t) in _TZ_NAMES)
@@ -329,13 +329,8 @@ def build_clinical_summary(
             present = side_labels & by_label.keys()
             cc = diameter = None
             if complete and present:
-                if len(present) == 1:
-                    row = by_label[next(iter(present))]
-                    cc, diameter = row["extent_si_mm"], row["max_3d_diameter_mm"]
-                else:
-                    union = measure_label_union(loaded, present)
-                    assert union is not None
-                    cc, diameter = union[0]["extent_si_mm"], union[0]["max_3d_diameter_mm"]
+                kidney = _whole(present)
+                cc, diameter = kidney["extent_si_mm"], kidney["max_3d_diameter_mm"]
             summary[f"{prefix}_cc_length_mm"] = cc
             summary[f"{prefix}_max_diameter_mm"] = diameter
         if height_cm is not None and tkv is not None:
@@ -430,25 +425,14 @@ def build_clinical_summary(
         present = {v for v in ids if v in by_label}
         if not present:
             return {"spleen_volume_ml": 0.0}
-        if len(present) == 1:
-            row = by_label[next(iter(present))]
-            vol_ml = row["volume_ml"]
-            rl, ap, si = row["extent_rl_mm"], row["extent_ap_mm"], row["extent_si_mm"]
-            max_3d, ax_long = row["max_3d_diameter_mm"], row["axial_longest_diameter_mm"]
-        else:
-            union = measure_label_union(loaded, present)
-            assert union is not None
-            whole = union[0]
-            vol_ml = whole["volume_ml"]
-            rl, ap, si = whole["extent_rl_mm"], whole["extent_ap_mm"], whole["extent_si_mm"]
-            max_3d, ax_long = whole["max_3d_diameter_mm"], whole["axial_longest_diameter_mm"]
-        splenic_index = round(rl * ap * si / 1000.0, 2)
+        spleen = _whole(present)
+        rl, ap, si = spleen["extent_rl_mm"], spleen["extent_ap_mm"], spleen["extent_si_mm"]
         return {
-            "spleen_volume_ml": vol_ml,
+            "spleen_volume_ml": spleen["volume_ml"],
             "craniocaudal_length_mm": si,
-            "max_3d_diameter_mm": max_3d,
-            "axial_longest_diameter_mm": ax_long,
-            "splenic_index_cm3": splenic_index,
+            "max_3d_diameter_mm": spleen["max_3d_diameter_mm"],
+            "axial_longest_diameter_mm": spleen["axial_longest_diameter_mm"],
+            "splenic_index_cm3": round(rl * ap * si / 1000.0, 2),
         }
 
     # preset == "liver"
@@ -485,19 +469,11 @@ def build_clinical_summary(
             summary["lesion_volume_ml"] = 0.0
             summary["tumor_burden_percent"] = None
         return summary
-    if len(all_present) == 1:
-        only = by_label[next(iter(all_present))]
-        total_exact = only["voxels"] * voxel_ml
-        total_ml, cc_mm = only["volume_ml"], only["extent_si_mm"]
-    else:
-        union = measure_label_union(loaded, all_present)
-        assert union is not None
-        whole = union[0]
-        total_exact = whole["voxels"] * voxel_ml
-        total_ml, cc_mm = whole["volume_ml"], whole["extent_si_mm"]
+    liver = _whole(all_present)
+    total_exact = liver["voxels"] * voxel_ml
     summary = {
-        "liver_volume_ml": total_ml,
-        "craniocaudal_length_mm": cc_mm,
+        "liver_volume_ml": liver["volume_ml"],
+        "craniocaudal_length_mm": liver["extent_si_mm"],
     }
     if lesion_ids:
         summary["liver_parenchyma_ml"] = round(parenchyma_exact, 3)

@@ -241,8 +241,10 @@ def serve(
     with Connection(channel_fd) as channel:
         started = perf_counter()
         with _prepared_model(prepare, operation, preparation) as model:
-            allowed = SESSION_METHODS | {operation}
-            methods = sorted(name for name in allowed if callable(getattr(model, name, None)))
+            methods = sorted(
+                name for name in SESSION_METHODS | {operation}
+                if callable(getattr(model, name, None))
+            )
             handshake: dict[str, JsonValue] = {
                 "load_seconds": perf_counter() - started,
                 "methods": cast(list[JsonValue], methods),
@@ -254,56 +256,29 @@ def serve(
                     packet = channel.recv_bytes()
                 except EOFError:
                     break
-                payload: object = json.loads(packet)
-                method: object = operation
-                raw_args: object = payload
-                if isinstance(payload, dict):
-                    envelope = cast(dict[str, object], payload)
-                    if envelope.get("__medmlx_step__") is True:
-                        method = envelope.get("method")
-                        raw_args = envelope.get("arguments", {})
-                if not isinstance(method, str) or method not in allowed:
-                    result: dict[str, JsonValue] = {
-                        "index": index,
-                        "ok": False,
-                        "error": {
-                            "type": "ValueError",
-                            "message": (
-                                f"Unsupported session method {method!r}; "
-                                f"allowed: {', '.join(sorted(allowed))}"
-                            ),
-                        },
-                    }
-                elif not isinstance(raw_args, dict):
+                # ModelSession.step has already checked the method and encoded this packet.
+                step = cast(dict[str, JsonValue], json.loads(packet))
+                method = cast(str, step["method"])
+                target = cast(object, getattr(model, method, None))
+                if callable(target):
+                    result = _run_case(
+                        index, target, cast(dict[str, JsonValue], step["arguments"]),
+                        allow_none=(method != operation),
+                        preparation=preparation if method == operation else None,
+                        model_id=model_id,
+                    )
+                else:
                     result = {
                         "index": index,
                         "ok": False,
                         "error": {
                             "type": "ValueError",
-                            "message": "Session step arguments must be a JSON object",
+                            "message": (
+                                f"Model does not support session method {method!r}; "
+                                f"available: {', '.join(methods)}"
+                            ),
                         },
                     }
-                else:
-                    target = cast(object, getattr(model, method, None))
-                    if not callable(target):
-                        result = {
-                            "index": index,
-                            "ok": False,
-                            "error": {
-                                "type": "ValueError",
-                                "message": (
-                                    f"Model does not support session method {method!r}; "
-                                    f"available: {', '.join(methods)}"
-                                ),
-                            },
-                        }
-                    else:
-                        result = _run_case(
-                            index, target, cast(dict[str, JsonValue], raw_args),
-                            allow_none=(method != operation),
-                            preparation=preparation if method == operation else None,
-                            model_id=model_id,
-                        )
                 channel.send_bytes(json.dumps(result, allow_nan=False).encode())
                 index += 1
     return {"submitted": index}
