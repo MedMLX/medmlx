@@ -86,7 +86,7 @@ medmlx.org (website), mlxradiomics (radiomics features).
   InstanceNorm reductions in both formats. Full-size maximum logit differences
   are 2.10762e-4 (Core AI) and 2.10524e-4 (Core ML), with argmax agreement 1.0.
   All 40 corrected overlapping calls passed while the original Core AI export
-  failed alongside them. See [the investigation](validation/coreai-overlap.md).
+  failed alongside them. See [Tiled norms](#tiled-norms).
 - nnU-Net v2.8.1 PlainConvUNet and ResidualEncoderUNet (BasicBlockD). Checkpoints
   are user-supplied model folders (TotalSegmentator v2, MRSegmentator, and
   others), with per-model licenses.
@@ -121,7 +121,7 @@ medmlx.org (website), mlxradiomics (radiomics features).
   formats. Full-size maximum logit difference is 7.15256e-6 in each format,
   with argmax agreement 1.0. All 40 corrected overlapping calls passed while
   the original Core AI export failed alongside them. See
-  [the investigation](validation/coreai-overlap.md).
+  [Tiled norms](#tiled-norms).
 - Recipe: `recipes/segresnet`, both bundles. Max difference 8e-4 (renal) and 8e-6
   (BraTS, through the trilinear rewrite). Core AI uses the transposed-conv rewrite
   and both formats use tiled GroupNorm reductions.
@@ -169,13 +169,7 @@ medmlx.org (website), mlxradiomics (radiomics features).
   maximum differences 6.19888e-5 (Core AI) and 6.00815e-5 (Core ML) against
   the unchanged 0.01 limit. All 60 calls across three competing processes
   passed. The previous export failed a fresh Core AI check with a
-  `box_regression_0` error of 0.24204. See
-  [the investigation](validation/coreai-overlap.md#lung-detector-follow-up)
-  and [export comparison](validation/lung-nodule-tiled-norms.verification.json).
-- Earlier receipts: the 2026-10-13 closeout rerun passed all six outputs in both
-  formats (maximum error 6.58e-5; `docs/validation/lung-nodule-closeout.verification.json`).
-  An earlier Core AI `classification_0` error of 0.764 against 0.01 is recorded in
-  `docs/validation/lung-nodule-failure.verification.json`; its cause is unverified.
+  `box_regression_0` error of 0.24204. See [Tiled norms](#tiled-norms).
 - Recipe: `recipes/lung_nodule` exports the six head maps at a 256×256×128 window.
   Core AI uses the max-pool rewrite; Core ML decomposes the FPN's functional
   nearest upsample. Both formats now use tiled GroupNorm reductions.
@@ -216,23 +210,19 @@ medmlx.org (website), mlxradiomics (radiomics features).
 
 ### sam3-mlx: Core ML and Core AI verified
 
-- The 2026-10-13 closeout receipt does not record a checkpoint loading report, and
-  with transformers 5.10.1 loading this video checkpoint directly as an image model
-  leaves detector weights missing. It cannot establish a fully loaded source model.
+- With transformers 5.10.1, loading this video checkpoint directly as an image model
+  leaves detector weights missing.
 - The 2026-10-27 text-only Transformers rerun loaded all 1,797 tensors from the pinned video checkpoint,
   then extracted the detector. All five outputs passed for both runtimes.
   Maximum mask-logit errors were 0.04086 (Core AI) and 0.01643 (Core ML);
-  all other outputs were within 0.00061. The [verification receipt](validation/sam3-text-only-rerun.verification.json)
-  records the converter revision and environment. Prompt-padding and fixed-grid
-  source checks also passed.
+  all other outputs were within 0.00061. Prompt-padding and fixed-grid source
+  checks also passed.
 - The current recipe includes the original image model’s empty-geometry CLS token,
   which the Transformers text-only call omits. It checks this path against the
   Transformers geometry encoder with a fully masked box. The 2026-10-27
-  [aligned export](validation/sam3-geometry-aligned.verification.json)
-  passed on both runtimes, with maximum mask-logit errors of 0.03560 (Core AI)
+  aligned export passed on both runtimes, with maximum mask-logit errors of 0.03560 (Core AI)
   and 0.03335 (Core ML); all other outputs were within 0.00021. The
-  [empty-geometry source check](validation/sam3-empty-geometry.verification.json),
-  prompt-padding and fixed-grid checks passed as well.
+  empty-geometry source check, prompt-padding and fixed-grid checks passed as well.
 - Recipe: `recipes/sam3`, following apple/coreai-models' SAM 3 `--full` export: the
   image detector of the Hugging Face `Sam3VideoModel` from gated
   `facebook/sam3@3c879f39` at 1008×1008, with a 32-token text prompt and
@@ -308,6 +298,23 @@ medmlx.org (website), mlxradiomics (radiomics features).
 - MedGemma still needs language prefill, explicit cache-state/decode exports
   and generation checks. Existing MLX quantized checkpoints were not used as
   upstream FP32 export sources.
+
+## Tiled norms
+
+On an M5 Max (macOS 27.2, coreai-core 1.0.0b3), exported GroupNorm and InstanceNorm3d
+layers intermittently returned wrong values, most often when calls overlapped. BraTS
+SegResNet logits were off by up to 3.0 against a tolerance of 0.01. The failure also
+reproduces without MedMLX and is reported as
+[apple/coreai-torch#140](https://github.com/apple/coreai-torch/issues/140); its cause is
+unknown.
+
+`TiledGroupNorm` and `TiledInstanceNorm3d` in `src/medmlx_convert/rewrites.py` avoid it by
+reducing at most 1,024 values per stage. Every overlapping call to the corrected BraTS,
+pancreas and lung nodule exports passed.
+
+Before removing the tiling for a new macOS or Core AI release, test the standard norms with
+repeated overlapping calls from two processes: a single call often passes. The script used
+here is in Git history (`git show 83f779f:conversion/scripts/reproduce_coreai_overlap.py`).
 
 ## Notes that apply to every model
 

@@ -18,7 +18,7 @@ import huggingface_hub
 import mlx.core as mx
 import pytest
 from httpx import TimeoutException
-from huggingface_hub.hf_api import BlobLfsInfo, RepoFile, RepoSibling
+from huggingface_hub.hf_api import RepoFile
 from tqdm.auto import tqdm
 
 from medmlx_core import _download_progress
@@ -71,7 +71,7 @@ def test_failed_explicit_download_clears_previous_revision(
         assert weights_revision(local_dir) is None
         raise TimeoutException("connection lost")
 
-    monkeypatch.setattr(huggingface_hub, "snapshot_download", interrupted)
+    hub(monkeypatch, interrupted)
     with pytest.raises(AssetNotReadyError, match="connection lost") as raised:
         download_weights("MedMLX/test-model", REVISION, tmp_path)
 
@@ -87,214 +87,62 @@ def cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def hub(
     monkeypatch: pytest.MonkeyPatch, download: Download, repo: str = "MedMLX/test-model",
-    *, revision: str = REVISION, siblings: list[RepoSibling] | None = None,
-    metadata_requests: list[tuple[str | None, bool]] | None = None,
+    *, revision: str = REVISION,
 ) -> None:
-    """Serve a revision and file hashes, routing snapshot downloads to ``download``."""
+    """Serve one commit and route snapshot downloads to ``download``."""
     resolved = revision
 
     class Hub:
-        def model_info(
-            self, requested: str, *, revision: str | None = None, files_metadata: bool = False,
-        ) -> SimpleNamespace:
+        def model_info(self, requested: str, *, revision: str | None = None) -> SimpleNamespace:
             assert requested == repo
             assert revision in (None, resolved)
-            if metadata_requests is not None:
-                metadata_requests.append((revision, files_metadata))
-            return SimpleNamespace(sha=resolved, siblings=siblings)
+            return SimpleNamespace(sha=resolved)
 
     monkeypatch.setattr(huggingface_hub, "HfApi", Hub)
     monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
 
 
-def cache_files(weight_name: str = "network.safetensors") -> list[RepoSibling]:
-    """Hub hashes for literal ``b'weights'`` and ``b'hello\\n'`` file contents."""
-    return [
-        RepoSibling(weight_name, size=7, blob_id="b" * 40, lfs=BlobLfsInfo(
-            size=7, pointer_size=126,
-            sha256="9a129038d9a00aed0cf6a7ea059ca50a813449061ab87848cf1a13eafdf33b2c",
-        )),
-        RepoSibling("README.md", size=6, blob_id="ce013625030ba8dba906f756967f9e9ca394464a"),
-    ]
-
-
-@pytest.mark.parametrize("marker", [None, "interrupted"], ids=["missing", "invalid"])
-def test_unmarked_cache_is_reused_only_after_all_hub_hashes_match(
-    cache: Path, monkeypatch: pytest.MonkeyPatch, marker: str | None,
+@pytest.mark.parametrize("refresh", [False, True], ids=["update", "refresh"])
+def test_unreachable_hub_never_records_old_files_as_the_pinned_revision(
+    cache: Path, monkeypatch: pytest.MonkeyPatch, refresh: bool,
 ) -> None:
-    folder = cache / "test-model"
-    folder.mkdir()
-    (folder / "network.safetensors").write_bytes(b"weights")
-    (folder / "README.md").write_bytes(b"hello\n")
-    if marker is not None:
-        (folder / ".medmlx-revision").write_text(marker)
-    requests: list[tuple[str | None, bool]] = []
-
-    def unexpected(*_args: object, **_kwargs: object) -> str:
-        pytest.fail("Hash-matching files must be reused without a snapshot download")
-
-    hub(monkeypatch, unexpected, siblings=cache_files(), metadata_requests=requests)
-    assert cached_weights("test-model") is None
-    assert weights_dir("test-model") == folder
-    assert weights_revision(folder) == REVISION
-    assert requests == [(None, False), (REVISION, True)]
-    assert cached_weights("test-model") == folder
-    assert (folder / "network.safetensors").read_bytes() == b"weights"
-    assert (folder / "README.md").read_bytes() == b"hello\n"
-
-    monkeypatch.setattr(huggingface_hub, "HfApi", unexpected)
-    assert weights_dir("test-model") == folder
-
-
-@pytest.mark.parametrize(
-    ("weight_bytes", "readme_bytes"),
-    [(b"damaged", b"hello\n"), (b"weights", b"hallo\n"), (b"wei", None)],
-    ids=["same-size-lfs-mismatch", "same-size-git-mismatch", "partial-files"],
-)
-def test_unmarked_mismatched_or_partial_files_resume_download(
-    cache: Path, monkeypatch: pytest.MonkeyPatch,
-    weight_bytes: bytes, readme_bytes: bytes | None,
-) -> None:
-    folder = cache / "test-model"
-    folder.mkdir()
-    (folder / "network.safetensors").write_bytes(weight_bytes)
-    if readme_bytes is not None:
-        (folder / "README.md").write_bytes(readme_bytes)
-    calls: list[str] = []
-
-    def download(repo: str, *, revision: str, local_dir: Path, **_kwargs: object) -> str:
-        assert revision == REVISION
-        assert weights_revision(local_dir) is None
-        calls.append(repo)
-        (local_dir / "network.safetensors").write_bytes(b"weights")
-        (local_dir / "README.md").write_bytes(b"hello\n")
-        return str(local_dir)
-
-    hub(monkeypatch, download, siblings=cache_files())
-    assert weights_dir("test-model") == folder
-    assert calls == ["MedMLX/test-model"]
-    assert weights_revision(folder) == REVISION
-    assert (folder / "network.safetensors").read_bytes() == b"weights"
-    assert (folder / "README.md").read_bytes() == b"hello\n"
-
-
-@pytest.mark.parametrize("matches_pin", [True, False], ids=["reuse", "download"])
-def test_legacy_files_are_checked_at_the_pin_and_copied_without_changing_originals(
-    cache: Path, monkeypatch: pytest.MonkeyPatch, matches_pin: bool,
-) -> None:
-    pinned = "b72a14d8127e17e6f2a3d2e075bbbf4307ba146e"
-    legacy = cache / "sam3"
-    legacy.mkdir()
-    original = b"weights" if matches_pin else b"damaged"
-    (legacy / "model.safetensors").write_bytes(original)
-    (legacy / "README.md").write_bytes(b"hello\n")
-    (legacy / ".medmlx-revision").write_text(REVISION)
-    requests: list[tuple[str | None, bool]] = []
-    calls: list[str] = []
-
-    def download(repo: str, *, revision: str, local_dir: Path, **_kwargs: object) -> str:
-        assert revision == pinned
-        calls.append(repo)
-        local_dir.mkdir(parents=True, exist_ok=True)
-        (local_dir / "model.safetensors").write_bytes(b"weights")
-        (local_dir / "README.md").write_bytes(b"hello\n")
-        return str(local_dir)
-
-    hub(monkeypatch, download, "mlx-community/sam3-image", revision=pinned,
-        siblings=cache_files("model.safetensors"), metadata_requests=requests)
-    folder = weights_dir("sam3")
-    assert folder == legacy / "mlx-community--sam3-image"
-    assert calls == ([] if matches_pin else ["mlx-community/sam3-image"])
-    assert requests == [(pinned, True)]
-    assert weights_revision(folder) == pinned
-    assert weights_revision(legacy) == REVISION
-    assert (folder / "model.safetensors").read_bytes() == b"weights"
-    # Copies stay independent when a later refresh or local edit changes the target.
-    (folder / "model.safetensors").write_bytes(b"changed")
-    assert (legacy / "model.safetensors").read_bytes() == original
-    assert (legacy / "README.md").read_bytes() == b"hello\n"
-
-
-def test_verified_legacy_files_are_kept_when_the_hub_added_files(
-    cache: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Large verified weights are not downloaded again for a few new small files."""
-    pinned = "b72a14d8127e17e6f2a3d2e075bbbf4307ba146e"
-    legacy = cache / "sam3"
-    legacy.mkdir()
-    (legacy / "model.safetensors").write_bytes(b"weights")
-    # The repository has since gained or changed README.md.
-    seen: list[bytes] = []
-
-    def download(repo: str, *, revision: str, local_dir: Path, **_kwargs: object) -> str:
-        assert revision == pinned
-        seen.append((local_dir / "model.safetensors").read_bytes())
-        (local_dir / "README.md").write_bytes(b"hello\n")
-        return str(local_dir)
-
-    hub(monkeypatch, download, "mlx-community/sam3-image", revision=pinned,
-        siblings=cache_files("model.safetensors"))
-    folder = weights_dir("sam3")
-    assert seen == [b"weights"]
-    assert weights_revision(folder) == pinned
-    assert (legacy / "model.safetensors").read_bytes() == b"weights"
-    assert not (legacy / "README.md").exists()
-
-
-@pytest.mark.parametrize("with_companion", [True, False], ids=["complete", "missing-mask"])
-def test_cache_verification_selects_the_same_files_and_companions_as_downloads(
-    cache: Path, monkeypatch: pytest.MonkeyPatch, with_companion: bool,
-) -> None:
-    target = cache / "mlx-generate-ctmr-ct" / "MedMLX--mlx-generate-ctmr"
-    (target / "ct").mkdir(parents=True)
-    (target / "ct/model.safetensors").write_bytes(b"weights")
-    (target / "README.md").write_bytes(b"hello\n")
-    if with_companion:
-        (target / "mask").mkdir()
-        (target / "mask/model.safetensors").write_bytes(b"weights")
-    siblings = [*cache_files("ct/model.safetensors"),
-                cache_files("mask/model.safetensors")[0],
-                cache_files("mr/model.safetensors")[0]]
-    calls: list[bool] = []
-    hub(monkeypatch, files("ct/model.safetensors", "mask/model.safetensors", calls=calls,
-                           expected_revision=CT_REVISION),
-        "MedMLX/mlx-generate-ctmr", siblings=siblings, revision=CT_REVISION)
-    assert weights_dir("mlx-generate-ctmr-ct") == target / "ct"
-    assert calls == ([] if with_companion else [False])
-    assert weights_revision(target / "ct") == CT_REVISION
-    assert not (target / "mr").exists()
-
-
-def test_missing_hub_hashes_cannot_certify_an_existing_cache(
-    cache: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    folder = cache / "test-model"
-    folder.mkdir()
-    (folder / "network.safetensors").write_bytes(b"weights")
-    calls: list[bool] = []
-    hub(monkeypatch, files("network.safetensors", calls=calls),
-        siblings=[RepoSibling("network.safetensors", size=7)])
-    assert weights_dir("test-model") == folder
-    assert calls == [False]
-    assert weights_revision(folder) == REVISION
-
-
-def test_refresh_downloads_even_when_existing_files_match_hub_hashes(
-    cache: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    folder = cache / "test-model"
-    folder.mkdir()
-    (folder / "network.safetensors").write_bytes(b"weights")
-    (folder / "README.md").write_bytes(b"hello\n")
+    """The real Hub client returns an existing folder unchanged when it is offline."""
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True)
+    folder = cache / "nnunet-autopet" / "MedMLX--nnunet-autopet-mlx"
+    folder.mkdir(parents=True)
+    (folder / "network.safetensors").write_bytes(b"old weights")
     (folder / ".medmlx-revision").write_text(REVISION)
-    requests: list[tuple[str | None, bool]] = []
-    calls: list[bool] = []
-    hub(monkeypatch, files("network.safetensors", "README.md", calls=calls),
-        siblings=cache_files(), metadata_requests=requests)
-    assert weights_dir("test-model", refresh=True) == folder
-    assert calls == [True]
-    assert requests == [(None, False)]
+
+    with pytest.raises(AssetNotReadyError, match="offline"):
+        weights_dir("nnunet-autopet", refresh=refresh)
+    with pytest.raises(AssetNotReadyError, match="offline"):
+        download_weights("MedMLX/nnunet-autopet-mlx", "b" * 40, folder)
+
     assert weights_revision(folder) == REVISION
+
+
+def test_cache_from_another_commit_is_updated_to_the_pin(
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_id, repo = "nnunet-autopet", "MedMLX/nnunet-autopet-mlx"
+    pinned = pinned_revision(model_id) or ""
+    folder = cache / model_id / repo.replace("/", "--")
+    folder.mkdir(parents=True)
+    (folder / "network.safetensors").write_bytes(b"old weights")
+    (folder / ".medmlx-revision").write_text(REVISION)
+
+    def download(repo_id: str, *, revision: str, local_dir: Path, **_kwargs: object) -> str:
+        assert (repo_id, revision) == (repo, pinned)
+        assert weights_revision(local_dir) is None
+        (local_dir / "network.safetensors").write_bytes(b"new weights")
+        return str(local_dir)
+
+    hub(monkeypatch, download, repo, revision=pinned)
+    assert cached_weights(model_id) is None
+    assert weights_dir(model_id) == folder
+    assert (folder / "network.safetensors").read_bytes() == b"new weights"
+    assert weights_revision(folder) == pinned
+    assert cached_weights(model_id) == folder
 
 
 def files(
@@ -862,14 +710,11 @@ def test_registered_bundles_use_release_pins_and_reuse_completed_caches_offline(
     if model_id == "mlx-generate-ctmr-ct":
         names.append("mask/model.safetensors")
     calls: list[bool] = []
-    requests: list[tuple[str | None, bool]] = []
-    hub(monkeypatch, files(*names, calls=calls, expected_revision=pinned), repo,
-        revision=pinned, metadata_requests=requests)
+    hub(monkeypatch, files(*names, calls=calls, expected_revision=pinned), repo, revision=pinned)
     assert weights_dir(model_id) == folder
     assert (folder / filename).is_file()
     assert marker.read_text() == pinned + "\n"
     assert calls == [False]
-    assert requests == [(pinned, True)]
 
     def unexpected(*_args: object, **_kwargs: object) -> str:
         pytest.fail("A completed cache at the pinned commit must remain usable offline")
@@ -879,31 +724,6 @@ def test_registered_bundles_use_release_pins_and_reuse_completed_caches_offline(
     assert cached_weights(model_id) == folder
     assert weights_dir(model_id) == folder
     assert marker.read_text() == pinned + "\n"
-
-
-def test_nnunet_cache_from_another_commit_is_verified_at_the_label_map_pin(
-    cache: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    model_id, repo = "nnunet-autopet", "MedMLX/nnunet-autopet-mlx"
-    pinned = pinned_revision(model_id)
-    assert pinned is not None
-    folder = cache / model_id / repo.replace("/", "--")
-    folder.mkdir(parents=True)
-    (folder / "network.safetensors").write_bytes(b"weights")
-    (folder / "README.md").write_bytes(b"hello\n")
-    (folder / ".medmlx-revision").write_text(REVISION)
-    requests: list[tuple[str | None, bool]] = []
-
-    def unexpected(*_args: object, **_kwargs: object) -> str:
-        pytest.fail("Weights matching the pinned hashes must be reused across commits")
-
-    hub(monkeypatch, unexpected, repo, revision=pinned, siblings=cache_files(),
-        metadata_requests=requests)
-    assert cached_weights(model_id) is None
-    assert weights_dir(model_id) == folder
-    assert weights_revision(folder) == pinned
-    assert requests == [(pinned, True)]
-    assert cached_weights(model_id) == folder
 
 
 def test_complete_folder_downloaded_once_then_usable_offline(
@@ -1455,7 +1275,7 @@ def test_weights_dir_strips_group_write_umask_from_locks_and_downloads(
         (local_dir / "README.md").write_bytes(b"hello\n")
         return str(local_dir)
 
-    hub(monkeypatch, download, siblings=cache_files())
+    hub(monkeypatch, download)
     previous_umask = os.umask(0o002)
     try:
         folder = weights_dir("test-model")
@@ -1483,7 +1303,7 @@ def test_weights_dir_rejects_group_writable_lock_and_protects_hardlinked_sentine
     bad_lock = lock_dir / "test-model.lock"
     bad_lock.write_bytes(b"")
     os.chmod(bad_lock, 0o664)
-    hub(monkeypatch, unexpected, siblings=cache_files())
+    hub(monkeypatch, unexpected)
     with pytest.raises(AssetNotReadyError):
         weights_dir("test-model")
     assert stat.S_IMODE(bad_lock.stat().st_mode) == 0o664
@@ -1502,7 +1322,7 @@ def test_weights_dir_rejects_group_writable_lock_and_protects_hardlinked_sentine
         (local_dir / "README.md").write_bytes(b"hello\n")
         return str(local_dir)
 
-    hub(monkeypatch, download_with_hardlink, siblings=cache_files())
+    hub(monkeypatch, download_with_hardlink)
     with pytest.raises(AssetNotReadyError):
         weights_dir("test-model")
     assert stat.S_IMODE(sentinel.stat().st_mode) == 0o664
@@ -1531,7 +1351,6 @@ def test_weights_dir_rejects_group_writable_lock_and_protects_hardlinked_sentine
         download_with_symlink_ancestor,
         repo="MedMLX/radimagenet-mlx",
         revision=rad_rev,
-        siblings=cache_files("RadImageNet-ResNet50_notop.safetensors"),
     )
     with pytest.raises(AssetNotReadyError):
         weights_dir("radimagenet-resnet50")

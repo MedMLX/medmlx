@@ -13,8 +13,10 @@ Volume size limits now come from the Mac's memory instead of fixed ceilings, so 
 
 ### Fixes
 - **Sheared grids.** `write_volume` used to code a qform that could not represent shear alongside the sheared sform, so strict readers saw two grids and rejected the file. A sheared affine now keeps only its sform, and `qform_code` is 0. The new `set_spatial_forms` helper applies the same rule for other writers.
+- **Offline refreshes.** Refreshing weights without a Hub connection could record old files as the newly pinned revision. `weights_dir` and `download_weights` now contact the Hub first and raise `AssetNotReadyError` when it cannot be reached.
 
 ### Upgrade notes
+- **Old weight caches.** Weights left in the older top-level cache folder are no longer copied into the current layout, so those models download once more. The old files stay where they are and can be deleted.
 - **Malformed-file checks are unchanged.** The 32767 voxels per axis limit, the 16 MiB header limit and the 2048:1 gzip ratio limit still apply.
 - **Error text.** Size rejections now read `<role> decoded volume requires N bytes (...); the memory budget is ...`, so callers matching the old `voxels; limit is` text need updating.
 

@@ -62,13 +62,13 @@ Full-volume pipelines and device placement need separate comparisons.
 | nnunet-mlx: TotalSegmentator fast | Verified | Verified | `recipes/totalsegmentator` |
 | nnunet-mlx: liver | Verified | Verified | `recipes/nnunet_liver` |
 | nnunet-mlx: BraTS, all five folds | Verified | Verified | `recipes/nnunet_brats` |
-| nnunet-mlx: PANTHER pancreas fold_all | [Verified with tiled norms](docs/validation/coreai-overlap.md) | Verified with tiled norms | `recipes/nnunet_pancreas` |
+| nnunet-mlx: PANTHER pancreas fold_all | [Verified with tiled norms](docs/survey.md#tiled-norms) | Verified with tiled norms | `recipes/nnunet_pancreas` |
 | nnunet-mlx: AutoPET II, all five folds | Verified | Verified | `recipes/nnunet_autopet` |
-| segresnet-mlx | [Verified; BraTS tiled norms](docs/validation/coreai-overlap.md) | Verified; BraTS tiled norms | `recipes/segresnet` |
+| segresnet-mlx | [Verified; BraTS tiled norms](docs/survey.md#tiled-norms) | Verified; BraTS tiled norms | `recipes/segresnet` |
 | radimagenet-mlx: ResNet50 features | Verified | Verified | `recipes/radimagenet` |
 | swin-unetr-mlx | Verified | Verified | `recipes/swin_unetr` |
 | unest-mlx | Verified | Verified | `recipes/unest` |
-| lung-nodule-mlx | [Verified with tiled norms](docs/validation/coreai-overlap.md#lung-detector-follow-up) | Verified with tiled norms | `recipes/lung_nodule` |
+| lung-nodule-mlx | [Verified with tiled norms](docs/survey.md#tiled-norms) | Verified with tiled norms | `recipes/lung_nodule` |
 | mlx-segment-ct | Verified | Verified | `recipes/vista3d` |
 | medsam2-mlx | Verified | Verified | `recipes/medsam2` |
 | sam3-mlx | Verified | Verified | `recipes/sam3`; text geometry aligned |
@@ -81,8 +81,7 @@ Full-volume pipelines and device placement need separate comparisons.
 | med-vlm-mlx: MedGemma vision + projector | Numerical gate failed | Component probe passed | Language/cache/generation pending |
 
 **Verified** means both saved native exports met the recipe's tolerance.
-Validation records, including the Lung Nodule and SAM3 failures, are in
-[validation](docs/validation/).
+The [model survey](docs/survey.md) gives the measured differences for each model.
 
 The native MLX pilot uses graph schema 2 from `medmlx-core`; regenerate older
 bundles with the current recipes. It includes a BraTS fold-0 recipe and

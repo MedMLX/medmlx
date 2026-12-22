@@ -13,13 +13,9 @@ import stat
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-from fnmatch import fnmatch
-from hashlib import sha1, sha256
 from importlib import import_module
 from pathlib import Path
-from secrets import token_hex
-from shutil import copyfileobj
-from typing import TYPE_CHECKING, BinaryIO, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 from httpx import HTTPError
 
@@ -33,8 +29,6 @@ _MODEL_ID = re.compile(r"[a-z0-9][a-z0-9._-]*\Z")
 _REVISION = re.compile(r"[0-9a-f]{40}\Z")
 _REVISION_FILE = ".medmlx-revision"
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY
-_READ_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
-_STAGING_FLAGS = os.O_RDWR | os.O_CLOEXEC | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 
 
 class DownloadProgress(TypedDict):
@@ -48,24 +42,10 @@ class DownloadProgress(TypedDict):
 
 class _ModelInfo(Protocol):
     sha: str | None
-    siblings: list[_RepoFile] | None
-
-
-class _LfsInfo(Protocol):
-    sha256: str
-
-
-class _RepoFile(Protocol):
-    rfilename: str
-    size: int | None
-    blob_id: str | None
-    lfs: _LfsInfo | None
 
 
 class _HubApi(Protocol):
-    def model_info(
-        self, repo_id: str, *, revision: str | None = None, files_metadata: bool = False,
-    ) -> _ModelInfo: ...
+    def model_info(self, repo_id: str, *, revision: str | None = None) -> _ModelInfo: ...
 
 
 class _Hub(Protocol):
@@ -607,11 +587,9 @@ def weights_dir(
     files. Concurrent processes share a lock and the Hub's resumable downloads;
     interruption never marks a partial download done.
 
-    Without a matching completion marker, reuse existing files only after checking
-    every selected file against the installed commit's Hub hashes. Verified files
-    from the older top-level layout are copied into the managed target, even when
-    other files are missing, so the download only fetches the rest; the old files
-    are retained and never linked to files a refresh could overwrite.
+    Without a matching completion marker the Hub must be reachable. Its client
+    keeps existing files that already match the selected revision and downloads
+    the rest.
 
     ``progress`` receives status messages. ``download_progress`` receives byte
     events at most twice a second, plus a final event when the download stops.
@@ -677,45 +655,24 @@ def weights_dir(
             ) from error
         repo = source.repo
         try:
-            revision = source.revision or hub.HfApi().model_info(repo).sha
-            if not isinstance(revision, str) or not _REVISION.fullmatch(revision):
-                raise AssetNotReadyError(
-                    f"The Hub did not return a commit for {repo}",
-                    hint="Retry the download, or pass your own weights_path folder.",
-                )
-            patterns = _allow_patterns(source)
-            reused = False
-            legacy = cache / model_id
-            touched_target = False
+            revision = _hub_commit(hub, repo, source.revision)
+            _ensure_managed_target(cache, target)
+            if not managed_tree_is_private(cache, target):
+                raise _unsafe_cache(cache)
+            notify(f"Downloading {repo}…")
+            # Invalidate completion immediately before files can change. An
+            # interrupted refresh resumes on the next ordinary call.
+            (folder / _REVISION_FILE).unlink(missing_ok=True)
             try:
-                if not refresh and (target.is_dir() or legacy.is_dir()):
-                    notify(f"Checking cached files for {model_id}…")
-                    info = hub.HfApi().model_info(repo, revision=revision, files_metadata=True)
-                    _ensure_managed_parent(cache, target, Path())
-                    if not managed_tree_is_private(cache, target):
-                        raise _unsafe_cache(cache)
-                    touched_target = True
-                    reused = _reuse_verified_files(info, revision, patterns, cache, target, legacy)
-                if reused:
-                    notify(f"Using verified cached weights for {model_id}.")
-                else:
-                    notify(f"Downloading {repo}…")
-                    _ensure_managed_parent(cache, target, Path())
-                    if not managed_tree_is_private(cache, target):
-                        raise _unsafe_cache(cache)
-                    # Invalidate completion immediately before files can change. An
-                    # interrupted refresh resumes on the next ordinary call.
-                    (folder / _REVISION_FILE).unlink(missing_ok=True)
-                    touched_target = True
-                    with download_progress_bar(
-                        model_id, f"Downloading {repo}…", download_progress,
-                    ) as tqdm_class:
-                        hub.snapshot_download(
-                            repo, revision=revision, local_dir=target, force_download=refresh,
-                            allow_patterns=patterns, tqdm_class=tqdm_class,
-                        )
+                with download_progress_bar(
+                    model_id, f"Downloading {repo}…", download_progress,
+                ) as tqdm_class:
+                    hub.snapshot_download(
+                        repo, revision=revision, local_dir=target, force_download=refresh,
+                        allow_patterns=_allow_patterns(source), tqdm_class=tqdm_class,
+                    )
             finally:
-                if touched_target and target.is_dir() and not target.is_symlink():
+                if target.is_dir() and not target.is_symlink():
                     _strip_group_other_write(cache, target)
             if missing := _missing_weights(source, target, folder):
                 raise FileNotFoundError(f"Missing {missing} in the downloaded model bundle")
@@ -729,8 +686,8 @@ def weights_dir(
         if not managed_tree_is_private(cache, target):
             raise _unsafe_cache(cache)
         # The marker contains one commit, not a model manifest. Write it only
-        # after downloading or verifying every selected file at that revision
-        # inside a cache that lower-trust users cannot modify.
+        # after downloading every selected file at that revision inside a cache
+        # that lower-trust users cannot modify.
         def write_marker(staged: Path) -> None:
             staged.write_text(revision + "\n", encoding="utf-8")
             # write_atomic keeps the umask mode; a group-writable marker would
@@ -742,8 +699,24 @@ def weights_dir(
         return folder
 
 
+def _hub_commit(hub: _Hub, repo: str, revision: str | None) -> str:
+    """Return the commit the Hub serves for ``revision`` (``main`` when omitted).
+
+    Call this before every ``snapshot_download``. When the Hub is unreachable that
+    function returns an existing local folder unchanged, so old files would be
+    recorded as the requested revision; this lookup raises instead.
+    """
+    commit = hub.HfApi().model_info(repo, revision=revision).sha
+    if not isinstance(commit, str) or not _REVISION.fullmatch(commit):
+        raise AssetNotReadyError(
+            f"The Hub did not return a commit for {repo}",
+            hint="Retry the download, or pass your own weights_path folder.",
+        )
+    return commit
+
+
 def _allow_patterns(source: _HubSource) -> list[str] | None:
-    """Use the same repository subset for verification and downloading."""
+    """Return the repository subset to download, or ``None`` for all of it."""
     if source.allow_patterns:
         return [*source.allow_patterns, "config.json", "README.md", "LICENSE*", "NOTICE",
                 "SOURCE_LICENSE", "UPSTREAM_NOTICES.md", ".gitattributes"]
@@ -759,124 +732,22 @@ def _allow_patterns(source: _HubSource) -> list[str] | None:
             "UPSTREAM_NOTICES.md", ".gitattributes"]
 
 
-def _reuse_verified_files(
-    info: _ModelInfo, revision: str, patterns: list[str] | None,
-    cache: Path, target: Path, legacy: Path,
-) -> bool:
-    """Adopt hash-verified files and report whether the whole selection is present.
-
-    Verified files from the older top-level layout are copied into the target even
-    when the selection is incomplete, so a following download only fetches what is
-    missing or changed (the Hub keeps local files whose hashes match). Old user
-    files are never moved, linked or deleted.
-    """
-    if info.sha != revision or not info.siblings:
-        return False
-    selected = [entry for entry in info.siblings
-                if patterns is None or any(fnmatch(entry.rfilename, p) for p in patterns)]
-    if not selected:
-        return False
-    complete = True
-    for entry in selected:
-        relative = Path(entry.rfilename)
-        if relative.is_absolute() or ".." in relative.parts:
-            return False
-        _ensure_managed_parent(cache, target, relative.parent)
-        destination = target / relative
-        if _matches_hub_file(destination, entry):
-            continue
-        source = legacy / relative
-        if legacy == target or not _matches_hub_file(source, entry):
-            complete = False
-            continue
-        if not _copy_verified_file(cache, target, relative, source, entry):
-            complete = False
-            continue
-        # Keep completion tied to the regular file that was actually published.
-        if not _matches_hub_file(destination, entry):
-            destination.unlink(missing_ok=True)
-            complete = False
-    return complete
-
-
-def _copy_verified_file(
-    cache: Path, target: Path, relative: Path, source: Path, entry: _RepoFile,
-) -> bool:
-    """Copy one regular legacy file through a pinned cache directory and publish it."""
-    parent_descriptor = _open_managed_parent(cache, target, relative.parent)
-    temporary_name: str | None = None
-    staged_descriptor = -1
-    try:
-        for _attempt in range(10):
-            candidate = f".{relative.name}.{token_hex(8)}"
-            try:
-                staged_descriptor = os.open(
-                    candidate, _STAGING_FLAGS, 0o600, dir_fd=parent_descriptor,
-                )
-            except FileExistsError:
-                continue
-            temporary_name = candidate
-            break
-        else:
-            raise FileExistsError(f"Could not create a staging file for {relative}")
-
-        assert temporary_name is not None
-        source_descriptor = os.open(source, _READ_FLAGS)
-        with (
-            os.fdopen(source_descriptor, "rb") as original,
-            os.fdopen(staged_descriptor, "w+b") as staged,
-        ):
-            staged_descriptor = -1
-            if not stat.S_ISREG(os.fstat(original.fileno()).st_mode):
-                return False
-            copyfileobj(original, staged)
-            staged.flush()
-            staged.seek(0)
-            if not _matches_hub_stream(staged, entry):
-                return False
-        os.replace(
-            temporary_name, relative.name,
-            src_dir_fd=parent_descriptor, dst_dir_fd=parent_descriptor,
-        )
-        temporary_name = None
-        return True
-    finally:
-        if staged_descriptor >= 0:
-            os.close(staged_descriptor)
-        if temporary_name is not None:
-            with suppress(FileNotFoundError):
-                os.unlink(temporary_name, dir_fd=parent_descriptor)
-        os.close(parent_descriptor)
-
-
-def _ensure_managed_parent(cache: Path, target: Path, relative_parent: Path) -> None:
-    """Create and validate a managed parent, then release its pinned descriptor."""
-    os.close(_open_managed_parent(cache, target, relative_parent))
-
-
-def _open_managed_parent(cache: Path, target: Path, relative_parent: Path) -> int:
-    """Open an owned, non-writable-by-others target parent without following links."""
+def _ensure_managed_target(cache: Path, target: Path) -> None:
+    """Create the managed target, checking each folder's owner and following no links."""
     directory = os.open(cache, _DIRECTORY_FLAGS | os.O_NOFOLLOW)
     current = cache
     try:
         _require_private_directory(directory, current)
-        parts = (*target.relative_to(cache).parts, *relative_parent.parts)
-        for part in parts:
+        for part in target.relative_to(cache).parts:
             current /= part
             with suppress(FileExistsError):
                 os.mkdir(part, mode=0o700, dir_fd=directory)
             child = os.open(part, _DIRECTORY_FLAGS | os.O_NOFOLLOW, dir_fd=directory)
-            try:
-                _require_private_directory(child, current)
-            except BaseException:
-                os.close(child)
-                raise
             os.close(directory)
             directory = child
-        return directory
-    except BaseException:
+            _require_private_directory(directory, current)
+    finally:
         os.close(directory)
-        raise
 
 
 def _require_private_directory(descriptor: int, path: Path) -> None:
@@ -887,41 +758,6 @@ def _require_private_directory(descriptor: int, path: Path) -> None:
             f"Managed cache directory must be owned by the current user and not writable "
             f"by other users: {path}"
         )
-
-
-def _matches_hub_file(path: Path, entry: _RepoFile) -> bool:
-    """Match a regular no-follow file against its LFS or Git blob hash."""
-    try:
-        descriptor = os.open(path, _READ_FLAGS)
-        with os.fdopen(descriptor, "rb") as stream:
-            return _matches_hub_stream(stream, entry)
-    except OSError:
-        # Missing, unreadable or partial files belong on the normal download path.
-        return False
-
-
-def _matches_hub_stream(stream: BinaryIO, entry: _RepoFile) -> bool:
-    """Match an opened regular file against its LFS or Git blob hash."""
-    metadata = os.fstat(stream.fileno())
-    if not stat.S_ISREG(metadata.st_mode):
-        return False
-    size = metadata.st_size
-    if entry.size is not None and size != entry.size:
-        return False
-    if entry.lfs is not None:
-        expected = entry.lfs.sha256
-        if re.fullmatch(r"[0-9a-f]{64}", expected) is None:
-            return False
-        digest = sha256()
-    else:
-        expected = entry.blob_id
-        if expected is None or not _REVISION.fullmatch(expected):
-            return False
-        digest = sha1(f"blob {size}\0".encode("ascii"))
-    stream.seek(0)
-    while chunk := stream.read(1024 * 1024):
-        digest.update(chunk)
-    return digest.hexdigest() == expected
 
 
 def model_folder(model_id: str, weights_path: str | os.PathLike[str] | None) -> Path:
@@ -1214,9 +1050,10 @@ def download_weights(repo: str, revision: str, model_dir: Path) -> dict[str, str
     hub = cast(_Hub, import_module("huggingface_hub"))
     folder = model_dir.expanduser().absolute()
     marker = folder / _REVISION_FILE
-    # A failed or interrupted update must not leave the old revision recorded.
-    marker.unlink(missing_ok=True)
     try:
+        _hub_commit(hub, repo, revision)
+        # A failed or interrupted update must not leave the old revision recorded.
+        marker.unlink(missing_ok=True)
         hub.snapshot_download(repo, revision=revision, local_dir=folder)
     except (HTTPError, OSError) as error:
         raise AssetNotReadyError(
