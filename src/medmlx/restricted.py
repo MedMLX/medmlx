@@ -178,16 +178,6 @@ class _CachedInput:
     stage: tuple[int, int, int, int, int]
 
 
-@dataclass(slots=True, frozen=True)
-class _StageRollback:
-    relative: Path
-    backup_name: str | None
-    saved_cached: tuple[tuple[Path, _CachedInput], ...]
-    expect_stage: tuple[int, int, int, int, int] | None = None
-    saved_dirs: tuple[Path, ...] = ()
-    expect_tree: dict[Path, tuple[int, int, int, int, int] | int] | None = None
-
-
 # Guards against staging a whole home or volume by mistake; study folders,
 # multi-series DICOM and cohorts stay far below it.
 MAX_STAGED_ENTRIES = 1 << 20
@@ -463,212 +453,6 @@ def _validate_output_tree_fd(src_fd: int, stage_path: Path) -> None:
             os.close(child_fd)
 
 
-def _snapshot_file_into_dir(
-    src_fd: int,
-    info: os.stat_result,
-    dst_parent_fd: int,
-    name: str,
-) -> None:
-    """Copy or CoW-clone regular file ``src_fd`` into ``dst_parent_fd / name`` without symlinks."""
-    mode = stat.S_IMODE(info.st_mode) & 0o777
-    if _clone_fd_to_dir(src_fd, dst_parent_fd, name):
-        snap_fd = os.open(
-            name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=dst_parent_fd,
-        )
-        try:
-            os.fchmod(snap_fd, mode)
-            os.utime(snap_fd, ns=(info.st_atime_ns, info.st_mtime_ns))
-        finally:
-            os.close(snap_fd)
-        return
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
-    out_fd = os.open(name, flags, mode, dir_fd=dst_parent_fd)
-    try:
-        writer = os.fdopen(out_fd, "wb")
-    except BaseException:
-        os.close(out_fd)
-        with suppress(FileNotFoundError):
-            os.unlink(name, dir_fd=dst_parent_fd)
-        raise
-    try:
-        os.lseek(src_fd, 0, os.SEEK_SET)
-        with os.fdopen(os.dup(src_fd), "rb") as reader, writer:
-            shutil.copyfileobj(reader, writer)
-        os.utime(
-            name,
-            ns=(info.st_atime_ns, info.st_mtime_ns),
-            dir_fd=dst_parent_fd,
-            follow_symlinks=False,
-        )
-    except BaseException:
-        with suppress(FileNotFoundError):
-            os.unlink(name, dir_fd=dst_parent_fd)
-        raise
-
-
-def _snapshot_staged_file(
-    src_fd: int,
-    info: os.stat_result,
-    backup_dir: Path,
-) -> str:
-    """Snapshot an unchanged cached input file in ``backup_dir`` via CoW clone or copy."""
-    backup_dir.mkdir(mode=0o700, exist_ok=True)
-    backup_fd = os.open(backup_dir, _OPEN_FLAGS | os.O_DIRECTORY)
-    try:
-        snap_name = f"snap-{uuid4().hex}"
-        _snapshot_file_into_dir(src_fd, info, backup_fd, snap_name)
-        return snap_name
-    finally:
-        os.close(backup_fd)
-
-
-def _snapshot_dir_tree(
-    src_dir_fd: int,
-    dst_dir_fd: int,
-    prefix: Path,
-    manifest: dict[Path, tuple[int, int, int, int, int] | int],
-    *,
-    depth: int = 0,
-) -> None:
-    """Snapshot a staged directory tree into ``dst_dir_fd`` and record its expected manifest."""
-    if depth > 128:
-        raise RestrictedPathError(f"Staging directory exceeds nesting limit: {prefix}")
-    with os.scandir(src_dir_fd) as entries:
-        names = sorted(entry.name for entry in entries)
-    for name in names:
-        child_rel = prefix / name
-        try:
-            child_fd = os.open(name, _OPEN_FLAGS, dir_fd=src_dir_fd)
-        except OSError as error:
-            if error.errno in (errno.ELOOP, errno.ENOTDIR):
-                raise RestrictedPathError(
-                    f"Staging mirror contains a symlink or invalid entry: {child_rel}"
-                ) from error
-            raise
-        try:
-            child_info = os.fstat(child_fd)
-            if stat.S_ISREG(child_info.st_mode):
-                _snapshot_file_into_dir(child_fd, child_info, dst_dir_fd, name)
-                manifest[child_rel] = _stage_identity(child_info)
-            elif stat.S_ISDIR(child_info.st_mode):
-                mode = stat.S_IMODE(child_info.st_mode) & 0o777
-                os.mkdir(name, 0o700, dir_fd=dst_dir_fd)
-                dst_child_fd = os.open(
-                    name, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=dst_dir_fd,
-                )
-                try:
-                    manifest[child_rel] = mode
-                    _snapshot_dir_tree(
-                        child_fd, dst_child_fd, child_rel, manifest, depth=depth + 1,
-                    )
-                    if mode != 0o700:
-                        os.fchmod(dst_child_fd, mode | 0o700)
-                finally:
-                    os.close(dst_child_fd)
-            else:
-                raise RestrictedPathError(
-                    f"Staging mirror contains an unsupported entry: {child_rel}"
-                )
-        finally:
-            os.close(child_fd)
-
-
-def _snapshot_staged_dir(
-    src_fd: int,
-    info: os.stat_result,
-    backup_dir: Path,
-) -> tuple[str, dict[Path, tuple[int, int, int, int, int] | int]]:
-    """Snapshot a retained directory tree in ``backup_dir`` via CoW clones or copies."""
-    backup_dir.mkdir(mode=0o700, exist_ok=True)
-    backup_fd = os.open(backup_dir, _OPEN_FLAGS | os.O_DIRECTORY)
-    snap_name = f"snapdir-{uuid4().hex}"
-    created = False
-    try:
-        mode = stat.S_IMODE(info.st_mode) & 0o777
-        manifest: dict[Path, tuple[int, int, int, int, int] | int] = {Path(): mode}
-        os.mkdir(snap_name, 0o700, dir_fd=backup_fd)
-        created = True
-        dst_fd = os.open(snap_name, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=backup_fd)
-        try:
-            _snapshot_dir_tree(src_fd, dst_fd, Path(), manifest)
-            if mode != 0o700:
-                os.fchmod(dst_fd, mode | 0o700)
-        finally:
-            os.close(dst_fd)
-        return snap_name, manifest
-    except BaseException:
-        if created:
-            with suppress(OSError):
-                _rmtree_dir_fd(backup_fd, snap_name)
-        raise
-    finally:
-        os.close(backup_fd)
-
-
-def _mirror_dir_matches(
-    mirror: Path,
-    relative: Path,
-    expect_tree: dict[Path, tuple[int, int, int, int, int] | int],
-) -> bool:
-    """Return True iff staged directory ``relative`` matches its snapshot tree exactly."""
-    opened = _open_mirror_entry(mirror, relative)
-    if opened is None:
-        return False
-    root_fd, root_info = opened
-    try:
-        if not stat.S_ISDIR(root_info.st_mode):
-            return False
-        root_mode = stat.S_IMODE(root_info.st_mode) & 0o777
-        if expect_tree.get(Path()) != root_mode:
-            return False
-        seen = 1
-
-        def walk(dir_fd: int, prefix: Path, depth: int) -> bool:
-            nonlocal seen
-            if depth > 128:
-                return False
-            with os.scandir(dir_fd) as entries:
-                names = [entry.name for entry in entries]
-            for name in names:
-                child_rel = prefix / name
-                expected = expect_tree.get(child_rel)
-                if expected is None:
-                    return False
-                try:
-                    child_fd = os.open(name, _OPEN_FLAGS, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    return False
-                except OSError as error:
-                    if error.errno in (errno.ELOOP, errno.ENOTDIR):
-                        return False
-                    raise
-                try:
-                    child_info = os.fstat(child_fd)
-                    if stat.S_ISREG(child_info.st_mode):
-                        if not isinstance(expected, tuple):
-                            return False
-                        if _stage_identity(child_info) != expected:
-                            return False
-                        seen += 1
-                    elif stat.S_ISDIR(child_info.st_mode):
-                        if isinstance(expected, tuple):
-                            return False
-                        if (stat.S_IMODE(child_info.st_mode) & 0o777) != expected:
-                            return False
-                        seen += 1
-                        if not walk(child_fd, child_rel, depth + 1):
-                            return False
-                    else:
-                        return False
-                finally:
-                    os.close(child_fd)
-            return True
-
-        return walk(root_fd, Path(), 0) and seen == len(expect_tree)
-    finally:
-        os.close(root_fd)
-
-
 def _validate_destination_fd(
     dst_parent: int,
     name: str,
@@ -737,290 +521,105 @@ def _validate_destination_fd(
         os.close(dst_dir_fd)
 
 
-def _backup_staged_entry(
-    mirror: Path,
-    relative: Path,
-    backup_dir: Path,
-    *,
-    on_corrupt: Callable[[], None] | None = None,
-) -> str | None:
-    """Atomically move an existing mirror entry into ``backup_dir`` without following symlinks."""
-    if not relative.parts:
-        mirror_fd = os.open(mirror, _OPEN_FLAGS | os.O_DIRECTORY)
-        try:
-            with os.scandir(mirror_fd) as entries:
-                items = list(entries)
-            if not items:
-                return None
-            backup_name = f"root-{uuid4().hex}"
-            backup_sub = backup_dir / backup_name
-            backup_sub.mkdir(mode=0o700, parents=True, exist_ok=True)
-            backup_sub_fd = os.open(backup_sub, _OPEN_FLAGS | os.O_DIRECTORY)
-            moved: list[str] = []
-            try:
-                try:
-                    for entry in items:
-                        if entry.is_symlink():
-                            with suppress(FileNotFoundError):
-                                os.unlink(entry.name, dir_fd=mirror_fd)
-                        else:
-                            os.rename(
-                                entry.name,
-                                entry.name,
-                                src_dir_fd=mirror_fd,
-                                dst_dir_fd=backup_sub_fd,
-                            )
-                            moved.append(entry.name)
-                except BaseException as move_error:
-                    undo_error: BaseException | None = None
-                    for moved_name in reversed(moved):
-                        try:
-                            os.rename(
-                                moved_name,
-                                moved_name,
-                                src_dir_fd=backup_sub_fd,
-                                dst_dir_fd=mirror_fd,
-                            )
-                        except OSError as exc:
-                            if undo_error is None:
-                                undo_error = exc
-                    if undo_error is not None:
-                        if on_corrupt is not None:
-                            on_corrupt()
-                        raise RestrictedPathError(
-                            f"Failed to recover interrupted root backup: {undo_error}"
-                        ) from undo_error
-                    with suppress(OSError):
-                        os.rmdir(backup_sub)
-                    raise move_error
-            finally:
-                os.close(backup_sub_fd)
-            return backup_name
-        finally:
-            os.close(mirror_fd)
-    parent_fd = _open_mirror_dir(mirror, relative.parent, create=False)
-    if parent_fd is None:
-        return None
-    try:
-        try:
-            info = os.stat(relative.name, dir_fd=parent_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return None
-        if stat.S_ISLNK(info.st_mode):
-            with suppress(FileNotFoundError):
-                os.unlink(relative.name, dir_fd=parent_fd)
-            return None
-        backup_dir.mkdir(mode=0o700, exist_ok=True)
-        backup_fd = os.open(backup_dir, _OPEN_FLAGS | os.O_DIRECTORY)
-        try:
-            backup_name = f"entry-{uuid4().hex}"
-            os.rename(relative.name, backup_name, src_dir_fd=parent_fd, dst_dir_fd=backup_fd)
-            return backup_name
-        finally:
-            os.close(backup_fd)
-    finally:
-        os.close(parent_fd)
+class _SessionStep:
+    """One step's changes to its session mirror, undone unless the step publishes.
 
+    The mirror keeps one path per file for the whole session, because a resident
+    model holds its input paths and compares them with later output paths. A step
+    therefore moves an entry aside before replacing it and moves it back on failure.
+    """
 
-def _restore_entry_from_backup(
-    mirror: Path,
-    backup_dir: Path,
-    relative: Path,
-    backup_name: str,
-) -> None:
-    if not relative.parts:
-        mirror_fd = os.open(mirror, _OPEN_FLAGS | os.O_DIRECTORY)
-        try:
-            backup_sub_fd = os.open(backup_dir / backup_name, _OPEN_FLAGS | os.O_DIRECTORY)
-            try:
-                with os.scandir(backup_sub_fd) as entries:
-                    names = [entry.name for entry in entries]
-                for name in names:
-                    os.rename(name, name, src_dir_fd=backup_sub_fd, dst_dir_fd=mirror_fd)
-            finally:
-                os.close(backup_sub_fd)
-            os.rmdir(backup_dir / backup_name)
-        finally:
-            os.close(mirror_fd)
-        return
-    parent_fd = _open_mirror_dir(mirror, relative.parent, create=True)
-    assert parent_fd is not None
-    try:
-        backup_fd = os.open(backup_dir, _OPEN_FLAGS | os.O_DIRECTORY)
-        try:
-            os.rename(backup_name, relative.name, src_dir_fd=backup_fd, dst_dir_fd=parent_fd)
-        finally:
-            os.close(backup_fd)
-    finally:
-        os.close(parent_fd)
+    def __init__(self, session: RestrictedSessionWorkspace) -> None:
+        self._session = session
+        self.mirror = session.mirror
+        self.inputs = dict(session.inputs)
+        self.exact = dict(session.exact)
+        self._backup = session.workspace / f".rollback-{uuid4().hex}"
+        self._replaced: list[tuple[Path, str | None]] = []
 
-
-def _pop_overlapping_cached(
-    cached_inputs: dict[Path, _CachedInput] | None,
-    relative: Path,
-) -> None:
-    """Remove cached-input metadata covering ``relative`` or any of its descendants."""
-    if cached_inputs is None:
-        return
-    overlapping = [
-        key for key in cached_inputs
-        if key == relative
-        or key.is_relative_to(relative)
-        or relative.is_relative_to(key)
-    ]
-    for key in overlapping:
-        cached_inputs.pop(key, None)
-
-
-def _pop_dirs_under(cached_dirs: set[Path] | None, relative: Path) -> None:
-    """Remove retained-directory entries equal to or nested beneath ``relative``."""
-    if cached_dirs is None:
-        return
-    covered = [
-        path for path in cached_dirs
-        if path == relative or path.is_relative_to(relative)
-    ]
-    for path in covered:
-        cached_dirs.discard(path)
-
-
-def _refresh_cached_identities(
-    mirror: Path,
-    cached_inputs: dict[Path, _CachedInput],
-    saved: Sequence[tuple[Path, _CachedInput]],
-) -> None:
-    """Recompute staged file identities after snapshot rollback while preserving sources."""
-    for cached_key, cached_value in saved:
-        restored = _open_mirror_entry(mirror, cached_key)
-        if restored is None:
-            raise RestrictedPathError(f"Restored cached input missing: {mirror / cached_key}")
-        restored_fd, restored_info = restored
-        try:
-            if not stat.S_ISREG(restored_info.st_mode):
-                raise RestrictedPathError(
-                    f"Restored cached input is not a regular file: {mirror / cached_key}"
-                )
-            cached_inputs[cached_key] = _CachedInput(
-                cached_value.source,
-                _stage_identity(restored_info),
-            )
-        finally:
-            os.close(restored_fd)
-
-
-def _verified_after_snapshot(
-    mirror: Path,
-    cached_inputs: dict[Path, _CachedInput],
-    candidates: Sequence[tuple[Path, _CachedInput]],
-) -> tuple[tuple[Path, _CachedInput], ...]:
-    """Keep cached entries whose staged files still match their cached identity after snapshot."""
-    verified: list[tuple[Path, _CachedInput]] = []
-    for key, value in candidates:
-        try:
-            opened = _open_mirror_entry(mirror, key)
-        except RestrictedPathError:
-            opened = None
+    def reuses(self, relative: Path, source: tuple[int, int, int, int, int]) -> bool:
+        """Whether the staged copy still matches both its source and what was staged."""
+        cached = self.inputs.get(relative)
+        if cached is None or cached.source != source:
+            return False
+        opened = _open_mirror_entry(self.mirror, relative)
         if opened is None:
-            cached_inputs.pop(key, None)
-            continue
-        cur_fd, after_info = opened
+            return False
+        descriptor, info = opened
+        os.close(descriptor)
+        return stat.S_ISREG(info.st_mode) and _stage_identity(info) == cached.stage
+
+    def record_input(self, relative: Path, source: tuple[int, int, int, int, int]) -> None:
+        opened = _open_mirror_entry(self.mirror, relative)
+        if opened is None:
+            raise RestrictedPathError(f"Staged input disappeared: {self.mirror / relative}")
+        descriptor, info = opened
+        os.close(descriptor)
+        self.inputs[relative] = _CachedInput(source, _stage_identity(info))
+
+    def set_aside(self, relative: Path) -> None:
+        """Move ``relative`` out of the mirror without following symlinks."""
+        for key in [key for key in self.inputs if key.is_relative_to(relative)]:
+            del self.inputs[key]
+        if not relative.parts:
+            mirror_fd = os.open(self.mirror, _OPEN_FLAGS | os.O_DIRECTORY)
+            try:
+                names = os.listdir(mirror_fd)
+            finally:
+                os.close(mirror_fd)
+            for name in names:
+                self.set_aside(Path(name))
+            # Undone first, so entries this step adds are cleared before the old ones return.
+            self._replaced.append((relative, None))
+            return
+        # Undo removes the topmost folder this step creates, not only the entry inside it.
+        while (parent_fd := _open_mirror_dir(self.mirror, relative.parent, create=False)) is None:
+            relative = relative.parent
         try:
-            if stat.S_ISREG(after_info.st_mode) and _stage_identity(after_info) == value.stage:
-                verified.append((key, value))
-            else:
-                cached_inputs.pop(key, None)
+            self._backup.mkdir(mode=0o700, exist_ok=True)
+            backup_name: str | None = uuid4().hex
+            backup_fd = os.open(self._backup, _OPEN_FLAGS | os.O_DIRECTORY)
+            try:
+                os.rename(relative.name, backup_name, src_dir_fd=parent_fd, dst_dir_fd=backup_fd)
+            except FileNotFoundError:
+                backup_name = None
+            finally:
+                os.close(backup_fd)
         finally:
-            os.close(cur_fd)
-    return tuple(verified)
+            os.close(parent_fd)
+        self._replaced.append((relative, backup_name))
 
-
-def _verified_dir_cached(
-    mirror: Path,
-    dir_path: Path,
-    cached_inputs: dict[Path, _CachedInput] | None,
-    expect_tree: dict[Path, tuple[int, int, int, int, int] | int],
-) -> tuple[tuple[Path, _CachedInput], ...]:
-    """Return overlapping cached inputs still valid in ``expect_tree`` and in ``mirror``."""
-    if cached_inputs is None:
-        return ()
-    candidates: list[tuple[Path, _CachedInput]] = []
-    for key, value in list(cached_inputs.items()):
-        if not (
-            key == dir_path
-            or key.is_relative_to(dir_path)
-            or dir_path.is_relative_to(key)
-        ):
-            continue
-        if (
-            key != dir_path
-            and key.is_relative_to(dir_path)
-            and expect_tree.get(key.relative_to(dir_path)) == value.stage
-        ):
-            candidates.append((key, value))
-        else:
-            cached_inputs.pop(key, None)
-    return _verified_after_snapshot(mirror, cached_inputs, candidates)
-
-
-def _unlink_in_dir(directory: Path, name: str) -> None:
-    """Remove ``name`` inside pinned ``directory`` without following symlinks."""
-    dir_fd = os.open(directory, _OPEN_FLAGS | os.O_DIRECTORY)
-    try:
-        with suppress(OSError):
-            os.unlink(name, dir_fd=dir_fd)
-    finally:
-        os.close(dir_fd)
-
-
-def _restore_stage_entries(
-    mirror: Path,
-    backup_dir: Path | None,
-    entries: Sequence[_StageRollback],
-    cached_inputs: dict[Path, _CachedInput] | None,
-    *,
-    cached_dirs: set[Path] | None = None,
-    on_corrupt: Callable[[], None] | None = None,
-    preserve_backup: bool = False,
-) -> None:
-    """Restore mirror entries and cached-input metadata, keeping backups intact on failure."""
-    first_error: BaseException | None = None
-    for entry in reversed(entries):
+    def finish(self, *, published: bool) -> None:
+        """Keep a published step's staged files, or restore the mirror it started from."""
         try:
-            if entry.expect_stage is not None:
-                opened = _open_mirror_entry(mirror, entry.relative)
-                if opened is not None:
-                    cur_fd, cur_info = opened
-                    os.close(cur_fd)
-                    if stat.S_ISREG(cur_info.st_mode) and (
-                        _stage_identity(cur_info) == entry.expect_stage
-                    ):
-                        continue
-            if entry.expect_tree is not None and _mirror_dir_matches(
-                mirror, entry.relative, entry.expect_tree,
-            ):
-                continue
-            _pop_overlapping_cached(cached_inputs, entry.relative)
-            _pop_dirs_under(cached_dirs, entry.relative)
-            _remove_staged_relative(mirror, entry.relative)
-            if entry.backup_name is not None and backup_dir is not None:
-                _restore_entry_from_backup(mirror, backup_dir, entry.relative, entry.backup_name)
-                if cached_dirs is not None and entry.saved_dirs:
-                    cached_dirs.update(entry.saved_dirs)
-                if cached_inputs is not None and entry.saved_cached:
-                    _refresh_cached_identities(mirror, cached_inputs, entry.saved_cached)
-        except (RestrictedPathError, OSError) as error:
-            _pop_overlapping_cached(cached_inputs, entry.relative)
-            _pop_dirs_under(cached_dirs, entry.relative)
-            if first_error is None:
-                first_error = error
-    if first_error is not None:
-        if on_corrupt is not None:
-            on_corrupt()
-        raise RestrictedPathError(
-            f"Failed to roll back restricted staging mirror: {first_error}"
-        ) from first_error
-    if backup_dir is not None and not preserve_backup:
-        shutil.rmtree(backup_dir, ignore_errors=True)
+            if published:
+                self._session.inputs = self.inputs
+                self._session.exact = self.exact
+                return
+            for relative, backup_name in reversed(self._replaced):
+                _remove_staged_relative(self.mirror, relative)
+                if backup_name is None:
+                    continue
+                parent_fd = _open_mirror_dir(self.mirror, relative.parent, create=True)
+                assert parent_fd is not None
+                try:
+                    backup_fd = os.open(self._backup, _OPEN_FLAGS | os.O_DIRECTORY)
+                    try:
+                        os.rename(
+                            backup_name, relative.name,
+                            src_dir_fd=backup_fd, dst_dir_fd=parent_fd,
+                        )
+                    finally:
+                        os.close(backup_fd)
+                finally:
+                    os.close(parent_fd)
+        except (OSError, RecursionError) as error:
+            self._session.mark_corrupt()
+            raise RestrictedPathError(
+                f"Failed to roll back restricted staging mirror: {error}"
+            ) from error
+        finally:
+            shutil.rmtree(self._backup, ignore_errors=True)
 
 
 class RestrictedRoot:
@@ -1111,36 +710,21 @@ class RestrictedRoot:
         )
 
     def prepare_session_step(
-        self,
-        arguments: dict[str, JsonValue],
-        workspace: Path,
-        mirror: Path,
-        *,
-        cached_inputs: dict[Path, _CachedInput],
-        exact_history: dict[str, str],
-        cached_dirs: set[Path] | None = None,
+        self, arguments: dict[str, JsonValue], step: _SessionStep, *,
+        max_bytes: int | None = None, max_entries: int = MAX_STAGED_ENTRIES,
         flat_inputs: bool = False,
         publish_gate: Callable[[], AbstractContextManager[object]] | None = None,
-        on_corrupt: Callable[[], None] | None = None,
-        max_bytes: int | None = None,
-        max_entries: int = MAX_STAGED_ENTRIES,
     ) -> RestrictedRequest:
-        """Stage one interactive session step into a persistent workspace mirror."""
+        """Stage one interactive step into its session's persistent mirror."""
         return self._prepare_in_workspace(
             arguments,
-            workspace,
-            mirror,
-            stage_outputs=True,
-            exclusive_outputs=False,
+            step.mirror.parent,
+            step.mirror,
             max_bytes=max_bytes,
             max_entries=max_entries,
             flat_inputs=flat_inputs,
-            cached_inputs=cached_inputs,
-            cached_dirs=cached_dirs,
-            exact_history=exact_history,
-            keep_workspace=True,
             publish_gate=publish_gate,
-            on_corrupt=on_corrupt,
+            step=step,
         )
 
     def _prepare_in_workspace(
@@ -1154,12 +738,8 @@ class RestrictedRoot:
         max_bytes: int | None = None,
         max_entries: int = MAX_STAGED_ENTRIES,
         flat_inputs: bool = False,
-        cached_inputs: dict[Path, _CachedInput] | None = None,
-        cached_dirs: set[Path] | None = None,
-        exact_history: dict[str, str] | None = None,
-        keep_workspace: bool = False,
         publish_gate: Callable[[], AbstractContextManager[object]] | None = None,
-        on_corrupt: Callable[[], None] | None = None,
+        step: _SessionStep | None = None,
     ) -> RestrictedRequest:
         if self._descriptor < 0:
             raise RuntimeError("Restricted root is closed")
@@ -1178,333 +758,7 @@ class RestrictedRoot:
         resolved_occurrences: list[tuple[Path, Path] | None] = [None] * len(occurrences)
         requested_targets: dict[Path, _OutputTarget] = {}
         targets: dict[Path, _OutputTarget] = {}
-        backup_dir = workspace / f".rollback-{uuid4().hex}" if keep_workspace else None
-        prep_rollbacks: list[_StageRollback] = []
-        snapped_paths: set[Path] = set()
-        snapped_dirs: set[Path] = set()
-        snapped_dir_trees: dict[Path, dict[Path, tuple[int, int, int, int, int] | int]] = {}
-        mutated_paths: set[Path] = set()
-        backup_corrupted = False
-
-        def mark_backup_corrupt() -> None:
-            nonlocal backup_corrupted
-            backup_corrupted = True
-            if on_corrupt is not None:
-                on_corrupt()
-
-        def snapshot_retained_dir(dir_path: Path) -> None:
-            if (
-                not keep_workspace
-                or not stage_outputs
-                or backup_dir is None
-                or cached_dirs is None
-                or dir_path not in cached_dirs
-            ):
-                return
-            if any(
-                dir_path == mutated or dir_path.is_relative_to(mutated)
-                for mutated in mutated_paths
-            ):
-                return
-            if any(
-                dir_path == snapped or dir_path.is_relative_to(snapped)
-                for snapped in snapped_dirs
-            ):
-                return
-            try:
-                opened = _open_mirror_entry(mirror, dir_path)
-            except RestrictedPathError:
-                opened = None
-            if opened is None:
-                _pop_dirs_under(cached_dirs, dir_path)
-                return
-            dir_fd, dir_info = opened
-            try:
-                if not stat.S_ISDIR(dir_info.st_mode):
-                    _pop_dirs_under(cached_dirs, dir_path)
-                    return
-                snap_name, expect_tree = _snapshot_staged_dir(
-                    dir_fd, dir_info, backup_dir,
-                )
-            finally:
-                os.close(dir_fd)
-            saved_cached = _verified_dir_cached(mirror, dir_path, cached_inputs, expect_tree)
-            saved_dirs = tuple(
-                entry for entry in cached_dirs
-                if entry == dir_path or entry.is_relative_to(dir_path)
-            )
-            prep_rollbacks.append(
-                _StageRollback(
-                    dir_path,
-                    snap_name,
-                    saved_cached,
-                    saved_dirs=saved_dirs,
-                    expect_tree=expect_tree,
-                )
-            )
-            snapped_dirs.add(dir_path)
-            snapped_dir_trees[dir_path] = expect_tree
-
-        def snapshot_ancestor_dirs(path: Path) -> None:
-            if (
-                not keep_workspace
-                or not stage_outputs
-                or backup_dir is None
-                or not cached_dirs
-            ):
-                return
-            for dir_path in sorted(
-                cached_dirs,
-                key=lambda item: (len(item.parts), item.as_posix()),
-            ):
-                if path != dir_path and path.is_relative_to(dir_path):
-                    snapshot_retained_dir(dir_path)
-
-        def record_mutation(path: Path) -> None:
-            if not keep_workspace:
-                return
-            snapshot_ancestor_dirs(path)
-            overlapping_cached = (
-                [
-                    key for key in cached_inputs
-                    if key == path or key.is_relative_to(path) or path.is_relative_to(key)
-                ]
-                if cached_inputs is not None
-                else []
-            )
-            candidate_dirs = (
-                tuple(
-                    dir_path for dir_path in cached_dirs
-                    if dir_path == path or dir_path.is_relative_to(path)
-                )
-                if cached_dirs is not None
-                else ()
-            )
-            saved: tuple[tuple[Path, _CachedInput], ...] = ()
-            saved_dirs: tuple[Path, ...] = ()
-            if backup_dir is not None and (overlapping_cached or candidate_dirs):
-                try:
-                    opened = _open_mirror_entry(mirror, path)
-                except RestrictedPathError:
-                    _pop_overlapping_cached(cached_inputs, path)
-                    _pop_dirs_under(cached_dirs, path)
-                    backup_name = _backup_staged_entry(
-                        mirror, path, backup_dir, on_corrupt=mark_backup_corrupt,
-                    )
-                else:
-                    if opened is None:
-                        _pop_overlapping_cached(cached_inputs, path)
-                        _pop_dirs_under(cached_dirs, path)
-                        backup_name = None
-                    else:
-                        cur_fd, before_info = opened
-                        if stat.S_ISREG(before_info.st_mode):
-                            try:
-                                backup_name = _snapshot_staged_file(cur_fd, before_info, backup_dir)
-                                after_info = os.fstat(cur_fd)
-                            finally:
-                                os.close(cur_fd)
-                            if cached_inputs is not None:
-                                before_id = _stage_identity(before_info)
-                                after_id = _stage_identity(after_info)
-                                valid: list[tuple[Path, _CachedInput]] = []
-                                for key in overlapping_cached:
-                                    value = cached_inputs.get(key)
-                                    if (
-                                        value is not None
-                                        and key == path
-                                        and before_id == value.stage
-                                        and after_id == value.stage
-                                    ):
-                                        valid.append((key, value))
-                                    else:
-                                        cached_inputs.pop(key, None)
-                                saved = tuple(valid)
-                            _pop_dirs_under(cached_dirs, path)
-                        elif stat.S_ISDIR(before_info.st_mode):
-                            try:
-                                backup_name, expect_tree = _snapshot_staged_dir(
-                                    cur_fd, before_info, backup_dir,
-                                )
-                            finally:
-                                os.close(cur_fd)
-                            saved = _verified_dir_cached(
-                                mirror, path, cached_inputs, expect_tree,
-                            )
-                            saved_dirs = candidate_dirs
-                        else:
-                            os.close(cur_fd)
-                            _pop_overlapping_cached(cached_inputs, path)
-                            _pop_dirs_under(cached_dirs, path)
-                            backup_name = _backup_staged_entry(
-                                mirror, path, backup_dir, on_corrupt=mark_backup_corrupt,
-                            )
-            else:
-                backup_name = (
-                    _backup_staged_entry(
-                        mirror, path, backup_dir, on_corrupt=mark_backup_corrupt,
-                    )
-                    if backup_dir is not None
-                    else None
-                )
-            mutated_paths.add(path)
-            prep_rollbacks.append(
-                _StageRollback(path, backup_name, saved, saved_dirs=saved_dirs)
-            )
-
-        def recover_cached_input(path: Path, cached: _CachedInput) -> None:
-            if cached_inputs is None:
-                return
-            cached_inputs.pop(path, None)
-            if backup_dir is None:
-                mark_backup_corrupt()
-                raise RestrictedPathError(
-                    f"Cannot recover retained input without backup storage: {mirror / path}"
-                )
-            try:
-                src_fd, resolved_src = self._open_relative(path)
-            except (RestrictedPathError, OSError) as error:
-                mark_backup_corrupt()
-                raise RestrictedPathError(
-                    f"Retained staged input changed concurrently and cannot be recovered: {path}"
-                ) from error
-            snap_name: str | None = None
-            try:
-                src_info = os.fstat(src_fd)
-                if (
-                    resolved_src != path
-                    or not stat.S_ISREG(src_info.st_mode)
-                    or _stage_identity(src_info) != cached.source
-                ):
-                    raise RestrictedPathError(
-                        "Retained staged input changed concurrently and cannot be recovered: "
-                        f"{path}"
-                    )
-                snap_name = _snapshot_staged_file(src_fd, src_info, backup_dir)
-                _remove_staged_relative(mirror, path)
-                parent_fd = _open_mirror_dir(mirror, path.parent, create=True)
-                if parent_fd is None:
-                    raise RestrictedPathError(
-                        f"Cannot reopen staging parent for {mirror / path}"
-                    )
-                try:
-                    _snapshot_file_into_dir(src_fd, src_info, parent_fd, path.name)
-                finally:
-                    os.close(parent_fd)
-                after_src = os.fstat(src_fd)
-                if _stage_identity(after_src) != cached.source:
-                    raise RestrictedPathError(
-                        f"Source input changed concurrently during recovery: {self.root / path}"
-                    )
-                opened_new = _open_mirror_entry(mirror, path)
-                if opened_new is None:
-                    raise RestrictedPathError(
-                        f"Recovered staged input disappeared: {mirror / path}"
-                    )
-                new_fd, new_info = opened_new
-                try:
-                    if not stat.S_ISREG(new_info.st_mode):
-                        raise RestrictedPathError(
-                            f"Recovered staged input is not regular: {mirror / path}"
-                        )
-                    recovered = _CachedInput(cached.source, _stage_identity(new_info))
-                finally:
-                    os.close(new_fd)
-                cached_inputs[path] = recovered
-                snapped_paths.add(path)
-                stale_snaps = [
-                    entry for entry in prep_rollbacks
-                    if entry.relative == path and entry.expect_stage is not None
-                ]
-                if stale_snaps:
-                    prep_rollbacks[:] = [
-                        entry for entry in prep_rollbacks
-                        if not (entry.relative == path and entry.expect_stage is not None)
-                    ]
-                    for stale_entry in stale_snaps:
-                        if stale_entry.backup_name is not None:
-                            _unlink_in_dir(backup_dir, stale_entry.backup_name)
-                prep_rollbacks.append(
-                    _StageRollback(
-                        path,
-                        snap_name,
-                        ((path, recovered),),
-                        expect_stage=recovered.stage,
-                    )
-                )
-            except BaseException:
-                if snap_name is not None:
-                    _unlink_in_dir(backup_dir, snap_name)
-                cached_inputs.pop(path, None)
-                mark_backup_corrupt()
-                raise
-            finally:
-                os.close(src_fd)
-
-        def record_cache_hit(
-            path: Path, cached: _CachedInput, stage_fd: int, stage_info: os.stat_result,
-        ) -> None:
-            if not keep_workspace or backup_dir is None:
-                return
-            if path in snapped_paths:
-                try:
-                    same = _stage_identity(os.fstat(stage_fd)) == cached.stage
-                except OSError:
-                    same = False
-                if not same:
-                    recover_cached_input(path, cached)
-                return
-            snap_name = _snapshot_staged_file(stage_fd, stage_info, backup_dir)
-            try:
-                after_info = os.fstat(stage_fd)
-                still_matches = _stage_identity(after_info) == cached.stage
-            except OSError:
-                still_matches = False
-            if not still_matches:
-                _unlink_in_dir(backup_dir, snap_name)
-                recover_cached_input(path, cached)
-                return
-            snapped_paths.add(path)
-            prep_rollbacks.append(
-                _StageRollback(
-                    path,
-                    snap_name,
-                    ((path, cached),),
-                    expect_stage=cached.stage,
-                )
-            )
-
-        def validate_cached_inputs() -> list[Path]:
-            if (
-                not keep_workspace
-                or not stage_outputs
-                or backup_dir is None
-                or not cached_inputs
-            ):
-                return []
-            recovered: list[Path] = []
-            for cached_path, cached_meta in list(cached_inputs.items()):
-                opened = _open_mirror_entry(mirror, cached_path)
-                if opened is None:
-                    recover_cached_input(cached_path, cached_meta)
-                    recovered.append(cached_path)
-                    continue
-                cur_fd, cur_info = opened
-                matches = False
-                try:
-                    matches = (
-                        stat.S_ISREG(cur_info.st_mode)
-                        and _stage_identity(cur_info) == cached_meta.stage
-                    )
-                finally:
-                    os.close(cur_fd)
-                if not matches:
-                    recover_cached_input(cached_path, cached_meta)
-                    recovered.append(cached_path)
-            return recovered
-
         try:
-            validate_cached_inputs()
             # With exclusive_outputs, fail on existing destinations before copying large inputs.
             # Otherwise stage inputs first so an input/output alias retains its contents.
             order = sorted(
@@ -1524,8 +778,7 @@ class RestrictedRoot:
                             mirror,
                             budget,
                             exclusive=exclusive_outputs,
-                            replace_stage=keep_workspace,
-                            on_replace=record_mutation if keep_workspace else None,
+                            step=step,
                         )
                         target = targets.get(candidate.relative)
                         if target is None:
@@ -1534,8 +787,6 @@ class RestrictedRoot:
                         else:
                             candidate.close()
                         requested_targets[relative] = target
-                    _pop_overlapping_cached(cached_inputs, target.relative)
-                    _pop_dirs_under(cached_dirs, target.relative)
                     resolved = target.relative
                     stage = target.stage
                 else:
@@ -1551,121 +802,17 @@ class RestrictedRoot:
                         try:
                             if not stage_outputs:
                                 self._stage_header(mirror, descriptor, resolved)
-                            elif cached_inputs is None:
+                            elif step is None:
                                 self._copy_to_mirror(
                                     descriptor, mirror, resolved, budget, flat=flat_inputs,
                                 )
                             else:
-                                self._stage_cached_input(
-                                    descriptor,
-                                    mirror,
-                                    stage,
-                                    resolved,
-                                    budget,
-                                    cached_inputs,
-                                    cached_dirs=cached_dirs,
-                                    flat=flat_inputs,
-                                    on_replace=record_mutation,
-                                    on_cache_hit=record_cache_hit if keep_workspace else None,
+                                self._stage_session_input(
+                                    descriptor, resolved, budget, step, flat=flat_inputs,
                                 )
                         finally:
                             os.close(descriptor)
                 resolved_occurrences[index] = (resolved, stage)
-
-            if keep_workspace and stage_outputs and backup_dir is not None:
-                if cached_dirs:
-                    for dir_path in sorted(
-                        cached_dirs,
-                        key=lambda path: (len(path.parts), path.as_posix()),
-                    ):
-                        snapshot_retained_dir(dir_path)
-                if cached_inputs:
-                    for cached_path, cached_meta in list(cached_inputs.items()):
-                        if cached_path in snapped_paths:
-                            continue
-                        if any(
-                            cached_path == mutated or cached_path.is_relative_to(mutated)
-                            for mutated in mutated_paths
-                        ):
-                            continue
-                        if any(
-                            cached_path == snapped or cached_path.is_relative_to(snapped)
-                            for snapped in snapped_dirs
-                        ):
-                            continue
-                        try:
-                            opened = _open_mirror_entry(mirror, cached_path)
-                        except RestrictedPathError:
-                            opened = None
-                        if opened is None:
-                            recover_cached_input(cached_path, cached_meta)
-                            continue
-                        cur_fd, cur_info = opened
-                        recover = False
-                        try:
-                            if (
-                                stat.S_ISREG(cur_info.st_mode)
-                                and _stage_identity(cur_info) == cached_meta.stage
-                            ):
-                                record_cache_hit(cached_path, cached_meta, cur_fd, cur_info)
-                            else:
-                                recover = True
-                        finally:
-                            os.close(cur_fd)
-                        if recover:
-                            recover_cached_input(cached_path, cached_meta)
-
-            if keep_workspace and stage_outputs and backup_dir is not None:
-                max_passes = (len(cached_inputs) if cached_inputs else 0) + 2
-                recovered: list[Path] = []
-                for _attempt in range(max_passes):
-                    recovered = validate_cached_inputs()
-                    if not recovered:
-                        break
-                    for dir_path in list(snapped_dirs):
-                        if any(mutated.is_relative_to(dir_path) for mutated in mutated_paths):
-                            continue
-                        if not any(
-                            path == dir_path or path.is_relative_to(dir_path)
-                            for path in recovered
-                        ):
-                            continue
-                        stale_dirs = [
-                            entry for entry in prep_rollbacks
-                            if entry.relative == dir_path and entry.expect_tree is not None
-                        ]
-                        if stale_dirs:
-                            prep_rollbacks[:] = [
-                                entry for entry in prep_rollbacks
-                                if not (
-                                    entry.relative == dir_path
-                                    and entry.expect_tree is not None
-                                )
-                            ]
-                            for stale_dir in stale_dirs:
-                                if stale_dir.backup_name is not None:
-                                    shutil.rmtree(
-                                        backup_dir / stale_dir.backup_name,
-                                        ignore_errors=True,
-                                    )
-                        snapped_dirs.discard(dir_path)
-                        snapped_dir_trees.pop(dir_path, None)
-                        snapshot_retained_dir(dir_path)
-                else:
-                    if recovered:
-                        mark_backup_corrupt()
-                        raise RestrictedPathError(
-                            "Retained staged inputs changed repeatedly during preparation"
-                        )
-                for dir_path, expect_tree in list(snapped_dir_trees.items()):
-                    if any(mutated.is_relative_to(dir_path) for mutated in mutated_paths):
-                        continue
-                    if not _mirror_dir_matches(mirror, dir_path, expect_tree):
-                        mark_backup_corrupt()
-                        raise RestrictedPathError(
-                            "Retained staged directory changed concurrently during preparation: "
-                            f"{mirror / dir_path}"
-                        )
 
             prepared: list[tuple[_Occurrence, Path, Path]] = []
             for index, occurrence in enumerate(occurrences):
@@ -1691,120 +838,42 @@ class RestrictedRoot:
                 return (self.root / resolved).as_posix()
 
             canonical = _map_paths(cast(JsonValue, arguments), canonicalize)
-            if exact_history is not None:
-                previous_exact: dict[str, str] | None = dict(exact_history)
-                exact_history.update(exact)
-                request_exact = dict(exact_history)
-            else:
-                previous_exact = None
-                request_exact = exact
+            if step is not None:
+                exact = step.exact = {**step.exact, **exact}
             return RestrictedRequest(
                 root=self.root,
                 workspace=workspace,
                 workspace_root=mirror,
                 arguments=cast(dict[str, JsonValue], staged),
                 canonical_arguments=cast(dict[str, JsonValue], canonical),
-                exact=request_exact,
+                exact=exact,
                 targets=list(targets.values()),
                 _publish_gate=publish_gate,
-                _keep_workspace=keep_workspace,
-                _backup_dir=backup_dir,
-                _rollbacks=tuple(prep_rollbacks),
-                _cached_inputs=cached_inputs,
-                _cached_dirs=cached_dirs,
-                _exact_history=exact_history,
-                _previous_exact=previous_exact,
-                _on_corrupt=on_corrupt,
+                _step=step,
             )
         except BaseException:
             for target in targets.values():
                 target.close()
-            if keep_workspace:
-                _restore_stage_entries(
-                    mirror,
-                    backup_dir,
-                    prep_rollbacks,
-                    cached_inputs,
-                    cached_dirs=cached_dirs,
-                    on_corrupt=on_corrupt,
-                    preserve_backup=backup_corrupted,
-                )
-            else:
+            if step is None:
                 shutil.rmtree(workspace, ignore_errors=True)
+            else:
+                step.finish(published=False)
             raise
 
-    def _stage_cached_input(
-        self,
-        descriptor: int,
-        mirror: Path,
-        stage: Path,
-        resolved: Path,
-        budget: _CopyBudget,
-        cached_inputs: dict[Path, _CachedInput],
-        *,
-        cached_dirs: set[Path] | None = None,
-        flat: bool = False,
-        on_replace: Callable[[Path], None] | None = None,
-        on_cache_hit: Callable[[Path, _CachedInput, int, os.stat_result], None] | None = None,
+    def _stage_session_input(
+        self, descriptor: int, resolved: Path, budget: _CopyBudget, step: _SessionStep, *,
+        flat: bool,
     ) -> None:
+        """Stage an input unless the session already holds an unchanged copy of the file."""
         info = os.fstat(descriptor)
-        if stat.S_ISREG(info.st_mode):
-            source_id = _stage_identity(info)
-            cached = cached_inputs.get(resolved)
-            if cached is not None and cached.source == source_id and resolved.parts:
-                parent_fd = _open_mirror_dir(mirror, resolved.parent, create=False)
-                if parent_fd is not None:
-                    try:
-                        try:
-                            stage_fd = os.open(resolved.name, _OPEN_FLAGS, dir_fd=parent_fd)
-                        except FileNotFoundError:
-                            stage_fd = -1
-                        except OSError as error:
-                            if error.errno in (errno.ELOOP, errno.ENOTDIR):
-                                raise RestrictedPathError(
-                                    f"Staging mirror contains a symlink or invalid entry: {stage}"
-                                ) from error
-                            raise
-                        if stage_fd >= 0:
-                            try:
-                                stage_info = os.fstat(stage_fd)
-                                if (
-                                    stat.S_ISREG(stage_info.st_mode)
-                                    and _stage_identity(stage_info) == cached.stage
-                                ):
-                                    if budget.remaining_entries <= 0:
-                                        raise RestrictedPathError(
-                                            "Restricted directory exceeds the staging entry limit"
-                                        )
-                                    budget.remaining_entries -= 1
-                                    if on_cache_hit is not None:
-                                        on_cache_hit(resolved, cached, stage_fd, stage_info)
-                                    return
-                            finally:
-                                os.close(stage_fd)
-                    finally:
-                        os.close(parent_fd)
-            if on_replace is not None:
-                on_replace(resolved)
-            _pop_overlapping_cached(cached_inputs, resolved)
-            _pop_dirs_under(cached_dirs, resolved)
-            _remove_staged_relative(mirror, resolved)
-            self._copy_to_mirror(descriptor, mirror, resolved, budget, flat=flat)
-            opened = _open_mirror_entry(mirror, resolved)
-            if opened is None:
-                raise RestrictedPathError(f"Staged input disappeared: {stage}")
-            staged_fd, staged_info = opened
-            os.close(staged_fd)
-            cached_inputs[resolved] = _CachedInput(source_id, _stage_identity(staged_info))
+        regular = stat.S_ISREG(info.st_mode)
+        source = _stage_identity(info)
+        if regular and step.reuses(resolved, source):
             return
-        if on_replace is not None:
-            on_replace(resolved)
-        _pop_overlapping_cached(cached_inputs, resolved)
-        _pop_dirs_under(cached_dirs, resolved)
-        _remove_staged_relative(mirror, resolved)
-        self._copy_to_mirror(descriptor, mirror, resolved, budget, flat=flat)
-        if cached_dirs is not None:
-            cached_dirs.add(resolved)
+        step.set_aside(resolved)
+        self._copy_to_mirror(descriptor, step.mirror, resolved, budget, flat=flat)
+        if regular:
+            step.record_input(resolved, source)
 
     @staticmethod
     def _stage_header(mirror: Path, descriptor: int, resolved: Path) -> None:
@@ -1969,8 +1038,7 @@ class RestrictedRoot:
         budget: _CopyBudget,
         *,
         exclusive: bool = False,
-        replace_stage: bool = False,
-        on_replace: Callable[[Path], None] | None = None,
+        step: _SessionStep | None = None,
     ) -> _OutputTarget:
         if not relative.parts:
             raise RestrictedPathError("The restricted root itself cannot be an output target")
@@ -2000,10 +1068,8 @@ class RestrictedRoot:
                 name = resolved.name
             resolved = resolved_parent / name
             stage = mirror / resolved
-            if on_replace is not None:
-                on_replace(resolved)
-            if replace_stage:
-                _remove_staged_relative(mirror, resolved)
+            if step is not None:
+                step.set_aside(resolved)
             existed = False
             try:
                 source = os.open(name, _OPEN_FLAGS, dir_fd=parent)
@@ -2159,15 +1225,8 @@ class RestrictedRequest:
     targets: list[_OutputTarget]
     _closed: bool = False
     _publish_gate: Callable[[], AbstractContextManager[object]] | None = None
-    _keep_workspace: bool = False
     _published: bool = False
-    _backup_dir: Path | None = None
-    _rollbacks: tuple[_StageRollback, ...] = ()
-    _cached_inputs: dict[Path, _CachedInput] | None = None
-    _cached_dirs: set[Path] | None = None
-    _exact_history: dict[str, str] | None = None
-    _previous_exact: dict[str, str] | None = None
-    _on_corrupt: Callable[[], None] | None = None
+    _step: _SessionStep | None = None
 
     def publish_completed(self, progress: Path) -> None:
         """On interruption publish only checkpointed cases, never the active case."""
@@ -2297,24 +1356,10 @@ class RestrictedRequest:
         self._closed = True
         for target in self.targets:
             target.close()
-        if not self._keep_workspace:
+        if self._step is None:
             shutil.rmtree(self.workspace, ignore_errors=True)
-            return
-        if not self._published:
-            if self._exact_history is not None and self._previous_exact is not None:
-                self._exact_history.clear()
-                self._exact_history.update(self._previous_exact)
-            _restore_stage_entries(
-                self.workspace_root,
-                self._backup_dir,
-                self._rollbacks,
-                self._cached_inputs,
-                cached_dirs=self._cached_dirs,
-                on_corrupt=self._on_corrupt,
-            )
-            return
-        if self._backup_dir is not None:
-            shutil.rmtree(self._backup_dir, ignore_errors=True)
+        else:
+            self._step.finish(published=self._published)
 
     @staticmethod
     def _publish_file_fd(
@@ -2452,9 +1497,8 @@ class RestrictedSessionWorkspace:
 
     workspace: Path
     mirror: Path = field(init=False)
+    inputs: dict[Path, _CachedInput] = field(init=False)
     exact: dict[str, str] = field(init=False)
-    _staged_inputs: dict[Path, _CachedInput] = field(init=False)
-    _staged_dirs: set[Path] = field(init=False)
     _step_lock: threading.Lock = field(init=False)
     _state_lock: threading.Lock = field(init=False)
     _active_steps: int = field(init=False, default=0)
@@ -2466,13 +1510,13 @@ class RestrictedSessionWorkspace:
         self.workspace.mkdir(mode=0o700, exist_ok=True)
         self.mirror = self.workspace / "root"
         self.mirror.mkdir(mode=0o700, exist_ok=True)
+        self.inputs = {}
         self.exact = {}
-        self._staged_inputs = {}
-        self._staged_dirs = set()
         self._step_lock = threading.Lock()
         self._state_lock = threading.Lock()
 
-    def _mark_corrupt(self) -> None:
+    def mark_corrupt(self) -> None:
+        """Refuse later steps after a failed rollback leaves retained inputs uncertain."""
         with self._state_lock:
             self._corrupt = True
 
@@ -2518,17 +1562,8 @@ class RestrictedSessionWorkspace:
                     "Restricted session workspace failed rollback and cannot continue"
                 )
         return root.prepare_session_step(
-            arguments,
-            self.workspace,
-            self.mirror,
-            cached_inputs=self._staged_inputs,
-            cached_dirs=self._staged_dirs,
-            exact_history=self.exact,
-            flat_inputs="input_dir" in arguments,
-            publish_gate=publish_gate,
-            on_corrupt=self._mark_corrupt,
-            max_bytes=max_bytes,
-            max_entries=max_entries,
+            arguments, _SessionStep(self), flat_inputs="input_dir" in arguments,
+            publish_gate=publish_gate, max_bytes=max_bytes, max_entries=max_entries,
         )
 
     def close(self) -> None:
