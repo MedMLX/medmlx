@@ -376,11 +376,7 @@ def _validate_arguments(
     if weights_path is not None:
         _require_nonempty_path("weights_path", weights_path)
 
-    target_model_id = (
-        model_id
-        if model_id is not None
-        else (PRESETS[parsed_preset].default_model if parsed_preset is not None else None)
-    )
+    target_model_id = measurement_model({"preset": parsed_preset, "model_id": model_id}, {})
     if target_model_id is None:
         raise ValueError(
             "Specify preset or model_id to segment an image, or pass mask_path for an existing mask"

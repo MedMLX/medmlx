@@ -63,9 +63,13 @@ def measurement_model(
     case: Mapping[str, JsonValue], preparation: Mapping[str, JsonValue],
 ) -> str | None:
     """Resolve model and preset independently, as in MeasureSession.run."""
-    target = case.get("model_id") or preparation.get("model_id")
+    target = case.get("model_id")
+    if target is None:
+        target = preparation.get("model_id")
     if target is None and case.get("mask_path") is None:
-        preset = case.get("preset") or preparation.get("preset")
+        preset = case.get("preset")
+        if preset is None:
+            preset = preparation.get("preset")
         if isinstance(preset, str) and preset in PRESETS:
             return PRESETS[preset].default_model
     return target if isinstance(target, str) else None
