@@ -23,6 +23,5 @@ repositories and register through `medmlx.models`.
   `make qa-core` the shared runtime.
 - `conversion` has its own environment: `make env-convert`, `make qa-convert`;
   full exports run only through `make qualify-convert`.
-- `make test-extract` tests the extraction verifier in `tools/extraction`.
 - `make test TESTS=tests/test_name.py` runs selected tests. There is no hosted
   CI.

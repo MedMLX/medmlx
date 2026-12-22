@@ -20,7 +20,6 @@ from medmlx.workflows.ct_agent import TOOLS, read_action, tool_choice
 from medmlx.workflows.ct_contracts import Candidate
 from medmlx.workflows.ct_geometry import (
     Scan,
-    display_plane,
     ground_candidates,
     prepare_scan,
     read_nifti,
@@ -132,9 +131,6 @@ def test_detector_prompt_and_mask_roundtrip_in_physical_space(
     assert measurement.voxel_count == 18
     assert measurement.volume_mm3 == pytest.approx(432.0, rel=1e-6)
     np.testing.assert_allclose(measurement.centroid_ras_mm, [-44, -57.5, -84], atol=3e-6)
-    plane = display_plane(labels, 2, 4)
-    assert plane[13 - 1 - 7, 11 - 1 - 2] == 1
-    assert plane[7, 2] == 0  # An unflipped overlay would select the opposite side.
 
 
 def test_candidate_identity_survives_sorting_and_filtering(tmp_path: Path) -> None:
@@ -363,7 +359,6 @@ def providers(
 def run_fixture(tmp_path: Path, *, max_steps: int = 8) -> dict[str, object]:
     data = np.linspace(-1000.0, 100.0, 11 * 13 * 9, dtype=np.float32).reshape(11, 13, 9)
     source, _ = image_fixture(tmp_path, "lps", data=data)
-    source = source.rename(tmp_path / "ct<review>.nii.gz")
     return run(
         image_path=source,
         reason_weights_path=tmp_path,
@@ -409,14 +404,12 @@ def test_workflow_rejects_bad_actions_and_persists_grounded_results(
     assert sum(event["event"] == "request_rejected" for event in events) == 2
     outputs = cast(dict[str, str], result["outputs"])
     report = Path(outputs["report"]).read_text()
-    page = Path(outputs["review"]).read_text()
+    assert set(outputs) == {"report", "run"}
     assert "candidate-001" in report
     assert "18 voxels" in report and "432.00 mm³" in report and "9.38 mm" in report
     assert "candidate-002" in report and "not segmented" in report
     assert "human review" in report.casefold()
-    assert "432.00 mm³" in page and "18 voxels" in page
-    assert UNRELATED_MODEL_REPORT not in report and UNRELATED_MODEL_REPORT not in page
-    assert "ct&lt;review&gt;.nii.gz" in page and "ct<review>.nii.gz" not in page
+    assert UNRELATED_MODEL_REPORT not in report
     assert (tmp_path / "out/candidate-001/mask.nii.gz").is_file()
     assert not (tmp_path / "escape").exists()
     # Every decision shares one session, released at the end.
@@ -437,11 +430,10 @@ def test_workflow_reports_no_candidates_without_ruling_out_disease(
     assert details["candidates"] == [] and details["measurements"] == []
     outputs = cast(dict[str, str], result["outputs"])
     report = Path(outputs["report"]).read_text()
-    page = Path(outputs["review"]).read_text()
     assert "score cutoff: 0.25" in report.casefold()
     assert "no candidates were offered" in report.casefold()
-    assert "does not rule out disease" in report and "does not rule out disease" in page
-    assert UNRELATED_MODEL_REPORT not in report and UNRELATED_MODEL_REPORT not in page
+    assert "does not rule out disease" in report
+    assert UNRELATED_MODEL_REPORT not in report
 
 
 def test_invalid_workflow_measurement_does_not_publish_completed_report(
@@ -457,7 +449,7 @@ def test_invalid_workflow_measurement_does_not_publish_completed_report(
     output = tmp_path / "out"
     record = json.loads((output / "run.json").read_text())
     assert record["status"] == "incomplete"
-    assert not (output / "report.txt").exists() and not (output / "review.html").exists()
+    assert not (output / "report.txt").exists()
     assert [session.closed for session in sessions] == [True]
 
 
@@ -514,7 +506,7 @@ def test_exhausted_decisions_leave_an_incomplete_trace(
         run_fixture(tmp_path, max_steps=3)
     record = json.loads((tmp_path / "out/run.json").read_text())
     assert record["status"] == "incomplete"
-    assert not (tmp_path / "out/review.html").exists()
+    assert not (tmp_path / "out/report.txt").exists()
     assert [session.closed for session in sessions] == [True]
 
 

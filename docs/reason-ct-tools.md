@@ -1,8 +1,8 @@
 # Review CT nodules with Reason-CT
 
 `reason-ct-tools` combines Reason-CT, lung-nodule detection and MedSAM2
-segmentation. Give it a chest CT to get an interactive review page, masks and
-measurements.
+segmentation. Give it a chest CT to get masks, measurements and a text
+report.
 
 ## Run
 
@@ -33,7 +33,7 @@ Save this as `arguments.json`, with paths relative to your working directory:
 ```sh
 .venv/bin/medmlx check reason-ct-tools --arguments arguments.json
 .venv/bin/medmlx run reason-ct-tools --arguments arguments.json
-open outputs/nodule-review/review.html
+cat outputs/nodule-review/report.txt
 ```
 
 Use a new output directory for each run. The same model ID and arguments work
@@ -45,7 +45,7 @@ with Python `medmlx.run` and MCP `run_model`. Poll MCP jobs with `get_job`.
 2. Reason-CT chooses which returned candidates to segment with MedSAM2.
 3. After one segmentation, it can finish or continue up to `max_segments`.
    It finishes immediately if no candidate passes the cutoff.
-4. MedMLX writes the tool results to the report and review page.
+4. MedMLX writes the tool results to the report.
 
 The controller requires detection first and at least one segmentation when
 candidates exist. `max_segments` sets an upper limit. Tool calls are constrained
@@ -79,11 +79,11 @@ the affine in millimeters, including anisotropy and shear.
 
 ## Results
 
-`review.html` shows CT slices, masks, detector scores and measurements, with
-slice browsing and NIfTI downloads. It works offline. `report.txt` lists the
-candidate IDs, scores and source-grid mask measurements. No candidates offered
-at the configured cutoff does not rule out disease. Detections and masks
-require human review. `run.json` records the steps, grids, resampling and tool
+`report.txt` lists the candidate IDs, detector scores and source-grid mask
+measurements. Each segmented candidate's mask is in
+`<candidate-id>/mask.nii.gz`; open it over the CT in any NIfTI viewer. No
+candidates offered at the configured cutoff does not rule out disease.
+Detections and masks require human review. `run.json` records the steps, grids, resampling and tool
 conversation. Provider failures stop the run and leave partial results. After
 cancellation, check the job state: `run.json` may still show the interrupted
 step as running.

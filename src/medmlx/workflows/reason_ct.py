@@ -28,7 +28,7 @@ MODEL: ModelDeclaration = {
     "readiness": "medmlx.workflows.reason_ct:readiness",
     "weights_from": WEIGHTS,
     "validate_arguments": "medmlx.workflows.reason_ct:validate_arguments",
-    "summary": "Reason-CT calls nodule detection and MedSAM2; source-grid masks and review HTML.",
+    "summary": "Reason-CT calls nodule detection and MedSAM2; source-grid masks and a text report.",
     "example_arguments": {
         "image_path": "chest_ct.nii.gz",
         "output_dir": "reason-ct-tools",
@@ -46,7 +46,6 @@ def readiness() -> dict[str, object]:
             "medsam2_mlx",
             "nibabel",
             "scipy",
-            "PIL",
             "pydantic",
             "llguidance",
         )
@@ -129,12 +128,12 @@ def run(
             requests also consume a step.
         max_new_tokens: Token limit per model response, from 64 to 8192.
         padding_mm: Extend the detector box's z interval by 0 to 30 mm for tracking.
-        hu_window: Explicit lower/upper HU bounds shared by MedSAM2 and the viewer.
+        hu_window: Explicit lower/upper HU bounds for MedSAM2.
         assume_mm: Explicitly interpret unknown NIfTI spatial units as millimeters.
 
     Returns:
-        Output paths for ``review.html``, ``report.txt`` and ``run.json``. The
-        report summarizes detections and mask measurements, not model prose.
+        Output paths for ``report.txt`` and ``run.json``. The report
+        summarizes detections and mask measurements, not model prose.
         The run record contains actions, tool results and source geometry. Each
         segmented candidate has a binary NIfTI mask on the original grid.
 

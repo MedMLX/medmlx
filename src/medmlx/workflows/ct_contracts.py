@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 
 
 def checked_window(hu_window: Sequence[float]) -> np.ndarray[tuple[int], np.dtype[np.float64]]:
-    """Check display and propagation bounds before loading any model."""
+    """Check propagation bounds before loading any model."""
     window = np.asarray(hu_window, dtype=np.float64)
     if window.shape != (2,) or not np.isfinite(window).all() or window[0] >= window[1]:
         raise ValueError("hu_window must contain finite increasing lower/upper HU bounds")
@@ -37,8 +37,6 @@ class ResourceLimits:
     detector_document_bytes: int = 1024**2
     detector_rows: int = 1000
     candidate_slices: int = 256
-    review_slices: int = 512
-    review_html_bytes: int = 64 * 1024**2
 
 
 RESOURCE_LIMITS = ResourceLimits()

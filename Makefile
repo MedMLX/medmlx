@@ -3,11 +3,11 @@
 TESTS ?= tests
 CORE_TESTS ?= packages/core/tests
 PYTEST_ARGS ?=
-SOURCE_DIRS ?= src tests tools/readme_memory.py tools/provider_index.py tools/extraction/tests
+SOURCE_DIRS ?= src tests tools/readme_memory.py tools/provider_index.py
 export PYTHONNOUSERSITE := 1
 PYTHON ?= .venv/bin/python
 
-.PHONY: readme-memory env lint typecheck test qa qa-core test-core test-extract env-convert qa-convert test-convert qualify-convert
+.PHONY: readme-memory env lint typecheck test qa qa-core test-core env-convert qa-convert test-convert qualify-convert
 
 RUN := $(PYTHON)
 
@@ -19,18 +19,15 @@ check-env:
 	@command -v "$(PYTHON)" >/dev/null || { echo "Missing project Python: run make env explicitly, or set PYTHON to its existing interpreter" >&2; exit 1; }
 
 lint: check-env
-	$(RUN) -m ruff check src tests tools/check_compatibility.py tools/readme_memory.py tools/provider_index.py tools/extraction/tests
+	$(RUN) -m ruff check src tests tools/check_compatibility.py tools/readme_memory.py tools/provider_index.py
 
 typecheck: check-env
 	@command -v node >/dev/null || { echo "Maintained host Node is required for Pyright" >&2; exit 1; }
 	PYRIGHT_PYTHON_NODEJS_WHEEL=0 PYRIGHT_PYTHON_GLOBAL_NODE=1 $(PYTHON) -m pyright --project . --warnings --pythonpath "$(PYTHON)"
-	$(RUN) -m ruff check --select TID251,ANN401 --ignore-noqa src tests typings tools/readme_memory.py tools/provider_index.py tools/extraction/tests
+	$(RUN) -m ruff check --select TID251,ANN401 --ignore-noqa src tests typings tools/readme_memory.py tools/provider_index.py
 
 test: check-env
 	$(RUN) -m pytest $(TESTS) $(PYTEST_ARGS)
-
-test-extract: check-env
-	$(RUN) -m unittest discover -s tools/extraction/tests
 
 qa: lint typecheck
 

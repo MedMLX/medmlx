@@ -27,7 +27,6 @@ from medmlx.workflows.ct_contracts import (
     checked_window,
 )
 from medmlx.workflows.ct_geometry import ground_candidates, prepare_scan, restore_mask
-from medmlx.workflows.ct_viewer import write_review, write_tool_report
 
 TOOLS: list[dict[str, JsonValue]] = [
     {
@@ -136,6 +135,42 @@ def _write_record(path: Path, record: dict[str, JsonValue]) -> None:
     write_atomic(path, lambda temporary: temporary.write_text(payload, encoding="utf-8"))
 
 
+def _write_report(
+    candidates: list[Candidate],
+    measurements: list[Measurement],
+    output: Path,
+    *,
+    score_threshold: float,
+) -> Path:
+    """Publish the workflow's actual detections and mask measurements, not model prose."""
+    lines = [
+        "CT nodule candidate detection and segmentation",
+        f"Detector score cutoff: {score_threshold}. "
+        f"Candidates offered: {len(candidates)}. Segmented: {len(measurements)}.",
+        "",
+    ]
+    measured = {m.candidate_id: m for m in measurements}
+    for candidate in candidates:
+        measurement = measured.get(candidate.candidate_id)
+        prefix = f"{candidate.candidate_id} (detector score {candidate.score:.3f})"
+        if measurement is None:
+            lines.append(f"{prefix}: not segmented.")
+        else:
+            lines.append(
+                f"{prefix}: {measurement.voxel_count} voxels; "
+                f"mask volume {measurement.volume_mm3:.2f} mm³; "
+                f"volume-equivalent diameter {measurement.equivalent_sphere_diameter_mm:.2f} mm."
+            )
+    if not candidates:
+        lines.append(
+            "No candidates were offered for segmentation. This does not rule out disease."
+        )
+    lines.extend(("", "Requires human review. Candidate detections and masks are not a diagnosis."))
+    path = output / "report.txt"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
 def execute(
     *,
     image_path: Path,
@@ -212,7 +247,6 @@ def execute(
     }
     segment_calls: list[JsonValue] = []
     record: dict[str, JsonValue] = {
-        "schema": "medmlx.reason_ct_tools.v1",
         "status": "running",
         "provenance": provenance.workflow(
             calls, provenance.parameters(limits.model_dump(mode="json")),
@@ -414,27 +448,17 @@ def execute(
                 record["candidates"] = [
                     cast(dict[str, JsonValue], c.model_dump()) for c in candidates
                 ]
-                viewer = write_review(
-                    scan,
-                    candidates,
-                    measurements,
-                    output_dir,
-                    (float(window[0]), float(window[1])),
-                    score_threshold=limits.score_threshold,
-                )
-                report_path = write_tool_report(
+                report_path = _write_report(
                     candidates, measurements, output_dir, score_threshold=limits.score_threshold,
                 )
                 record["status"] = "completed"
                 events.append({"step": step + 1, "event": "finished"})
                 return {
                     "outputs": {
-                        "review": str(viewer),
                         "report": str(report_path),
                         "run": str(journal),
                     },
                     "artifacts": {
-                        "review": artifact(kind="preview", coordinate_space="not_applicable"),
                         "report": artifact(kind="report", coordinate_space="not_applicable"),
                         "run": artifact(kind="report", coordinate_space="not_applicable"),
                     },

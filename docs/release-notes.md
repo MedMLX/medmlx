@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Reason-CT review page removed.** `reason-ct-tools` no longer writes `review.html` or returns a `review` output. It still writes `report.txt`, `run.json` and one source-grid mask per segmented candidate; open the masks over the CT in any NIfTI viewer.
 - **Size limits follow the Mac's memory.** NIfTI, DICOM, mask QC, previews, DICOM SEG export and the Reason-CT workflow used to reject inputs over fixed ceilings: 1 GiB decoded, 256 million voxels, 4096 DICOM files, 256 series, 2048 voxels or 2 m per CT axis, and a 4x resampling limit. They now share the `medmlx_core` memory budget, which is half of physical memory unless `MEDMLX_MAX_VOLUME_BYTES` sets it. Large whole-body CTs that the runtimes stream are no longer refused before inference. Checks for malformed files are unchanged.
 - **Preflight matches the run.** `check_run` and MCP `check_run` now admit NIfTI inputs with the same header checks as the runtimes' reader, so an input reported ready is not rejected when the run reads it.
 - **DICOM folders.** An unrelated large file in a DICOM folder no longer blocks conversion of a series in it. Folders are no longer limited to 4096 entries or 256 series.

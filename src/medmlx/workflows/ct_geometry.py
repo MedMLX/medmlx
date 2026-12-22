@@ -289,13 +289,3 @@ def restore_mask(scan: Scan, candidate: Candidate, mask_path: Path, output: Path
         centroid_ras_mm=[float(value) for value in centroid],
         mask_path=str(output.resolve()),
     )
-
-
-def display_plane[T: np.generic](values: NDArray[T], axis: int, index: int) -> NDArray[T]:
-    """Use one radiological display transform for both CT and mask.
-
-    RAS arrays display R at left in axial/coronal views, A at left in sagittal
-    views, and A/S at the top respectively. Pixel aspect is handled by the viewer.
-    """
-    # Basic indexing keeps this a view even for Fortran-ordered NIfTI data.
-    return np.moveaxis(values, axis, 0)[index].T[::-1, ::-1]

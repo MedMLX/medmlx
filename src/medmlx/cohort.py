@@ -105,22 +105,15 @@ def run(
     resume: bool = False, retry_failed: bool = False, restricted: bool = False,
 ) -> Row:
     """Run bounded batches with one admission claim and globally ordered case results."""
-    if not cases or not 1 <= batch_size <= MAX_COHORT_BATCH_SIZE:
-        raise ValueError(f"Supply cases and a batch size between 1 and {MAX_COHORT_BATCH_SIZE}")
     directory = _destination(output_checkpoint_dir, restricted)
     table = _destination(output_csv_path, restricted)
     ids = [str(case.get("case_id", i)) for i, case in enumerate(cases)]
-    # Validate per-case signatures before touching checkpoints or loading weights.
+    # The launcher has bound every case. DICOM acquisitions are checked only here.
     inferred_sig = operation_signature(prepare, operation)
     inferred_params = None if inferred_sig is None else inferred_sig.parameters
     inputs = [case_arguments(case, inferred_params) for case in cases]
-    for index, case in enumerate(inputs):
+    for case in inputs:
         runner_case, case_uid = extract_series_uid(case, declared_params=inferred_params)
-        if inferred_sig is not None:
-            try:
-                inferred_sig.bind(**runner_case)
-            except TypeError as error:
-                raise ValueError(f"Invalid arguments for case {index}: {error}") from error
         validate_case_acquisitions(model_id, runner_case, preparation, series_uid=case_uid)
     validate_destinations(inputs, preparation, directory, table)
     replace = check_table(table, directory, resume) if table else False

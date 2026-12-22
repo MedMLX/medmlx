@@ -323,7 +323,6 @@ def publish_measurements(
          "intensity_channel": mask.intensity_channel, "seg_channel": mask.seg_channel},
     )
     document: dict[str, object] = {
-        "schema_version": 1,
         "provenance": history,
         "case_id": case_id,
         "source": {
