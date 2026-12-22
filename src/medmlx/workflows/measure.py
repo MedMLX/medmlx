@@ -14,7 +14,7 @@ from typing import Literal, cast
 
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
-from medmlx_core.outputs import Artifact, artifact, validate_outputs
+from medmlx_core.outputs import artifact, validate_outputs
 
 from medmlx import outputs, provenance, registry
 from medmlx._worker_memory import run_provider
@@ -23,7 +23,7 @@ from medmlx.composition import capture_volumes
 from medmlx.payloads import JsonValue
 from medmlx.workflows.measure_presets import PRESETS, measurement_model
 from medmlx.workflows.measure_presets import MeasurePreset as MeasurePreset
-from medmlx.workflows.measure_reports import publish_measurements
+from medmlx.workflows.measure_reports import MaskOutput, publish_measurements
 
 type SegmentationMode = Literal["standard", "fast", "coarse"]
 
@@ -401,19 +401,6 @@ def _validate_arguments(
     return options, call
 
 
-@dataclass(frozen=True)
-class _MaskOutput:
-    """A segmentation mask with channels for intensity sampling and DICOM SEG."""
-
-    mask_path: Path
-    artifact: Artifact
-    label_names: dict[int, str]
-    registered_role: str | None
-    ref_image: Path | None
-    intensity_channel: str | None
-    seg_channel: str | None
-
-
 def _extract_mask_output(
     seg_result: object,
     spec: registry.ModelSpec,
@@ -421,7 +408,7 @@ def _extract_mask_output(
     image_paths: Mapping[str, str | Path] | None,
     *, overrides: Mapping[int, str] | None = None,
     intensity_channel: str | None = None, seg_channel: str | None = None,
-) -> _MaskOutput:
+) -> MaskOutput:
     if not isinstance(seg_result, Mapping):
         raise ModelExecutionError(f"{spec.id} did not return a result mapping")
     paths, artifacts = validate_outputs(cast(Mapping[str, object], seg_result))
@@ -472,7 +459,9 @@ def _extract_mask_output(
         ]
 
     registered_role: str | None = None
-    ref_image: Path | None = None
+    ref_image = Path(image_path).expanduser() if image_path is not None else None
+    source_image = ref_image
+    seg_image = None
     grid = mask_artifact.get("grid_of")
     if image_paths:
         channel = None
@@ -490,32 +479,33 @@ def _extract_mask_output(
         seg_channel = seg_channel or channel
         if (
             not intensity_channel or intensity_channel not in image_paths
-            or seg_channel not in image_paths
+            or not seg_channel or seg_channel not in image_paths
         ):
             raise InvalidInputError(
                 "A shared grid does not select a series. Specify intensity_channel and seg_channel"
             )
         ref_image = Path(image_paths[intensity_channel]).expanduser()
+        seg_image = Path(image_paths[seg_channel])
         mask_artifact = mask_artifact.copy()
         mask_artifact["grid_of"] = f"image_paths.{seg_channel}"
-    elif image_path is not None:
-        ref_image = Path(image_path).expanduser()
-        if not grid:
-            registered = [
-                name for name, entry in artifacts.items()
-                if entry["kind"] == "registered_image" and not entry.get("grid_of")
-            ]
-            if len(registered) > 1:
-                raise InvalidInputError("Multiple registered images for the measurement mask")
-            if registered:
-                registered_role = registered[0]
-                ref_image = Path(paths[registered_role]).expanduser()
-    return _MaskOutput(
+    elif image_path is not None and not grid:
+        registered = [
+            name for name, entry in artifacts.items()
+            if entry["kind"] == "registered_image" and not entry.get("grid_of")
+        ]
+        if len(registered) > 1:
+            raise InvalidInputError("Multiple registered images for the measurement mask")
+        if registered:
+            registered_role = registered[0]
+            ref_image = Path(paths[registered_role]).expanduser()
+    return MaskOutput(
         mask_path=mask_path,
         artifact=mask_artifact,
         label_names=label_names,
         registered_role=registered_role,
         ref_image=ref_image,
+        source_image=source_image,
+        seg_image=seg_image,
         intensity_channel=intensity_channel,
         seg_channel=seg_channel,
     )
@@ -555,62 +545,44 @@ def _execute(
     with TemporaryDirectory(dir=destination.parent, prefix=".measure-") as temporary:
         stage = Path(temporary).resolve() / "results"
         stage.mkdir()
+        providers: dict[str, JsonValue] = {}
 
         if mask_path is not None:
-            resolved_mask = Path(mask_path).expanduser()
-            resolved_image = None if image_path is None else Path(image_path).expanduser()
-            label_names: dict[int, str] = {}
-            if model_id is not None:
-                label_names.update(registry.get_model(model_id).label_names())
+            label_names = registry.get_model(model_id).label_names() if model_id else {}
             label_names.update(options.labels)
-            return publish_measurements(
-                stage=stage,
-                destination=destination,
-                case_id=identifier,
-                preset=options.preset,
-                model_id=model_id,
-                mask_path=resolved_mask,
-                image_path=resolved_image,
+            mask = MaskOutput(
+                mask_path=Path(mask_path).expanduser(),
+                ref_image=Path(image_path).expanduser() if image_path is not None else None,
                 label_names=label_names,
-                segmented_mask=None,
-                psa=options.psa,
-                height_cm=options.height_cm,
-                per_component=args.per_component,
-                preview=args.preview,
             )
+            volumes = None
+        else:
+            assert call is not None
+            spec = call.spec
+            model_id = spec.id
+            bound_args = {**call.arguments, "output_dir": str(stage / "_seg")}
+            runner = load() if load else registry.resolve(spec.run)
+            with capture_volumes(spec) as volumes:
+                seg_result = run_provider(spec.id, runner, bound_args)
 
-        assert call is not None
-        spec = call.spec
-        bound_args = {**call.arguments, "output_dir": str(stage / "_seg")}
-        runner = load() if load else registry.resolve(spec.run)
-        with capture_volumes(spec) as volumes:
-            seg_result = run_provider(spec.id, runner, bound_args)
-
-        mask = _extract_mask_output(
-            seg_result, spec, image_path, image_paths, overrides=options.labels,
-            intensity_channel=args.intensity_channel, seg_channel=args.seg_channel,
-        )
-        source_image = Path(image_path).expanduser() if image_path is not None else mask.ref_image
-        seg_channel = mask.seg_channel
+            mask = _extract_mask_output(
+                seg_result, spec, image_path, image_paths, overrides=options.labels,
+                intensity_channel=args.intensity_channel, seg_channel=args.seg_channel,
+            )
+            providers[spec.id] = provenance.provider(
+                spec.package, spec.version,
+                provenance.parameters(call.effective),
+                weights_path=args.weights_path, result=seg_result,
+            )
 
         return publish_measurements(
             stage=stage,
             destination=destination,
             case_id=identifier,
             preset=options.preset,
-            model_id=spec.id,
-            mask_path=mask.mask_path,
-            image_path=mask.ref_image,
-            source_image=source_image, registered_role=mask.registered_role,
-            intensity_channel=mask.intensity_channel, seg_channel=seg_channel,
-            seg_image=Path(image_paths[seg_channel]) if image_paths and seg_channel else None,
-            label_names=mask.label_names,
-            segmented_mask=(mask.mask_path, mask.artifact),
-            providers={spec.id: provenance.provider(
-                spec.package, spec.version,
-                provenance.parameters(call.effective),
-                weights_path=args.weights_path, result=seg_result,
-            )},
+            model_id=model_id,
+            mask=mask,
+            providers=providers,
             volumes=volumes,
             psa=options.psa,
             height_cm=options.height_cm,

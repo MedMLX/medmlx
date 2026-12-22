@@ -6,6 +6,7 @@ import csv
 import json
 import shutil
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -229,6 +230,25 @@ def _source_path(path: Path) -> str:
     return (resolved.relative_to(root) if resolved.is_relative_to(root) else resolved).as_posix()
 
 
+@dataclass(frozen=True, kw_only=True)
+class MaskOutput:
+    """A supplied or generated mask and its image references.
+
+    Only generated masks have an artifact to publish. A registered image can
+    supply intensities while the report retains the original source image.
+    """
+
+    mask_path: Path
+    ref_image: Path | None
+    label_names: Mapping[int, str]
+    artifact: Artifact | None = None
+    source_image: Path | None = None
+    registered_role: str | None = None
+    intensity_channel: str | None = None
+    seg_channel: str | None = None
+    seg_image: Path | None = None
+
+
 def publish_measurements(
     *,
     stage: Path,
@@ -236,16 +256,8 @@ def publish_measurements(
     case_id: str,
     preset: MeasurePreset | None,
     model_id: str | None,
-    mask_path: Path,
-    image_path: Path | None,
-    label_names: Mapping[int, str],
-    segmented_mask: tuple[Path, Artifact] | None,
-    source_image: Path | None = None,
-    registered_role: str | None = None,
-    intensity_channel: str | None = None,
-    seg_channel: str | None = None,
-    seg_image: Path | None = None,
-    providers: dict[str, JsonValue] | None = None,
+    mask: MaskOutput,
+    providers: dict[str, JsonValue],
     volumes: Mapping[Path, nibabel.Nifti1Image] | None = None,
     psa: float | None,
     height_cm: float | None,
@@ -254,7 +266,9 @@ def publish_measurements(
 ) -> dict[str, object]:
     from medmlx.workflows.measure_geometry import load_canonical_volumes, measure_structures
 
-    loaded = load_canonical_volumes(mask_path, image_path=image_path, volumes=volumes)
+    mask_path = mask.mask_path
+    label_names = mask.label_names
+    loaded = load_canonical_volumes(mask_path, image_path=mask.ref_image, volumes=volumes)
     if model_id and model_id.startswith("nnunet-") and label_names:
         unknown = [value for value, _ in loaded.counts if value and value not in label_names]
         if unknown:
@@ -272,22 +286,23 @@ def publish_measurements(
     stage_paths: dict[str, Path] = {}
     artifacts: dict[str, Artifact] = {}
 
-    if segmented_mask is not None:
-        src_mask, mask_artifact = segmented_mask
-        suffix = ".nii.gz" if src_mask.name.lower().endswith(".nii.gz") else src_mask.suffix
+    if mask.artifact is not None:
+        mode = "segment_and_measure"
+        suffix = ".nii.gz" if mask_path.name.lower().endswith(".nii.gz") else mask_path.suffix
         staged_mask = stage / f"mask{suffix}"
-        if src_mask.resolve().is_relative_to(stage.resolve()):
-            src_mask.rename(staged_mask)
+        if mask_path.resolve().is_relative_to(stage.resolve()):
+            mask_path.rename(staged_mask)
         else:
-            shutil.copy2(src_mask, staged_mask)
+            shutil.copy2(mask_path, staged_mask)
         seg_dir = stage / "_seg"
         if seg_dir.exists():
             shutil.rmtree(seg_dir)
         stage_paths["mask"] = staged_mask
-        artifacts["mask"] = mask_artifact
+        artifacts["mask"] = mask.artifact
         effective_mask = staged_mask
         published_mask_path = _source_path(destination / staged_mask.name)
     else:
+        mode = "mask_only"
         effective_mask = mask_path
         published_mask_path = _source_path(mask_path)
 
@@ -295,32 +310,32 @@ def publish_measurements(
     csv_path = stage / "measurements.csv"
     report_path = stage / "report.txt"
 
-    original = source_image or image_path
+    original = mask.source_image or mask.ref_image
     recorded_image = dicom_run.active_dicom_source(original) or original
     history = provenance.workflow(
-        providers or {},
+        providers,
         provenance.parameters({
             "preset": preset, "labels": label_names, "per_component": per_component,
             "preview": preview, "psa": psa, "height_cm": height_cm,
         }),
         {"orientation": "closest canonical RAS", "affine_mm": loaded.affine_mm.tolist(),
-         "resampled": registered_role is not None, "registered_image": registered_role,
-         "intensity_channel": intensity_channel, "seg_channel": seg_channel},
+         "resampled": mask.registered_role is not None, "registered_image": mask.registered_role,
+         "intensity_channel": mask.intensity_channel, "seg_channel": mask.seg_channel},
     )
     document: dict[str, object] = {
         "schema_version": 1,
         "provenance": history,
         "case_id": case_id,
         "source": {
-            "mode": "segment_and_measure" if segmented_mask is not None else "mask_only",
+            "mode": mode,
             "preset": preset,
             "model_id": model_id,
             "mask_path": published_mask_path,
             "image_path": None if recorded_image is None else _source_path(recorded_image),
             "series_uid": dicom_run.active_series_uid(original),
-            "seg_series_uid": dicom_run.active_series_uid(seg_image or original),
-            "intensity_channel": intensity_channel, "seg_channel": seg_channel,
-            "registered_image": registered_role,
+            "seg_series_uid": dicom_run.active_series_uid(mask.seg_image or original),
+            "intensity_channel": mask.intensity_channel, "seg_channel": mask.seg_channel,
+            "registered_image": mask.registered_role,
         },
         "geometry": loaded.geometry,
         "structures": structures,
@@ -345,7 +360,7 @@ def publish_measurements(
         png = measurement_preview(
             effective_mask, loaded.mask_image, loaded.mask_data, loaded.scan_data,
             label_names or None,
-            "outputs" if segmented_mask is not None else (
+            "outputs" if mask.artifact is not None else (
                 "declaration" if model_id is not None and label_names else None
             ),
             _select_preview_window(preset, loaded),
@@ -365,7 +380,7 @@ def publish_measurements(
     details: dict[str, object] = {
         "provenance": history,
         "case_id": case_id,
-        "mode": "segment_and_measure" if segmented_mask is not None else "mask_only",
+        "mode": mode,
         "preset": preset,
         "model_id": model_id,
         "structure_count": len(structures),
