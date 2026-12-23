@@ -19,6 +19,7 @@ Volume size limits now come from the Mac's memory instead of fixed ceilings, so 
 - **Old weight caches.** Weights left in the older top-level cache folder are no longer copied into the current layout, so those models download once more. The old files stay where they are and can be deleted.
 - **Malformed-file checks are unchanged.** The 32767 voxels per axis limit, the 16 MiB header limit and the 2048:1 gzip ratio limit still apply.
 - **Error text.** Size rejections now read `<role> decoded volume requires N bytes (...); the memory budget is ...`, so callers matching the old `voxels; limit is` text need updating.
+- **Chunked slabs return labels only.** `MlxSlabAccumulator` now requires `label_ids` with `channel_chunk_size`, and its `workspace` argument is gone. No MedMLX runtime used either option for scores.
 
 ## 0.3.9
 

@@ -12,9 +12,9 @@ receive host arrays. Both paths require an available MLX Metal runtime.
 
 from __future__ import annotations
 
-from collections.abc import Buffer, Callable, Generator, Iterator, Sequence
+from collections.abc import Buffer, Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing, nullcontext
+from contextlib import nullcontext, suppress
 from itertools import islice, product
 from math import prod
 from typing import Literal, NamedTuple, cast, overload
@@ -23,7 +23,12 @@ import mlx.core as mx
 import numpy as np
 from numpy.typing import DTypeLike, NDArray
 
-from medmlx_core._mlx_slab import INVALID_LABEL, MlxSlabAccumulator, reduce_label_slab
+from medmlx_core._mlx_slab import (
+    INVALID_LABEL,
+    MlxSlabAccumulator,
+    axis_coverage,
+    reduce_label_slab,
+)
 from medmlx_core.runtime import import_mlx
 from medmlx_core.typing import HostArray, MlxRuntime
 from medmlx_core.volume_workspace import SlabAccumulator, SlabSink, VolumeWorkspace
@@ -48,21 +53,6 @@ def _tuple_rep[T: int | float | None](value: T | Sequence[T], dimensions: int) -
     if len(result) != dimensions:
         raise ValueError(f"Expected {dimensions} values, got {len(result)}")
     return result
-
-
-def _get_scan_interval(
-    image_size: Sequence[int],
-    roi_size: Sequence[int],
-    num_spatial_dims: int,
-    overlap: Sequence[float],
-) -> tuple[int, ...]:
-    """Use integer strides, with a minimum of one voxel, as MONAI does."""
-    if len(image_size) != num_spatial_dims or len(roi_size) != num_spatial_dims:
-        raise ValueError("image_size and roi_size must match num_spatial_dims")
-    return tuple(
-        int(roi) if roi == size else max(int(roi * (1 - amount)), 1)
-        for size, roi, amount in zip(image_size, roi_size, overlap, strict=True)
-    )
 
 
 def _patch_axes[T](
@@ -199,18 +189,7 @@ def _unit_counts(
     axes: tuple[tuple[slice, ...], ...], image_size: tuple[int, ...], dtype: np.dtype[np.floating],
 ) -> FloatArray:
     """Multiply per-axis coverage counts for unit weights, with sequential sum rounding."""
-    factors: list[NDArray[np.intp]] = []
-    for windows, size in zip(axes, image_size, strict=True):
-        starts = np.fromiter(
-            (window.start for window in windows), dtype=np.intp, count=len(windows),
-        )
-        stops = starts + (windows[0].stop - windows[0].start)
-        # Starts within one axis are unique. A stop may coincide with another start.
-        change = np.zeros(size + 1, dtype=np.intp)
-        change[starts] = 1
-        change[stops] -= 1
-        factors.append(np.cumsum(change[:-1]))
-
+    factors = [axis_coverage(windows, size) for windows, size in zip(axes, image_size, strict=True)]
     # Adding ones in the accumulation dtype stalls at the first integer where
     # rounding to nearest even rounds n + 1 back to n (2048 for float16).
     limit = 1 << (np.finfo(dtype).nmant + 1)
@@ -272,29 +251,15 @@ def _pad_input(
         padded = inputs
         for axis, (before, after) in enumerate(padding):
             if before or after:
-                parts: list[mx.array] = []
-                if before:
-                    idx = [slice(None)] * padded.ndim
-                    idx[axis] = slice(-before, None)
-                    parts.append(padded[tuple(idx)])
-                parts.append(padded)
-                if after:
-                    idx = [slice(None)] * padded.ndim
-                    idx[axis] = slice(0, after)
-                    parts.append(padded[tuple(idx)])
-                padded = mx.concatenate(parts, axis=axis, stream=mx.gpu)
+                size = padded.shape[axis]
+                index = mx.array(np.arange(-before, size + after) % size)
+                padded = mx.take(padded, index, axis=axis, stream=mx.gpu)
         return padded, tuple(crop)
     if padding_mode == "constant":
         padded = np.pad(inputs, padding, mode="constant", constant_values=cval)
     else:
         padded = np.pad(inputs, padding, mode=modes[padding_mode])
     return padded, tuple(crop)
-
-
-def _positive_batch_size(value: object) -> int:
-    if not isinstance(value, int) or value < 1:
-        raise ValueError("sw_batch_size must be a positive integer")
-    return value
 
 
 class _WindowGrid(NamedTuple):
@@ -313,7 +278,8 @@ def _window_grid(
 ) -> _WindowGrid:
     """Plan one pass through the padded image in MONAI window order."""
     spatial = source.shape[2:]
-    sw_batch_size = _positive_batch_size(sw_batch_size)
+    if not isinstance(cast(object, sw_batch_size), int) or sw_batch_size < 1:
+        raise ValueError("sw_batch_size must be a positive integer")
     roi = tuple(
         int(value) if value is not None and value > 0 else size
         for value, size in zip(_tuple_rep(roi_size, len(spatial)), spatial, strict=True)
@@ -327,7 +293,11 @@ def _window_grid(
         # Torch padding is contiguous even when the original input is not.
         padded = np.ascontiguousarray(padded)
     image_size = padded.shape[2:]
-    intervals = _get_scan_interval(image_size, roi, len(spatial), amounts)
+    # MONAI strides are integers of at least one voxel.
+    intervals = [
+        length if length == size else max(int(length * (1 - amount)), 1)
+        for size, length, amount in zip(image_size, roi, amounts, strict=True)
+    ]
     axes = _patch_axes(image_size, roi, intervals, slice)
     batches = _window_batches(axes, source.shape[0], sw_batch_size)
     return _WindowGrid(padded, crop, roi, axes, batches, single_view)
@@ -496,7 +466,6 @@ def sliding_window_inference(
     if importance.shape not in (roi, (1, 1, *roi)):
         raise ValueError("roi_weight_map must have shape roi_size or (1, 1, *roi_size)")
     importance = importance.reshape(1, 1, *roi)
-    make_array = runtime.array
 
     def call_predictor(batch: mx.array | HostArray, coordinates: list[list[slice]]) -> object:
         if with_coord:
@@ -542,6 +511,7 @@ def sliding_window_inference(
                 counts[(slice(None), slice(None), *window)] += importance
 
     all_finite: mx.array | None = None
+    scratch: FloatArray | None = None
 
     def launch(coordinates: list[list[slice]]) -> tuple[mx.array | HostArray, mx.array | None]:
         # Preserve the existing layout unless a stride-sensitive predictor opts in.
@@ -552,7 +522,7 @@ def sliding_window_inference(
         )
         batch_finite: mx.array | None = None
         with mx.stream(sw_device if sw_device is not None else mx.default_device()):
-            batch = patches if predictor_input == "numpy" else make_array(patches)
+            batch = patches if predictor_input == "numpy" else runtime.array(patches)
             prediction = call_predictor(batch, coordinates)
             if predictor_input == "mlx":
                 if not isinstance(prediction, mx.array):
@@ -560,163 +530,106 @@ def sliding_window_inference(
                 if check_finite:
                     batch_finite = mx.all(mx.isfinite(prediction))
                 if overlap_prediction:
-                    if batch_finite is not None:
-                        runtime.async_eval(prediction, batch_finite)
-                    else:
-                        runtime.async_eval(prediction)
+                    runtime.async_eval(prediction, batch_finite)
             elif not isinstance(prediction, np.ndarray):
                 raise TypeError("NumPy predictor must return one NumPy array")
         return cast(mx.array | HostArray, prediction), batch_finite
 
     def as_host_array(
         prediction: mx.array | HostArray, batch_finite: mx.array | None,
-    ) -> tuple[FloatArray, bool]:
+    ) -> FloatArray:
         nonlocal all_finite
-        if isinstance(prediction, mx.array):
-            if batch_finite is not None:
-                all_finite = batch_finite if all_finite is None else (all_finite & batch_finite)
-                runtime.eval(prediction, batch_finite)
-            else:
-                runtime.eval(prediction)
-            if overlap_prediction:
-                # Read-only zero-copy view over evaluated Metal storage; caller keeps
-                # ``prediction`` alive until the stitch worker finishes.
-                return cast(FloatArray, np.asarray(memoryview(cast("Buffer", prediction)))), True
-            return cast(FloatArray, np.array(prediction, copy=None)), True
-        if check_finite and not bool(np.isfinite(prediction).all()):
-            return cast(FloatArray, prediction), False
-        return cast(FloatArray, prediction), True
+        if not isinstance(prediction, mx.array):
+            if check_finite and not np.isfinite(prediction).all():
+                raise ValueError("predictor produced non-finite outputs")
+            return cast(FloatArray, prediction)
+        if batch_finite is not None:
+            all_finite = batch_finite if all_finite is None else (all_finite & batch_finite)
+        runtime.eval(prediction, batch_finite)
+        # A read-only view keeps the evaluated Metal storage alive while it is stitched.
+        return cast(FloatArray, np.asarray(memoryview(cast(Buffer, prediction))))
 
-    def stitch_batch(
-        coordinates: list[list[slice]],
-        predicted: FloatArray,
-        mul_scratch: FloatArray | None,
-        owner: mx.array | HostArray | None,
-    ) -> FloatArray | None:
-        nonlocal output, accumulator
-        try:
-            if (
-                predicted.ndim != host.ndim
-                or predicted.shape[0] != len(coordinates)
-                or predicted.shape[2:] != roi
-                or predicted.shape[1] < 1
-            ):
-                raise ValueError(
-                    "predictor output must match the window batch and ROI spatial shape"
+    def stitch_batch(coordinates: list[list[slice]], predicted: FloatArray) -> None:
+        nonlocal output, accumulator, scratch
+        if (
+            predicted.ndim != host.ndim
+            or predicted.shape[0] != len(coordinates)
+            or predicted.shape[2:] != roi
+            or predicted.shape[1] < 1
+        ):
+            raise ValueError("predictor output must match the window batch and ROI spatial shape")
+        if output is None:
+            if workspace is None:
+                allocate = np.empty if write_once else np.zeros
+                output = allocate(
+                    (host.shape[0], predicted.shape[1], *stitch_size), dtype=host.dtype
                 )
-            if output is None:
-                if workspace is None:
-                    allocate = np.empty if write_once else np.zeros
-                    output = allocate(
-                        (host.shape[0], predicted.shape[1], *stitch_size), dtype=host.dtype
-                    )
-                else:
-                    output = workspace.empty(
-                        (host.shape[0], predicted.shape[1], *spatial), dtype=host.dtype
-                    )
-                    accumulator = SlabAccumulator(
-                        image_size, roi, crop, predicted.shape[1], host.dtype,
-                        importance[0, 0], _slab_sink(output),
-                    )
-            elif predicted.shape[1] != output.shape[1]:
-                raise ValueError("predictor output channels must stay constant across windows")
-            # Unit weights leave floats unchanged. Other weights round to the
-            # predictor dtype before addition, including NumPy's casting checks.
-            if not (unit_weights and predicted.dtype.kind == "f"):
-                if overlap_prediction:
-                    if (
-                        mul_scratch is None
-                        or mul_scratch.shape != predicted.shape
-                        or mul_scratch.dtype != predicted.dtype
-                    ):
-                        mul_scratch = np.empty_like(predicted)
-                    predicted = np.multiply(predicted, importance, out=mul_scratch)
-                else:
-                    predicted = np.multiply(predicted, importance, out=np.empty_like(predicted))
-            for coord, patch in zip(coordinates, predicted, strict=True):
-                if write_once:
-                    # A padded axis spans exactly one ROI. Store just its valid
-                    # region, retaining the accumulator's zero-add and cast.
-                    np.add(
-                        host.dtype.type(0), patch[(slice(None), *crop)], out=output[tuple(coord)]
-                    )
-                elif accumulator is None:
-                    output[tuple(coord)] += patch
-                else:
-                    accumulator.add(coord[0].start, coord[2:], patch)
-            return mul_scratch
-        finally:
-            del predicted, owner
+            else:
+                output = workspace.empty(
+                    (host.shape[0], predicted.shape[1], *spatial), dtype=host.dtype
+                )
+                accumulator = SlabAccumulator(
+                    image_size, roi, crop, predicted.shape[1], host.dtype,
+                    importance[0, 0], _slab_sink(output),
+                )
+        elif predicted.shape[1] != output.shape[1]:
+            raise ValueError("predictor output channels must stay constant across windows")
+        # Unit weights leave floats unchanged. Other weights round to the
+        # predictor dtype before addition, including NumPy's casting checks.
+        if not (unit_weights and predicted.dtype.kind == "f"):
+            if (
+                scratch is None
+                or scratch.shape != predicted.shape
+                or scratch.dtype != predicted.dtype
+            ):
+                scratch = np.empty_like(predicted)
+            predicted = np.multiply(predicted, importance, out=scratch)
+        for coord, patch in zip(coordinates, predicted, strict=True):
+            if write_once:
+                # A padded axis spans exactly one ROI. Store just its valid
+                # region, retaining the accumulator's zero-add and cast.
+                np.add(host.dtype.type(0), patch[(slice(None), *crop)], out=output[tuple(coord)])
+            elif accumulator is None:
+                output[tuple(coord)] += patch
+            else:
+                accumulator.add(coord[0].start, coord[2:], patch)
 
     if overlap_prediction:
-        pending_pred: tuple[list[list[slice]], mx.array | HostArray, mx.array | None] | None = None
-        stitch_future: Future[FloatArray | None] | None = None
-        mul_scratch: FloatArray | None = None
-        primary_error: BaseException | None = None
+        queued: tuple[list[list[slice]], mx.array | HostArray, mx.array | None] | None = None
+        stitching: Future[None] | None = None
         with ThreadPoolExecutor(max_workers=1) as stitcher:
             try:
                 for coordinates in batches:
-                    completed: (
-                        tuple[list[list[slice]], FloatArray, mx.array | HostArray] | None
-                    ) = None
-                    if pending_pred is not None:
-                        prior_coords, prior_tensor, prior_finite = pending_pred
-                        prior_host, finite_ok = as_host_array(prior_tensor, prior_finite)
-                        pending_pred = None
-                        if not finite_ok:
-                            raise ValueError("predictor produced non-finite outputs")
-                        if stitch_future is not None:
-                            mul_scratch = stitch_future.result()
-                            stitch_future = None
-                        completed = (prior_coords, prior_host, prior_tensor)
-                        del prior_tensor, prior_finite
-                    pred_tensor, pred_finite = launch(coordinates)
-                    pending_pred = (coordinates, pred_tensor, pred_finite)
-                    if completed is not None:
-                        comp_coords, comp_host, comp_owner = completed
-                        stitch_future = stitcher.submit(
-                            stitch_batch, comp_coords, comp_host, mul_scratch, comp_owner
-                        )
-                        del completed, comp_host, comp_owner
-                if pending_pred is not None:
-                    last_coords, last_tensor, last_finite = pending_pred
-                    pending_pred = None
-                    last_host, finite_ok = as_host_array(last_tensor, last_finite)
-                    if not finite_ok:
-                        raise ValueError("predictor produced non-finite outputs")
-                    if stitch_future is not None:
-                        mul_scratch = stitch_future.result()
-                        stitch_future = None
-                    mul_scratch = stitch_batch(last_coords, last_host, mul_scratch, last_tensor)
-                    del last_tensor, last_finite
-                if stitch_future is not None:
-                    stitch_future.result()
-                    stitch_future = None
-            except BaseException as exc:
-                primary_error = exc
+                    ready = None
+                    if queued is not None:
+                        ready = queued[0], as_host_array(*queued[1:])
+                        queued = None
+                        if stitching is not None:
+                            stitching.result()
+                            stitching = None
+                    queued = (coordinates, *launch(coordinates))
+                    if ready is not None:
+                        stitching = stitcher.submit(stitch_batch, *ready)
+                        del ready
+                if queued is not None:
+                    ready = queued[0], as_host_array(*queued[1:])
+                    queued = None
+                    if stitching is not None:
+                        stitching.result()
+                        stitching = None
+                    stitch_batch(*ready)
+                    del ready
+            except BaseException:
+                # Let queued Metal and stitching work end before the arrays go away.
+                with suppress(Exception):
+                    if queued is not None:
+                        runtime.eval(cast(mx.array, queued[1]))
+                    if stitching is not None:
+                        stitching.result()
                 raise
-            finally:
-                try:
-                    if pending_pred is not None and isinstance(pending_pred[1], mx.array):
-                        runtime.eval(pending_pred[1])
-                    if stitch_future is not None:
-                        stitch_future.result()
-                except Exception:
-                    if primary_error is None:
-                        raise
     else:
-        def predictions() -> Generator[tuple[list[list[slice]], FloatArray]]:
-            for coordinates in batches:
-                pred_tensor, pred_finite = launch(coordinates)
-                predicted_host, finite_ok = as_host_array(pred_tensor, pred_finite)
-                if not finite_ok:
-                    raise ValueError("predictor produced non-finite outputs")
-                yield coordinates, predicted_host
-
-        with closing(predictions()) as results:
-            for coordinates, predicted in results:
-                stitch_batch(coordinates, predicted, None, None)
-                del predicted
+        for coordinates in batches:
+            stitch_batch(coordinates, as_host_array(*launch(coordinates)))
 
     if check_finite and all_finite is not None and not bool(all_finite.item()):
         raise ValueError("predictor produced non-finite outputs")
@@ -823,9 +736,19 @@ def _mlx_sliding_window[T](
     all_finite: mx.array | None = None
     pending: tuple[list[list[slice]], mx.array, mx.array | None] | None = None
     channels = 0
+
+    def blend(
+        slab: MlxSlabAccumulator, coordinates: list[list[slice]], weighted: mx.array,
+        batch_finite: mx.array | None,
+    ) -> None:
+        runtime.eval(weighted, batch_finite)
+        slab.add_batch(
+            coordinates, weighted,
+            apply_importance=importance is not None and slab.channel_chunk_size is not None,
+        )
+
     pool_ctx = ThreadPoolExecutor(max_workers=1) if overlap_prediction else nullcontext(None)
     with pool_ctx as copier:
-        primary_error: BaseException | None = None
         try:
             for coordinates in grid.batches:
                 patches = [device_input[tuple(coord)] for coord in coordinates]
@@ -855,76 +778,35 @@ def _mlx_sliding_window[T](
                     all_finite = (
                         batch_finite if all_finite is None else (all_finite & batch_finite)
                     )
-                apply_per_chunk = (
-                    importance is not None and accumulator.channel_chunk_size is not None
-                )
-                weighted = (
-                    prediction if importance is None or apply_per_chunk else prediction * weights
-                )
+                # A channel-chunked accumulator applies the weights itself.
+                if importance is not None and accumulator.channel_chunk_size is None:
+                    prediction = prediction * weights
+                ready = (coordinates, prediction, batch_finite)
                 del prediction
                 if overlap_prediction:
-                    if batch_finite is not None:
-                        runtime.async_eval(weighted, batch_finite)
-                    else:
-                        runtime.async_eval(weighted)
-                    if pending is not None:
-                        prior_coords, prior_weighted, prior_finite = pending
-                        pending = None
-                        if prior_finite is not None:
-                            runtime.eval(prior_weighted, prior_finite)
-                        else:
-                            runtime.eval(prior_weighted)
-                        accumulator.add_batch(
-                            prior_coords, prior_weighted, apply_importance=apply_per_chunk
-                        )
-                        del prior_coords, prior_weighted, prior_finite
-                    pending = (coordinates, weighted, batch_finite)
-                else:
-                    if batch_finite is not None:
-                        runtime.eval(weighted, batch_finite)
-                    else:
-                        runtime.eval(weighted)
-                    accumulator.add_batch(
-                        coordinates, weighted, apply_importance=apply_per_chunk
-                    )
-                del weighted
-            if pending is not None:
-                last_coords, last_weighted, last_finite = pending
-                pending = None
-                if last_finite is not None:
-                    runtime.eval(last_weighted, last_finite)
-                else:
-                    runtime.eval(last_weighted)
-                if accumulator is None:
-                    raise RuntimeError("MLX sliding window accumulator was not initialized")
-                apply_per_chunk = (
-                    importance is not None and accumulator.channel_chunk_size is not None
-                )
-                accumulator.add_batch(
-                    last_coords, last_weighted, apply_importance=apply_per_chunk
-                )
-                del last_coords, last_weighted, last_finite
+                    runtime.async_eval(*ready[1:])
+                    ready, pending = pending, ready
+                if ready is not None:
+                    blend(accumulator, *ready)
+                del ready
             if output is None or accumulator is None:
                 raise RuntimeError("MLX sliding window produced no output")
+            if pending is not None:
+                ready, pending = pending, None
+                blend(accumulator, *ready)
+                del ready
             accumulator.finish()
-        except BaseException as exc:
-            primary_error = exc
-            raise
-        finally:
-            try:
+        except BaseException:
+            # Let queued Metal work and slab copies end before the arrays go away.
+            with suppress(Exception):
                 if pending is not None:
-                    if pending[2] is not None:
-                        runtime.eval(pending[1], pending[2])
-                    else:
-                        runtime.eval(pending[1])
+                    runtime.eval(*pending[1:])
                 if accumulator is not None:
                     accumulator.drain_copies()
-            except Exception:
-                if primary_error is None:
-                    raise
-            finally:
-                if accumulator is not None:
-                    accumulator.close()
+            raise
+        finally:
+            if accumulator is not None:
+                accumulator.close()
     if check_finite and all_finite is not None and not bool(all_finite.item()):
         raise ValueError("predictor produced non-finite outputs")
     return output
