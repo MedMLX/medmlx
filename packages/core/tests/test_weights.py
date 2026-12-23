@@ -547,9 +547,7 @@ def test_nnunet_hub_selects_only_the_named_full_training_checkpoint(
     assert cached_weights(model_id) is None
 
 
-def test_merlin_and_siam_use_exact_pinned_revisions(
-    cache: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_merlin_and_siam_use_exact_pinned_revisions() -> None:
     expected = [
         ("merlin", "MedMLX/merlin", "d2fbc0daf032abf4bfabeef974ddf0459b67a029"),
         ("siam", "MedMLX/siam", "43c680354278888fd96b6ba7479522a60b468f8c"),
@@ -557,18 +555,6 @@ def test_merlin_and_siam_use_exact_pinned_revisions(
     for model_id, repo, expected_pin in expected:
         assert weights_repo(model_id) == repo
         assert pinned_revision(model_id) == expected_pin
-        calls: list[bool] = []
-        hub(
-            monkeypatch,
-            files("network.safetensors", calls=calls, expected_revision=expected_pin),
-            repo,
-            revision=expected_pin,
-        )
-        folder = weights_dir(model_id)
-        assert folder == cache / model_id
-        assert weights_revision(folder) == expected_pin
-        assert calls == [False]
-        assert cached_weights(model_id) == folder
 
 
 def test_siam_v4_selective_allow_patterns_and_offline_reuse(

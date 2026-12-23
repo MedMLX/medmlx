@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 
 from medmlx_core import errors, runtime
+from medmlx_core.precision_tiers import Precision
 
 
 @contextmanager
@@ -470,9 +471,11 @@ def test_reduced_float32_matmul_skips_probe_without_metal_and_uses_gpu_stream() 
     subprocess.run([sys.executable, "-c", fp32_code], check=True, env=fp32_env)
 
 
+@pytest.mark.parametrize(("profile", "variable"), [("tf32", "1"), ("source-fp32", "0")])
 def test_require_runtime_serializes_concurrent_tf32_updates(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, profile: Precision, variable: str,
 ) -> None:
+    """A waiting check must not observe a failing one's MLX_ENABLE_TF32=1 before rollback."""
     import threading
     from typing import Protocol, cast
 
@@ -539,7 +542,7 @@ def test_require_runtime_serializes_concurrent_tf32_updates(
     def run_succeeding() -> None:
         try:
             assert failing_entered.wait(timeout=2.0)
-            precision_tiers.require_runtime("tf32", mx=yes_metal)
+            precision_tiers.require_runtime(profile, mx=yes_metal)
         except BaseException as exc:  # pragma: no cover - surfaced below
             errors_seen.append(exc)
 
@@ -560,37 +563,4 @@ def test_require_runtime_serializes_concurrent_tf32_updates(
     assert tracked_lock.acquire(blocking=False)
     tracked_lock.release()
     assert not errors_seen and second_entered.is_set()
-    assert os.environ.get(runtime.TF32_VARIABLE) == "1"
-
-    # A concurrent source-fp32 check must not observe transient MLX_ENABLE_TF32=1 before rollback.
-    failing_entered.clear()
-    second_acquiring.clear()
-    release_fail.clear()
-    second_entered.clear()
-    monkeypatch.setenv(runtime.TF32_VARIABLE, "0")
-
-    def run_fp32() -> None:
-        try:
-            assert failing_entered.wait(timeout=2.0)
-            precision_tiers.require_runtime("source-fp32", mx=yes_metal)
-        except BaseException as exc:  # pragma: no cover - surfaced below
-            errors_seen.append(exc)
-
-    t3 = threading.Thread(target=run_failing)
-    t4 = threading.Thread(target=run_fp32)
-    waiter_threads.add(t4)
-    t3.start()
-    t4.start()
-    try:
-        assert failing_entered.wait(timeout=2.0)
-        assert tracked_lock.acquire(blocking=False) is False
-        assert second_acquiring.wait(timeout=2.0)
-        assert not second_entered.is_set()
-    finally:
-        release_fail.set()
-        t3.join(timeout=2.0)
-        t4.join(timeout=2.0)
-    assert tracked_lock.acquire(blocking=False)
-    tracked_lock.release()
-    assert not errors_seen and second_entered.is_set()
-    assert os.environ.get(runtime.TF32_VARIABLE) == "0"
+    assert os.environ.get(runtime.TF32_VARIABLE) == variable

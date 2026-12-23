@@ -86,6 +86,7 @@ class _SourceStack:
     rows: int
     cols: int
     num_slices: int
+    is_enhanced: bool
     # Spatially ordered arrays (index s corresponds to source frame frame_order[s]).
     positions_lps: NDArray[np.float64]
     row_steps_lps: NDArray[np.float64]
@@ -400,6 +401,31 @@ def _sequence_first(dataset: Dataset, key: str) -> Dataset | None:
     return items[0] if items else None
 
 
+def _check_spacing(spacing: NDArray[np.float64]) -> None:
+    if (spacing <= 0).any():
+        raise ValueError("Source DICOM has non-positive PixelSpacing")
+
+
+def _check_orientation(iop: NDArray[np.float64]) -> None:
+    import numpy as np
+
+    direction = iop.reshape(2, 3)
+    if not np.allclose(direction @ direction.T, np.eye(2), atol=_GRID_ATOL_MM, rtol=0):
+        raise ValueError("Source DICOM has non-orthonormal ImageOrientationPatient")
+
+
+def _same_plane(
+    spacings: Sequence[NDArray[np.float64]], orientations: Sequence[NDArray[np.float64]],
+) -> bool:
+    """Whether the latest slice has the first slice's pixel spacing and orientation."""
+    import numpy as np
+
+    return all(
+        np.allclose(values[0], values[-1], atol=_GRID_ATOL_MM, rtol=0)
+        for values in (spacings, orientations)
+    )
+
+
 def _validate_slice_progression(
     positions: NDArray[np.float64],
     row_cos: NDArray[np.float64],
@@ -550,164 +576,94 @@ def _load_source_stack(folder: Path, series_uid: str | None) -> _SourceStack:
         or "PerFrameFunctionalGroupsSequence" in first
         or "SharedFunctionalGroupsSequence" in first
     )
+    num_slices = frame_counts[0] if is_enhanced else len(datasets)
     if is_enhanced:
-        num_frames = frame_counts[0]
         _uid_tag(first, "SOPInstanceUID")
-        check_budget(
-            f"DICOM series grid ({num_frames}x{rows}x{cols})", num_frames * rows * cols * 2,
-        )
+    check_budget(f"DICOM series grid ({num_slices}x{rows}x{cols})", num_slices * rows * cols * 2)
+
+    # One entry per slice, in source order.
+    positions: list[NDArray[np.float64]] = []
+    spacings: list[NDArray[np.float64]] = []
+    orientations: list[NDArray[np.float64]] = []
+    thickness_items: list[Dataset] = []
+    if is_enhanced:
         shared = _sequence_first(first, "SharedFunctionalGroupsSequence")
         per_frame = cast("Sequence[Dataset]", first.get("PerFrameFunctionalGroupsSequence", ()))
-        if len(per_frame) != num_frames:
+        if len(per_frame) != num_slices:
             raise ValueError(
                 "Enhanced DICOM requires PerFrameFunctionalGroupsSequence matching NumberOfFrames"
             )
-        if num_frames > 1:
+        if num_slices > 1:
             _check_enhanced_single_volume(per_frame)
         shared_pm = _sequence_first(shared, "PixelMeasuresSequence") if shared is not None else None
         shared_po = (
             _sequence_first(shared, "PlaneOrientationSequence") if shared is not None else None
         )
-        pos_list: list[NDArray[np.float64]] = []
-        row_step_list: list[NDArray[np.float64]] = []
-        col_step_list: list[NDArray[np.float64]] = []
-        pm_items: list[Dataset] = []
         if shared_pm is not None:
-            pm_items.append(shared_pm)
-        ref_spacing: NDArray[np.float64] | None = None
-        ref_iop: NDArray[np.float64] | None = None
+            thickness_items.append(shared_pm)
         for group in per_frame:
             pp = _sequence_first(group, "PlanePositionSequence")
             if pp is None:
-                raise ValueError(
-                    "Enhanced DICOM frame is missing PlanePositionSequence"
-                )
-            pos_list.append(_float_vector(pp, "ImagePositionPatient", 3))
+                raise ValueError("Enhanced DICOM frame is missing PlanePositionSequence")
+            positions.append(_float_vector(pp, "ImagePositionPatient", 3))
             pm = _sequence_first(group, "PixelMeasuresSequence") or shared_pm
             if pm is None:
                 raise ValueError("Enhanced DICOM is missing PixelMeasuresSequence")
             if pm is not shared_pm:
-                pm_items.append(pm)
-            spacing = _float_vector(pm, "PixelSpacing", 2)
-            if np.any(spacing <= 0):
-                raise ValueError("Source DICOM has non-positive PixelSpacing")
+                thickness_items.append(pm)
+            spacings.append(_float_vector(pm, "PixelSpacing", 2))
+            _check_spacing(spacings[-1])
             po = _sequence_first(group, "PlaneOrientationSequence") or shared_po
             if po is None:
                 raise ValueError("Enhanced DICOM is missing PlaneOrientationSequence")
-            iop = _float_vector(po, "ImageOrientationPatient", 6)
-            direction = iop.reshape(2, 3)
-            if not np.allclose(direction @ direction.T, np.eye(2), atol=_GRID_ATOL_MM, rtol=0):
-                raise ValueError("Source DICOM has non-orthonormal ImageOrientationPatient")
-            if ref_spacing is None:
-                ref_spacing, ref_iop = spacing, iop
-            elif (
-                not np.allclose(ref_spacing, spacing, atol=_GRID_ATOL_MM, rtol=0)
-                or not np.allclose(
-                    cast("NDArray[np.float64]", ref_iop), iop, atol=_GRID_ATOL_MM, rtol=0,
-                )
-            ):
+            orientations.append(_float_vector(po, "ImageOrientationPatient", 6))
+            _check_orientation(orientations[-1])
+            if not _same_plane(spacings, orientations):
                 raise ValueError(
                     "Enhanced DICOM PixelSpacing or ImageOrientationPatient varies across frames"
                 )
-            row_step_list.append(iop[3:6] * float(spacing[0]))
-            col_step_list.append(iop[:3] * float(spacing[1]))
-        assert ref_spacing is not None and ref_iop is not None
-        raw_positions = np.stack(pos_list, axis=0)
-        raw_row_steps = np.stack(row_step_list, axis=0)
-        raw_col_steps = np.stack(col_step_list, axis=0)
-        row_cos = ref_iop[:3]
-        col_cos = ref_iop[3:6]
-        if num_frames >= 2:
-            normal = np.cross(row_cos, col_cos)
-            normal /= float(np.linalg.norm(normal))
-            order = np.argsort(raw_positions @ normal, kind="mergesort")
-            sorted_positions = raw_positions[order]
-            sorted_row_steps = raw_row_steps[order]
-            sorted_col_steps = raw_col_steps[order]
-            step, distance = _validate_slice_progression(sorted_positions, row_cos, col_cos)
-            thickness = _resolve_thickness(pm_items, fallback_spacing_mm=distance)
-        else:
-            order = np.arange(1, dtype=np.intp)
-            sorted_positions = raw_positions
-            sorted_row_steps = raw_row_steps
-            sorted_col_steps = raw_col_steps
-            step = None
-            thickness = _resolve_thickness(pm_items, fallback_spacing_mm=None)
-        return _SourceStack(
-            datasets=datasets,
-            study_uid=study_uid,
-            series_uid=selected_uid,
-            frame_of_reference_uid=frame_of_reference_uid,
-            rows=rows,
-            cols=cols,
-            num_slices=num_frames,
-            positions_lps=sorted_positions,
-            row_steps_lps=sorted_row_steps,
-            col_steps_lps=sorted_col_steps,
-            slice_step_lps=step,
-            slice_thickness_mm=thickness,
-            frame_order=order,
-            series_number=_series_number(first),
-        )
-
-    # Classic single-frame DICOM stack (1 or more slices).
-    num_slices = len(datasets)
-    check_budget(f"DICOM series grid ({num_slices}x{rows}x{cols})", num_slices * rows * cols * 2)
-    seen_sops: set[str] = set()
-    ref_spacing = _float_vector(first, "PixelSpacing", 2)
-    ref_iop = _float_vector(first, "ImageOrientationPatient", 6)
-    if np.any(ref_spacing <= 0):
-        raise ValueError("Source DICOM has non-positive PixelSpacing")
-    ref_dir = ref_iop.reshape(2, 3)
-    if not np.allclose(ref_dir @ ref_dir.T, np.eye(2), atol=_GRID_ATOL_MM, rtol=0):
-        raise ValueError("Source DICOM has non-orthonormal ImageOrientationPatient")
-
-    pos_list = []
-    row_step_list = []
-    col_step_list = []
-    for ds in datasets:
-        sop_uid = _uid_tag(ds, "SOPInstanceUID")
-        if sop_uid in seen_sops:
-            raise ValueError(f"Duplicate SOPInstanceUID in source DICOM series: {sop_uid}")
-        seen_sops.add(sop_uid)
-        if _uid_tag(ds, "StudyInstanceUID") != study_uid:
-            raise ValueError("Source DICOM StudyInstanceUID varies across slices")
-        if _uid_tag(ds, "SeriesInstanceUID") != selected_uid:
-            raise ValueError("Source DICOM SeriesInstanceUID varies across slices")
-        if _uid_tag(ds, "FrameOfReferenceUID") != frame_of_reference_uid:
-            raise ValueError("Source DICOM FrameOfReferenceUID varies across slices")
-        if _positive_int_tag(ds, "Rows") != rows or _positive_int_tag(ds, "Columns") != cols:
-            raise ValueError("Source DICOM Rows or Columns vary across slices")
-        spacing = _float_vector(ds, "PixelSpacing", 2)
-        iop = _float_vector(ds, "ImageOrientationPatient", 6)
-        if (
-            not np.allclose(ref_spacing, spacing, atol=_GRID_ATOL_MM, rtol=0)
-            or not np.allclose(ref_iop, iop, atol=_GRID_ATOL_MM, rtol=0)
-        ):
-            raise ValueError("Source DICOM PixelSpacing or ImageOrientationPatient varies")
-        pos_list.append(_float_vector(ds, "ImagePositionPatient", 3))
-        row_step_list.append(iop[3:6] * float(spacing[0]))
-        col_step_list.append(iop[:3] * float(spacing[1]))
-
-    positions = np.stack(pos_list, axis=0)
-    row_steps = np.stack(row_step_list, axis=0)
-    col_steps = np.stack(col_step_list, axis=0)
-    row_cos = ref_iop[:3]
-    col_cos = ref_iop[3:6]
-    slice_step: NDArray[np.float64] | None = None
-    if num_slices >= 2:
-        normal = np.cross(row_cos, col_cos)
-        normal /= float(np.linalg.norm(normal))
-        order = np.argsort(positions @ normal, kind="mergesort")
-        datasets = [datasets[int(index)] for index in order]
-        positions = positions[order]
-        row_steps = row_steps[order]
-        col_steps = col_steps[order]
-        slice_step, distance = _validate_slice_progression(positions, row_cos, col_cos)
-        thickness = _resolve_thickness(datasets, fallback_spacing_mm=distance)
     else:
-        thickness = _resolve_thickness(datasets, fallback_spacing_mm=None)
+        seen_sops: set[str] = set()
+        ref_spacing = _float_vector(first, "PixelSpacing", 2)
+        ref_iop = _float_vector(first, "ImageOrientationPatient", 6)
+        _check_spacing(ref_spacing)
+        _check_orientation(ref_iop)
+        for ds in datasets:
+            sop_uid = _uid_tag(ds, "SOPInstanceUID")
+            if sop_uid in seen_sops:
+                raise ValueError(f"Duplicate SOPInstanceUID in source DICOM series: {sop_uid}")
+            seen_sops.add(sop_uid)
+            if _uid_tag(ds, "StudyInstanceUID") != study_uid:
+                raise ValueError("Source DICOM StudyInstanceUID varies across slices")
+            if _uid_tag(ds, "SeriesInstanceUID") != selected_uid:
+                raise ValueError("Source DICOM SeriesInstanceUID varies across slices")
+            if _uid_tag(ds, "FrameOfReferenceUID") != frame_of_reference_uid:
+                raise ValueError("Source DICOM FrameOfReferenceUID varies across slices")
+            if _positive_int_tag(ds, "Rows") != rows or _positive_int_tag(ds, "Columns") != cols:
+                raise ValueError("Source DICOM Rows or Columns vary across slices")
+            spacings.append(_float_vector(ds, "PixelSpacing", 2))
+            orientations.append(_float_vector(ds, "ImageOrientationPatient", 6))
+            if not _same_plane(spacings, orientations):
+                raise ValueError("Source DICOM PixelSpacing or ImageOrientationPatient varies")
+            positions.append(_float_vector(ds, "ImagePositionPatient", 3))
 
+    row_cos, col_cos = orientations[0][:3], orientations[0][3:]
+    normal = np.cross(row_cos, col_cos)
+    normal /= float(np.linalg.norm(normal))
+    source_positions = np.stack(positions)
+    order = np.argsort(source_positions @ normal, kind="mergesort")
+    sorted_positions = source_positions[order]
+    spacing = np.stack(spacings)[order]
+    orientation = np.stack(orientations)[order]
+    step, distance = (
+        _validate_slice_progression(sorted_positions, row_cos, col_cos)
+        if num_slices >= 2 else (None, None)
+    )
+    if not is_enhanced:
+        # A classic series is reordered itself, so its frames are already in spatial order.
+        datasets = [datasets[int(index)] for index in order]
+        thickness_items = list(datasets)
+        order = np.arange(num_slices, dtype=np.intp)
     return _SourceStack(
         datasets=datasets,
         study_uid=study_uid,
@@ -716,12 +672,13 @@ def _load_source_stack(folder: Path, series_uid: str | None) -> _SourceStack:
         rows=rows,
         cols=cols,
         num_slices=num_slices,
-        positions_lps=positions,
-        row_steps_lps=row_steps,
-        col_steps_lps=col_steps,
-        slice_step_lps=slice_step,
-        slice_thickness_mm=thickness,
-        frame_order=np.arange(num_slices, dtype=np.intp),
+        is_enhanced=is_enhanced,
+        positions_lps=sorted_positions,
+        row_steps_lps=orientation[:, 3:] * spacing[:, :1],
+        col_steps_lps=orientation[:, :3] * spacing[:, 1:],
+        slice_step_lps=step,
+        slice_thickness_mm=_resolve_thickness(thickness_items, fallback_spacing_mm=distance),
+        frame_order=order,
         series_number=_series_number(first),
     )
 
@@ -997,12 +954,7 @@ def _canonicalize_source_datasets(stack: _SourceStack) -> list[FileDataset]:
     spacing_ds = format_number_as_ds(spacing_between)
     thickness_ds = format_number_as_ds(stack.slice_thickness_mm)
     first = stack.datasets[0]
-    is_enhanced = len(stack.datasets) == 1 and (
-        _positive_int_tag(first, "NumberOfFrames", default=1) > 1
-        or "PerFrameFunctionalGroupsSequence" in first
-        or "SharedFunctionalGroupsSequence" in first
-    )
-    if is_enhanced:
+    if stack.is_enhanced:
         src = cast("FileDataset", _clone_dataset_elements(first))
         per_frame = list(cast("Sequence[Dataset]", src.get("PerFrameFunctionalGroupsSequence", ())))
         shared = _sequence_first(src, "SharedFunctionalGroupsSequence")

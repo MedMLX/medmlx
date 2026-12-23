@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 from typing import cast
 
@@ -14,13 +13,11 @@ import numpy as np
 import pytest
 from mcp import Client
 from pydicom.dataelem import RawDataElement
-from pydicom.dataset import Dataset, FileMetaDataset
+from pydicom.dataset import Dataset
 from pydicom.filereader import dcmread
 from pydicom.tag import Tag
 from pydicom.uid import (
-    CTImageStorage,
     EnhancedCTImageStorage,
-    ExplicitVRLittleEndian,
     generate_uid,
 )
 
@@ -29,6 +26,7 @@ from medmlx import api, cli, output_runner, outputs
 from medmlx.payloads import ExportedDicomSeg, JobPayload
 from medmlx.server import build_server
 from tests.conftest import add_distribution, tool_json
+from tests.dicom import ct_image, read_seg, write_ct_stack
 
 _LABELLED = '''
 LABELLED = {"id": "labelled", "label": "Labelled", "task": "segmentation",
@@ -63,114 +61,18 @@ def labelled_site(model_site: Path) -> Path:
     return model_site
 
 
-def _read_seg(path: Path) -> hd.seg.Segmentation:
-    return hd.seg.Segmentation.from_dataset(dcmread(path))
-
-
-def _write_ct_stack(
-    folder: Path,
-    *,
-    num_slices: int = 4,
-    rows: int = 10,
-    cols: int = 12,
-    row_spacing: float = 0.8,
-    col_spacing: float = 1.2,
-    slice_spacing: float = 2.5,
-    angle_deg: float = 0.0,
-    include_for_uid: bool = True,
-    include_thickness: bool = True,
-    series_number: int = 4,
-    series_uid: str | None = None,
-    study_uid: str | None = None,
-    prefix: str = "slice",
-) -> tuple[str, str, str, list[str]]:
-    """Write a synthetic classic CT series with exact controllable oblique geometry."""
-    folder.mkdir(parents=True, exist_ok=True)
-    resolved_study = study_uid or str(generate_uid())
-    resolved_series = series_uid or str(generate_uid())
-    resolved_for = str(generate_uid())
-    theta = math.radians(angle_deg)
-    row_cos = np.array([math.cos(theta), math.sin(theta), 0.0], dtype=np.float64)
-    col_cos = np.array([-math.sin(theta), math.cos(theta), 0.0], dtype=np.float64)
-    normal = np.cross(row_cos, col_cos)
-    origin = np.array([-15.0, 22.0, -40.0], dtype=np.float64)
-    sop_uids: list[str] = []
-
-    for idx in range(num_slices):
-        sop_uid = generate_uid()
-        sop_uids.append(str(sop_uid))
-        meta = FileMetaDataset()
-        meta.MediaStorageSOPClassUID = CTImageStorage
-        meta.MediaStorageSOPInstanceUID = sop_uid
-        meta.TransferSyntaxUID = ExplicitVRLittleEndian
-        ds = Dataset()
-        ds.file_meta = meta
-        ds.SOPClassUID = CTImageStorage
-        ds.SOPInstanceUID = sop_uid
-        ds.StudyInstanceUID = resolved_study
-        ds.SeriesInstanceUID = resolved_series
-        if include_for_uid:
-            ds.FrameOfReferenceUID = resolved_for
-        ds.Modality = "CT"
-        ds.ImageType = ["ORIGINAL", "PRIMARY", "AXIAL"]
-        ds.SeriesDescription = "Test CT"
-        ds.SeriesNumber = series_number
-        ds.InstanceNumber = idx + 1
-        ds.Rows = rows
-        ds.Columns = cols
-        ds.BitsAllocated = 16
-        ds.BitsStored = 16
-        ds.HighBit = 15
-        ds.PixelRepresentation = 1
-        ds.SamplesPerPixel = 1
-        ds.PhotometricInterpretation = "MONOCHROME2"
-        ds.RescaleIntercept = 0
-        ds.RescaleSlope = 1
-        ds.PixelSpacing = [row_spacing, col_spacing]
-        ds.ImageOrientationPatient = [*row_cos.tolist(), *col_cos.tolist()]
-        pos = origin + idx * slice_spacing * normal
-        ds.ImagePositionPatient = pos.tolist()
-        if include_thickness:
-            ds.SliceThickness = slice_spacing
-        ds.PixelData = np.full((rows, cols), idx * 10, dtype=np.int16).tobytes()
-        ds.save_as(folder / f"{prefix}-{idx:03d}.dcm", enforce_file_format=True)
-
-    return resolved_study, resolved_series, resolved_for, sop_uids
-
-
 def _write_enhanced_ct(folder: Path, *, num_frames: int = 4) -> tuple[str, str, str, str]:
     """Write a single enhanced multi-frame CT DICOM instance."""
     folder.mkdir(parents=True, exist_ok=True)
     study_uid = str(generate_uid())
     series_uid = str(generate_uid())
     for_uid = str(generate_uid())
-    sop_uid = generate_uid()
     rows, cols = 8, 10
-
-    meta = FileMetaDataset()
-    meta.MediaStorageSOPClassUID = EnhancedCTImageStorage
-    meta.MediaStorageSOPInstanceUID = sop_uid
-    meta.TransferSyntaxUID = ExplicitVRLittleEndian
-    ds = Dataset()
-    ds.file_meta = meta
-    ds.SOPClassUID = EnhancedCTImageStorage
-    ds.SOPInstanceUID = sop_uid
-    ds.StudyInstanceUID = study_uid
-    ds.SeriesInstanceUID = series_uid
+    ds = ct_image(study_uid, series_uid, rows, cols, sop_class=EnhancedCTImageStorage)
     ds.FrameOfReferenceUID = for_uid
-    ds.Modality = "CT"
-    ds.ImageType = ["ORIGINAL", "PRIMARY", "AXIAL"]
     ds.SeriesNumber = 7
     ds.InstanceNumber = 1
-    ds.Rows = rows
-    ds.Columns = cols
     ds.NumberOfFrames = num_frames
-    ds.BitsAllocated = 16
-    ds.BitsStored = 16
-    ds.HighBit = 15
-    ds.PixelRepresentation = 1
-    ds.SamplesPerPixel = 1
-    ds.PhotometricInterpretation = "MONOCHROME2"
 
     shared = Dataset()
     pm = Dataset()
@@ -192,13 +94,13 @@ def _write_enhanced_ct(folder: Path, *, num_frames: int = 4) -> tuple[str, str, 
     ds.PerFrameFunctionalGroupsSequence = per_frame
     ds.PixelData = np.zeros((num_frames, rows, cols), dtype=np.int16).tobytes()
     ds.save_as(folder / "enhanced.dcm", enforce_file_format=True)
-    return study_uid, series_uid, for_uid, str(sop_uid)
+    return study_uid, series_uid, for_uid, str(ds.SOPInstanceUID)
 
 
 def test_export_roundtrip_oblique_reoriented_sparse_meter_and_float(tmp_path: Path) -> None:
     """Oblique, canonical-RAS reoriented, meter-unit, and float masks match pixel-for-pixel."""
     dicom_dir = tmp_path / "dicom"
-    study_uid, series_uid, for_uid, sop_uids = _write_ct_stack(
+    study_uid, series_uid, for_uid, sop_uids = write_ct_stack(
         dicom_dir, num_slices=4, rows=10, cols=12,
         row_spacing=0.8, col_spacing=1.2, slice_spacing=2.5, angle_deg=20.0,
     )
@@ -276,7 +178,7 @@ def test_export_roundtrip_oblique_reoriented_sparse_meter_and_float(tmp_path: Pa
         assert segs[3]["type_meaning"] == "Anatomical Structure"
         assert segs[1]["volume_ml"] == round(24 * voxel_ml, 3)
 
-        loaded = _read_seg(seg_path)
+        loaded = read_seg(seg_path)
         assert loaded.Modality == "SEG"
         assert loaded.FrameOfReferenceUID == for_uid
         assert loaded.StudyInstanceUID == study_uid
@@ -298,7 +200,7 @@ def test_export_roundtrip_oblique_reoriented_sparse_meter_and_float(tmp_path: Pa
     float_seg = tmp_path / "seg_float.dcm"
     float_report = medmlx.export_dicom_seg(float_mask, dicom_dir, float_seg, labels={5: "liver"})
     assert len(float_report["segments"]) == 1 and float_report["segments"][0]["voxels"] == 24
-    loaded_float = _read_seg(float_seg)
+    loaded_float = read_seg(float_seg)
     rt_float = loaded_float.get_pixels_by_source_instance(sop_uids, segment_numbers=[1])[:, :, :, 0]
     np.testing.assert_array_equal(rt_float, (expected_zyx == 5).astype(np.uint8))
 
@@ -325,13 +227,13 @@ def test_export_enhanced_multiframe_single_slice_and_missing_thickness(tmp_path:
     assert report["referenced_instances"] == 1
     assert report["source_frames"] == 4
     assert report["seg_frames"] == 2
-    loaded = _read_seg(enh_seg)
+    loaded = read_seg(enh_seg)
     rt = loaded.get_pixels_by_source_frame(sop_uid, [1, 2, 3, 4], segment_numbers=[1])[:, :, :, 0]
     np.testing.assert_array_equal(rt, expected_zyx)
 
     # 2. Single-slice DICOM (SimpleITK convert_dicom sets z-spacing=1.0 even when thickness=2.5)
     single_dir = tmp_path / "single"
-    _, _, _, single_sops = _write_ct_stack(
+    _, _, _, single_sops = write_ct_stack(
         single_dir, num_slices=1, rows=6, cols=8, slice_spacing=2.5,
     )
     single_nii = tmp_path / "single.nii.gz"
@@ -347,7 +249,7 @@ def test_export_enhanced_multiframe_single_slice_and_missing_thickness(tmp_path:
     )
     single_seg = tmp_path / "single_seg.dcm"
     medmlx.export_dicom_seg(single_mask, single_dir, single_seg, labels={1: "prostate"})
-    loaded_single = _read_seg(single_seg)
+    loaded_single = read_seg(single_seg)
     rt_single = loaded_single.get_pixels_by_source_instance(
         single_sops, segment_numbers=[1],
     )[:, :, :, 0]
@@ -355,7 +257,7 @@ def test_export_enhanced_multiframe_single_slice_and_missing_thickness(tmp_path:
 
     # 3. Multi-slice DICOM without SliceThickness tag on disk
     no_thick_dir = tmp_path / "no_thick"
-    _, _, _, nt_sops = _write_ct_stack(no_thick_dir, num_slices=3, include_thickness=False)
+    _, _, _, nt_sops = write_ct_stack(no_thick_dir, num_slices=3, include_thickness=False)
     nt_nii = tmp_path / "nt.nii.gz"
     medmlx.convert_dicom(no_thick_dir, nt_nii)
     nt_img = nib.load(nt_nii)
@@ -366,7 +268,7 @@ def test_export_enhanced_multiframe_single_slice_and_missing_thickness(tmp_path:
     nib.save(nib.Nifti1Image(np.transpose(nt_zyx, (2, 1, 0)), nt_img.affine), nt_mask)
     nt_seg = tmp_path / "nt_seg.dcm"
     medmlx.export_dicom_seg(nt_mask, no_thick_dir, nt_seg)
-    loaded_nt = _read_seg(nt_seg)
+    loaded_nt = read_seg(nt_seg)
     rt_nt = loaded_nt.get_pixels_by_source_instance(nt_sops, segment_numbers=[1])[:, :, :, 0]
     np.testing.assert_array_equal(rt_nt, nt_zyx)
 
@@ -374,7 +276,7 @@ def test_export_enhanced_multiframe_single_slice_and_missing_thickness(tmp_path:
 def test_export_rejects_invalid_inputs_and_preserves_existing_file(tmp_path: Path) -> None:
     """Reject empty masks, misaligned grids, bad outputs, missing UIDs, and multi-series dirs."""
     dicom_dir = tmp_path / "dicom"
-    _, series_a, _, _ = _write_ct_stack(dicom_dir, num_slices=3, rows=8, cols=10)
+    _, series_a, _, _ = write_ct_stack(dicom_dir, num_slices=3, rows=8, cols=10)
     ct_path = tmp_path / "ct.nii.gz"
     medmlx.convert_dicom(dicom_dir, ct_path)
     ct_img = nib.load(ct_path)
@@ -418,13 +320,13 @@ def test_export_rejects_invalid_inputs_and_preserves_existing_file(tmp_path: Pat
 
     # Missing FrameOfReferenceUID
     no_for_dir = tmp_path / "no_for"
-    _write_ct_stack(no_for_dir, num_slices=3, rows=8, cols=10, include_for_uid=False)
+    write_ct_stack(no_for_dir, num_slices=3, rows=8, cols=10, include_for_uid=False)
     with pytest.raises(ValueError, match="FrameOfReferenceUID"):
         medmlx.export_dicom_seg(valid_mask, no_for_dir, tmp_path / "no_for.dcm")
 
     # Second series in same folder requires explicit series_uid
-    _, series_b, _, _ = _write_ct_stack(
-        dicom_dir, num_slices=3, rows=8, cols=10, series_number=5, prefix="other",
+    _, series_b, _, _ = write_ct_stack(
+        dicom_dir, num_slices=3, rows=8, cols=10, SeriesNumber=5, prefix="other",
     )
     assert series_a != series_b
     with pytest.raises(ValueError, match="series_uid"):
@@ -448,7 +350,7 @@ def test_export_via_run_result_and_cli(
     """RunResult.export_dicom_seg uses run artifacts; CLI uses declared model labels."""
     del labelled_site
     dicom_dir = tmp_path / "dicom"
-    _write_ct_stack(dicom_dir, num_slices=3, rows=8, cols=10)
+    write_ct_stack(dicom_dir, num_slices=3, rows=8, cols=10)
     ct_path = tmp_path / "ct.nii.gz"
     medmlx.convert_dicom(dicom_dir, ct_path)
     ct_img = nib.load(ct_path)
@@ -479,7 +381,7 @@ def test_export_via_run_result_and_cli(
     exported = result.export_dicom_seg("mask", "dicom", "out/run_seg.dcm")
     assert exported["names_from"] == "outputs"
     assert [s["name"] for s in exported["segments"]] == ["liver", "spleen"]
-    loaded = _read_seg(tmp_path / "out/run_seg.dcm")
+    loaded = read_seg(tmp_path / "out/run_seg.dcm")
     assert loaded.ManufacturerModelName == "labelled"
 
     with pytest.raises(ValueError, match="mask artifact"):
@@ -520,7 +422,7 @@ def route(*, mask_path, segmenter):
 def load_router():
     return types.SimpleNamespace(route=route, close=lambda: None)
 """)
-    _write_ct_stack(tmp_path / "ct", num_slices=3, rows=8, cols=10)
+    write_ct_stack(tmp_path / "ct", num_slices=3, rows=8, cols=10)
     medmlx.convert_dicom(tmp_path / "ct", tmp_path / "ct.nii.gz")
     source = nib.load(tmp_path / "ct.nii.gz")
     assert isinstance(source, nib.Nifti1Image)
@@ -546,7 +448,7 @@ def load_router():
                 **request, "mask_path": "unique.nii.gz", "output_path": "unique.dcm",
             })
             assert not unique.is_error, unique.content
-            assert _read_seg(tmp_path / "unique.dcm").ManufacturerModelName == "labelled"
+            assert read_seg(tmp_path / "unique.dcm").ManufacturerModelName == "labelled"
             shared = await client.call_tool("export_dicom_seg", {
                 **request, "mask_path": "shared.nii.gz", "output_path": "shared.dcm",
             })
@@ -564,7 +466,7 @@ def test_mcp_export_dicom_seg_restricted_and_job_provenance(
     root = tmp_path / "workspace"
     root.mkdir()
     dicom_dir = root / "dicom"
-    _, series_uid, _, sop_uids = _write_ct_stack(dicom_dir, num_slices=3, rows=8, cols=10)
+    _, series_uid, _, sop_uids = write_ct_stack(dicom_dir, num_slices=3, rows=8, cols=10)
     ct_path = root / "ct.nii.gz"
     medmlx.convert_dicom(dicom_dir, ct_path)
     ct_img = nib.load(ct_path)
@@ -617,7 +519,7 @@ def test_mcp_export_dicom_seg_restricted_and_job_provenance(
             }), ExportedDicomSeg)
             assert standalone["algorithm_type"] == "MANUAL"
             assert standalone["names_from"] is None
-            assert _read_seg(root / "seg/standalone.dcm").ManufacturerModelName != "labelled"
+            assert read_seg(root / "seg/standalone.dcm").ManufacturerModelName != "labelled"
 
             # Existing destination is refused without overwriting
             existing_err = await client.call_tool("export_dicom_seg", {
@@ -659,7 +561,7 @@ def test_mcp_export_dicom_seg_restricted_and_job_provenance(
     anyio.run(run)
     assert not outside.exists()
     assert not (root / "never_created").exists()
-    loaded = _read_seg(root / "seg/aorta.dcm")
+    loaded = read_seg(root / "seg/aorta.dcm")
     rt = loaded.get_pixels_by_source_instance(sop_uids, segment_numbers=[1])[:, :, :, 0]
     np.testing.assert_array_equal(rt, expected_zyx)
 
@@ -672,7 +574,7 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
 
     # 1. Single-slice volume uses DICOM SliceThickness, not arbitrary NIfTI through-plane spacing.
     s1_dir = tmp_path / "single_slab"
-    _write_ct_stack(
+    write_ct_stack(
         s1_dir, num_slices=1, rows=10, cols=10,
         row_spacing=1.0, col_spacing=1.0, slice_spacing=2.0,
     )
@@ -702,7 +604,7 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
 
     # 3. Per-slice spacing drift exceeding 0.01 mm at the far corner is rejected.
     drift_dir = tmp_path / "corner_drift"
-    _write_ct_stack(
+    write_ct_stack(
         drift_dir, num_slices=2, rows=2, cols=2048,
         row_spacing=1.0, col_spacing=1.0, slice_spacing=2.0,
     )
@@ -719,7 +621,7 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
 
     # 4. Pre-allocation packed SEG budget rejects oversized multi-label payloads upfront.
     small_dir = tmp_path / "budget"
-    _write_ct_stack(small_dir, num_slices=3, rows=8, cols=10)
+    write_ct_stack(small_dir, num_slices=3, rows=8, cols=10)
     small_ct = tmp_path / "budget_ct.nii.gz"
     medmlx.convert_dicom(small_dir, small_ct)
     small_img = nib.load(small_ct)
@@ -766,7 +668,7 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
         model_id="labelled", algorithm_type="SEMIAUTOMATIC",
     )
     assert semi["algorithm_type"] == "SEMIAUTOMATIC"
-    assert _read_seg(tmp_path / "semi.dcm").SegmentSequence[0].SegmentAlgorithmType == (
+    assert read_seg(tmp_path / "semi.dcm").SegmentSequence[0].SegmentAlgorithmType == (
         "SEMIAUTOMATIC"
     )
     manual_with_model = medmlx.export_dicom_seg(
@@ -774,7 +676,7 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
         model_id="labelled", algorithm_type="MANUAL",
     )
     assert manual_with_model["algorithm_type"] == "MANUAL"
-    loaded_manual = _read_seg(tmp_path / "manual_model.dcm")
+    loaded_manual = read_seg(tmp_path / "manual_model.dcm")
     assert loaded_manual.SegmentSequence[0].SegmentAlgorithmType == "MANUAL"
     assert "SegmentAlgorithmName" not in loaded_manual.SegmentSequence[0]
 
@@ -789,7 +691,7 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
     nib.save(nib.Nifti1Image(np.transpose(enh1_zyx, (2, 1, 0)), enh1_aff), enh1_mask)
     enh1_rep = medmlx.export_dicom_seg(enh1_mask, enh1_dir, tmp_path / "enh1.dcm")
     assert enh1_rep["referenced_instances"] == 1 and enh1_rep["source_frames"] == 1
-    rt1 = _read_seg(tmp_path / "enh1.dcm").get_pixels_by_source_frame(
+    rt1 = read_seg(tmp_path / "enh1.dcm").get_pixels_by_source_frame(
         enh1_sop, [1], segment_numbers=[1],
     )[:, :, :, 0]
     np.testing.assert_array_equal(rt1, enh1_zyx)
@@ -811,7 +713,7 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
     shuf_mask = tmp_path / "shuf_mask.nii.gz"
     nib.save(nib.Nifti1Image(np.transpose(sorted_zyx, (2, 1, 0)), mp_aff), shuf_mask)
     medmlx.export_dicom_seg(shuf_mask, shuf_dir, tmp_path / "shuf.dcm")
-    rt_shuf = _read_seg(tmp_path / "shuf.dcm").get_pixels_by_source_frame(
+    rt_shuf = read_seg(tmp_path / "shuf.dcm").get_pixels_by_source_frame(
         shuf_sop, [1, 2, 3], segment_numbers=[1],
     )[:, :, :, 0]
     np.testing.assert_array_equal(rt_shuf[0], sorted_zyx[0])
@@ -820,7 +722,7 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
 
     # 9. Partial SliceThickness reuses declared thickness; conflicting thickness is rejected.
     part_dir = tmp_path / "partial_thick"
-    _write_ct_stack(part_dir, num_slices=2, rows=6, cols=6, slice_spacing=5.0)
+    write_ct_stack(part_dir, num_slices=2, rows=6, cols=6, slice_spacing=5.0)
     p0 = dcmread(part_dir / "slice-000.dcm")
     p0.SliceThickness = 2.0
     p0.save_as(part_dir / "slice-000.dcm", enforce_file_format=True)
@@ -834,7 +736,7 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
     p_mask = tmp_path / "part_mask.nii.gz"
     nib.save(nib.Nifti1Image(np.ones((6, 6, 2), dtype=np.uint8), p_img.affine), p_mask)
     medmlx.export_dicom_seg(p_mask, part_dir, tmp_path / "part.dcm")
-    loaded_part = _read_seg(tmp_path / "part.dcm")
+    loaded_part = read_seg(tmp_path / "part.dcm")
     sfg_pm = cast(
         list[Dataset],
         loaded_part.SharedFunctionalGroupsSequence[0].PixelMeasuresSequence,
@@ -847,7 +749,7 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
 
     # 10. Repeated adjacent slice positions [0, 0, 0.001] are rejected.
     dup_dir = tmp_path / "dup_z"
-    _write_ct_stack(dup_dir, num_slices=3, rows=6, cols=6, slice_spacing=1.0)
+    write_ct_stack(dup_dir, num_slices=3, rows=6, cols=6, slice_spacing=1.0)
     for idx, z in enumerate((0.0, 0.0, 0.001)):
         f = dup_dir / f"slice-{idx:03d}.dcm"
         d = dcmread(f)
@@ -908,12 +810,12 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
     )
     case_rep = case.export_dicom_seg("mask", small_dir, tmp_path / "case_seg.dcm")
     assert case_rep["algorithm_type"] == "AUTOMATIC"
-    assert _read_seg(tmp_path / "case_seg.dcm").ManufacturerModelName == "labelled"
+    assert read_seg(tmp_path / "case_seg.dcm").ManufacturerModelName == "labelled"
 
 
 def test_snomed_coding_brain_ventricles_pathology_and_cartilage(tmp_path: Path) -> None:
     ct_dir = tmp_path / "snomed_ct"
-    _write_ct_stack(ct_dir, num_slices=2, rows=6, cols=6, slice_spacing=2.0)
+    write_ct_stack(ct_dir, num_slices=2, rows=6, cols=6, slice_spacing=2.0)
     ct_nii = tmp_path / "snomed_ct.nii.gz"
     medmlx.convert_dicom(ct_dir, ct_nii)
     ct_img = nib.load(ct_nii)
@@ -958,7 +860,7 @@ def test_snomed_coding_brain_ventricles_pathology_and_cartilage(tmp_path: Path) 
 
 def test_export_tolerates_malformed_unrelated_source_elements(tmp_path: Path) -> None:
     ct_dir = tmp_path / "malformed_ct"
-    _write_ct_stack(ct_dir, num_slices=2, rows=6, cols=6, slice_spacing=2.0)
+    write_ct_stack(ct_dir, num_slices=2, rows=6, cols=6, slice_spacing=2.0)
     ct_nii = tmp_path / "malformed_ct.nii.gz"
     medmlx.convert_dicom(ct_dir, ct_nii)
     ct_img = nib.load(ct_nii)
@@ -1010,7 +912,7 @@ def test_export_shuffled_iop_drift_classic_and_perframe_enhanced(
 
     # 1. Shuffled classic stack with 1e-7 IOP drift and disagreeing SpacingBetweenSlices=5.0.
     shuffled_dir = tmp_path / "shuffled_classic"
-    _st, _sr, _fr, sop_uids = _write_ct_stack(
+    _st, _sr, _fr, sop_uids = write_ct_stack(
         shuffled_dir, num_slices=4, rows=6, cols=8, row_spacing=0.8, col_spacing=1.2,
         slice_spacing=2.5, include_thickness=False,
     )

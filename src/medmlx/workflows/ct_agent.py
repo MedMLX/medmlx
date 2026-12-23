@@ -16,16 +16,7 @@ from medmlx_core.outputs import artifact
 from medmlx import provenance, registry
 from medmlx._worker_memory import capture_case_peak
 from medmlx.payloads import JsonValue
-from medmlx.workflows.ct_contracts import (
-    Action,
-    Candidate,
-    Detect,
-    Finish,
-    Limits,
-    Measurement,
-    Segment,
-    checked_window,
-)
+from medmlx.workflows.ct_contracts import Candidate, Limits, Measurement, checked_window
 from medmlx.workflows.ct_geometry import ground_candidates, prepare_scan, restore_mask
 
 TOOLS: list[dict[str, JsonValue]] = [
@@ -77,8 +68,8 @@ def tool_choice(name: str, candidate_id: str | None = None) -> str:
 _CANDIDATE_ID = re.compile(r"candidate-[0-9]{3,}")
 
 
-def read_action(details: Mapping[str, object]) -> Action:
-    """Admit the one tool call of a Reason-CT answer as a workflow action.
+def read_action(details: Mapping[str, object]) -> tuple[str, str | None]:
+    """Admit the one tool call of a Reason-CT answer as a tool name and candidate ID.
 
     Reason-CT parses its native call markup and checks each call against ``TOOLS``:
     ``details["tool_calls"]`` lists them as names and arguments, and
@@ -99,17 +90,15 @@ def read_action(details: Mapping[str, object]) -> Action:
     call = cast(Mapping[str, object], calls[0])
     name = call.get("name")
     arguments = cast(Mapping[str, object], call.get("arguments") or {})
-    if name == "detect_nodules" and not arguments:
-        return Detect(action="detect_nodules")
-    if name == "finish" and not arguments:
-        return Finish(action="finish")
+    if isinstance(name, str) and name in ("detect_nodules", "finish") and not arguments:
+        return name, None
     candidate_id = arguments.get("candidate_id")
     if (
         name == "segment_candidate"
         and isinstance(candidate_id, str)
         and _CANDIDATE_ID.fullmatch(candidate_id)
     ):
-        return Segment(action="segment_candidate", candidate_id=candidate_id)
+        return "segment_candidate", candidate_id
     raise ValueError("Unsupported tool or arguments; use detection, a candidate ID, or finish")
 
 
@@ -343,22 +332,18 @@ def execute(
             events.append({"step": step + 1, "event": "model_response", "text": response})
             selected: Candidate | None = None
             try:
-                action = read_action(details)
-                if isinstance(action, Detect) and detected:
+                tool, candidate_id = read_action(details)
+                if tool == "detect_nodules" and detected:
                     raise ValueError("Detection has already completed; use the returned IDs")
-                if isinstance(action, Segment):
-                    selected = next(
-                        (c for c in candidates if c.candidate_id == action.candidate_id), None
-                    )
+                if tool == "segment_candidate":
+                    selected = next((c for c in candidates if c.candidate_id == candidate_id), None)
                     if selected is None:
                         raise ValueError("Unknown candidate ID; detect first and use a returned ID")
-                    if any(m.candidate_id == action.candidate_id for m in measurements):
+                    if any(m.candidate_id == candidate_id for m in measurements):
                         raise ValueError("This candidate has already been segmented")
                     if len(measurements) >= limits.max_segments:
                         raise ValueError("Segmentation limit reached; call finish")
-                if isinstance(action, Finish) and (
-                    not detected or (candidates and not measurements)
-                ):
+                if tool == "finish" and (not detected or (candidates and not measurements)):
                     raise ValueError(
                         "Call detection and segment a returned candidate before answering"
                     )
@@ -368,7 +353,7 @@ def execute(
                 history.append({"role": "tool", "content": json.dumps(feedback)})
                 _write_record(journal, record)
                 continue
-            if isinstance(action, Detect):
+            if tool == "detect_nodules":
                 directory = output_dir / "detection"
                 detection_result = runners["lung-nodule"](
                     image_path=scan.working_path,
@@ -396,7 +381,7 @@ def execute(
                     "outside_image_count": outside,
                     "candidate_limit": limits.max_candidates,
                 }
-            elif isinstance(action, Segment):
+            elif tool == "segment_candidate":
                 assert selected is not None
                 directory = output_dir / selected.candidate_id
                 segmentation = runners["medsam2"](

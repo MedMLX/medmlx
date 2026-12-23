@@ -10,19 +10,18 @@ from pathlib import Path
 from typing import cast
 
 import anyio
-import highdicom as hd
 import nibabel as nib
 import numpy as np
 import pytest
 from mcp import Client
-from pydicom.dataset import Dataset, FileMetaDataset
+from pydicom.dataset import Dataset
 from pydicom.filereader import dcmread
-from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 
 import medmlx
 from medmlx.payloads import JobPayload, JsonValue, RunCheck
 from medmlx.server import build_server
 from tests.conftest import add_distribution, tool_json
+from tests.dicom import read_seg, write_ct_stack
 
 _FAKE_MODELS = '''
 import types as _types
@@ -229,75 +228,21 @@ def dicom_model_site(model_site: Path) -> Path:
 def _write_ct_series(
     folder: Path,
     *,
-    num_slices: int = 4,
-    rows: int = 8,
-    cols: int = 10,
-    series_uid: str | None = None,
     study_uid: str | None = None,
     for_uid: str | None = None,
     prefix: str = "slice",
     hu_value: int = 50,
     suffix: str = ".dcm",
 ) -> tuple[str, str, str, list[str]]:
-    """Write a classic axial CT series accepted by SimpleITK and highdicom."""
-    folder.mkdir(parents=True, exist_ok=True)
-    resolved_study = study_uid or str(generate_uid())
-    resolved_series = series_uid or str(generate_uid())
-    resolved_for = for_uid or str(generate_uid())
-    sop_uids: list[str] = []
-    pixels = np.full((rows, cols), hu_value + 1024, dtype=np.int16)
-
-    for idx in range(num_slices):
-        sop_uid = generate_uid()
-        sop_uids.append(str(sop_uid))
-        meta = FileMetaDataset()
-        meta.MediaStorageSOPClassUID = CTImageStorage
-        meta.MediaStorageSOPInstanceUID = sop_uid
-        meta.TransferSyntaxUID = ExplicitVRLittleEndian
-        ds = Dataset()
-        ds.file_meta = meta
-        ds.SOPClassUID = CTImageStorage
-        ds.SOPInstanceUID = sop_uid
-        ds.StudyInstanceUID = resolved_study
-        ds.SeriesInstanceUID = resolved_series
-        ds.FrameOfReferenceUID = resolved_for
-        ds.Modality = "CT"
-        ds.ImageType = ["ORIGINAL", "PRIMARY", "AXIAL"]
-        ds.SeriesDescription = "CT Abdomen"
-        ds.SeriesNumber = 3
-        ds.InstanceNumber = idx + 1
-        ds.Rows = rows
-        ds.Columns = cols
-        ds.BitsAllocated = 16
-        ds.BitsStored = 16
-        ds.HighBit = 15
-        ds.PixelRepresentation = 1
-        ds.SamplesPerPixel = 1
-        ds.PhotometricInterpretation = "MONOCHROME2"
-        ds.PixelSpacing = [1.0, 1.0]
-        ds.SliceThickness = 2.0
-        ds.ImageOrientationPatient = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
-        ds.ImagePositionPatient = [-10.0, -20.0, float(idx) * 2.0]
-        ds.RescaleIntercept = -1024.0
-        ds.RescaleSlope = 1.0
-        ds.RescaleType = "HU"
-        ds.PatientID = "PAT-TEST"
-        ds.PatientName = "Test^Patient"
-        ds.PatientBirthDate = ""
-        ds.PatientSex = "O"
-        ds.StudyDate = "20260101"
-        ds.StudyTime = "120000"
-        ds.AccessionNumber = ""
-        ds.StudyID = "1"
-        ds.ReferringPhysicianName = ""
-        ds.PixelData = pixels.tobytes()
-        ds.save_as(folder / f"{prefix}-{idx:03d}{suffix}", enforce_file_format=True)
-
-    return resolved_study, resolved_series, resolved_for, sop_uids
-
-
-def _read_seg(path: Path) -> hd.seg.Segmentation:
-    return hd.seg.Segmentation.from_dataset(dcmread(path))
+    """Write a uniform axial CT series in HU with patient and study attributes."""
+    return write_ct_stack(
+        folder, rows=8, cols=10, row_spacing=1.0, col_spacing=1.0, slice_spacing=2.0,
+        study_uid=study_uid, for_uid=for_uid, prefix=prefix, suffix=suffix,
+        stored_value=hu_value + 1024, RescaleIntercept=-1024.0, RescaleType="HU",
+        PatientID="PAT-TEST", PatientName="Test^Patient", PatientBirthDate="", PatientSex="O",
+        StudyDate="20260101", StudyTime="120000", AccessionNumber="", StudyID="1",
+        ReferringPhysicianName="",
+    )
 
 
 def test_single_run_python_and_cli_dicom_input_and_nifti_unchanged(
@@ -325,7 +270,7 @@ def test_single_run_python_and_cli_dicom_input_and_nifti_unchanged(
         {"value": 2, "name": "spleen"},
     ]
 
-    loaded = _read_seg(seg_path)
+    loaded = read_seg(seg_path)
     assert str(loaded.StudyInstanceUID) == study_uid
     assert str(loaded.FrameOfReferenceUID) == for_uid
     ref_series = str(loaded.ReferencedSeriesSequence[0].SeriesInstanceUID)
@@ -365,7 +310,7 @@ def test_single_run_python_and_cli_dicom_input_and_nifti_unchanged(
     cli_result = cast(dict[str, object], job.get("result"))
     cli_outputs = cast(dict[str, str], cli_result["outputs"])
     assert Path(cli_outputs["dicom_seg"]) == out_cli / "seg.dcm"
-    assert str(_read_seg(out_cli / "seg.dcm").ReferencedSeriesSequence[0].SeriesInstanceUID) == (
+    assert str(read_seg(out_cli / "seg.dcm").ReferencedSeriesSequence[0].SeriesInstanceUID) == (
         noext_uid
     )
 
@@ -412,7 +357,7 @@ def test_measure_workflow_one_command_on_dicom_folder(
     assert measurements["source"]["series_uid"] == series_uid
     assert len(measurements["structures"]) == 2
 
-    seg = _read_seg(out_dir / "seg.dcm")
+    seg = read_seg(out_dir / "seg.dcm")
     assert str(seg.StudyInstanceUID) == study_uid
     assert str(seg.ReferencedSeriesSequence[0].SeriesInstanceUID) == series_uid
     assert str(seg.ManufacturerModelName) == "dicom-seg"
@@ -460,7 +405,7 @@ def test_measure_series_selection_is_independent_of_input_order(
         assert doc["structures"][0]["intensity"]["mean"] == mean
         assert doc["source"]["series_uid"] == series_uid
         assert doc["source"]["seg_series_uid"] == arterial
-        seg = _read_seg(folder / "seg.dcm")
+        seg = read_seg(folder / "seg.dcm")
         assert str(seg.ReferencedSeriesSequence[0].SeriesInstanceUID) == arterial
 
 
@@ -542,7 +487,7 @@ def test_multi_series_disambiguation_check_and_validation(
         capture_output=True, text=True, check=False,
     )
     assert p_flag.returncode == 0, p_flag.stderr
-    assert str(_read_seg(out_flag / "seg.dcm").ReferencedSeriesSequence[0].SeriesInstanceUID) == (
+    assert str(read_seg(out_flag / "seg.dcm").ReferencedSeriesSequence[0].SeriesInstanceUID) == (
         uid_b
     )
 
@@ -555,7 +500,7 @@ def test_multi_series_disambiguation_check_and_validation(
         capture_output=True, text=True, check=False,
     )
     assert p_inline.returncode == 0, p_inline.stderr
-    assert str(_read_seg(out_inline / "seg.dcm").ReferencedSeriesSequence[0].SeriesInstanceUID) == (
+    assert str(read_seg(out_inline / "seg.dcm").ReferencedSeriesSequence[0].SeriesInstanceUID) == (
         uid_a
     )
 
@@ -635,7 +580,7 @@ def test_edge_cases_empty_mask_jpeg_dir_nonseg_and_multichannel(
         output_dir=str(out_multi),
     )
     assert Path(multi_res.outputs["dicom_seg"]) == out_multi / "seg.dcm"
-    multi_seg = _read_seg(out_multi / "seg.dcm")
+    multi_seg = read_seg(out_multi / "seg.dcm")
     assert str(multi_seg.ReferencedSeriesSequence[0].SeriesInstanceUID) == art_uid_2
     assert [s.SegmentLabel for s in multi_seg.SegmentSequence] == ["kidney_left"]
     assert art_uid_1 != art_uid_2 and uid_art
@@ -721,8 +666,8 @@ def test_cohort_checkpoint_resume_and_session_with_dicom_folders(
     assert c1.ok and Path(c1.outputs["dicom_seg"]) == tmp_path / "o1" / "seg.dcm"
     assert c2.ok and Path(c2.outputs["dicom_seg"]) == tmp_path / "o2" / "seg.dcm"
     assert not c3.ok and c3.error is not None and uid2a in c3.error["message"]
-    seg1 = _read_seg(tmp_path / "o1" / "seg.dcm")
-    seg2 = _read_seg(tmp_path / "o2" / "seg.dcm")
+    seg1 = read_seg(tmp_path / "o1" / "seg.dcm")
+    seg2 = read_seg(tmp_path / "o2" / "seg.dcm")
     assert str(seg1.ReferencedSeriesSequence[0].SeriesInstanceUID) == uid1
     assert str(seg2.ReferencedSeriesSequence[0].SeriesInstanceUID) == uid2b
 
@@ -747,7 +692,7 @@ def test_cohort_checkpoint_resume_and_session_with_dicom_folders(
         step = session.submit(image_path=str(multi_dir), series_uid=uid2a, output_dir=str(sess_out))
     assert step.ok
     assert Path(step.outputs["dicom_seg"]) == sess_out / "seg.dcm"
-    sess_uid = str(_read_seg(sess_out / "seg.dcm").ReferencedSeriesSequence[0].SeriesInstanceUID)
+    sess_uid = str(read_seg(sess_out / "seg.dcm").ReferencedSeriesSequence[0].SeriesInstanceUID)
     assert sess_uid == uid2a
 
 
@@ -808,7 +753,7 @@ def test_mcp_run_and_check_with_dicom_folder(
             assert seg_file.is_file()
             assert Path(outs["dicom_seg"]).name == "seg.dcm"
             assert (
-                str(_read_seg(seg_file).ReferencedSeriesSequence[0].SeriesInstanceUID) == uid_b
+                str(read_seg(seg_file).ReferencedSeriesSequence[0].SeriesInstanceUID) == uid_b
             )
             assert uid_a != uid_b
 

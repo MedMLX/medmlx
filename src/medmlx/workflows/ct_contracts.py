@@ -42,28 +42,6 @@ class ResourceLimits:
 RESOURCE_LIMITS = ResourceLimits()
 
 
-class Detect(Contract):
-    """Ask the host to run one lung-nodule detection pass over the working CT."""
-
-    action: Literal["detect_nodules"]
-
-
-class Segment(Contract):
-    """Ask the host to segment and measure one candidate returned by detection."""
-
-    action: Literal["segment_candidate"]
-    candidate_id: Annotated[str, Field(pattern=r"^candidate-[0-9]{3,}$")]
-
-
-class Finish(Contract):
-    """End tool use so the host can publish the tool results."""
-
-    action: Literal["finish"]
-
-
-type Action = Detect | Segment | Finish
-
-
 class Limits(Contract):
     """Caller-owned limits; the language model cannot change execution policy."""
 
