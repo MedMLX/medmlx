@@ -187,3 +187,18 @@ def test_group_norm_affine_from_partials_matches_full_affine() -> None:
         rtol=1e-6,
         atol=1e-6,
     )
+
+
+def test_outlying_first_voxel_keeps_statistics_precise() -> None:
+    # Padded scan corners sit tens of standard deviations from the group mean.
+    from medmlx_core.group_norm import group_norm_affine
+
+    x_np = np.random.default_rng(9).normal(0.0, 1.0, size=(2, 16, 32, 32, 32)).astype(np.float32)
+    x_np[:, :, 0, 0, 0] = 150.0
+    affine = group_norm_affine(
+        mx.array(x_np), mx.ones((16,)), mx.zeros((16,)), groups=4, eps=1e-5, mx=_MX
+    )
+    variance = x_np.astype(np.float64).reshape(2, 4, -1).var(axis=-1)
+    expected = np.repeat(1.0 / np.sqrt(variance + 1e-5), 4, axis=1)
+    actual = np.asarray(affine, dtype=np.float32).reshape(2, 16, 2)[..., 0]
+    np.testing.assert_allclose(actual, expected, rtol=2e-6)

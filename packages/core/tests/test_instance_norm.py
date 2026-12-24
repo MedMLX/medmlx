@@ -158,3 +158,24 @@ def test_group_norm_affine_ndhwc_matches_reference(
 
     atol = 3e-3 if dtype == mx.float16 else 5e-6
     np.testing.assert_allclose(actual, expected, rtol=atol, atol=atol)
+
+
+@pytest.mark.parametrize("groups", [None, 4])
+def test_outlying_first_voxel_keeps_statistics_precise(groups: int | None) -> None:
+    # Padded scan corners sit tens of standard deviations from the channel mean.
+    channels = 32
+    x_np = np.random.default_rng(9).normal(0.0, 1.0, size=(2, 32, 32, 32, channels))
+    x_np = x_np.astype(np.float32)
+    x_np[:, 0, 0, 0] = 150.0
+    x = mx.array(x_np)
+    if groups is None:
+        affine = instance_norm_affine_ndhwc(x, eps=1e-5, mx=_MX)
+    else:
+        affine = group_norm_affine_ndhwc(
+            x, mx.ones((channels,)), mx.zeros((channels,)), groups=groups, eps=1e-5, mx=_MX
+        )
+    size = channels // (groups or channels)
+    grouped = x_np.astype(np.float64).reshape(2, -1, channels // size, size)
+    expected = np.repeat(1.0 / np.sqrt(grouped.var(axis=(1, 3)) + 1e-5), size, axis=1)
+    actual = _host_f32(affine).reshape(2, channels, 2)[..., 0]
+    np.testing.assert_allclose(actual, expected, rtol=2e-6)

@@ -4,16 +4,17 @@ Conditioned mode does not need the source-ordered Welford cascade in
 ``_source_half``. In NCDHW each ``(batch, group)`` is one contiguous run of
 ``C / G * D * H * W`` values, so statistics take three Metal dispatches:
 
-1. Every threadgroup sums a ``CHUNK``-value slice of one group, shifted by the
-   group's first value, accumulating the sum and sum of squares in FP32.
-2. One thread per group converts each chunk to a mean and M2, merges chunks
-   with Chan's parallel update, and writes each channel's FP32 scale and offset.
+1. Every threadgroup reads a ``CHUNK``-value slice of one group twice: once for
+   its mean, then for the FP32 mean and M2 centered on it.
+2. One thread per group merges the chunks with Chan's parallel update and
+   writes each channel's FP32 scale and offset.
 3. A vectorized pass applies ``scale * x + offset`` and, optionally,
    ``y / (1 + exp(-y))``, rounding once to the input dtype.
 
-Shifting by a sample of the group keeps the per-chunk sums well conditioned;
-the chunk merge avoids the global ``E[x^2] - E[x]^2`` cancellation. Results
-match FP32 statistics to FP32 rounding. For FP16 inputs the single rounding
+Centering on the chunk mean keeps the sums well conditioned even when a group's
+first value is an outlier, as padded scan corners often are; the chunk merge
+avoids the global ``E[x^2] - E[x]^2`` cancellation. Results match FP32
+statistics to FP32 rounding. For FP16 inputs the single rounding
 after SiLU differs from normalizing, rounding to FP16 and then applying SiLU.
 """
 
@@ -52,15 +53,31 @@ const uint SIZE = dims[0], CHUNKS = dims[1];
 const uint chunk = threadgroup_position_in_grid.x, bg = threadgroup_position_in_grid.y;
 const uint tid = thread_position_in_threadgroup.x;
 const ulong base = ulong(bg) * SIZE;
-const float shift = float(x[base]);
 const uint start = chunk * CHUNK, stop = min(start + CHUNK, uint(SIZE));
+const float n = float(stop - start);
+threadgroup float reduced[2][TG / 32];
+threadgroup float center;
 float s = 0.0f, ss = 0.0f;
 for (uint i = start + tid * 4; i < stop; i += TG * 4) {
-  const float4 v = load4(x + base + i) - shift;
+  const float4 v = load4(x + base + i);
+  s += v.x + v.y + v.z + v.w;
+}
+s = simd_sum(s);
+if (thread_index_in_simdgroup == 0) reduced[0][simdgroup_index_in_threadgroup] = s;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (tid == 0) {
+  float a = 0.0f;
+  for (uint i = 0; i < TG / 32; i++) a += reduced[0][i];
+  center = a / n;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float middle = center;
+s = 0.0f;
+for (uint i = start + tid * 4; i < stop; i += TG * 4) {
+  const float4 v = load4(x + base + i) - middle;
   s += v.x + v.y + v.z + v.w;
   ss = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ss))));
 }
-threadgroup float reduced[2][TG / 32];
 s = simd_sum(s);
 ss = simd_sum(ss);
 if (thread_index_in_simdgroup == 0) {
@@ -71,8 +88,8 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 if (tid == 0) {
   float a = 0.0f, b = 0.0f;
   for (uint i = 0; i < TG / 32; i++) { a += reduced[0][i]; b += reduced[1][i]; }
-  partials[(bg * CHUNKS + chunk) * 2] = a;
-  partials[(bg * CHUNKS + chunk) * 2 + 1] = b;
+  partials[(bg * CHUNKS + chunk) * 2] = middle + a / n;
+  partials[(bg * CHUNKS + chunk) * 2 + 1] = max(b - a * (a / n), 0.0f);
 }
 """
 
@@ -81,19 +98,24 @@ const uint B = dims[0], G = dims[1], C = dims[2], SIZE = dims[3], CHUNKS = dims[
 const uint ANCHOR_STRIDE = dims[5];
 const uint bg = thread_position_in_grid.x;
 if (bg >= B * G) return;
+const uint g = bg % G, b = bg / G;
+// MOMENTS partials hold each chunk's (mean, M2). Otherwise they hold its sum and
+// sum of squares about the group's first anchor value.
+const float reference = MOMENTS ? partials[bg * CHUNKS * 2]
+                                : float(x[(ulong(b) * C + g * (C / G)) * ANCHOR_STRIDE]);
 float count = 0.0f, mean = 0.0f, m2 = 0.0f;
 for (uint c = 0; c < CHUNKS; c++) {
   const float n = float(min(uint(CHUNK), uint(SIZE) - c * CHUNK));
   const float s = partials[(bg * CHUNKS + c) * 2], ss = partials[(bg * CHUNKS + c) * 2 + 1];
-  const float chunk_mean = s / n;
+  const float chunk_mean = MOMENTS ? s - reference : s / n;
+  const float chunk_m2 = MOMENTS ? ss : max(ss - s * chunk_mean, 0.0f);
   const float total = count + n;
   const float delta = chunk_mean - mean;
   mean += delta * (n / total);
-  m2 += max(ss - s * chunk_mean, 0.0f) + delta * delta * (count * n / total);
+  m2 += chunk_m2 + delta * delta * (count * n / total);
   count = total;
 }
-const uint g = bg % G, b = bg / G;
-mean += float(x[(ulong(b) * C + g * (C / G)) * ANCHOR_STRIDE]);
+mean += reference;
 const float rstd = metal::precise::rsqrt(m2 / count + epsilon[0]);
 for (uint j = 0; j < C / G; j++) {
   const uint c = g * (C / G) + j;
@@ -201,9 +223,42 @@ def group_norm_affine_from_partials(
 ) -> array:
     """Reduce chunked group partials and ``weight``/``bias`` into FP32 affine pairs.
 
-    ``anchor`` supplies each group's reference shift at channel ``g * (C // G)``
-    with stride ``anchor_channel_stride`` elements per channel.
+    ``partials`` holds each chunk's sum and sum of squares about its group's reference
+    shift, which ``anchor`` supplies at channel ``g * (C // G)`` with stride
+    ``anchor_channel_stride`` elements per channel. A shift far from the group mean
+    costs FP32 precision.
     """
+    return _affine_from_partials(
+        anchor,
+        partials,
+        weight,
+        bias,
+        batch=batch,
+        groups=groups,
+        channels=channels,
+        size=size,
+        anchor_channel_stride=anchor_channel_stride,
+        eps=eps,
+        moments=False,
+        mx=mx,
+    )
+
+
+def _affine_from_partials(
+    anchor: array,
+    partials: array,
+    weight: array,
+    bias: array,
+    *,
+    batch: int,
+    groups: int,
+    channels: int,
+    size: int,
+    anchor_channel_stride: int,
+    eps: float,
+    moments: bool,
+    mx: MlxRuntime,
+) -> array:
     if batch <= 0 or groups <= 0 or channels <= 0 or size <= 0 or anchor_channel_stride <= 0:
         raise ValueError("group_norm_affine_from_partials requires positive dimensions")
     if channels % groups != 0 or size % 4 != 0:
@@ -224,7 +279,7 @@ def group_norm_affine_from_partials(
     _, affine_kernel, _ = _kernels(mx)
     return affine_kernel(
         inputs=[anchor, partials, weight, bias, epsilon, affine_dims],
-        template=[("CHUNK", _CHUNK)],
+        template=[("CHUNK", _CHUNK), ("MOMENTS", moments)],
         grid=(batch * groups, 1, 1),
         threadgroup=(min(32, batch * groups), 1, 1),
         output_shapes=[(batch * channels * 2,)],
@@ -274,7 +329,7 @@ def group_norm_affine(
         output_shapes=[(batch * groups * chunks * 2,)],
         output_dtypes=[mx.float32],
     )[0]
-    return group_norm_affine_from_partials(
+    return _affine_from_partials(
         x,
         partials,
         weight,
@@ -285,6 +340,7 @@ def group_norm_affine(
         size=size,
         anchor_channel_stride=spatial,
         eps=eps,
+        moments=True,
         mx=mx,
     )
 

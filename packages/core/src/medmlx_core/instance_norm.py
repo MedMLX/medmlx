@@ -2,7 +2,8 @@
 
 In NDHWC layout channels are contiguous at each voxel, so a two-level
 reduction streams ``[B, D*H*W, C]`` with coalesced SIMD loads across channel
-tiles, merges chunk statistics via Chan's parallel formula in FP32, and emits
+tiles, centers each chunk near its own mean, merges the chunk means and M2 via
+Chan's parallel formula in FP32, and emits
 the ``(B * C * 2,)`` per-channel ``(scale, offset)`` table consumed directly by
 :func:`medmlx_core.nax_conv.nax_conv3d` (``layout="ndhwc", affine=...``).
 """
@@ -30,19 +31,39 @@ const uint c = threadgroup_position_in_grid.x * CB + tx;
 const uint chunk = threadgroup_position_in_grid.y;
 const uint b = threadgroup_position_in_grid.z;
 const bool valid_c = c < C;
-const float shift = valid_c ? float(x[ulong(b) * S * C + c]) : 0.0f;
+const ulong base = ulong(b) * S;
 const uint start = chunk * CHUNK;
 const uint stop = min(start + CHUNK, S);
+const float n = float(stop - start);
+threadgroup float red_s[VC][CB];
+threadgroup float red_ss[VC][CB];
+threadgroup float center[CB];
+// Center on the mean of every eighth row of voxels, not on one voxel: a corner voxel
+// can sit tens of standard deviations out, and FP32 squares around it lose the
+// variance. An eighth of a chunk averages within sqrt(7) deviations of its mean.
+const uint stride = 8 * VC;
+const uint sampled = (stop - start) / stride * VC + min((stop - start) % stride, uint(VC));
 float s = 0.0f, ss = 0.0f;
 if (valid_c) {
+  for (uint v = start + ty; v < stop; v += stride) s += float(x[(base + v) * C + c]);
+}
+red_s[ty][tx] = s;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (ty == 0) {
+  float ts = 0.0f;
+  for (uint r = 0; r < VC; ++r) ts += red_s[r][tx];
+  center[tx] = ts / float(sampled);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float middle = center[tx];
+s = 0.0f;
+if (valid_c) {
   for (uint v = start + ty; v < stop; v += VC) {
-    const float val = float(x[(ulong(b) * S + v) * C + c]) - shift;
+    const float val = float(x[(base + v) * C + c]) - middle;
     s += val;
     ss = fma(val, val, ss);
   }
 }
-threadgroup float red_s[VC][CB];
-threadgroup float red_ss[VC][CB];
 red_s[ty][tx] = s;
 red_ss[ty][tx] = ss;
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -53,8 +74,8 @@ if (ty == 0 && valid_c) {
     tss += red_ss[r][tx];
   }
   const ulong out_idx = ((ulong(b) * C + c) * CHUNKS + chunk) * 2;
-  partials[out_idx] = ts;
-  partials[out_idx + 1] = tss;
+  partials[out_idx] = middle + ts / n;
+  partials[out_idx + 1] = max(tss - ts * (ts / n), 0.0f);
 }
 """
 
@@ -62,20 +83,18 @@ _MERGE_NDHWC = r"""
 const uint B = dims[0], C = dims[1], S = dims[2], CHUNKS = dims[3];
 const uint bc = thread_position_in_grid.x;
 if (bc >= B * C) return;
-const uint b = bc / C, c = bc % C;
+const float first = partials[ulong(bc) * CHUNKS * 2];
 float count = 0.0f, mean = 0.0f, m2 = 0.0f;
 for (uint k = 0; k < CHUNKS; ++k) {
   const float n = float(min(uint(CHUNK), uint(S) - k * CHUNK));
   const ulong idx = (ulong(bc) * CHUNKS + k) * 2;
-  const float s = partials[idx], ss = partials[idx + 1];
-  const float chunk_mean = s / n;
   const float total = count + n;
-  const float delta = chunk_mean - mean;
+  const float delta = (partials[idx] - first) - mean;
   mean += delta * (n / total);
-  m2 += max(ss - s * chunk_mean, 0.0f) + delta * delta * (count * n / total);
+  m2 += partials[idx + 1] + delta * delta * (count * n / total);
   count = total;
 }
-mean += float(x[ulong(b) * S * C + c]);
+mean += first;
 const float scale = metal::precise::rsqrt(m2 / count + epsilon[0]);
 affine[bc * 2] = CENTERED ? mean : scale;
 affine[bc * 2 + 1] = CENTERED ? scale : (-mean * scale);
@@ -90,19 +109,18 @@ float g_count = 0.0f, g_mean = 0.0f, g_m2 = 0.0f;
 for (uint j = 0; j < g_size; ++j) {
   const uint c = g * g_size + j;
   const uint bc = b * C + c;
+  const float first = partials[ulong(bc) * CHUNKS * 2];
   float count = 0.0f, mean = 0.0f, m2 = 0.0f;
   for (uint k = 0; k < CHUNKS; ++k) {
     const float n = float(min(uint(CHUNK), uint(S) - k * CHUNK));
     const ulong idx = (ulong(bc) * CHUNKS + k) * 2;
-    const float s = partials[idx], ss = partials[idx + 1];
-    const float chunk_mean = s / n;
     const float total = count + n;
-    const float delta = chunk_mean - mean;
+    const float delta = (partials[idx] - first) - mean;
     mean += delta * (n / total);
-    m2 += max(ss - s * chunk_mean, 0.0f) + delta * delta * (count * n / total);
+    m2 += partials[idx + 1] + delta * delta * (count * n / total);
     count = total;
   }
-  mean += float(x[ulong(b) * S * C + c]);
+  mean += first;
   const float g_total = g_count + count;
   const float g_delta = mean - g_mean;
   g_mean += g_delta * (count / g_total);
@@ -161,7 +179,7 @@ def _kernels(
         ),
         mx.fast.metal_kernel(
             name="medmlx_instance_norm_ndhwc_merge",
-            input_names=["x", "partials", "epsilon", "dims"],
+            input_names=["partials", "epsilon", "dims"],
             output_names=["affine"],
             source=_MERGE_NDHWC,
         ),
@@ -179,7 +197,7 @@ def _kernels(
         ),
         mx.fast.metal_kernel(
             name="medmlx_group_norm_ndhwc_merge",
-            input_names=["x", "partials", "weight", "bias", "epsilon", "dims"],
+            input_names=["partials", "weight", "bias", "epsilon", "dims"],
             output_names=["affine"],
             source=_MERGE_GROUP_NDHWC,
         ),
@@ -230,7 +248,7 @@ def _affine_on_contiguous(
     merge_grid = -(-(batch * channels) // merge_tg) * merge_tg
     merge_dims = mx.array([batch, channels, spatial, chunks], dtype=mx.uint32)
     return merge_kernel(
-        inputs=[x, partials, _scalar(float(eps), mx), merge_dims],
+        inputs=[partials, _scalar(float(eps), mx), merge_dims],
         template=[("CHUNK", _CHUNK), ("CENTERED", centered)],
         grid=(merge_grid, 1, 1),
         threadgroup=(merge_tg, 1, 1),
@@ -290,7 +308,7 @@ def group_norm_affine_ndhwc(
     merge_tg = min(32, total_groups)
     merge_dims = mx.array([batch, groups, channels, spatial, chunks], dtype=mx.uint32)
     return group_merge_kernel(
-        inputs=[x_c, partials, weight, bias, _scalar(float(eps), mx), merge_dims],
+        inputs=[partials, weight, bias, _scalar(float(eps), mx), merge_dims],
         template=[("CHUNK", _CHUNK)],
         grid=(total_groups, 1, 1),
         threadgroup=(merge_tg, 1, 1),
