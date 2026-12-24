@@ -1,25 +1,25 @@
 # medmlx-core release notes
 
-## 0.3.10 (unreleased)
+## 0.3.10
 
-Volume size limits now come from the Mac's memory instead of fixed ceilings, so large CT scans that the runtimes can stream are no longer rejected before inference.
+Runs larger scans by basing size limits on the Mac's memory, and works with Hugging Face Hub 2.
 
 ### Highlights
-- **Memory-based size limits.** `read_volume` used to reject volumes over 256 million voxels, 1 GiB decoded or 1 GiB compressed. A decoded volume may now use half of physical memory (64 GiB on a 128 GiB Mac). Set `MEDMLX_MAX_VOLUME_BYTES` to a byte count such as `96G`, or to `unlimited`. The new `medmlx_core.budget` module applies the same limit for other packages.
-- **Header-only admission.** `inspect_volume` runs every check `read_volume` can decide from the header (container, 3D shape, voxel type, size, compression ratio, units, affine and voxel sizes) without decoding the voxels. Preflight uses it to accept exactly the inputs the runtimes will read.
-
-- **Faster volume I/O and resampling.** NIfTI compression, layout copies and NumPy resampling used at most 8 threads. They now use every CPU, which wrote a float32 CT 1.75x faster and resampled it 1.24x faster on an 18-core M5 Max, with byte-identical output.
-- **One cache limit for every runtime.** `medmlx_core.runtime.bounded_cache_limit` caps MLX's cache of freed buffers for a run, keeps a stricter caller limit and restores it afterwards. `cache_limit_bytes` reads `MEDMLX_MLX_CACHE_LIMIT_MB` on its own.
+- **Larger scans are accepted.** `read_volume` used to reject volumes over 256 million voxels or 1 GiB. A decoded volume can now use half of physical memory. Set `MEDMLX_MAX_VOLUME_BYTES` to a size such as `96G`, or to `unlimited`.
+- **Check a scan without loading it.** `inspect_volume` checks the shape, size, units and geometry from the file header.
+- **Faster volume I/O.** NIfTI compression and resampling now use every CPU core. On an 18-core M5 Max, writing a float32 CT is 1.75x faster and resampling is 1.24x faster.
+- **One cache setting for every model.** `bounded_cache_limit` in `medmlx_core.runtime` limits MLX's memory cache during a run and restores your setting afterwards.
+- **Hugging Face Hub 2 support.** Works with Hub 1.33 through 2.x.
 
 ### Fixes
-- **Sheared grids.** `write_volume` used to code a qform that could not represent shear alongside the sheared sform, so strict readers saw two grids and rejected the file. A sheared affine now keeps only its sform, and `qform_code` is 0. The new `set_spatial_forms` helper applies the same rule for other writers.
-- **Offline refreshes.** Refreshing weights without a Hub connection could record old files as the newly pinned revision. `weights_dir` and `download_weights` now contact the Hub first and raise `AssetNotReadyError` when it cannot be reached.
+- **Sheared scans can be opened again.** Files with a sheared orientation were written with two conflicting grids, which strict readers rejected.
+- **Offline refreshes keep the right version.** Refreshing weights without a connection could record old files as the new version. It now raises `AssetNotReadyError`.
 
 ### Upgrade notes
-- **Old weight caches.** Weights left in the older top-level cache folder are no longer copied into the current layout, so those models download once more. The old files stay where they are and can be deleted.
-- **Malformed-file checks are unchanged.** The 32767 voxels per axis limit, the 16 MiB header limit and the 2048:1 gzip ratio limit still apply.
-- **Error text.** Size rejections now read `<role> decoded volume requires N bytes (...); the memory budget is ...`, so callers matching the old `voxels; limit is` text need updating.
-- **Chunked slabs return labels only.** `MlxSlabAccumulator` now requires `label_ids` with `channel_chunk_size`, and its `workspace` argument is gone. No MedMLX runtime used either option for scores.
+- **Some models download again.** Weights in the older top-level cache folder are no longer reused. You can delete the old files.
+- **Size errors read differently.** Update code that matches the old `voxels; limit is` text.
+- **`MlxSlabAccumulator` changes.** `channel_chunk_size` now requires `label_ids`, and the `workspace` argument is gone.
+- Requires [Hugging Face Hub 1.33](https://github.com/huggingface/huggingface_hub/releases/tag/v1.33.0) or later.
 
 ## 0.3.9
 
