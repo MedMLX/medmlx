@@ -8,13 +8,13 @@
     "url": "https://github.com/MedMLX/medmlx",
     "source": "github"
   },
-  "version": "0.14.0",
+  "version": "0.15.0",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "medmlx",
-      "version": "0.14.0",
+      "version": "0.15.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -28,7 +28,7 @@
         {
           "type": "named",
           "name": "--with",
-          "value": "medmlx[all,mcp]==0.14.0"
+          "value": "medmlx[all,mcp]==0.15.0"
         }
       ],
       "packageArguments": [

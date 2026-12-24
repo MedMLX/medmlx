@@ -23,7 +23,7 @@ Run medical imaging models on Apple Silicon with Python, the command line or an 
 
 ## Install
 
-Use [uv](https://docs.astral.sh/uv/) to install MedMLX with Python 3.13. Inference runs on Metal.
+Use [uv](https://docs.astral.sh/uv/) to install MedMLX with Python 3.13 or 3.14. Inference runs on Metal.
 
 ```sh
 uv tool install --python 3.13 "medmlx[all,mcp]"

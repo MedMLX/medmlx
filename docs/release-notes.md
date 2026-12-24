@@ -1,32 +1,53 @@
 # Release notes
 
-## Unreleased
+## 0.15.0
 
-- **Reason-CT review page removed.** `reason-ct-tools` no longer writes `review.html` or returns a `review` output. It still writes `report.txt`, `run.json` and one source-grid mask per segmented candidate; open the masks over the CT in any NIfTI viewer.
-- **Size limits follow the Mac's memory.** NIfTI, DICOM, mask QC, previews, DICOM SEG export and the Reason-CT workflow used to reject inputs over fixed ceilings: 1 GiB decoded, 256 million voxels, 4096 DICOM files, 256 series, 2048 voxels or 2 m per CT axis, and a 4x resampling limit. They now share the `medmlx_core` memory budget, which is half of physical memory unless `MEDMLX_MAX_VOLUME_BYTES` sets it. Large whole-body CTs that the runtimes stream are no longer refused before inference. Checks for malformed files are unchanged.
-- **ABC/2 volumes and the splenic index change.** ABC/2 in `measure` now follows Kothari: slices with at least 75% of the largest slice's area count fully, those with 25-75% count half and smaller slices are left out. It used to count every slice. The splenic index now multiplies craniocaudal length by the longest axial diameter and the axial diameter perpendicular to it, instead of the bounding box sides. Both are usually lower than before, so do not compare them with earlier results.
-- **Faster liver, spleen and kidney measurements.** `measure` now runs only TotalSegmentator's organs network for these presets, instead of all five. Volumes can differ slightly from a full run, where the other networks can relabel organ voxels. On two CTs the liver differed by 0.03% and 0.3%. Pass `model_id="totalsegmentator"` for the full run.
-- **`medmlx doctor`.** Checks Python, packages, Metal, memory, installed models and cached weights without running a model. The report contains no paths, device names or logs.
-- **Nested DICOM exports.** `medmlx dicom-series --recursive`, `list_dicom_series(..., recursive=True)` and the MCP tool list every series below a folder and give each one's `folder`. `--dicom-dir` and MCP `dicom_dir` read subfolders too.
-- **Warm sessions reuse DICOM conversions.** `open_session` converts a DICOM folder once and reuses the result until the folder's files change.
-- **Run progress.** `medmlx run` shows download and stage progress in a terminal. Pass `--progress` to write it to stderr elsewhere, or read `ModelRun.progress()` in Python.
-- **Tables in a terminal.** `run`, `describe`, `check` and `summarize` print tables in an interactive terminal. Piped output is still JSON, and `--format json` forces it.
-- **The HTTP MCP server needs a token.** `medmlx serve --http` creates `~/.config/medmlx/mcp-http-token` on first start and refuses requests without it. The default port is now 8766. Re-register HTTP clients as shown in [MCP](mcp.md).
-- **MCP waits and pages.** `get_job` waits up to 30 seconds by default; pass `wait_seconds: 0` to return at once. `model_readiness` without `model_ids` returns a summary and 15 models per page; pass `full: true` for all of them.
-- **Workers stop with their server.** Killing the server or CLI now also stops the model run it started.
-- **Setup separates manual weights.** `medmlx setup --all` lists models that need local weights under `manual` and no longer reports them as failures.
-- **Clearer errors for damaged files.** Truncated or corrupt NIfTI files now raise `ValueError` with the file name.
+Measures organs and lesions in 3D, reads and writes DICOM directly, and runs large scans that earlier versions rejected.
+
+### Highlights
+- **Measure volumes and diameters.** The new `measure` workflow reports volume, diameters and connected components from a scan or an existing mask. Presets cover the prostate, kidneys, liver, spleen, brain hemorrhage, and pleural and pericardial effusion.
+- **Run models on DICOM folders.** Pass a series folder wherever a model takes an image. If the folder holds several series, choose one with `series_uid`.
+- **Export DICOM SEG.** Segmentations of DICOM scans also write `seg.dcm`. Use `medmlx export-dicom-seg` to convert an existing NIfTI mask.
+- **List nested DICOM exports.** `medmlx dicom-series --recursive` finds every series below a folder and shows which subfolder holds it. `--dicom-dir` searches subfolders too.
+- **Check your setup.** `medmlx doctor` checks Python, packages, Metal, memory, installed models and cached weights without running a model.
+- **Watch a run's progress.** `medmlx run` shows downloads and stages in a terminal. In Python, read `ModelRun.progress()`.
+- **Easier terminal output.** `run`, `describe`, `check` and `summarize` print tables in a terminal. Piped output is still JSON.
+- **Larger scans run.** Volumes above 256 million voxels or 1 GiB used to be rejected. The limit is now half of the Mac's memory. Set `MEDMLX_MAX_VOLUME_BYTES` to change it.
+- **Python 3.14 support.** Installs on Python 3.13 and 3.14.
+- **MedGemma installs with everything else.** One environment can now hold MedGemma and all other models:
+
+  ```sh
+  uv tool install --python 3.13 "medmlx[all,mcp]" --with "med-vlm-mlx>=0.6.1"
+  ```
+
+### Fixes
+- **Checks agree with the run.** `medmlx check` now applies the same file checks as the models, and catches invalid model options before anything loads.
+- **Large DICOM folders work.** Folders can hold more than 4096 files or 256 series, and an unrelated large file no longer blocks conversion.
+- **Masks with many instances are recognized.** A label mask with more than 512 values was treated as an image.
+- **External drives work.** Outputs can be written and replaced on exFAT and FAT drives.
+- **Long output steps can finish.** Output processing now has 10 minutes instead of 2. Set `MEDMLX_OUTPUT_TIMEOUT_SECONDS` to change it.
+- **Stopping the server stops its runs.** A model run used to keep going after its server or CLI was killed.
+- **Damaged NIfTI files are named.** Truncated or corrupt files now raise a `ValueError` that names the file.
+- **Setup reports manual weights separately.** `medmlx setup --all` used to count models that need local weights as failures.
+
+### Runtime versions
+
+| Extra | Runtimes |
+| :--- | :--- |
+| `segment` | `nnunet-mlx` 0.13, `totalsegmentator-mlx` 0.6, `nninteractive-mlx` 0.2, `medsam2-mlx` 0.7, `sam3-mlx` 0.5.1, `biomedparse-mlx` 0.4.1, `mlx-segment-ct` 0.6, `musclemap-mlx` 0.5.1, `segresnet-mlx` 0.7.1, `swin-unetr-mlx` 0.5.1, `unest-mlx` 0.5.1, `synthseg-mlx` 0.6.1, `flexray-mlx` 0.4.1, `flexible-unet-mlx` 0.4.3 |
+| `generate` | `mlx-reason-ct` 0.10.1, `mlx-generate-ctmr` 0.10, `lesiondiffusion-mlx` 0.5.1, `fdg-pet-ct-mlx` 0.6.1 |
+| `vision` | `merlin-mlx` 0.2.2, `unigradicon-mlx` 0.2, `lung-nodule-mlx` 0.4.1, `radimagenet-mlx` 0.5.1, `mlxradiomics` 1.5.1 |
+
+### Upgrade notes
+- **The HTTP MCP server needs a token.** `medmlx serve --http` creates `~/.config/medmlx/mcp-http-token` and refuses requests without it. The default port is now 8766. Register HTTP clients again as shown in [MCP](mcp.md).
+- **MCP waits and pages by default.** `get_job` waits up to 30 seconds; pass `wait_seconds: 0` to return at once. `model_readiness` returns 15 models per page; pass `full: true` for all of them.
 - **Invalid `MEDMLX_MAX_RUNS` values are errors.** They used to be treated as 1.
-- **Preflight matches the run.** `check_run` and MCP `check_run` now admit NIfTI inputs with the same header checks as the runtimes' reader, so an input reported ready is not rejected when the run reads it.
-- **DICOM folders.** An unrelated large file in a DICOM folder no longer blocks conversion of a series in it. Folders are no longer limited to 4096 entries or 256 series.
-- **Restricted MCP roots.** Staging no longer counts cloned files, which share disk blocks, against a fixed 2 GiB or 32 GiB limit. Copied files must fit in the free space of the staging volume.
-- **Output processing.** The output worker's memory limit now follows the memory budget, and its timeout is 600 seconds rather than 120. Set `MEDMLX_OUTPUT_TIMEOUT_SECONDS` to change it.
-- **Instance masks.** Masks declared as label maps, by artifact kind, label names or NIfTI label intent, accept every uint16 label value. Previously, a mask with more than 512 values was treated as an intensity image. An undeclared mask with more than 512 consecutive IDs on a majority background is also recognized.
-- **Every connected component is reported.** `measure` with `per_component` used to return only the 100 largest components of a structure without saying so. It now returns all of them.
-- **Direct DICOM folder inputs and automatic DICOM SEG export.** `medmlx run`, `medmlx.run()`, `medmlx check`, `medmlx cohort`, `open_session`, and MCP `run_model`/`run_cohort` accept DICOM series folders directly as image inputs (`image_path`, `input_path`, `image_paths`, `moving_path`, `fixed_path`), converting them in a temporary workspace and disambiguating multi-series folders with `series_uid`. Segmentation and workflow runs from DICOM automatically write `seg.dcm` beside the 3D mask and expose it under `outputs["dicom_seg"]` and `artifacts["dicom_seg"]` (with `kind="dicom_seg"`), skipping empty masks cleanly while keeping NIfTI inputs unchanged.
-- **DICOM SEG export (`export-dicom-seg`).** Exports 3D NIfTI segmentation masks as bit-packed `BINARY` DICOM Segmentation (`.dcm`) files via `highdicom` across Python (`medmlx.export_dicom_seg`, `RunResult.export_dicom_seg`, `CaseResult.export_dicom_seg`), CLI (`medmlx export-dicom-seg`), and MCP (`export_dicom_seg`). Verifies exact physical voxel alignment across every slice's corners against classic single-frame or enhanced multi-frame source DICOM series without resampling, preserves display colors, assigns SNOMED CT category/type/laterality codes and explicit `MANUAL`/`SEMIAUTOMATIC`/`AUTOMATIC` provenance, and publishes atomically without overwriting existing files.
-- **3D organ and lesion volumetry (`measure`).** Segments and measures exact 3D volume, linear diameters (RL x AP x SI, axial long and short axes, 3D maximum diameter), connected components and optional intensity statistics from a scan or an existing NIfTI mask. Presets cover prostate (with PSA density), kidneys (TKV and height-adjusted TKV), intracerebral hemorrhage (with per-focus ABC/2 reference), pleural and pericardial effusion (with right/left split), spleen and liver, with cohort and warm-session support.
-- Requires `medmlx-core` 0.3.11.
+- **TotalSegmentator uses a faster default.** The `total` CT task takes 9.1 s instead of 12.0 s on an abdominal CT on an M5 Max. It uses about 0.6 GB more memory, and masks can differ slightly. Pass `precision=source-fp32` for the previous arithmetic.
+- **MedSAM2's `checkpoint` is now `checkpoint_name`.**
+- **SIAM v4 region folders have new names.** See the [`nnunet-mlx` 0.13.0 notes](https://github.com/MedMLX/nnunet-mlx/releases/tag/v0.13.0).
+- **BiomedCLIP is no longer included in `vision` or `all`.**
+- **Reason-CT no longer writes `review.html`.** `reason-ct-tools` still writes the report and one mask per segmented finding, which open in any NIfTI viewer.
+- Requires [`medmlx-core` 0.3.11](https://github.com/MedMLX/medmlx/releases/tag/core-v0.3.11).
 
 ## 0.14.0
 

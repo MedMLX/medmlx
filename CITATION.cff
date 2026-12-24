@@ -3,8 +3,8 @@ message: If you use this software, please cite it as below.
 title: MedMLX
 abstract: MedMLX Python API, CLI, and MCP for independent medical imaging runtimes on Apple Silicon.
 type: software
-version: 0.13.0
-date-released: 2026-12-06
+version: 0.15.0
+date-released: 2026-12-24
 license: Apache-2.0
 repository-code: https://github.com/MedMLX/medmlx
 url: https://medmlx.org

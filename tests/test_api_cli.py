@@ -489,6 +489,12 @@ MRI_LIVER = {
         assert (
             api.recommend_models("histopathology whole slide image", limit=10)["total_matches"] == 0
         )
+    # Rank only the fakes: installed liver models can fill all 25 results.
+    fake_ids = radiology_ids | {"patho-vlm"}
+    fakes = registry.Discovery(
+        {mid: spec for mid, spec in discovered.models.items() if mid in fake_ids}, [],
+    )
+    monkeypatch.setattr(registry, "discover", lambda: fakes)
     # Separate CT and MRI alternatives serve "CT or MRI" and outrank a CT-only model.
     either = [
         r["id"] for r in

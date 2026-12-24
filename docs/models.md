@@ -135,7 +135,6 @@ Run `medmlx models` to see which models are installed.
 | `merlin-text` | Radiology report text embeddings and CT-report similarity | Report text, optional `merlin` features | vision |
 | `merlin-report` | Draft findings across 13 abdominal organ systems | Abdominal CT | vision |
 | `radimagenet-*` | Radiology image features | 2D images | vision |
-| `biomedclip` | Image-text matching and embeddings | 2D images and text | vision |
 | `unigradicon` | Deformable 3D registration and label-map warping | CT or MRI pairs | vision |
 | `multigradicon` | Deformable 3D registration across CT and MRI | CT and MRI pairs | vision |
 | `measure` | 3D organ and lesion volumetry, diameters and clinical indices | CT, MRI or NIfTI mask | all |
@@ -211,7 +210,7 @@ which can cause swapping or failure. The table lists each model's declared peak.
 | `nnunet-acdc`, `nnunet-upenn-gbm` | 1.7 GB |
 | `nnunet-cc-tumor-heterogeneity` | 1.5 GB |
 | `fdg-pet-ct`, `nnunet-soft-tissue-sarcoma` | 1.4 GB |
-| `biomedclip`, `medsam2` | 1.3 GB |
+| `medsam2` | 1.3 GB |
 | `flexray` | 1.2 GB |
 | `nnunet-msd-hippocampus` | 0.8 GB |
 | `flexible-unet`, `merlin-text` | 0.7 GB |
@@ -222,7 +221,7 @@ which can cause swapping or failure. The table lists each model's declared peak.
 Models without a declared peak (`measure`, `mrsegmentator`, `nnunet`, `reason-ct-tools`, `segment-radiomics`) record their measured peak after each run, and `medmlx describe` reports it.
 <!-- memory-table:end -->
 
-Installing `med-vlm-mlx>=0.6.0` adds two models to the registry. The declared
+Installing `med-vlm-mlx>=0.6.1` adds two models to the registry. The declared
 peaks depend on the variant.
 
 | Model | Variant | Peak MLX memory |
@@ -293,13 +292,13 @@ Update the installed tool with `uv tool upgrade medmlx`. For a smaller installat
 | `all` | All bundled runtimes (`segment`, `generate`, `vision`, `dicom` and `reason-tools`) |
 | `segment` | Segmentation runtimes, including nnInteractive and SAM 3 video |
 | `generate` | Reason-CT, NV-Generate, LesionDiffusion and FDG PET synthesis |
-| `vision` | Merlin CT features and reports, BiomedCLIP, uniGradICON registration, lung nodule detection, RadImageNet features and radiomics |
+| `vision` | Merlin CT features and reports, uniGradICON registration, lung nodule detection, RadImageNet features and radiomics |
 | `reason-tools` | Reason-CT with lung nodule detection and MedSAM2 segmentation |
 | `dicom` | SimpleITK, pydicom and NiBabel for DICOM discovery, NIfTI conversion and grid checks |
 | `mcp` | The MCP server |
 
-To run MedGemma 1, 1.5 or 2, install [`med-vlm-mlx`](medvlm-bridge.md)
-separately alongside `medmlx[mcp]` and supply local weights.
+To run MedGemma 1, 1.5 or 2, add [`med-vlm-mlx`](medvlm-bridge.md) to the
+install and supply local weights.
 
 ## Related guides
 

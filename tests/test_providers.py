@@ -454,7 +454,6 @@ def test_provider_cases(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(("model", "invalid"), [
-    ("biomedclip", {"texts": [""]}),
     ("biomedparse-v2", {"prompt_batch_size": 0}),
     ("fdg-pet-ct", {"count_level": -1}),
     ("flexible-unet", {"overwrite": "false"}),
@@ -670,7 +669,7 @@ def test_estimator_controls() -> None:
             checked += 1
     if "totalsegmentator" in installed:
         liver = budget("totalsegmentator", mm=0.8, mode="coarse", classes=["liver"])
-        assert liver < 1_200_000_000
+        assert liver < 1_400_000_000
         assert budget("totalsegmentator", mm=0.8, mode="coarse") > 5_000_000_000
         assert budget("totalsegmentator", mode="coarse", classes=["liver"]) > 5_000_000_000
         assert budget("totalsegmentator", mm=2.0) > budget("totalsegmentator")

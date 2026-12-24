@@ -676,6 +676,22 @@ def test_segment_and_measure_outputs_csv_safety_multichannel_and_preview(
     assert dual_json["summary"]["prostate_volume_ml"] == pytest.approx((64 + 8) * 0.008, abs=1e-3)
 
 
+def test_preset_previews_match_for_integer_and_float_scans(
+    measure_site: Path, tmp_path: Path,
+) -> None:
+    previews: list[bytes] = []
+    for dtype in (np.float32, np.int16):
+        scan = np.full((16, 16, 8), -800, dtype=dtype)
+        scan[2:6, 2:6, 1:5] = 45
+        ct = _save_nifti(tmp_path / f"{dtype.__name__}.nii.gz", scan, np.eye(4))
+        result = run(
+            image_path=ct, preset="spleen", model_id="fake-seg", preview=True,
+            output_dir=tmp_path / f"{dtype.__name__}-out",
+        )
+        previews.append(Path(cast(dict[str, str], result["outputs"])["preview"]).read_bytes())
+    assert previews[0] == previews[1]
+
+
 class _FakeCounts(Protocol):
     load_count: int
     close_count: int

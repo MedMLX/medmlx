@@ -3,12 +3,12 @@
 Run medical imaging models on Apple Silicon from an MCP client. The client
 starts `medmlx serve` and communicates over standard input/output (stdio).
 
-This is the inference server in the `medmlx` Python package. This guide on `main`
-also covers unreleased changes; see the [release notes](release-notes.md#unreleased).
+This is the inference server in the `medmlx` Python package. See the
+[release notes](release-notes.md) for what changed in each version.
 
 ## Install and connect
 
-You need macOS on Apple Silicon, Python 3.13, Metal, and
+You need macOS on Apple Silicon, Python 3.13 or 3.14, Metal, and
 [uv](https://docs.astral.sh/uv/getting-started/installation/). If uv is missing,
 install it with `brew install uv`. [Install MedMLX with MCP](../README.md#install)
 or run it directly on demand with `uvx`:

@@ -4,11 +4,16 @@ build-backend = "hatchling.build"
 
 [project]
 name = "medmlx"
-version = "0.14.0"
+version = "0.15.0"
 description = "MedMLX Python API, CLI, and MCP for independent medical imaging runtimes"
 readme = "README.md"
-classifiers = ["Operating System :: MacOS :: MacOS X"]
-requires-python = ">=3.13,<3.14"
+classifiers = [
+  "Operating System :: MacOS :: MacOS X",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+]
+requires-python = ">=3.13,<3.15"
 license = "Apache-2.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Joseph Sandoval" }, { name = "Alfredo Sandoval Jr." }]
@@ -16,7 +21,7 @@ dependencies = ["medmlx-core>=0.3.11,<0.4", "packaging>=24", "psutil>=7,<8"]
 
 [project.urls]
 Homepage = "https://medmlx.org"
-Documentation = "https://github.com/MedMLX/medmlx/blob/v0.14.0/README.md"
+Documentation = "https://github.com/MedMLX/medmlx/blob/v0.15.0/README.md"
 Repository = "https://github.com/MedMLX/medmlx"
 Issues = "https://github.com/MedMLX/medmlx/issues"
 
@@ -32,9 +37,9 @@ segment-radiomics = "medmlx.workflows.segment_radiomics:MODEL"
 # Kept as an empty compatibility extra; automatic downloads are included by default.
 setup = []
 reason-tools = [
-  "mlx-reason-ct[tools]>=0.10.0,<0.11",
-  "lung-nodule-mlx>=0.4.0,<0.5",
-  "medsam2-mlx>=0.6.0,<0.7",
+  "mlx-reason-ct[tools]>=0.10.1,<0.11",
+  "lung-nodule-mlx>=0.4.1,<0.5",
+  "medsam2-mlx>=0.7.0,<0.8",
   "pydantic>=2.14,<3",
   "nibabel>=5.4.2,<6",
   "numpy>=2.3,<3",
@@ -42,35 +47,34 @@ reason-tools = [
   "pillow>=13,<14",
 ]
 segment = [
-  "musclemap-mlx>=0.5.0,<0.6",
-  "sam3-mlx[video]>=0.5.0,<0.6",
-  "biomedparse-mlx>=0.4.0,<0.5",
-  "flexible-unet-mlx>=0.4.2,<0.5",
-  "swin-unetr-mlx>=0.5.0,<0.6",
-  "segresnet-mlx>=0.7.0,<0.8",
-  "medsam2-mlx>=0.6.0,<0.7",
-  "mlx-segment-ct>=0.5.0,<0.6",
-  "unest-mlx>=0.5.0,<0.6",
-  "synthseg-mlx>=0.6.0,<0.7",
-  "flexray-mlx>=0.4.0,<0.5",
-  "nnunet-mlx>=0.12.0,<0.13",
-  "totalsegmentator-mlx>=0.5.0,<0.6",
-  "nninteractive-mlx>=0.1.0,<0.2",
+  "musclemap-mlx>=0.5.1,<0.6",
+  "sam3-mlx[video]>=0.5.1,<0.6",
+  "biomedparse-mlx>=0.4.1,<0.5",
+  "flexible-unet-mlx>=0.4.3,<0.5",
+  "swin-unetr-mlx>=0.5.1,<0.6",
+  "segresnet-mlx>=0.7.1,<0.8",
+  "medsam2-mlx>=0.7.0,<0.8",
+  "mlx-segment-ct>=0.6.0,<0.7",
+  "unest-mlx>=0.5.1,<0.6",
+  "synthseg-mlx>=0.6.1,<0.7",
+  "flexray-mlx>=0.4.1,<0.5",
+  "nnunet-mlx>=0.13.0,<0.14",
+  "totalsegmentator-mlx>=0.6.0,<0.7",
+  "nninteractive-mlx>=0.2.0,<0.3",
 ]
 generate = [
   "nibabel>=5.4.2,<6",
-  "mlx-reason-ct>=0.10.0,<0.11",
-  "fdg-pet-ct-mlx>=0.6.0,<0.7",
-  "mlx-generate-ctmr>=0.9.0,<0.10",
-  "lesiondiffusion-mlx>=0.5.0,<0.6",
+  "mlx-reason-ct>=0.10.1,<0.11",
+  "fdg-pet-ct-mlx>=0.6.1,<0.7",
+  "mlx-generate-ctmr>=0.10.0,<0.11",
+  "lesiondiffusion-mlx>=0.5.1,<0.6",
 ]
 vision = [
-  "merlin-mlx>=0.2.0,<0.3",
-  "mlxradiomics>=1.5.0,<1.6",
-  "radimagenet-mlx>=0.5.0,<0.6",
-  "lung-nodule-mlx>=0.4.0,<0.5",
-  "biomedclip-mlx>=0.1.0,<0.2",
-  "unigradicon-mlx>=0.1.0,<0.2",
+  "merlin-mlx>=0.2.2,<0.3",
+  "mlxradiomics>=1.5.1,<1.6",
+  "radimagenet-mlx>=0.5.1,<0.6",
+  "lung-nodule-mlx>=0.4.1,<0.5",
+  "unigradicon-mlx>=0.2.0,<0.3",
 ]
 all = ["medmlx[segment,generate,vision,reason-tools,dicom]"]
 mcp = [
