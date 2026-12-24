@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import threading
@@ -19,6 +20,8 @@ from uuid import uuid4
 
 import anyio
 from anyio import to_thread
+from mcp.server.auth.provider import AccessToken, TokenVerifier
+from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.utilities.types import Image
@@ -26,7 +29,7 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from medmlx_core.declarations import ImageInput
 from pydantic import Field, with_config
 
-from medmlx import __version__, api, output_runner, outputs
+from medmlx import __version__, api, dicom_cohort, output_runner, outputs
 from medmlx.jobs import Jobs, latest_job_progress
 from medmlx.payloads import (
     MAX_COHORT_BATCH_SIZE,
@@ -62,7 +65,10 @@ from medmlx.restricted import RestrictedRequest, RestrictedSessionWorkspace
 
 _MAX_WAIT_SECONDS = 60.0
 _WAIT_SLICE_SECONDS = 0.25
-_COMPACT_OMIT_KEYS = frozenset({"run", "readiness", "entry_point", "package", "version"})
+_READINESS_PAGE = 15
+_COMPACT_OMIT_KEYS = frozenset({
+    "run", "readiness", "entry_point", "package", "version", "cohort", "train",
+})
 
 
 @with_config(extra="forbid")
@@ -104,7 +110,9 @@ never pile up in unified memory; memory_status shows what is running. check_run
 compares the larger of a model's declared peak and its highest measured MLX peak
 for the installed version with the available memory and reports it as a reason; it
 never blocks a run. Measurements exclude NumPy and preprocessing memory.
-Jobs: get_job waits up to 60 seconds per call; disconnecting cancels running jobs.
+Jobs: get_job waits 30 seconds by default (up to 60 seconds, or 0 for an instant
+poll). In stdio mode, disconnecting cancels active workers; use
+`medmlx serve --http` (default port 8766) when runs must persist across disconnects.
 Paths: relative paths resolve against {root}. {paths}
 Error messages carry a code, such as invalid_arguments, and a next step.
 """
@@ -117,7 +125,7 @@ _PATHS_RESTRICTED = (
 # Each error code's suggested next step for the client.
 _HINTS = {
     "unknown_model": "Call list_models for the installed model IDs.",
-    "unknown_job": "Call list_jobs for this session's jobs.",
+    "unknown_job": "Call list_jobs for jobs this server started.",
     "unknown_session": "Call open_session to start a stateful model session.",
     "invalid_arguments": "Call describe_model for the runner's parameter names.",
     "manual_setup": "Pass a local weights_path folder; describe_model lists the assets.",
@@ -175,7 +183,28 @@ def _tool_errors(
             code = "metal_unavailable"
         else:
             code = "runtime_error"
-        raise _failure(code, message) from error
+        hint = getattr(error, "hint", None)
+        resolved_hint = hint if isinstance(hint, str) and hint else _HINTS.get(code)
+        suffix = f"\nNext: {resolved_hint}" if resolved_hint else ""
+        raise ToolError(f"{code}: {message}{suffix}") from error
+
+
+class _StaticTokenVerifier:
+    """Verify HTTP bearer tokens against one local secret."""
+
+    def __init__(self, expected: str, *, resource: str) -> None:
+        self._expected = expected.encode("utf-8")
+        self._resource = resource
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        if not hmac.compare_digest(token.encode("utf-8"), self._expected):
+            return None
+        return AccessToken(
+            token=token,
+            client_id="medmlx-local",
+            scopes=[],
+            resource=self._resource,
+        )
 
 
 def _staged_path(request: RestrictedRequest | None, key: str) -> str | None:
@@ -183,13 +212,35 @@ def _staged_path(request: RestrictedRequest | None, key: str) -> str | None:
     return None if request is None else cast(str, request.arguments[key])
 
 
-def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]:
-    """Build the stdio MCP server whose runs use ``root`` as working directory.
+def build_server(
+    root: Path,
+    *,
+    restrict_paths: bool = False,
+    http_token: str | None = None,
+    http_port: int | None = None,
+) -> MCPServer[Jobs]:
+    """Build the MCP server whose runs use ``root`` as working directory.
 
     With ``restrict_paths``, run checks and runs reject path arguments,
     outputs included, that resolve outside ``root``. Runners can still read
-    their own managed caches.
+    their own managed caches. When ``http_token`` and ``http_port`` are given,
+    HTTP requests require ``Authorization: Bearer <http_token>``.
     """
+
+    token_verifier: TokenVerifier | None = None
+    auth: AuthSettings | None = None
+    if http_token is not None or http_port is not None:
+        if not http_token:
+            raise ValueError("http_token must be non-empty when configuring HTTP auth")
+        if http_port is None or isinstance(http_port, bool) or not 1 <= http_port <= 65535:
+            raise ValueError("http_port must be an integer between 1 and 65535")
+        resource_url = f"http://127.0.0.1:{http_port}/mcp"
+        token_verifier = _StaticTokenVerifier(http_token, resource=resource_url)
+        auth = AuthSettings.model_validate({
+            "issuer_url": f"http://127.0.0.1:{http_port}",
+            "resource_server_url": resource_url,
+            "validate_token_resource": True,
+        })
 
     expanded_root = root.expanduser()
     root = expanded_root.resolve()
@@ -217,7 +268,10 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
     session_workspaces: dict[str, RestrictedSessionWorkspace] = {}
     sessions_lock = threading.Lock()
 
-    def _close_all_sessions() -> None:
+    def _cancel_all_sessions() -> None:
+        # Cancel instead of closing: close waits for the session lock, which an
+        # abandoned session_step holds until its worker stops. Cancel stops the
+        # worker first, so shutdown fits in a stdio client's grace period.
         with sessions_lock:
             active = list(sessions.values())
             workspaces = list(session_workspaces.values())
@@ -225,7 +279,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
             session_workspaces.clear()
         for session in active:
             with suppress(Exception):
-                session.close()
+                session.cancel()
         for workspace in workspaces:
             with suppress(Exception):
                 workspace.close()
@@ -237,7 +291,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         try:
             yield jobs
         finally:
-            await to_thread.run_sync(_close_all_sessions)
+            await to_thread.run_sync(_cancel_all_sessions)
             await to_thread.run_sync(jobs.close)
 
     server: MCPServer[Jobs] = MCPServer(
@@ -247,6 +301,8 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
             root=root, paths=_PATHS_RESTRICTED if restrict_paths else _PATHS_OPEN,
         ),
         lifespan=lifespan,
+        token_verifier=token_verifier,
+        auth=auth,
     )
 
     def list_packages() -> PackageListPayload:
@@ -272,21 +328,21 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         query expands clinical synonyms (e.g. xray/cxr, renal, hepatic, hcc, cardiac,
         brain, interactive) and ranks relevant matches ahead of synthetic generators.
         Use output_label for a complete declared label name. Pass available_inputs or
-        dicom_dir to match declared input requirements.
+        dicom_dir (inspected recursively by study) to match declared input requirements.
         """
         series = None
         if dicom_dir is not None:
             if available_inputs is not None:
                 raise _failure("invalid_arguments", "Choose either dicom_dir or available_inputs")
-            series = (await list_dicom_series(ctx, dicom_dir))["series"]
+            series = (await list_dicom_series(ctx, dicom_dir, recursive=True))["series"]
         with _tool_errors():
-            full = api.list_models(
+            full = await to_thread.run_sync(lambda: api.list_models(
                 task, family, query=query, output_label=output_label, cohort=cohort,
                 modality=modality,
                 available_inputs=list(available_inputs) if available_inputs is not None else None,
                 dicom_series=series,
                 fits_memory=fits_memory, cached=cached, trainable=trainable,
-            )
+            ))
         all_models = full["models"]
         total_count = len(all_models)
         page = all_models[offset : offset + limit]
@@ -319,14 +375,17 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         cached_only: bool = False,
         limit: Annotated[int, Field(ge=1, le=25)] = 5,
     ) -> RecommendationPayload:
-        """Rank installed models for a plain-English clinical goal, inputs and memory."""
+        """Rank installed models for a plain-English clinical goal, inputs and memory.
+
+        Pass available_inputs or dicom_dir (inspected recursively by study) to filter by scans.
+        """
         series = None
         if dicom_dir is not None:
             if available_inputs is not None:
                 raise _failure("invalid_arguments", "Choose either dicom_dir or available_inputs")
-            series = (await list_dicom_series(ctx, dicom_dir))["series"]
+            series = (await list_dicom_series(ctx, dicom_dir, recursive=True))["series"]
         with _tool_errors():
-            return api.recommend_models(
+            return await to_thread.run_sync(lambda: api.recommend_models(
                 goal,
                 modality=modality,
                 available_inputs=list(available_inputs) if available_inputs is not None else None,
@@ -335,7 +394,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                 fits_memory=fits_memory,
                 cached_only=cached_only,
                 limit=limit,
-            )
+            ))
 
     def list_checkpoints(model_id: str | None = None) -> CheckpointListPayload:
         """List checkpoint source references and channel order; no downloads or qualification."""
@@ -346,15 +405,25 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         with _tool_errors():
             return api.describe_model(model_id)
 
-    def model_readiness(model_ids: list[str] | None = None) -> ReadinessPayload:
-        """Check that models (all when omitted) are installed and that Metal works.
+    def model_readiness(
+        model_ids: list[str] | None = None,
+        limit: Annotated[int | None, Field(ge=1, le=200)] = None,
+        offset: Annotated[int, Field(ge=0)] = 0,
+        only_unready: bool = False,
+        full: bool = False,
+    ) -> ReadinessPayload:
+        """Check that installed models and Metal work without running inference.
 
-        runtime_ready combines the provider's import check with the Metal probe.
-        weights and memory describe a run without weights_path. Use check_run
-        for one run's arguments.
+        When model_ids is omitted and full is False, returns an aggregate summary plus
+        a paginated slice (15 models per page by default) instead of a full dump.
+        Pass only_unready=True to list blocked models or full=True for every row.
         """
         with _tool_errors():
-            return api.model_readiness(model_ids)
+            if limit is None and not full and not model_ids:
+                limit = _READINESS_PAGE
+            return api.model_readiness(
+                model_ids, limit=limit, offset=offset, only_unready=only_unready,
+            )
 
     def check_run(
         ctx: Context[Jobs, object], model_id: str, arguments: dict[str, JsonValue],
@@ -513,7 +582,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         jobs = _jobs(ctx)
         if job_id is not None:
             with _tool_errors(missing="unknown_job"):
-                jobs.get(job_id)
+                await to_thread.run_sync(jobs.get, job_id)
 
         def _summarize() -> OutputSummary:
             stage_args: dict[str, JsonValue] = {"input_path": path}
@@ -552,7 +621,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         jobs = _jobs(ctx)
         if job_id is not None:
             with _tool_errors(missing="unknown_job"):
-                jobs.get(job_id)
+                await to_thread.run_sync(jobs.get, job_id)
 
         def _preview() -> tuple[bytes, OutputSummary]:
             with output_request(jobs, {"input_path": path, "image_path": image_path}) as request:
@@ -577,17 +646,31 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         )
 
     async def list_dicom_series(
-        ctx: Context[Jobs, object], directory: str,
+        ctx: Context[Jobs, object], directory: str, recursive: bool = False,
     ) -> dict[str, list[DicomSeries]]:
-        """Inspect one folder for modality, acquisition metadata and review notes.
+        """Inspect a DICOM folder (or nested folders with recursive=True) for series metadata.
 
-        image_input is null for excluded or conflicting series. suggested_path is a
-        proposed conversion destination only. Use list_models(dicom_dir=...) to
-        match model inputs by study.
+        Each row reports modality, acquisition metadata and review notes; recursive
+        listings also include each series's folder. image_input is null for excluded
+        or conflicting series. suggested_path is a proposed conversion destination
+        only. Use list_models(dicom_dir=...) to match model inputs by study.
         """
         check_paths({"input_dir": directory})
         with _tool_errors():
-            if restrict_paths:
+            if recursive:
+                if restrict_paths:
+                    def _run_recursive() -> list[DicomSeries]:
+                        with _jobs(ctx).restricted_access() as restricted:
+                            return dicom_cohort.list_series(
+                                directory, root=root, restricted=restricted, supervised=True,
+                            )
+
+                    series = await to_thread.run_sync(_run_recursive)
+                else:
+                    series = await to_thread.run_sync(
+                        lambda: dicom_cohort.list_series(directory, root=root, supervised=True),
+                    )
+            elif restrict_paths:
                 def _run() -> list[DicomSeries]:
                     with _jobs(ctx).restricted_request({"input_dir": directory}) as request:
                         staged = cast(str, request.arguments["input_dir"])
@@ -649,7 +732,7 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         jobs = _jobs(ctx)
         if job_id is not None:
             with _tool_errors(missing="unknown_job"):
-                jobs.get(job_id)
+                await to_thread.run_sync(jobs.get, job_id)
 
         def _export() -> ExportedDicomSeg:
             if not Path(output_path).name.lower().endswith(".dcm"):
@@ -680,26 +763,38 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
         wait_seconds: Annotated[
             float,
             Field(ge=0, le=_MAX_WAIT_SECONDS, description="Wait up to this long for the job."),
-        ] = 0,
+        ] = 30,
     ) -> JobPayload:
         """Return a job's state, log tail, and its result or error once finished."""
 
         with _tool_errors(missing="unknown_job"):
             jobs = _jobs(ctx)
             last_progress: tuple[float, float | None, str | None] | None = None
+            last_sent: float | None = None
 
             async def _emit_progress(control_dir: Path) -> None:
-                nonlocal last_progress
+                nonlocal last_progress, last_sent
                 current = await to_thread.run_sync(latest_job_progress, control_dir)
-                if current is not None and current != last_progress:
-                    last_progress = current
-                    await ctx.report_progress(
-                        progress=current[0], total=current[1], message=current[2],
-                    )
+                if current is None or current == last_progress:
+                    return
+                last_progress = current
+                progress, total, message = current
+                if last_sent is not None and progress <= last_sent:
+                    # MCP requires every notification's progress to exceed the last.
+                    # A new phase can restart lower (download bytes, then stage
+                    # counts), so continue from the last value and move this phase's
+                    # position into the message.
+                    position = f"{progress:g}" if total is None else f"{progress:g}/{total:g}"
+                    message = f"{message or 'progress'} ({position})"
+                    progress, total = last_sent + 1, None
+                last_sent = progress
+                await ctx.report_progress(progress=progress, total=total, message=message)
 
+            # Jobs.get can wait on the supervisor lock, which restricted staging and
+            # publication hold while copying files, so keep it off the event loop.
+            deadline = anyio.current_time() + wait_seconds
+            job = await to_thread.run_sync(jobs.get, job_id)
             if wait_seconds > 0:
-                deadline = anyio.current_time() + wait_seconds
-                job = jobs.get(job_id)
                 await _emit_progress(job.control_dir)
                 while job.state == "running":
                     remaining = deadline - anyio.current_time()
@@ -710,12 +805,10 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
                         lambda step=step: jobs.get(job_id, wait_seconds=step)
                     )
                     await _emit_progress(job.control_dir)
-            else:
-                job = jobs.get(job_id)
             return job.to_payload()
 
     def list_jobs(ctx: Context[Jobs, object]) -> JobSummaryListPayload:
-        """List summary status for runs started in this session; call get_job for full results."""
+        """List summary status for jobs this server started; call get_job for full results."""
 
         return {"jobs": [job.to_summary_payload() for job in _jobs(ctx).all()]}
 
@@ -844,7 +937,11 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
             return payload
 
         with _tool_errors(missing="unknown_session"):
-            return await to_thread.run_sync(_invoke_step)
+            # A step can run for minutes, and the transport cancels this handler on
+            # disconnect. Abandon the thread so shutdown can start; it ends once
+            # lifespan teardown cancels the session's worker. A step the client
+            # cancels still finishes in the background and holds the session.
+            return await to_thread.run_sync(_invoke_step, abandon_on_cancel=True)
 
     async def close_session(
         ctx: Context[Jobs, object], session_id: str,
@@ -898,15 +995,54 @@ def build_server(root: Path, *, restrict_paths: bool = False) -> MCPServer[Jobs]
     )
     for tool, hints in tools:
         server.add_tool(tool, annotations=hints, structured_output=False)
+
+    @server.resource(
+        "medmlx://models",
+        name="models",
+        title="MedMLX Model Catalog",
+        description="Compact list of installed MedMLX models ordered by model ID.",
+        mime_type="application/json",
+    )
+    def models_resource() -> str:
+        models = api.list_models()["models"]
+        return json.dumps({
+            "models": [_compact_model(row) for row in models],
+            "total_count": len(models),
+        })
+
+    @server.resource(
+        "medmlx://models/{model_id}",
+        name="model_description",
+        title="MedMLX Model Description",
+        description="Parameters, labels, input requirements, and instructions for one model.",
+        mime_type="application/json",
+    )
+    def model_resource(model_id: str) -> str:
+        with _tool_errors():
+            return json.dumps(api.describe_model(model_id))
+
+    @server.resource(
+        "medmlx://jobs/{job_id}",
+        name="job_status",
+        title="MedMLX Job Record",
+        description="Current status, progress, log tail, and result for a session job.",
+        mime_type="application/json",
+    )
+    def job_resource(job_id: str, ctx: Context[Jobs, object]) -> str:
+        with _tool_errors(missing="unknown_job"):
+            return json.dumps(_jobs(ctx).get(job_id).to_payload())
+
     return server
 
 
 def _compact_model(row: ModelListItem) -> CompactModelListItem:
-    """Drop internal provider dispatch fields from an MCP list_models row."""
-    return cast(
-        CompactModelListItem,
-        {key: value for key, value in row.items() if key not in _COMPACT_OMIT_KEYS},
-    )
+    """Drop internal provider dispatch strings and expose booleans in compact list_models rows."""
+    compact: dict[str, object] = {
+        key: value for key, value in row.items() if key not in _COMPACT_OMIT_KEYS
+    }
+    compact["cohort_supported"] = bool(row.get("cohort"))
+    compact["trainable"] = bool(row.get("train"))
+    return cast(CompactModelListItem, compact)
 
 
 def _jobs(ctx: Context[Jobs, object]) -> Jobs:

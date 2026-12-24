@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from medmlx import output_runner, probe, registry, restricted
+from medmlx import diagnostics, memory, output_runner, probe, registry, restricted
 from medmlx.jobs import Jobs
 from medmlx.payloads import JsonValue
 from tests.conftest import BROKEN_MLX, set_mlx
@@ -192,6 +192,8 @@ def test_frozen_app_receives_module_switch_first(
     runtime = probe.runtime_info()["mlx"]
     assert runtime["usable"] or "requires macOS arm64" in runtime.get("reason", ""), runtime
     assert "threshold" in registry.discover().models
+    health = diagnostics.doctor("threshold")["models"]
+    assert health is not None and health["total"] == 1
     with pytest.raises(NotADirectoryError):
         output_runner.list_dicom_series(tmp_path / "absent")
     (model_site / "handler.py").write_text(
@@ -281,7 +283,7 @@ def test_worker_exit_or_session_close_stops_children(
                           {"prepare": "child_runner:prepare", "operation": "run",
                                "preparation": {}, "cases": [case]})
                if cohort else jobs.start("child-test", "child_runner:run", case))
-        assert _wait(pid_path.exists), job.to_payload()
+        assert _wait(lambda: pid_path.exists() and pid_path.stat().st_size > 0), job.to_payload()
         child_pid = int(pid_path.read_text())
         if close_session:
             jobs.close()
@@ -293,6 +295,51 @@ def test_worker_exit_or_session_close_stops_children(
             assert job.state == ("completed" if outcome == "completed" else "failed")
     finally:
         jobs.close()
+        _kill(pid_path)
+
+
+_SUPERVISOR = """
+import sys
+import time
+from pathlib import Path
+
+from medmlx.jobs import Jobs
+
+job = Jobs(Path(sys.argv[1])).start(
+    "orphan-test", "child_runner:run", {"pid_path": sys.argv[2], "outcome": "running"})
+print(job.process.pid, flush=True)
+time.sleep(60)
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group ownership")
+def test_killed_supervisor_takes_its_worker_and_memory_claim_with_it(
+    tmp_path: Path, worker_site: Path,
+) -> None:
+    (worker_site / "child_runner.py").write_text(_RUNNER)
+    pid_path = tmp_path / "child.pid"
+    supervisor = subprocess.Popen(
+        [sys.executable, "-c", _SUPERVISOR, str(tmp_path), str(pid_path)],
+        stdout=subprocess.PIPE, text=True, env={**os.environ, "TMPDIR": str(tmp_path)},
+    )
+    worker_pid: int | None = None
+    try:
+        assert supervisor.stdout is not None
+        worker = worker_pid = int(supervisor.stdout.readline())
+        assert _wait(lambda: pid_path.exists() and pid_path.stat().st_size > 0)
+        child = int(pid_path.read_text())
+        assert [run["pid"] for run in memory.active_runs()] == [worker]
+        supervisor.kill()
+        supervisor.wait(timeout=5)
+        assert _wait(lambda: _stopped(worker) and _stopped(child))
+        assert memory.active_runs() == []
+    finally:
+        if supervisor.poll() is None:
+            supervisor.kill()
+            supervisor.wait(timeout=5)
+        if worker_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(worker_pid, signal.SIGKILL)
         _kill(pid_path)
 
 
@@ -336,7 +383,7 @@ def test_group_signal_denial_for_a_live_group_remains_visible(
     try:
         job = jobs.start("child-test", "child_runner:run",
                          {"pid_path": str(pid_path), "outcome": "running"})
-        assert _wait(pid_path.exists), job.to_payload()
+        assert _wait(lambda: pid_path.exists() and pid_path.stat().st_size > 0), job.to_payload()
         with monkeypatch.context() as patch:
             patch.setattr(os, "killpg", denied)
             with pytest.raises(PermissionError):
@@ -362,6 +409,40 @@ def test_restricted_directory_publishes_only_changed_files(tmp_path: Path) -> No
             request.publish()
         assert notes.read_text() == "updated elsewhere"
         assert (target / "summary.txt").read_text() == "result"
+    finally:
+        jobs.close()
+
+
+def test_restricted_directory_rejects_new_empty_dir_under_symlink(tmp_path: Path) -> None:
+    from medmlx import restricted
+
+    out = tmp_path / "out"
+    (out / "run1" / "existing_empty").mkdir(parents=True)
+    (out / "latest").symlink_to("run1")
+    (out / "note.txt").write_text("keep")
+    (out / "note_link").symlink_to("note.txt")
+    jobs = Jobs(tmp_path, restrict_paths=True)
+    try:
+        with jobs.restricted_request({"output_dir": "out"}) as req:
+            stage = Path(str(req.arguments["output_dir"]))
+            (stage / "summary.txt").write_text("done")
+            req.publish()
+        assert (out / "summary.txt").read_text() == "done"
+
+        with jobs.restricted_request({"output_dir": "out"}) as req:
+            stage = Path(str(req.arguments["output_dir"]))
+            (stage / "latest" / "new_subdir").mkdir()
+            with pytest.raises(restricted.RestrictedPathError, match="symlink"):
+                req.publish()
+        assert not (out / "run1" / "new_subdir").exists()
+
+        with jobs.restricted_request({"output_dir": "out"}) as req:
+            stage = Path(str(req.arguments["output_dir"]))
+            (stage / "note_link").unlink()
+            (stage / "note_link").mkdir()
+            with pytest.raises(restricted.RestrictedPathError, match="symlink"):
+                req.publish()
+        assert (out / "note_link").is_symlink()
     finally:
         jobs.close()
 
@@ -558,6 +639,93 @@ def test_restricted_clonefile_preserves_isolation_metadata_budget_and_fallback(
         root.close()
 
 
+def test_restricted_publish_new_file_hard_link_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+
+    from medmlx import restricted
+
+    real_link = os.link
+    link_calls = 0
+
+    def race_before_link(
+        src: str | os.PathLike[str],
+        dst: str | os.PathLike[str],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> None:
+        nonlocal link_calls
+        link_calls += 1
+        (tmp_path / "raced.txt").write_bytes(b"keep")
+        real_link(
+            src,
+            dst,
+            src_dir_fd=src_dir_fd,
+            dst_dir_fd=dst_dir_fd,
+            follow_symlinks=follow_symlinks,
+        )
+
+    def no_hard_links(
+        _src: str | os.PathLike[str],
+        _dst: str | os.PathLike[str],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> None:
+        raise OSError(errno.ENOTSUP, "hard links unsupported")
+
+    jobs = Jobs(tmp_path, restrict_paths=True)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(restricted.os, "link", race_before_link)
+            with jobs.restricted_request({"output_path": "raced.txt"}) as req:
+                Path(str(req.arguments["output_path"])).write_bytes(b"overwrite")
+                with pytest.raises(FileExistsError):
+                    req.publish()
+        assert link_calls == 1
+        assert (tmp_path / "raced.txt").read_bytes() == b"keep"
+
+        with monkeypatch.context() as patch:
+            patch.setattr(restricted.os, "link", no_hard_links)
+            with jobs.restricted_request({"output_path": "exfat.txt"}) as req:
+                Path(str(req.arguments["output_path"])).write_bytes(b"fallback-content")
+                req.publish()
+        assert (tmp_path / "exfat.txt").read_bytes() == b"fallback-content"
+    finally:
+        jobs.close()
+
+
+def test_restricted_publish_validates_all_targets_before_creating_parents(
+    tmp_path: Path,
+) -> None:
+    from medmlx import restricted
+
+    (tmp_path / "out" / "sub" / "deep").mkdir(parents=True)
+    target_b = tmp_path / "out" / "sub" / "deep" / "b.json"
+    target_b.write_text("{}")
+    other = tmp_path / "other.json"
+    other.write_text("{}")
+
+    jobs = Jobs(tmp_path, restrict_paths=True)
+    try:
+        with jobs.restricted_request(
+            {"output_path": "fresh/deep/a.json", "output_file": "out/sub/deep/b.json"},
+        ) as req:
+            Path(str(req.arguments["output_path"])).write_text('{"a": 1}')
+            Path(str(req.arguments["output_file"])).write_text('{"b": 2}')
+            target_b.unlink()
+            target_b.symlink_to(other)
+            with pytest.raises(restricted.RestrictedPathError, match="symlink"):
+                req.publish()
+        assert not (tmp_path / "fresh").exists()
+    finally:
+        jobs.close()
+
+
 def test_restricted_directory_suffix_and_symlink_root_alias(
     model_site: Path, tmp_path: Path,
 ) -> None:
@@ -635,6 +803,73 @@ def run(*, mask_directory=None, mask_directories=None, output_dir=None):
                 req_tmp.close()
         finally:
             resolved_pinned.close()
+
+
+def test_restricted_output_symlink_ending_in_parent_traversal(tmp_path: Path) -> None:
+    from medmlx import restricted
+
+    (tmp_path / "a" / "sub").mkdir(parents=True)
+    (tmp_path / "c" / "d").mkdir(parents=True)
+    # A link to its own ancestor would be a directory cycle, which staging refuses.
+    (tmp_path / "a" / "sub" / "out").symlink_to("../../c/d/..")
+    (tmp_path / "a" / "to_root").symlink_to("..")
+    (tmp_path / "b" / "child").mkdir(parents=True)
+    (tmp_path / "a" / "link").symlink_to("../b/child")
+    (tmp_path / "a" / "sub" / "via_link").symlink_to("../link/..")
+
+    jobs = Jobs(tmp_path, restrict_paths=True)
+    try:
+        with jobs.restricted_request({"output_dir": "a/sub/out"}) as req:
+            assert req.canonical_arguments["output_dir"] == (tmp_path.resolve() / "c").as_posix()
+            stage = Path(str(req.arguments["output_dir"]))
+            (stage / "result.txt").write_text("ok")
+            req.publish()
+        assert (tmp_path / "c" / "result.txt").read_text() == "ok"
+
+        with jobs.restricted_request({"output_dir": "a/sub/via_link"}) as req:
+            assert req.canonical_arguments["output_dir"] == (tmp_path.resolve() / "b").as_posix()
+
+        with (
+            pytest.raises(restricted.RestrictedPathError, match="restricted root"),
+            jobs.restricted_request({"output_dir": "a/to_root"}),
+        ):
+            pass
+    finally:
+        jobs.close()
+
+
+def test_restricted_check_run_matches_output_path_resolution(tmp_path: Path) -> None:
+    from medmlx import restricted
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b" / "child").mkdir(parents=True)
+    (tmp_path / "a" / "link").symlink_to("../b/child")
+
+    root = restricted.RestrictedRoot(tmp_path)
+    try:
+        with pytest.raises(restricted.RestrictedPathError, match=r"\.\."):
+            root.prepare(
+                {"output_path": "a/.."},
+                tmp_path / ".stage-parent-dotdot",
+                stage_outputs=False,
+            )
+
+        req = root.prepare(
+            {"output_path": "a/link/../new/mask.json"},
+            tmp_path / ".stage-link-dotdot",
+            stage_outputs=False,
+        )
+        try:
+            expected = (tmp_path.resolve() / "b" / "new" / "mask.json").as_posix()
+            assert req.canonical_arguments["output_path"] == expected
+            assert req.arguments["output_path"] == (
+                req.workspace_root / "b" / "new" / "mask.json"
+            ).as_posix()
+        finally:
+            req.close()
+        assert not (tmp_path / "b" / "new").exists()
+    finally:
+        root.close()
 
 
 def test_restricted_request_releases_staging_slot_during_execution(tmp_path: Path) -> None:

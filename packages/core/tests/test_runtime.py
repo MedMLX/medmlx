@@ -403,38 +403,14 @@ def test_reduced_float32_matmul_skips_probe_without_metal_and_uses_gpu_stream() 
     )
     subprocess.run([sys.executable, "-c", no_metal_code], check=True)
 
-    gpu_stream_code = (
-        "import sys\n"
-        "from types import SimpleNamespace\n"
-        "streams = []\n"
-        "class _Cell:\n"
-        "    def item(self): return 2.0 + 2.0**-14\n"
-        "class _Result:\n"
-        "    def __getitem__(self, idx):\n"
-        "        assert idx == (0, 0)\n"
-        "        return _Cell()\n"
-        "def probe(_a, _b, *, stream=None):\n"
-        "    streams.append(stream)\n"
-        "    return _Result()\n"
-        "sys.modules['mlx.core'] = SimpleNamespace(\n"
-        "    metal=SimpleNamespace(is_available=lambda: True),\n"
-        "    float32='float32', gpu='gpu-stream',\n"
-        "    full=lambda shape, value, dtype=None: (shape, value, dtype),\n"
-        "    ones=lambda shape, dtype=None: (shape, dtype),\n"
-        "    matmul=probe,\n"
-        ")\n"
-        "from medmlx_core.runtime import tf32_active\n"
-        "assert tf32_active() is False\n"
-        "assert streams == ['gpu-stream']\n"
-    )
-    subprocess.run([sys.executable, "-c", gpu_stream_code], check=True)
-
+    # MLX 0.32 reduces float32 products only on NAX GPUs. There, a probe run on
+    # the CPU default device would report full precision and disagree.
     env = os.environ.copy()
     env[runtime.TF32_VARIABLE] = "1"
     real_mlx_code = (
         "import mlx.core as mx\n"
         "mx.set_default_device(mx.cpu)\n"
-        "from medmlx_core.runtime import apple_gpu_generation, tf32_active\n"
+        "from medmlx_core.runtime import supports_nax, tf32_active\n"
         "active = tf32_active()\n"
         "if mx.metal.is_available():\n"
         "    eps = 2.0**-12\n"
@@ -443,14 +419,11 @@ def test_reduced_float32_matmul_skips_probe_without_metal_and_uses_gpu_stream() 
         "    cell = mx.matmul(a, b, stream=mx.gpu)[0, 0].item()\n"
         "    expected_fp32 = 2.0 + 3.0 * eps\n"
         "    rounded = abs(cell - expected_fp32) > eps * 0.5\n"
-        "    gen = apple_gpu_generation(mx)\n"
+        "    assert active == rounded\n"
+        "    assert active is supports_nax(mx)\n"
         "    assert mx.default_device() == mx.cpu\n"
         "    mx.set_default_device(mx.gpu)\n"
-        "    assert gen == apple_gpu_generation(mx)\n"
-        "    if gen is not None and gen >= 15:\n"
-        "        assert active is True and rounded is True\n"
-        "    else:\n"
-        "        assert active == rounded\n"
+        "    assert active is supports_nax(mx)\n"
     )
     subprocess.run([sys.executable, "-c", real_mlx_code], check=True, env=env)
 

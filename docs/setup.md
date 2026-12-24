@@ -29,6 +29,26 @@ Variants are model IDs, including `nnunet-liver`, `nnunet-autopet`,
 Weight-free models, such as radiomics and FDG PET synthesis, do not download
 weights; their actual image, mask and profile inputs remain explicit.
 
+## Check an installation
+
+Run `medmlx doctor` to check Python, MLX and
+Metal, available memory, installed model runtimes and cached weights.
+Add a model ID to check just that model or an optional workflow.
+
+```sh
+medmlx doctor
+medmlx doctor mlx-segment-ct
+medmlx doctor mlx-segment-ct --format json
+```
+
+The report leaves out paths, model IDs, device names, logs and raw errors.
+It reports missing downloads and manual weights separately from installation
+failures. Exit code 1 means a check failed. Warnings alone return 0.
+
+Doctor runs no inference and downloads no weights. Use `medmlx check` with
+your actual arguments to check inputs and `medmlx setup MODEL_ID` to cache
+an automatic download before going offline.
+
 ## Optional offline pre-download
 
 ```sh

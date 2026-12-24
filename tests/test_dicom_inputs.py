@@ -12,6 +12,7 @@ from pydicom.dataset import Dataset
 
 import medmlx
 from medmlx import cli
+from medmlx.dicom_inputs import series_grid
 from medmlx.payloads import ModelListPagePayload
 from medmlx.server import build_server
 from tests.conftest import tool_json
@@ -104,8 +105,12 @@ THRESHOLD["input_requirements"] = [{"images": {
     assert plan["input_arguments"] == {
         "image_paths": {"t1": "series-001.nii.gz", "t2": "series-002.nii.gz"},
     }
+    # --dicom-dir and MCP dicom_dir list nested folders and report each series' folder.
+    nested = medmlx.list_dicom_series(folder, recursive=True)
     assert cli.main(["models", "--query", "threshold", "--dicom-dir", str(folder)]) == 1
-    assert json.loads(capsys.readouterr().out) == result
+    assert json.loads(capsys.readouterr().out) == medmlx.list_models(
+        query="threshold", dicom_series=nested,
+    )
 
     async def check_server() -> None:
         async with Client(build_server(tmp_path, restrict_paths=True)) as client:
@@ -114,7 +119,7 @@ THRESHOLD["input_requirements"] = [{"images": {
             })
             payload = tool_json(found, ModelListPagePayload)
             assert payload["models"] == result["models"]
-            assert payload.get("dicom_series") == result.get("dicom_series")
+            assert payload.get("dicom_series") == [{**row, "folder": folder.name} for row in rows]
             refused = await client.call_tool("list_models", {"dicom_dir": ".."})
             assert refused.is_error and "path_outside_root" in str(refused.content)
 
@@ -218,3 +223,13 @@ def test_contrast_and_sequence_disambiguation_guards(tmp_path: Path) -> None:
         "modality": "CT", "units": "HU", "contrast": "enhanced",
     }
     assert rows["1.2.1.14"]["image_input"] == {"modality": "PET", "units": "SUV"}
+
+
+@pytest.mark.parametrize("spacing", ["0", ["1.0", "2.0"]])
+def test_series_grid_returns_none_for_unusable_single_instance_spacing(
+    tmp_path: Path, spacing: str | list[str],
+) -> None:
+    _series(tmp_path, 1, "CT", "Axial", PixelSpacing=[1, 1])
+    assert series_grid([str(tmp_path / "1-0.dcm")]) is not None
+    _series(tmp_path, 2, "CT", "Axial", PixelSpacing=[1, 1], SpacingBetweenSlices=spacing)
+    assert series_grid([str(tmp_path / "2-0.dcm")]) is None

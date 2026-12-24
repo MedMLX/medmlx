@@ -276,6 +276,46 @@ def test_batch_reports_discovery_errors(monkeypatch: pytest.MonkeyPatch) -> None
     assert not result["complete"] and result["discovery_errors"] == errors
 
 
+def test_batch_setup_reports_manual_models_without_failing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    models = {
+        "nnunet": spec("nnunet", setup_supported=False),
+        "medgemma": spec("medgemma"),
+    }
+    monkeypatch.setattr(registry, "discover", lambda: registry.Discovery(models, []))
+
+    def unexpected(*_args: object, **_kwargs: object) -> Path:
+        pytest.fail("Manual models must not trigger automatic downloads")
+
+    monkeypatch.setattr(setup, "weights_dir", unexpected)
+    result = medmlx.setup_all()
+    assert result["complete"] is True
+    assert result["models"] == []
+    assert result["errors"] == []
+    assert [entry["model_id"] for entry in result["manual"]] == ["medgemma", "nnunet"]
+    assert all("by hand" in entry["message"] for entry in result["manual"])
+
+    assert cli.main(["setup", "--all", "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out) == result
+    for fmt in ("table", "compact"):
+        assert cli.main(["setup", "--all", "--format", fmt]) == 0
+        out = capsys.readouterr().out
+        assert "nnunet" in out and "medgemma" in out and "by hand" in out
+
+
+def test_batch_setup_propagates_unexpected_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = spec("lung-nodule")
+    monkeypatch.setattr(registry, "discover", lambda: registry.Discovery({model.id: model}, []))
+
+    def broken(*_args: object, **_kwargs: object) -> Path:
+        raise TypeError("unexpected bug")
+
+    monkeypatch.setattr(setup, "weights_dir", broken)
+    with pytest.raises(TypeError, match="unexpected bug"):
+        medmlx.setup_all()
+
+
 def test_cli_plan_succeeds_and_failed_setup_exits_nonzero(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

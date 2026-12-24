@@ -14,6 +14,7 @@ from functools import cache, partial
 from pathlib import Path
 from typing import TypedDict
 
+from medmlx_core.errors import MedmlxError
 from medmlx_core.weights import (
     DownloadProgress,
     cached_weights,
@@ -65,13 +66,24 @@ class SetupFailure(TypedDict):
     error: str
 
 
+class SetupManual(TypedDict):
+    """One installed model whose weights must be supplied by hand."""
+
+    model_id: str
+    message: str
+
+
 class SetupBatchResult(TypedDict):
-    """Every requested result and failure; partial completion is never success."""
+    """Every prepared model, manual model and failure; errors prevent completion."""
 
     complete: bool
     models: list[SetupResult]
+    manual: list[SetupManual]
     errors: list[SetupFailure]
     discovery_errors: list[DiscoveryError]
+
+
+_MANUAL_SETUP_MESSAGE = "Weights are supplied by hand; see runner instructions."
 
 
 def list_setup_plans() -> list[SetupPlan]:
@@ -84,6 +96,17 @@ def setup_plan(model_id: str) -> SetupPlan:
     return _plan(registry.get_model(model_id))
 
 
+def _supports_automatic_setup(spec: registry.ModelSpec) -> bool:
+    """Whether ``spec`` can be prepared without hand-supplied local weights."""
+    if not spec.setup_supported:
+        return False
+    if not spec.requires_weights:
+        return True
+    if spec.weights_from:
+        return all(weights_repo(model_id) is not None for _, model_id in spec.weights_from)
+    return weights_repo(spec.id) is not None
+
+
 def _plan(spec: registry.ModelSpec) -> SetupPlan:
     """Describe the core-mapped source, or explain why setup is manual."""
     ready = registry.readiness(spec)
@@ -92,10 +115,7 @@ def _plan(spec: registry.ModelSpec) -> SetupPlan:
         weights_repo(spec.id)
         if spec.requires_weights and spec.setup_supported and not shared else None
     )
-    supported = spec.setup_supported and (
-        all(weights_repo(model_id) is not None for model_id in shared) if shared
-        else not spec.requires_weights or repo is not None
-    )
+    supported = _supports_automatic_setup(spec)
     folder = None if repo is None else cached_weights(spec.id)
     cached = (
         (all(cached_weights(model_id) is not None for model_id in shared) if supported else None)
@@ -193,32 +213,43 @@ def setup_all(
     *, progress: Callable[[str], None] | None = None, refresh: bool = False,
     download_progress: Callable[[DownloadProgress], None] | None = None,
 ) -> SetupBatchResult:
-    """Pre-download every installed model, continuing after ordinary model failures.
+    """Pre-download every installed model that supports automatic setup.
 
-    All discovery errors and per-model failures are returned. ``complete`` is
-    true only for a nonempty model list with no failures. Interrupts propagate
-    immediately; completed model caches survive for the next attempt.
-    Within the batch each successful download serves every model or workflow
-    that needs that weight ID. A later use retries a failed download. Both
-    callbacks have the same meaning as in ``setup_model``.
+    Models whose assets must be supplied by hand are reported under ``manual``
+    without marking the batch incomplete. Download and preparation failures
+    (``MedmlxError``, ``OSError`` and ``ValueError``) are collected in
+    ``errors`` so remaining models still run; unexpected errors and interrupts
+    propagate immediately. All discovery errors are returned in
+    ``discovery_errors``. ``complete`` is true for a nonempty model list with
+    no ``errors`` or ``discovery_errors``. Completed model caches survive for
+    the next attempt. Within the batch each successful download serves every
+    model or workflow that needs that weight ID, and a later use retries a
+    failed download. Both callbacks have the same meaning as in
+    ``setup_model``.
     """
     discovery = registry.discover()
     models = sorted(discovery.models.values(), key=lambda spec: spec.id)
+    downloadable = [spec for spec in models if _supports_automatic_setup(spec)]
+    manual: list[SetupManual] = [
+        {"model_id": spec.id, "message": _MANUAL_SETUP_MESSAGE}
+        for spec in models if not _supports_automatic_setup(spec)
+    ]
     results: list[SetupResult] = []
     errors: list[SetupFailure] = []
     download = cache(partial(
         weights_dir, progress=progress, refresh=refresh, download_progress=download_progress,
     ))
-    for index, spec in enumerate(models, start=1):
+    for index, spec in enumerate(downloadable, start=1):
         if progress:
-            progress(f"Preparing {spec.id} · {index} of {len(models)}")
+            progress(f"Preparing {spec.id} · {index} of {len(downloadable)}")
         try:
             results.append(_prepare(spec, download))
-        except Exception as error:
+        except (MedmlxError, OSError, ValueError) as error:
             errors.append({"model_id": spec.id, "error": str(error) or type(error).__name__})
     return {
         "complete": bool(models) and not errors and not discovery.errors,
         "models": results,
+        "manual": manual,
         "errors": errors,
         "discovery_errors": discovery.errors,
     }

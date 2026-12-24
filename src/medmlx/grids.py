@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 import numpy as np
 from medmlx_core.geometry import Float64Array, same_grid
 
+from medmlx.outputs import readable_nifti
 from medmlx.payloads import ImageGrid
 
 if TYPE_CHECKING:
@@ -152,12 +153,11 @@ def check_paths(
     paths: Mapping[str, Path], *, known: Mapping[str, ImageGrid] | None = None,
 ) -> None:
     """Compare NIfTI channels with each other and any preflight DICOM grids in RAS mm."""
-    from nibabel.spatialimages import HeaderDataError
-
     grids = dict(known or {})
     for channel, path in paths.items():
         try:
-            grids[channel] = nifti_grid(path)
-        except (OSError, EOFError, ValueError, KeyError, HeaderDataError) as error:
+            with readable_nifti("damaged NIfTI file"):
+                grids[channel] = nifti_grid(path)
+        except (OSError, ValueError) as error:
             raise ValueError(f"Cannot verify grid for {channel}: {error}") from error
     require_same(grids)

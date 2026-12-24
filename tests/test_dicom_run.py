@@ -112,7 +112,11 @@ def dicom_seg_run(
                 "grid_of": "image_path",
             },
         },
-        "details": {"shape": list(data.shape[:3]), "input_name": _Path(image_path).name},
+        "details": {
+            "shape": list(data.shape[:3]),
+            "input_name": _Path(image_path).name,
+            "input_path": image_path,
+        },
     }
 
 
@@ -229,6 +233,7 @@ def _write_ct_series(
     folder: Path,
     *,
     study_uid: str | None = None,
+    series_uid: str | None = None,
     for_uid: str | None = None,
     prefix: str = "slice",
     hu_value: int = 50,
@@ -237,7 +242,7 @@ def _write_ct_series(
     """Write a uniform axial CT series in HU with patient and study attributes."""
     return write_ct_stack(
         folder, rows=8, cols=10, row_spacing=1.0, col_spacing=1.0, slice_spacing=2.0,
-        study_uid=study_uid, for_uid=for_uid, prefix=prefix, suffix=suffix,
+        study_uid=study_uid, series_uid=series_uid, for_uid=for_uid, prefix=prefix, suffix=suffix,
         stored_value=hu_value + 1024, RescaleIntercept=-1024.0, RescaleType="HU",
         PatientID="PAT-TEST", PatientName="Test^Patient", PatientBirthDate="", PatientSex="O",
         StudyDate="20260101", StudyTime="120000", AccessionNumber="", StudyID="1",
@@ -526,6 +531,37 @@ def test_multi_series_disambiguation_check_and_validation(
         )
 
 
+def test_check_run_reads_dicom_geometry_outside_discovery_rules(
+    dicom_model_site: Path, tmp_path: Path,
+) -> None:
+    """check_run blocks a displaced slice that discovery leaves for review and passes one slice."""
+    del dicom_model_site
+    displaced = tmp_path / "displaced"
+    _write_ct_series(displaced)
+    for path in displaced.iterdir():
+        image = dcmread(path)
+        image.SeriesDescription = "CT ABD W WO CONTRAST"
+        if image.InstanceNumber == 2:
+            image.ImagePositionPatient[2] += 0.5
+        image.save_as(path, enforce_file_format=True)
+    blocked = medmlx.check_run(
+        "dicom-seg", image_path=str(displaced), output_dir=str(tmp_path / "out_a"),
+    )
+    assert blocked["run_ready"] is False
+    assert "Nonuniform or displaced DICOM slices" in (blocked["reason"] or "")
+
+    single = tmp_path / "single"
+    _write_ct_series(single)
+    for path in single.iterdir():
+        if dcmread(path).InstanceNumber != 1:
+            path.unlink()
+    ready = medmlx.check_run(
+        "dicom-seg", image_path=str(single), output_dir=str(tmp_path / "out_b"),
+    )
+    assert ready["run_ready"] is True
+    assert ready["image_checks"][0]["shape"] == [10, 8, 1]
+
+
 def test_edge_cases_empty_mask_jpeg_dir_nonseg_and_multichannel(
     dicom_model_site: Path, tmp_path: Path,
 ) -> None:
@@ -686,14 +722,45 @@ def test_cohort_checkpoint_resume_and_session_with_dicom_folders(
         resumed_res = resumed.wait()
     assert resumed_res.cases[0].ok and resumed_res.cases[1].ok and not resumed_res.cases[2].ok
 
-    # Resident session also converts DICOM and exports seg.dcm.
-    sess_out = tmp_path / "sess_out"
+    # Resident session reuses DICOM conversions across unchanged steps, invalidates
+    # when the DICOM folder changes, and cleans up scratch when the session closes.
+    sess_out_1 = tmp_path / "sess_out_1"
+    sess_out_2 = tmp_path / "sess_out_2"
+    sess_out_3 = tmp_path / "sess_out_3"
     with medmlx.open_session("dicom-seg") as session:
-        step = session.submit(image_path=str(multi_dir), series_uid=uid2a, output_dir=str(sess_out))
-    assert step.ok
-    assert Path(step.outputs["dicom_seg"]) == sess_out / "seg.dcm"
-    sess_uid = str(read_seg(sess_out / "seg.dcm").ReferencedSeriesSequence[0].SeriesInstanceUID)
-    assert sess_uid == uid2a
+        step1 = session.submit(
+            image_path=str(multi_dir), series_uid=uid2a, output_dir=str(sess_out_1),
+        )
+        step2 = session.submit(
+            image_path=str(multi_dir), series_uid=uid2a, output_dir=str(sess_out_2),
+        )
+        assert step1.ok and step2.ok
+        assert isinstance(step1.details, dict) and isinstance(step2.details, dict)
+        path1 = step1.details["input_path"]
+        path2 = step2.details["input_path"]
+        assert isinstance(path1, str) and path1 == path2
+        assert Path(path1).is_file()
+
+        _write_ct_series(
+            multi_dir, study_uid=study2, series_uid=uid2a, prefix="s1", hu_value=140,
+        )
+        step3 = session.submit(
+            image_path=str(multi_dir), series_uid=uid2a, output_dir=str(sess_out_3),
+        )
+        assert step3.ok
+        assert isinstance(step3.details, dict)
+        path3 = step3.details["input_path"]
+        assert isinstance(path3, str) and path3 != path1
+        assert Path(path3).is_file()
+        assert not Path(path1).exists()
+
+    for step, out_dir in (
+        (step1, sess_out_1), (step2, sess_out_2), (step3, sess_out_3),
+    ):
+        assert Path(step.outputs["dicom_seg"]) == out_dir / "seg.dcm"
+        seg_uid = str(read_seg(out_dir / "seg.dcm").ReferencedSeriesSequence[0].SeriesInstanceUID)
+        assert seg_uid == uid2a
+    assert not Path(path3).exists()
 
 
 @pytest.mark.parametrize("restricted", [False, True])
@@ -815,7 +882,7 @@ def test_review_regressions_source_matching_stale_seg_and_atomicity(
     )
     assert jpeg_res.details == {"frame_count": 1}
 
-    # 5. Transactional multi-mask export leaves no partial SEG if the second mask fails geometry.
+    # 5. A mask that fails geometry is skipped with a note; the other mask's SEG is written.
     from medmlx import dicom_run
 
     good_ct = tmp_path / "good_ct.nii.gz"
@@ -853,12 +920,16 @@ def test_review_regressions_source_matching_stale_seg_and_atomicity(
             },
         }
 
-    with pytest.raises(ValueError, match="origin does not align"):
-        dicom_run.run_with_dicom(_two_masks, {"image_path": str(dicom_dir)}, model_id="dicom-seg")
-    assert not (tx_dir / "first_seg.dcm").exists()
+    two = dicom_run.run_with_dicom(
+        _two_masks, {"image_path": str(dicom_dir)}, model_id="dicom-seg",
+    )
+    assert isinstance(two, dict)
+    two_details = cast(dict[str, JsonValue], two["details"])
+    assert "origin does not align" in str(two_details["dicom_seg_skipped"])
+    assert (tx_dir / "first_seg.dcm").exists()
     assert not (tx_dir / "second_seg.dcm").exists()
 
-    # 6. 2D NIfTI mask from a DICOM run succeeds without failing on 3D SEG export.
+    # 6. A 2D NIfTI mask from a DICOM run completes with a note instead of a SEG.
     mask_2d = tx_dir / "slice_2d.nii.gz"
     nib.save(nib.Nifti1Image(np.ones((10, 8), dtype=np.uint8), np.eye(4)), mask_2d)
 
@@ -884,6 +955,9 @@ def test_review_regressions_source_matching_stale_seg_and_atomicity(
     )
     assert "dicom_seg" not in cast(dict[str, str], res_2d["outputs"])
     assert not (tx_dir / "seg.dcm").exists()
+    assert cast(dict[str, object], res_2d["details"])["dicom_seg_skipped"] == (
+        "mask is a 2D NIfTI; DICOM SEG export needs a 3D mask"
+    )
 
     # 7. Cohort checkpoint resume rejects a changed series_uid.
     mixed_dir = tmp_path / "ckpt_mixed"
@@ -908,7 +982,10 @@ def test_review_regressions_source_matching_stale_seg_and_atomicity(
         c_resumed.wait()
     assert uid_a != uid_v
 
-    # 8. Off-grid label_map without grid_of (e.g. cropped sub-region) is skipped cleanly.
+    # 8. Label maps without grid_of: a mask reoriented to RAS on the source grid is exported;
+    # a cropped sub-region is skipped with the export's geometry error.
+    canonical_mask = tx_dir / "canonical_mask.nii.gz"
+    nib.save(nib.as_closest_canonical(nib.Nifti1Image(data, ref.affine)), canonical_mask)
     cropped_csf = tx_dir / "cropped_csf.nii.gz"
     cropped_affine = ref.affine.copy()
     cropped_affine[:3, 3] += 2.0
@@ -921,7 +998,7 @@ def test_review_regressions_source_matching_stale_seg_and_atomicity(
         del image_path, overwrite
         return {
             "outputs": {
-                "mask": mask_ok.as_posix(),
+                "mask": canonical_mask.as_posix(),
                 "region_csf": cropped_csf.as_posix(),
             },
             "artifacts": {
@@ -929,7 +1006,6 @@ def test_review_regressions_source_matching_stale_seg_and_atomicity(
                     "kind": "label_map",
                     "coordinate_space": "image_physical",
                     "labels": [{"value": 1, "name": "liver"}],
-                    "grid_of": "image_path",
                 },
                 "region_csf": {
                     "kind": "label_map",
@@ -952,9 +1028,7 @@ def test_review_regressions_source_matching_stale_seg_and_atomicity(
     assert "dicom_seg" in offgrid_outputs
     assert "region_csf_dicom_seg" not in offgrid_outputs
     assert not (tx_dir / "region_csf_seg.dcm").exists()
-    assert offgrid_details["dicom_seg_skipped"] == (
-        "region_csf is not on the source DICOM image grid"
-    )
+    assert "does not match source DICOM grid" in str(offgrid_details["dicom_seg_skipped"])
 
 
 

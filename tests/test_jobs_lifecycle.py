@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import signal
 import subprocess
 import threading
 import time
@@ -21,6 +22,19 @@ from pathlib import Path
 def run(*, ready_path):
     Path(ready_path).touch()
     time.sleep(60)
+    return {}
+"""
+
+_STAGING_RUNNER = """
+import tempfile
+import time
+from pathlib import Path
+
+def run(*, output_dir, ready_path):
+    with tempfile.TemporaryDirectory(prefix=".staging-", dir=output_dir) as staging:
+        (Path(staging) / "partial.bin").write_bytes(b"partial")
+        Path(ready_path).touch()
+        time.sleep(60)
     return {}
 """
 
@@ -87,4 +101,37 @@ def test_close_waits_for_starting_worker_and_stops_it(
             if job.process.poll() is None:
                 job.process.kill()
             job.process.wait(timeout=5)
+        jobs.close()
+
+
+def test_cancel_unwinds_worker_staging_directory(
+    tmp_path: Path, worker_site: Path,
+) -> None:
+    """Cancelling a running worker unwinds context managers and removes staging folders."""
+    (worker_site / "staging_runner.py").write_text(_STAGING_RUNNER, encoding="utf-8")
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    ready = tmp_path / "ready"
+    jobs = Jobs(tmp_path)
+    try:
+        job = jobs.start(
+            "sleeper",
+            "staging_runner:run",
+            {"output_dir": str(output_dir), "ready_path": str(ready)},
+        )
+        deadline = time.monotonic() + 5
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists(), job.to_payload()
+        staged = list(output_dir.glob(".staging-*"))
+        assert len(staged) == 1
+        assert (staged[0] / "partial.bin").is_file()
+        cancelled = jobs.cancel(job.job_id)
+        assert cancelled.state == "cancelled"
+        assert cancelled.exit_code == 128 + signal.SIGTERM
+        assert cancelled.response is None
+        assert "error" not in cancelled.to_payload()
+        assert not staged[0].exists()
+        assert list(output_dir.iterdir()) == []
+    finally:
         jobs.close()

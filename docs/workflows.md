@@ -10,6 +10,51 @@ Use the [sample CT](../README.md#segment-a-sample-ct) for the radiomics examples
 - Relative paths resolve against the current folder, or against `--root`.
 - `check` verifies Metal, arguments and input paths. A known blocker returns exit code 1.
 
+## Call MedMLX from an app
+
+Run `uv add "medmlx[segment]"` in your project, then run
+`uv run medmlx setup mlx-segment-ct` before this example. It requires
+cached weights. Start in the folder with the [sample CT](../README.md#segment-a-sample-ct)
+and use a new output directory for each run.
+
+```python
+import medmlx
+
+args = {"image_path": "ct.nii.gz", "output_dir": "app-mask"}
+check = medmlx.check_run("mlx-segment-ct", **args)
+if check["run_ready"] is not True:
+    raise RuntimeError(check["reason"] or "Check inputs and weights")
+
+result = medmlx.run("mlx-segment-ct", **args)
+print(result.outputs["mask"])
+```
+
+`False` means a known blocker. `None` means an incomplete check, for
+example when weights need downloading. A successful check can still
+miss a mismatch between a model and its input.
+
+**CLI wrappers** can pipe standard output to read the check as JSON.
+Require both exit code 0 and `run_ready` set to `true`. Uncached weights
+can give exit code 0 with `run_ready` set to `null`.
+
+```sh
+uv run medmlx check mlx-segment-ct image_path=ct.nii.gz output_dir=app-mask
+```
+
+**DICOM apps** can call `medmlx.list_dicom_series("scans", recursive=True)`
+and let the user select an acquisition, including series in nested export
+folders. Pass the selected row to this function to recheck the series before
+conversion. Use the returned path as `image_path`.
+
+```python
+def convert_selected(row):
+    result = medmlx.convert_dicom(
+        row["folder"], "selected.nii.gz",
+        series_uid=row["series_uid"], expected_series=row,
+    )
+    return result["output_path"]
+```
+
 ## Segment organs and extract radiomics
 
 Install the `segment` and `vision` extras. Run `medmlx describe segment-radiomics` to check your installation.
@@ -55,7 +100,7 @@ medmlx run measure image_path=abdomen_ct.nii.gz preset=liver output_dir=liver-me
 - `effusion` runs `totalsegmentator-pleural-effusion` and splits pleural effusion into right and
   left hemithorax volumes plus pericardial volume.
 - `spleen` and `liver` run `totalsegmentator` and report exact volume, craniocaudal length and
-  reference indices (splenic index, or lesion burden when a tumor label is present).
+  reference indices (splenic index from craniocaudal length and the two perpendicular axial diameters, or lesion burden when a tumor label is present). A mask whose labels match no preset target raises an error asking for `labels` or `model_id`.
 
 Pass `model_id` to run any installed segmentation model instead of a preset default, or pass
 `mask_path` to measure an existing NIfTI mask without running inference:

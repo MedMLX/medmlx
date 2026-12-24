@@ -155,10 +155,12 @@ def main(argv: list[str] | None = None) -> int:
         code = 0
     except Exception as error:
         traceback.print_exc()
-        text = json.dumps({
-            "protocol": _PROTOCOL, "ok": False,
-            "error": {"type": type(error).__name__, "message": str(error) or type(error).__name__},
-        })
+        payload: dict[str, object] = {
+            "types": [cls.__name__ for cls in type(error).__mro__],
+            "message": str(error) or type(error).__name__,
+            "hint": getattr(error, "hint", None),
+        }
+        text = json.dumps({"protocol": _PROTOCOL, "ok": False, "error": payload})
         code = 1
     response_path.write_text(text, encoding="utf-8")
     return code

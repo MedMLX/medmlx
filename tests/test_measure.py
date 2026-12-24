@@ -38,21 +38,22 @@ def _save_nifti(
 
 
 def test_measurement_rejects_flat_and_oversize_scaled_inputs(
-    measure_site: Path, tmp_path: Path,
+    measure_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     flat = _save_nifti(tmp_path / "slice.nii", np.ones((10, 10), dtype=np.uint8), np.eye(4))
     with pytest.raises(InvalidInputError, match="3D"):
         run(mask_path=flat, preset="prostate", output_dir=tmp_path / "flat", preview=False)
 
     # Change just the NIfTI-1 dimensions and scale. A header check must not
-    # allocate the 1 GiB implied by this scaled byte image.
+    # allocate the 513 MiB implied by this scaled byte image.
+    monkeypatch.setenv("MEDMLX_MAX_VOLUME_BYTES", "256M")
     scaled = _save_nifti(tmp_path / "scaled.nii", np.ones((2, 2, 2), dtype=np.uint8), np.eye(4))
     with scaled.open("r+b") as stream:
         stream.seek(42)
         stream.write(struct.pack("<3h", 512, 512, 513))
         stream.seek(112)
         stream.write(struct.pack("<f", 2))
-    for path, reason in ((flat, "3D"), (scaled, "decoded data")):
+    for path, reason in ((flat, "3D"), (scaled, "decoded volume")):
         check = medmlx.check_run(
             "measure", mask_path=str(path), preset="prostate", output_dir="out", preview=False,
         )
@@ -377,7 +378,10 @@ def test_clinical_presets_and_derived_indices(tmp_path: Path) -> None:
     )
     assert sp_summary["spleen_volume_ml"] == pytest.approx(2.0, abs=1e-3)
     assert sp_summary["craniocaudal_length_mm"] == pytest.approx(10.0, abs=1e-3)
-    assert sp_summary["splenic_index_cm3"] == pytest.approx(20.0 * 10.0 * 10.0 / 1000.0, abs=1e-2)
+    # Length 10 mm times the axial diagonal (voxel centers 18 x 8 mm apart) and its
+    # perpendicular width 18 * 8 * 2 / diagonal, so width x thickness = 2 * 18 * 8 mm^2.
+    expected_index = 10.0 * 2.0 * 18.0 * 8.0 / 1000.0
+    assert sp_summary["splenic_index_cm3"] == pytest.approx(expected_index, abs=1e-2)
 
     liver_res = run(
         mask_path=p_path,
@@ -849,6 +853,64 @@ def test_check_run_validation_and_restricted_mcp(
 
     anyio.run(run_mcp)
 
+
+def test_organ_presets_run_only_the_totalsegmentator_organs_network(
+    measure_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from medmlx import registry
+    from medmlx.workflows.measure import MeasurePreset, SegmentationMode, validate_arguments
+
+    with (measure_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+def run_totalseg(*, image_path, output_dir, classes=None, mode="standard", model_part=None,
+                 roi_subset=None):
+    raise AssertionError("Unexpected inference")
+""")
+    spec = registry.ModelSpec(
+        id="totalsegmentator", label="TotalSegmentator", task="segmentation",
+        run="fakemlx:run_totalseg", readiness=None, summary=None, package=None, version=None,
+        entry_point="totalsegmentator = fakemlx:TS", requires_weights=False,
+    )
+
+    def get_model(_name: str) -> registry.ModelSpec:
+        return spec
+
+    monkeypatch.setattr(registry, "get_model", get_model)
+    scan = tmp_path / "ct.nii.gz"
+
+    def model_part(
+        preset: MeasurePreset, *, mode: SegmentationMode | None = None,
+        model_id: str | None = None, model_arguments: dict[str, JsonValue] | None = None,
+    ) -> object:
+        call = validate_arguments(
+            output_dir=tmp_path / "out", image_path=scan, preset=preset, mode=mode,
+            model_id=model_id, model_arguments=model_arguments,
+        )
+        assert call is not None
+        return call.arguments.get("model_part")
+
+    assert model_part("liver") == model_part("spleen") == model_part("kidneys") == "organs"
+    assert model_part("liver", mode="fast") is None
+    assert model_part("liver", model_id="totalsegmentator") is None
+    assert model_part("liver", model_arguments={"roi_subset": ["liver"]}) is None
+
+
+def test_kothari_c_weights_slices_by_area(tmp_path: Path) -> None:
+    # Per-slice areas 16, 12, 6, 3, 1 voxels: ratios 1, 0.75, 0.375, 0.1875, 0.0625 give
+    # C = (1 + 1 + 0.5 + 0 + 0) slices x 2 mm thickness.
+    bleed = np.zeros((8, 8, 5), dtype=np.uint8)
+    bleed[0:4, 0:4, 0] = 1
+    bleed[0:4, 0:3, 1] = 1
+    bleed[0:3, 0:2, 2] = 1
+    bleed[0:3, 0, 3] = 1
+    bleed[0, 0, 4] = 1
+    bleed_path = _save_nifti(tmp_path / "bleed.nii.gz", bleed, np.diag([1.0, 1.0, 2.0, 1.0]))
+    res = run(
+        mask_path=bleed_path, preset="hemorrhage", labels={"1": "ich"}, preview=False,
+        output_dir=tmp_path / "bleed",
+    )
+    summary = cast(dict[str, JsonValue], cast(dict[str, object], res["details"])["summary"])
+    assert summary["abc2_c_mm"] == pytest.approx(5.0)
 
 def test_prostate_ignores_non_prostate_peripheral_lesion(tmp_path: Path) -> None:
     affine = np.diag([2.0, 2.0, 2.0, 1.0])

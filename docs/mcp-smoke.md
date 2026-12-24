@@ -30,9 +30,12 @@ from mcp import Client, StdioServerParameters
 
 async def call(client, name, arguments):
     response = await client.call_tool(name, arguments)
-    if response.is_error or response.structured_content is None:
+    if response.is_error:
         raise RuntimeError(f"{name}: {response.content}")
-    return response.structured_content
+    text = next((item.text for item in response.content if item.type == "text"), None)
+    if text is None:
+        raise RuntimeError(f"{name}: expected JSON text content, got {response.content}")
+    return json.loads(text)
 
 
 async def exercise(root):

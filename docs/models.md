@@ -273,13 +273,13 @@ alternative. All its images are required. Input filters skip models without
 declared requirements.
 
 With the `dicom` extra, [match scans in a DICOM folder](mcp.md#match-a-dicom-folder)
-by study. This reads headers and suggests inputs without converting files.
+and its subfolders by study. This reads headers and suggests inputs without converting files.
 
 ```sh
 medmlx models --dicom-dir scans --query renal
 ```
 
-In Python, use `medmlx.list_models(dicom_series=medmlx.list_dicom_series("scans"), query="renal")`.
+In Python, use `medmlx.list_models(dicom_series=medmlx.list_dicom_series("scans", recursive=True), query="renal")`.
 Review the proposed series, then use `medmlx describe` for the full requirements
 and `medmlx check` to check the arguments and converted files.
 

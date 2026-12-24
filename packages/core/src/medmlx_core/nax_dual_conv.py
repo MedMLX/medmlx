@@ -1,11 +1,15 @@
-"""Direct NDHWC convolutions for high-resolution stages using M5 Metal matrix tiles."""
+"""Direct NDHWC convolutions for high-resolution stages using M5 Metal matrix tiles.
+
+FP32 inputs use the split-FP16 mode of :mod:`medmlx_core.nax_conv` and share its
+``|v| < 65504`` range. GPUs before M5 raise ``RuntimeError``.
+"""
 
 from __future__ import annotations
 
 from functools import lru_cache
 from typing import TYPE_CHECKING, NamedTuple
 
-from medmlx_core.nax_conv import NAX_MMA_HEADER
+from medmlx_core.nax_conv import NAX_MMA_HEADER, require_nax
 
 if TYPE_CHECKING:
     from mlx.core import array
@@ -543,6 +547,7 @@ def _direct(
     affine: tuple[array, array] | None = None,
 ) -> list[array]:
     """Specialize at compile time so unused input slots never load data."""
+    require_nax(mx, "medmlx_core.nax_dual_conv")
     batch, depth, height, width, channels = left.shape
     outputs = left_weight.shape[1]
     out_channels = outputs if bias is None else bias.shape[-1]

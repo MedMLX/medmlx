@@ -278,14 +278,14 @@ class CompactModelListItem(TypedDict):
     task: str
     summary: str | None
     family: str | None
-    requires_weights: bool
     tier: NotRequired[ModelTier]
     superseded_by: NotRequired[str]
     species: str
     license: NotRequired[str]
+    requires_weights: bool
+    cohort_supported: bool
+    trainable: bool
     input_requirements: NotRequired[list[InputOption]]
-    cohort: NotRequired[str]
-    train: NotRequired[str]
     matched_labels: NotRequired[dict[str, str]]
     dicom_matches: NotRequired[list[DicomMatch]]
 
@@ -484,7 +484,10 @@ class ImageGrid(TypedDict):
 
 
 class DicomSeries(DicomHeader):
-    """Study and acquisition facts checked across all instances of a series."""
+    """Study and acquisition facts checked across all instances of a series.
+
+    ``folder`` is set only by recursive listings.
+    """
 
     study_uid: str | None
     image_input: ImageInput | None
@@ -492,6 +495,7 @@ class DicomSeries(DicomHeader):
     suggested_path: str | None
     grid: NotRequired[ImageGrid]
     grid_error: NotRequired[str]
+    folder: NotRequired[str]
 
 
 class StudyPlan(TypedDict):
@@ -684,11 +688,28 @@ class ModelReadiness(TypedDict):
     memory: MemoryCheck
 
 
+class ReadinessSummary(TypedDict):
+    """Aggregate readiness counts across all discovered models."""
+
+    total_models: int
+    runtime_ready_count: int
+    runtime_not_ready_count: int
+    weights_cached_count: int
+    weights_download_count: int
+    weights_manual_count: int
+    not_ready_ids: list[str]
+    manual_weights_ids: list[str]
+
+
 class ReadinessPayload(TypedDict):
-    """The shared MLX probe result and each requested model's install check."""
+    """The shared MLX probe result and each requested or paged model's install check."""
 
     mlx_usable: bool
     models: list[ModelReadiness]
+    total_count: NotRequired[int]
+    offset: NotRequired[int]
+    has_more: NotRequired[bool]
+    summary: NotRequired[ReadinessSummary]
 
 
 class RunCheck(TypedDict):

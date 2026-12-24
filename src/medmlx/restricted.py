@@ -45,6 +45,9 @@ _CLONE_FALLBACK_ERRNOS = frozenset({
     errno.EINVAL,
     errno.ENOSYS,
 })
+# os.link errors on volumes without hard links, such as exFAT, FAT and some network
+# shares: macOS reports ENOTSUP, Linux EPERM.
+_NO_HARD_LINKS = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM})
 
 
 @cache
@@ -99,6 +102,61 @@ class _OutputTarget:
     stage: Path
     existed: bool
     original_files: dict[Path, tuple[int, int, int]]
+    # Parent folders that did not exist at staging, created beneath ``parent`` on publish.
+    missing: tuple[str, ...] = ()
+    original_dirs: set[Path] = field(default_factory=set[Path])
+
+    def validate_destination(self, stage_fd: int, stage_info: os.stat_result) -> None:
+        """Check destination compatibility without creating missing parent folders."""
+        parent = self.parent
+        opened: int | None = None
+        try:
+            for part in self.missing:
+                try:
+                    child = os.open(part, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=parent)
+                except FileNotFoundError:
+                    return
+                except OSError as error:
+                    if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise RestrictedPathError(
+                            f"Output parent is not an ordinary folder: {self.relative}"
+                        ) from error
+                    raise
+                if opened is not None:
+                    os.close(opened)
+                opened = child
+                parent = child
+            _validate_destination_fd(
+                parent,
+                self.name,
+                existed=self.existed,
+                src_fd=stage_fd,
+                stage_info=stage_info,
+                stage_path=self.stage,
+                original_files=self.original_files,
+                original_dirs=self.original_dirs,
+            )
+        finally:
+            if opened is not None:
+                os.close(opened)
+
+    def create_parents(self) -> None:
+        """Create the missing parent folders through the pinned ancestor descriptor."""
+        while self.missing:
+            part = self.missing[0]
+            with suppress(FileExistsError):
+                os.mkdir(part, dir_fd=self.parent)
+            try:
+                child = os.open(part, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=self.parent)
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise RestrictedPathError(
+                        f"Output parent is not an ordinary folder: {self.relative}"
+                    ) from error
+                raise
+            os.close(self.parent)
+            self.parent = child
+            self.missing = self.missing[1:]
 
     def close(self) -> None:
         with suppress(OSError):
@@ -172,6 +230,20 @@ def relative_values(value: dict[str, JsonValue]) -> dict[str, JsonValue]:
     return cast(dict[str, JsonValue], _copy_json(value, portable))
 
 
+def _lexical(relative: Path) -> Path:
+    """Collapse ``..`` as text, for a path that is reported or checked but never opened."""
+    return Path(os.path.normpath(relative))
+
+
+def _output_name(relative: Path) -> str:
+    """Return an output target's final name; neither the root nor ``..`` can be a target."""
+    if not relative.parts:
+        raise RestrictedPathError("The restricted root itself cannot be an output target")
+    if relative.name == "..":
+        raise RestrictedPathError(f"Output paths cannot end in '..': {relative}")
+    return relative.name
+
+
 @dataclass(slots=True, frozen=True)
 class _CachedInput:
     source: tuple[int, int, int, int, int]
@@ -200,6 +272,17 @@ class _CopyBudget:
 
     remaining_bytes: int
     remaining_entries: int
+    max_entries: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.max_entries = self.remaining_entries
+
+    def entry_limit(self) -> RestrictedPathError:
+        """Name the request's limit, so a caller can split a cohort to fit it."""
+        return RestrictedPathError(
+            "Restricted input exceeds the staging entry limit of "
+            f"{self.max_entries} files and folders per request"
+        )
 
     def copy(self, descriptor: int, parent_fd: int, name: str, size: int) -> None:
         if self._clone(descriptor, parent_fd, name):
@@ -406,6 +489,7 @@ def _snapshot_staged_files(
     descriptor: int,
     stage: Path,
     original_files: dict[Path, tuple[int, int, int]],
+    original_dirs: set[Path],
 ) -> None:
     info = os.fstat(descriptor)
     if stat.S_ISREG(info.st_mode):
@@ -413,12 +497,13 @@ def _snapshot_staged_files(
         return
     if not stat.S_ISDIR(info.st_mode):
         return
+    original_dirs.add(stage)
     with os.scandir(descriptor) as entries:
         names = [entry.name for entry in entries]
     for name in names:
         child = os.open(name, _OPEN_FLAGS, dir_fd=descriptor)
         try:
-            _snapshot_staged_files(child, stage / name, original_files)
+            _snapshot_staged_files(child, stage / name, original_files, original_dirs)
         finally:
             os.close(child)
 
@@ -453,6 +538,55 @@ def _validate_output_tree_fd(src_fd: int, stage_path: Path) -> None:
             os.close(child_fd)
 
 
+def _staged_tree_changed(
+    src_fd: int,
+    stage_path: Path,
+    original_files: dict[Path, tuple[int, int, int]],
+    original_dirs: set[Path],
+) -> bool:
+    """Report whether a staged folder or any entry beneath it differs from staging."""
+    if stage_path not in original_dirs:
+        return True
+    with os.scandir(src_fd) as entries:
+        names = [entry.name for entry in entries]
+    for name in names:
+        child_stage = stage_path / name
+        child_fd = os.open(name, _OPEN_FLAGS, dir_fd=src_fd)
+        try:
+            info = os.fstat(child_fd)
+            if stat.S_ISDIR(info.st_mode):
+                if _staged_tree_changed(child_fd, child_stage, original_files, original_dirs):
+                    return True
+            elif original_files.get(child_stage) != (info.st_ino, info.st_ctime_ns, info.st_size):
+                return True
+        finally:
+            os.close(child_fd)
+    return False
+
+
+def _unchanged_linked_folder(
+    dst_parent: int,
+    name: str,
+    src_fd: int,
+    stage_path: Path,
+    original_files: dict[Path, tuple[int, int, int]],
+    original_dirs: set[Path],
+) -> bool:
+    """Report a destination symlink whose staged folder copy has nothing to publish.
+
+    Staging an existing output folder copies the contents of folder symlinks inside
+    it, such as ``out/latest``. Publication never writes through a symlink, so it
+    skips such a folder when nothing beneath it changed and refuses it otherwise.
+    """
+    try:
+        info = os.stat(name, dir_fd=dst_parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) and not _staged_tree_changed(
+        src_fd, stage_path, original_files, original_dirs,
+    )
+
+
 def _validate_destination_fd(
     dst_parent: int,
     name: str,
@@ -462,6 +596,7 @@ def _validate_destination_fd(
     stage_info: os.stat_result,
     stage_path: Path,
     original_files: dict[Path, tuple[int, int, int]],
+    original_dirs: set[Path],
     allow_missing_dir: bool = False,
 ) -> None:
     """Verify destination compatibility recursively before publishing any output target."""
@@ -503,8 +638,16 @@ def _validate_destination_fd(
                             stage_info=child_info,
                             stage_path=child_stage,
                             original_files=original_files,
+                            original_dirs=original_dirs,
                         )
-                elif stat.S_ISDIR(child_info.st_mode):
+                elif stat.S_ISDIR(child_info.st_mode) and not _unchanged_linked_folder(
+                    dst_dir_fd,
+                    child_name,
+                    child_src_fd,
+                    child_stage,
+                    original_files,
+                    original_dirs,
+                ):
                     _validate_destination_fd(
                         dst_dir_fd,
                         child_name,
@@ -513,6 +656,7 @@ def _validate_destination_fd(
                         stage_info=child_info,
                         stage_path=child_stage,
                         original_files=original_files,
+                        original_dirs=original_dirs,
                         allow_missing_dir=True,
                     )
             finally:
@@ -664,7 +808,7 @@ class RestrictedRoot:
             os.close(descriptor)
 
     def file_folders(self, directory: Path) -> Iterator[Path]:
-        """Visit nonempty source folders under the pinned root without following nested links."""
+        """Visit nonempty source folders under the pinned root, refusing links to other folders."""
         pending = [self._relative(str(directory))]
         while pending:
             relative = pending.pop()
@@ -674,8 +818,11 @@ class RestrictedRoot:
             try:
                 with os.scandir(descriptor) as entries:
                     for entry in entries:
-                        if entry.is_symlink():
-                            raise RestrictedPathError("DICOM cohorts cannot contain symlinks")
+                        # Linked files are resolved beneath the root when the folder is staged.
+                        if entry.is_symlink() and entry.is_dir():
+                            raise RestrictedPathError(
+                                "DICOM folders cannot contain symlinks to other folders"
+                            )
                         if entry.is_dir(follow_symlinks=False):
                             children.append(resolved / entry.name)
                         else:
@@ -768,8 +915,10 @@ class RestrictedRoot:
             for index, occurrence in order:
                 relative = self._relative(occurrence.text)
                 if occurrence.output and not stage_outputs:
-                    resolved = relative
-                    stage = mirror / relative
+                    parent, resolved_parent, missing, name = self._resolve_output_parent(relative)
+                    os.close(parent)
+                    resolved = resolved_parent.joinpath(*missing, name)
+                    stage = mirror / resolved
                 elif occurrence.output:
                     target = requested_targets.get(relative)
                     if target is None:
@@ -795,8 +944,8 @@ class RestrictedRoot:
                     except FileNotFoundError:
                         if stage_outputs:
                             raise
-                        resolved = relative
-                        stage = mirror / relative
+                        resolved = _lexical(relative)
+                        stage = mirror / resolved
                     else:
                         stage = mirror / resolved
                         try:
@@ -907,23 +1056,28 @@ class RestrictedRoot:
             os.close(parent_fd)
 
     def _relative(self, text: str, *, base: Path = Path()) -> Path:
+        """Spell ``text`` beneath the root, keeping ``..`` for the descriptor walk.
+
+        After a symlinked folder, ``..`` names the link target's parent, as the
+        operating system resolves it, so only ``_open_relative`` and ``_open_parent``
+        can apply it. A path whose text alone climbs above the root is refused here.
+        """
         if "\0" in text:
             raise RestrictedPathError("Path arguments may not contain NUL bytes")
         candidate = Path(text).expanduser()
         if candidate.is_absolute():
-            normalized = Path(os.path.normpath(candidate))
-            for alias in self._root_aliases:
-                try:
-                    return normalized.relative_to(alias)
-                except ValueError:
-                    continue
-            raise RestrictedPathError(
-                f"Path is outside the restricted root: {normalized}"
+            alias = next(
+                (alias for alias in self._root_aliases if candidate.is_relative_to(alias)),
+                None,
             )
-        combined = Path(os.path.normpath(base / candidate))
-        if combined.is_absolute() or combined == Path("..") or ".." in combined.parts:
+            if alias is None:
+                raise RestrictedPathError(f"Path is outside the restricted root: {candidate}")
+            combined = candidate.relative_to(alias)
+        else:
+            combined = base / candidate
+        if _lexical(combined).parts[:1] == ("..",):
             raise RestrictedPathError(f"Path is outside the restricted root: {text}")
-        return Path() if combined == Path(".") else combined
+        return combined
 
     def _link_relative(self, target: str, base: Path, remaining: Sequence[str]) -> Path:
         link = Path(target)
@@ -943,6 +1097,12 @@ class RestrictedRoot:
         try:
             while pending:
                 name = pending.pop(0)
+                if name == "..":
+                    pending = [*self._parent_parts(resolved, relative), *pending]
+                    os.close(descriptor)
+                    descriptor = os.dup(self._descriptor)
+                    resolved = Path()
+                    continue
                 try:
                     child = os.open(name, _OPEN_FLAGS, dir_fd=descriptor)
                 except OSError as error:
@@ -977,8 +1137,23 @@ class RestrictedRoot:
             os.close(descriptor)
             raise
 
-    def _open_parent(self, relative: Path) -> tuple[int, Path]:
-        """Open an output parent, creating missing ordinary directories beneath the root."""
+    @staticmethod
+    def _parent_parts(resolved: Path, relative: Path) -> tuple[str, ...]:
+        """Apply ``..`` to a walk, which is then restarted from the pinned root.
+
+        ``resolved`` holds only real folder names, because a symlink restarts the
+        walk from the root, so its parent is the one the operating system uses.
+        """
+        if not resolved.parts:
+            raise RestrictedPathError(f"Path is outside the restricted root: {relative}")
+        return resolved.parent.parts
+
+    def _open_parent(self, relative: Path) -> tuple[int, Path, tuple[str, ...]]:
+        """Open the deepest existing folder of an output parent without creating any.
+
+        Returns its descriptor, its path beneath the root and the names of the missing
+        folders below it, which ``_OutputTarget.create_parents`` makes on publication.
+        """
         pending = list(relative.parts)
         resolved = Path()
         descriptor = os.dup(self._descriptor)
@@ -986,15 +1161,23 @@ class RestrictedRoot:
         try:
             while pending:
                 name = pending.pop(0)
+                if name == "..":
+                    pending = [*self._parent_parts(resolved, relative), *pending]
+                    os.close(descriptor)
+                    descriptor = os.dup(self._descriptor)
+                    resolved = Path()
+                    continue
                 try:
                     child = os.open(
                         name, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=descriptor,
                     )
-                except FileNotFoundError:
-                    os.mkdir(name, dir_fd=descriptor)
-                    child = os.open(
-                        name, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=descriptor,
-                    )
+                except FileNotFoundError as missing_error:
+                    missing = (name, *pending)
+                    if ".." in missing:
+                        raise RestrictedPathError(
+                            f"Output folder does not exist: {self.root / resolved / name}"
+                        ) from missing_error
+                    return descriptor, resolved, missing
                 except OSError as error:
                     if error.errno not in (errno.ELOOP, errno.ENOTDIR):
                         raise
@@ -1026,27 +1209,19 @@ class RestrictedRoot:
                 os.close(descriptor)
                 descriptor = child
                 resolved /= name
-            return descriptor, resolved
+            return descriptor, resolved, ()
         except BaseException:
             os.close(descriptor)
             raise
 
-    def _output_target(
-        self,
-        relative: Path,
-        mirror: Path,
-        budget: _CopyBudget,
-        *,
-        exclusive: bool = False,
-        step: _SessionStep | None = None,
-    ) -> _OutputTarget:
-        if not relative.parts:
-            raise RestrictedPathError("The restricted root itself cannot be an output target")
-        parent, resolved_parent = self._open_parent(relative.parent)
-        name = relative.name
+    def _resolve_output_parent(self, relative: Path) -> tuple[int, Path, tuple[str, ...], str]:
+        """Resolve an output path to its deepest existing parent fd, missing folders and name."""
+        name = _output_name(relative)
+        parent, resolved_parent, missing = self._open_parent(relative.parent)
         links = 0
         try:
-            while True:
+            # A name inside a missing folder cannot exist yet, so it cannot be a link.
+            while not missing:
                 try:
                     info = os.stat(name, dir_fd=parent, follow_symlinks=False)
                 except FileNotFoundError:
@@ -1058,24 +1233,41 @@ class RestrictedRoot:
                     raise RestrictedPathError(f"Too many symlinks beneath {self.root}")
                 target = os.readlink(name, dir_fd=parent)
                 resolved = self._link_relative(target, resolved_parent, ())
-                if not resolved.parts:
-                    raise RestrictedPathError(
-                        "The restricted root itself cannot be an output target"
-                    )
-                following, resolved_parent = self._open_parent(resolved.parent)
+                if resolved.name == "..":
+                    resolved_fd, resolved_dir, resolved_missing = self._open_parent(resolved)
+                    os.close(resolved_fd)
+                    resolved = resolved_dir.joinpath(*resolved_missing)
+                following_name = _output_name(resolved)
+                following, resolved_parent, missing = self._open_parent(resolved.parent)
                 os.close(parent)
                 parent = following
-                name = resolved.name
-            resolved = resolved_parent / name
+                name = following_name
+            return parent, resolved_parent, missing, name
+        except BaseException:
+            os.close(parent)
+            raise
+
+    def _output_target(
+        self,
+        relative: Path,
+        mirror: Path,
+        budget: _CopyBudget,
+        *,
+        exclusive: bool = False,
+        step: _SessionStep | None = None,
+    ) -> _OutputTarget:
+        parent, resolved_parent, missing, name = self._resolve_output_parent(relative)
+        try:
+            resolved = resolved_parent.joinpath(*missing, name)
             stage = mirror / resolved
             if step is not None:
                 step.set_aside(resolved)
             existed = False
-            try:
-                source = os.open(name, _OPEN_FLAGS, dir_fd=parent)
-            except FileNotFoundError:
-                pass
-            else:
+            source: int | None = None
+            if not missing:
+                with suppress(FileNotFoundError):
+                    source = os.open(name, _OPEN_FLAGS, dir_fd=parent)
+            if source is not None:
                 if exclusive:
                     os.close(source)
                     raise FileExistsError(self.root / resolved)
@@ -1088,15 +1280,18 @@ class RestrictedRoot:
             if parent_dir_fd is not None:
                 os.close(parent_dir_fd)
             original_files: dict[Path, tuple[int, int, int]] = {}
+            original_dirs: set[Path] = set()
             if existed:
                 opened = _open_mirror_entry(mirror, resolved)
                 if opened is not None:
                     stage_fd, _stage_info = opened
                     try:
-                        _snapshot_staged_files(stage_fd, stage, original_files)
+                        _snapshot_staged_files(stage_fd, stage, original_files, original_dirs)
                     finally:
                         os.close(stage_fd)
-            return _OutputTarget(resolved, parent, name, stage, existed, original_files)
+            return _OutputTarget(
+                resolved, parent, name, stage, existed, original_files, missing, original_dirs,
+            )
         except BaseException:
             os.close(parent)
             raise
@@ -1112,7 +1307,7 @@ class RestrictedRoot:
     ) -> None:
         if not resolved.parts:
             if budget.remaining_entries <= 0:
-                raise RestrictedPathError("Restricted directory exceeds the staging entry limit")
+                raise budget.entry_limit()
             budget.remaining_entries -= 1
             info = os.fstat(descriptor)
             if not stat.S_ISDIR(info.st_mode):
@@ -1148,8 +1343,10 @@ class RestrictedRoot:
         *,
         flat: bool = False,
     ) -> None:
-        if budget.remaining_entries <= 0 or len(ancestors) > 128:
-            raise RestrictedPathError("Restricted directory exceeds the staging entry limit")
+        if len(ancestors) > 128:
+            raise RestrictedPathError(f"Restricted directory exceeds the nesting limit: {logical}")
+        if budget.remaining_entries <= 0:
+            raise budget.entry_limit()
         budget.remaining_entries -= 1
         info = os.fstat(descriptor)
         if stat.S_ISREG(info.st_mode):
@@ -1192,7 +1389,7 @@ class RestrictedRoot:
                 if flat and entry.is_dir(follow_symlinks=False):
                     budget.remaining_entries -= 1
                     if budget.remaining_entries < 0:
-                        raise RestrictedPathError("Restricted directory exceeds the entry limit")
+                        raise budget.entry_limit()
                     continue
                 name = entry.name
                 child_logical = logical / name
@@ -1229,12 +1426,16 @@ class RestrictedRequest:
     _step: _SessionStep | None = None
 
     def publish_completed(self, progress: Path) -> None:
-        """On interruption publish only checkpointed cases, never the active case."""
+        """On interruption publish finished cases' outputs, never the active case.
+
+        The cohort writes a case's progress event after its outputs and checkpoint,
+        so a case reported ok is complete, with or without a checkpoint folder.
+        """
         directory = self.arguments.get("output_checkpoint_dir")
         cases = self.arguments.get("cases")
-        if not isinstance(directory, str) or not isinstance(cases, list) or not progress.is_file():
+        if not isinstance(cases, list) or not progress.is_file():
             return
-        targets = {Path(directory)}
+        targets = {Path(directory)} if isinstance(directory, str) else set[Path]()
         with progress.open("rb") as stream:
             for line in stream:
                 if not line.endswith(b"\n"):
@@ -1277,26 +1478,10 @@ class RestrictedRequest:
                         if target.original_files.get(target.stage) != (
                             info.st_ino, info.st_ctime_ns, info.st_size,
                         ):
-                            _validate_destination_fd(
-                                target.parent,
-                                target.name,
-                                existed=target.existed,
-                                src_fd=stage_fd,
-                                stage_info=info,
-                                stage_path=target.stage,
-                                original_files=target.original_files,
-                            )
+                            target.validate_destination(stage_fd, info)
                     elif stat.S_ISDIR(info.st_mode):
                         _validate_output_tree_fd(stage_fd, target.stage)
-                        _validate_destination_fd(
-                            target.parent,
-                            target.name,
-                            existed=target.existed,
-                            src_fd=stage_fd,
-                            stage_info=info,
-                            stage_path=target.stage,
-                            original_files=target.original_files,
-                        )
+                        target.validate_destination(stage_fd, info)
                         published_directories.append(target.stage)
                     else:
                         raise RestrictedPathError(
@@ -1311,11 +1496,13 @@ class RestrictedRequest:
                     if target.original_files.get(target.stage) != (
                         info.st_ino, info.st_ctime_ns, info.st_size,
                     ):
+                        target.create_parents()
                         self._publish_file_fd(
                             stage_fd, info, target.stage, target.parent, target.name,
                             target.existed,
                         )
                 else:
+                    target.create_parents()
                     self._publish_directory_fd(stage_fd, info, target)
             self._published = True
         finally:
@@ -1402,14 +1589,40 @@ class RestrictedRequest:
                     os.utime(descriptor, ns=(info.st_atime_ns, info.st_mtime_ns))
                 finally:
                     os.close(descriptor)
-            if existed:
-                os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
-            else:
-                os.link(
-                    temporary, name, src_dir_fd=parent, dst_dir_fd=parent,
-                    follow_symlinks=False,
+            claimed: os.stat_result | None = None
+            if not existed:
+                try:
+                    os.link(
+                        temporary,
+                        name,
+                        src_dir_fd=parent,
+                        dst_dir_fd=parent,
+                        follow_symlinks=False,
+                    )
+                    return
+                except OSError as error:
+                    if error.errno not in _NO_HARD_LINKS:
+                        raise
+                # Fallback for volumes without hard links, such as exFAT: claim the new
+                # name with O_EXCL before replacing the placeholder with the staged file.
+                claim = os.open(
+                    name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=parent,
                 )
-                os.unlink(temporary, dir_fd=parent)
+                claimed = os.fstat(claim)
+                os.close(claim)
+            try:
+                os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+            except BaseException:
+                if claimed is not None:
+                    # Remove the empty placeholder, unless another file has replaced it.
+                    with suppress(OSError):
+                        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                        if (current.st_dev, current.st_ino) == (claimed.st_dev, claimed.st_ino):
+                            os.unlink(name, dir_fd=parent)
+                raise
         finally:
             with suppress(FileNotFoundError):
                 os.unlink(temporary, dir_fd=parent)
@@ -1431,7 +1644,7 @@ class RestrictedRequest:
             )
         try:
             self._copy_output_directory_fd(
-                src_fd, destination, target.stage, target.original_files,
+                src_fd, destination, target.stage, target.original_files, target.original_dirs,
             )
         finally:
             os.close(destination)
@@ -1442,6 +1655,7 @@ class RestrictedRequest:
         destination: int,
         stage_path: Path,
         original_files: dict[Path, tuple[int, int, int]],
+        original_dirs: set[Path],
     ) -> None:
         with os.scandir(src_fd) as entries:
             names = sorted(entry.name for entry in entries)
@@ -1472,6 +1686,10 @@ class RestrictedRequest:
                     raise RestrictedPathError(
                         f"Worker produced an unsupported output: {child_stage}"
                     )
+                if _unchanged_linked_folder(
+                    destination, name, child_fd, child_stage, original_files, original_dirs,
+                ):
+                    continue
                 try:
                     nested = os.open(
                         name, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=destination,
@@ -1484,7 +1702,9 @@ class RestrictedRequest:
                         name, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=destination,
                     )
                 try:
-                    self._copy_output_directory_fd(child_fd, nested, child_stage, original_files)
+                    self._copy_output_directory_fd(
+                        child_fd, nested, child_stage, original_files, original_dirs,
+                    )
                 finally:
                     os.close(nested)
             finally:

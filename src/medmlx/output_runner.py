@@ -17,6 +17,12 @@ from tempfile import TemporaryDirectory
 from typing import Never, cast
 
 import psutil
+from medmlx_core.errors import (
+    AssetNotReadyError,
+    InvalidInputError,
+    MissingDependencyError,
+    ModelExecutionError,
+)
 from medmlx_core.files import publish_new
 
 from medmlx import dicom_seg, jobs, outputs
@@ -70,20 +76,35 @@ def _object(value: object, label: str) -> dict[str, object]:
 
 def _raise_error(value: object) -> Never:
     error = _object(value, "worker error")
-    name, message = error.get("type"), error.get("message")
-    if not isinstance(name, str) or not isinstance(message, str):
+    types, message, hint = error.get("types"), error.get("message"), error.get("hint")
+    if not isinstance(types, list) or not isinstance(message, str):
         raise RuntimeError("Malformed medical output worker error")
-    exceptions: dict[str, type[Exception]] = {
+    hinted: dict[object, type[MissingDependencyError | AssetNotReadyError]] = {
+        "MissingDependencyError": MissingDependencyError,
+        "AssetNotReadyError": AssetNotReadyError,
+    }
+    exceptions: dict[object, type[Exception]] = {
         "EmptyMaskError": dicom_seg.EmptyMaskError,
+        "InvalidInputError": InvalidInputError,
+        "ModelExecutionError": ModelExecutionError,
+        "PermissionError": PermissionError,
+        "IsADirectoryError": IsADirectoryError,
         "FileExistsError": FileExistsError,
         "FileNotFoundError": FileNotFoundError,
-        "ImportError": ImportError,
         "NotADirectoryError": NotADirectoryError,
+        "ImportError": ImportError,
         "OSError": OSError,
-        "RuntimeError": RuntimeError,
         "ValueError": ValueError,
+        "LookupError": LookupError,
+        "RuntimeError": RuntimeError,
     }
-    raise exceptions.get(name, RuntimeError)(message)
+    # The list runs from the raised class to its bases, so the closest known class wins.
+    for name in cast(list[object], types):
+        if name in hinted:
+            raise hinted[name](message, hint=hint if isinstance(hint, str) else None)
+        if name in exceptions:
+            raise exceptions[name](message)
+    raise RuntimeError(message)
 
 
 def _invoke(request: dict[str, JsonValue]) -> object:
@@ -189,7 +210,8 @@ def summarize_output(
 def _window_json(window: outputs.PreviewWindow | None) -> JsonValue:
     if window is None or isinstance(window, str):
         return window
-    return [float(window[0]), float(window[1])]
+    # Forward every value; the worker rejects lists that are not [low, high].
+    return [float(value) for value in window]
 
 
 def preview_with_summary(

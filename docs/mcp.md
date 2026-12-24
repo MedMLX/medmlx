@@ -10,7 +10,17 @@ also covers unreleased changes; see the [release notes](release-notes.md#unrelea
 
 You need macOS on Apple Silicon, Python 3.13, Metal, and
 [uv](https://docs.astral.sh/uv/getting-started/installation/). If uv is missing,
-install it with `brew install uv`. [Install MedMLX with MCP](../README.md#install).
+install it with `brew install uv`. [Install MedMLX with MCP](../README.md#install)
+or run it directly on demand with `uvx`:
+
+```sh
+mkdir -p "$HOME/medmlx-work"
+uvx --python 3.13 --from "medmlx[all,mcp]" medmlx serve --root "$HOME/medmlx-work"
+```
+
+The first `uvx` start downloads every runtime, which can take longer than a
+client's startup timeout.
+
 For a smaller install, choose a [model group](models.md#package-options) and keep `mcp`.
 
 Find the executable and check its environment before connecting a client.
@@ -65,6 +75,61 @@ codex mcp list
 Use `/mcp` in the Codex terminal UI to check its MCP server list. See
 the [Codex MCP documentation](https://developers.openai.com/codex/mcp/) for
 client configuration and troubleshooting.
+
+### Cursor
+
+Add it in `~/.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "medmlx": {
+      "command": "uvx",
+      "args": ["--python", "3.13", "--from", "medmlx[all,mcp]", "medmlx", "serve", "--root", "/absolute/path/to/medmlx-work"]
+    }
+  }
+}
+```
+
+### VS Code
+
+Add it in `.vscode/mcp.json`:
+
+```json
+{
+  "servers": {
+    "medmlx": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["--python", "3.13", "--from", "medmlx[all,mcp]", "medmlx", "serve", "--root", "/absolute/path/to/medmlx-work"]
+    }
+  }
+}
+```
+
+### Persistent HTTP server (port 8766)
+
+Run one loopback streamable HTTP server so long inference jobs survive client
+disconnects and multiple agent sessions share one server:
+
+```sh
+medmlx serve --http --root "$HOME/medmlx-work"
+```
+
+It binds strictly to `http://127.0.0.1:8766/mcp` (override with `--port`) and
+rejects non-localhost `Host`/`Origin` headers. Requests require a bearer token
+stored with mode `0600` at `~/.config/medmlx/mcp-http-token` (or
+`$XDG_CONFIG_HOME/medmlx/mcp-http-token`); `medmlx serve --http` creates the
+file on first start and reuses it across restarts. Add `--restrict-root` to
+reject paths outside the root. Connect Claude Code after starting the server
+once so the token file exists:
+
+```sh
+claude mcp add --scope user --transport http medmlx http://127.0.0.1:8766/mcp --header "Authorization: Bearer $(cat ~/.config/medmlx/mcp-http-token)"
+```
+
+Other HTTP MCP clients must send the same `Authorization: Bearer <token>`
+header with the contents of that file.
 
 ### JSON-configured clients
 
@@ -155,8 +220,8 @@ this request looks for the four MRI sequences that BraTS requires.
 {"dicom_dir":"scans","query":"brats"}
 ```
 
-MedMLX reads one folder, excluding subfolders. It groups series by study and
-compares the headers of the slices in each series. Discovery creates no files.
+MedMLX reads the folder and nested subfolders, recording each series's `folder`,
+grouping series by study, and comparing slice headers. Discovery creates no files.
 
 1. Inspect `dicom_series` even when no model matches. Each row gives the original
    modality, normalized `image_input`, `review` notes and a proposed `suggested_path`.
@@ -268,7 +333,8 @@ from DICOM produces a non-empty 3D NIfTI mask, MedMLX writes `seg.dcm` beside th
 to `outputs["dicom_seg"]` and `artifacts["dicom_seg"]`.
 
 For manual inspection or standalone conversion, `list_dicom_series` shows the series in a
-folder, and `convert_dicom` writes one image series as NIfTI with its geometry and
+folder (pass `recursive: true` for nested exports to include each series's `folder`), and
+`convert_dicom` writes one image series as NIfTI with its geometry and
 rescaled values (Hounsfield units for CT). Non-image objects such as SEG, RTSTRUCT
 and SR are refused. Each slice in a stack needs a patient position within 0.001 mm of its output grid point.
 DICOM conversion uses SimpleITK and pydicom, and DICOM SEG export adds highdicom;
@@ -337,16 +403,18 @@ contents, geometry, checkpoint compatibility and output paths during execution.
 Tool errors carry a code and a next step, for example
 `invalid_arguments: ...` followed by `Next: Call describe_model for the runner's
 parameter names.` The codes are `unknown_model`, `unknown_job`,
-`invalid_arguments`, `manual_setup`, `busy`, `metal_unavailable`,
-`missing_dependency`, `path_outside_root`, `filesystem_error` and `runtime_error`.
+`unknown_session`, `invalid_arguments`, `manual_setup`, `busy`, `output_busy`,
+`metal_unavailable`, `missing_dependency`, `path_outside_root`,
+`filesystem_error` and `runtime_error`.
 
 Jobs have states `running`, `completed`, `failed`, or `cancelled`. `get_job`
-accepts `wait_seconds` from 0 to 60; its default is 0. It returns a log tail and,
-once available, a result or error. `list_jobs` lists this session's jobs, and
-`cancel_job` stops a running worker and its child processes. Jobs are owned by
-the server session: disconnecting cancels active workers and removes their
-temporary control files. A later session cannot retrieve those job IDs. Do not
-assume cancellation removes output files a provider has already written.
+accepts `wait_seconds` from 0 to 60; its default is 30 (pass `0` for an instant
+poll). It returns a log tail and, once available, a result or error. `list_jobs`
+lists the server's jobs, and `cancel_job` stops a running worker and its child
+processes. In stdio mode, each client starts its own server, and disconnecting
+cancels active workers and removes temporary control files. A
+`medmlx serve --http` server keeps jobs across reconnects and shares them with
+every connected client.
 
 A successful result with invalid `outputs` or `artifacts` carries
 `outputs_error` on the job. Its result stays unchanged and its state remains
@@ -368,7 +436,7 @@ A failed job's `error` has the exception's `type` and `message`. It adds
 | `recommend_models` | `goal`, optional `modality`, `available_inputs`, `dicom_dir`, `task`, `fits_memory`, `cached_only`, `limit` | Rank installed models by goal, available scans and resource requirements. Supply either `available_inputs` or `dicom_dir`. |
 | `list_checkpoints` | Optional `model_id` | List checkpoint sources and channel order without downloading weights. |
 | `describe_model` | `model_id` | Show the runner's parameters, instructions, all declared `input_requirements`, `labels`, `example_arguments` and peak memory. |
-| `model_readiness` | Optional `model_ids` | Check that models are installed and that Metal works. |
+| `model_readiness` | Optional `model_ids`, `limit`, `offset`, `only_unready`, `full` | Check that models are installed and Metal works; returns a compact summary plus a paginated page when `model_ids` is omitted. |
 | `check_run` | `model_id`, `arguments` | Check one run's argument binding, input and weight paths, weights and NIfTI headers without running it. |
 | `setup_model` | `model_id` | Download a model's pinned weights as a job; the result gives the `weights_path` folder. |
 | `run_model` | `model_id`, `arguments` | Start a supervised worker and return its job record. |
@@ -377,10 +445,10 @@ A failed job's `error` has the exception's `type` and `message`. It adds
 | `session_step` | `session_id`, optional `method`, `arguments` | Call a method on the loaded model. The default method is `run`. |
 | `close_session` | `session_id` | Unload the model and free its GPU memory. |
 | `get_job` | `job_id`, optional `wait_seconds` | Get a job's state, log tail, and eventual result or error. |
-| `list_jobs` | None | List jobs in the current server session. |
+| `list_jobs` | None | List the server's jobs. |
 | `cancel_job` | `job_id` | Stop a running job and its child processes. |
 | `memory_status` | None | Report total and available memory and every MedMLX model run holding memory on this Mac, including the declared, measured and effective peaks used at admission. |
-| `list_dicom_series` | `directory` | List series with modality, description, file count, acquisition metadata and review notes. |
+| `list_dicom_series` | `directory`, optional `recursive` | List series with modality, description, file count, acquisition metadata and review notes; set `recursive` for nested exports and each series's `folder`. |
 | `convert_dicom` | `directory`, `output_path`, optional `series_uid` | Convert one DICOM image series to a new NIfTI file. |
 | `export_dicom_seg` | `mask_path`, `dicom_dir`, `output_path`, optional `series_uid`, `model_id`, `job_id`, `series_description`, `algorithm_type` | Export a 3D NIfTI mask as a new bit-packed `BINARY` DICOM SEG (`.dcm`) file. |
 | `discover_cohort` | `model_id`, `directory` | Check nested DICOM studies for missing scans, ambiguous series and grid mismatches. |
@@ -393,6 +461,9 @@ If models are missing, check the installed family and `discovery_errors`. If a
 run is blocked, inspect `runtime_info`, the `check_run` reason and setup hint, and
 the job's error and log tail. `list_checkpoints` is a source catalog, not a list
 of installed or validated model weights.
+
+The server also exposes MCP resources: `medmlx://models`,
+`medmlx://models/{model_id}` and `medmlx://jobs/{job_id}`.
 
 ## Prepare a DICOM cohort
 
@@ -459,9 +530,11 @@ Set `checkpoint_dir` to save outcomes and `csv_path` for a final table of
 successes, failures and model results. After an interruption, send the same
 request with `resume` set to `true`. To include failed cases, fix their
 inputs in place and set `retry_failed` to `true`. Check `result.failed` even
-when the job completed. With `--restrict-root`, the server copies saved cases
-back to the root when it finalizes the job, including after cancellation or
-a worker crash.
+when the job completed.
+
+With `--restrict-root`, the server copies each finished case's outputs, and the
+checkpoint folder when set, back to the root when it finalizes the job,
+including after cancellation or a worker crash.
 
 ## Review segmentation masks
 

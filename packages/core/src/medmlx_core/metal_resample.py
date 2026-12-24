@@ -650,7 +650,10 @@ def nearest_labels(
     labels: npt.NDArray[np.uint8],
     indices: Sequence[npt.NDArray[np.intp]],
 ) -> npt.NDArray[np.uint8]:
-    """Gather an order-zero label grid using caller-rounded indices in storage order."""
+    """Gather an order-zero uint8 label grid using caller-rounded indices in storage order."""
+    # The output is uint8, so a wider label dtype would wrap silently on assignment.
+    if labels.dtype != np.uint8:
+        raise ValueError(f"Nearest labels must have uint8 dtype; got {labels.dtype}")
     mx = _runtime()
     z, y, x = indices
     out = np.empty((z.size, y.size, x.size), dtype=np.uint8)

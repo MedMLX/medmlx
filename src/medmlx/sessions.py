@@ -5,13 +5,12 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
 from multiprocessing.connection import Connection, Pipe
 from pathlib import Path
 from threading import Lock, Timer
 from typing import Self, cast
 
-from medmlx import cohort, registry
+from medmlx import registry
 from medmlx.execution import prepared_arguments
 from medmlx.jobs import Jobs
 from medmlx.payloads import JsonValue
@@ -41,7 +40,8 @@ class ModelSession:
         self._channel = channel
         self._lock = Lock()
         self._default_method = default_method
-        self._allowed_methods = cohort.SESSION_METHODS | {default_method}
+        # The worker reports the methods its loaded model defines, the default included.
+        self._allowed_methods = frozenset(methods)
         self._idle_timeout = idle_timeout_seconds
         self._idle_timer: Timer | None = None
         self._in_flight = False
@@ -82,8 +82,7 @@ class ModelSession:
         callback = self._on_close
         if callback is not None and not self._notified:
             self._notified = True
-            with suppress(Exception):
-                callback()
+            callback()
 
     def _on_idle_timeout(self, timer: Timer) -> None:
         with self._lock:
@@ -94,18 +93,23 @@ class ModelSession:
             self._idle_timer = None
             self.closed_reason = "idle timeout"
             self._channel.close()
+            # As in close(), a teardown failure leaves the session marked open and
+            # reaches threading.excepthook from this timer thread.
             try:
-                with suppress(Exception):
-                    self._jobs.get(self._job_id, wait_seconds=None)
+                self._jobs.get(self._job_id, wait_seconds=None)
             finally:
                 if self._owns_jobs:
-                    with suppress(Exception):
-                        self._jobs.close()
+                    self._jobs.close()
                 self._closed = True
                 self._notify_closed()
 
     def step(self, method: str = "run", **arguments: JsonValue) -> CaseResult:
-        """Invoke one named session method on the resident model."""
+        """Invoke one named session method on the resident model.
+
+        Raises:
+            ValueError: ``method`` is not one of ``methods``, which the worker
+                reported for the loaded model.
+        """
         if not isinstance(cast(object, method), str) or method not in self._allowed_methods:
             allowed = ", ".join(sorted(self._allowed_methods))
             raise ValueError(f"Unsupported session method {method!r}; allowed: {allowed}")
@@ -135,8 +139,7 @@ class ModelSession:
                 if self._owns_jobs:
                     self._jobs.close()
                 else:
-                    with suppress(Exception):
-                        self._jobs.cancel(self._job_id)
+                    self._jobs.cancel(self._job_id)
                 self._closed = True
                 self._notify_closed()
                 raise
@@ -246,8 +249,7 @@ def open_session_in_jobs(
         if owns_jobs:
             jobs.close()
         elif job_id is not None:
-            with suppress(Exception):
-                jobs.cancel(job_id)
+            jobs.cancel(job_id)
         raise
 
 

@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, cast
 
+import numpy as np
 from medmlx_core.declarations import ImageInput
 
 from medmlx.grids import SliceStack
-from medmlx.payloads import DicomHeader, DicomSeries
+from medmlx.payloads import DicomHeader, DicomSeries, ImageGrid
 
 if TYPE_CHECKING:
     from pydicom.dataset import Dataset
@@ -21,6 +23,10 @@ _TAGS = [
     "MultienergyCTAcquisition", "Units", "RadiopharmaceuticalInformationSequence",
     "Rows", "Columns", "PixelSpacing", "ImagePositionPatient", "ImageOrientationPatient",
     "FrameOfReferenceUID",
+]
+_GRID_TAGS = [
+    "NumberOfFrames", "Rows", "Columns", "PixelSpacing", "ImagePositionPatient",
+    "ImageOrientationPatient", "FrameOfReferenceUID", "SpacingBetweenSlices",
 ]
 _PHASES = {
     "arterial": r"\barterial\b",
@@ -285,3 +291,55 @@ def inspect_series(
         if first.get("units") != "SUV":
             row["review"].append("PET values are not confirmed as SUV")
     return row
+
+
+def series_grid(files: Sequence[str]) -> ImageGrid | None:
+    """Return the LPS grid that ``convert_dicom`` writes for classic single-frame instances.
+
+    Reads only plane geometry, so series that discovery leaves for review are
+    checked too. One instance gives a one-slice grid whose third axis is the
+    plane normal scaled by SpacingBetweenSlices, or by 1 mm without it, as
+    SimpleITK writes it. Returns None for multi-frame instances and for one
+    instance without usable plane geometry; conversion reads those from other
+    tags or defaults, so this pass cannot predict their grid.
+
+    Raises:
+        ValueError: A header is unreadable, or several instances do not form one
+            uniform stack, which conversion also rejects.
+    """
+    from pydicom.errors import InvalidDicomError
+    from pydicom.filereader import dcmread
+
+    stack = SliceStack()
+    header: Dataset | None = None
+    for path in files:
+        try:
+            header = dcmread(path, specific_tags=_GRID_TAGS, stop_before_pixels=True)
+        except InvalidDicomError as error:
+            raise ValueError(f"Cannot read DICOM header: {path}") from error
+        if _text(header, "NumberOfFrames") not in {"", "1"}:
+            return None
+        try:
+            stack.add(header)
+        except (TypeError, ValueError) as error:
+            if len(files) == 1:
+                return None
+            raise ValueError(str(error)) from error
+    if len(files) != 1 or header is None:
+        return stack.grid()
+    raw = header.get("SpacingBetweenSlices")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        spacing = 1.0
+    else:
+        try:
+            spacing = float(raw)
+        except (TypeError, ValueError):
+            return None
+    if not math.isfinite(spacing) or spacing <= 0:
+        return None
+    normal = np.cross(stack.axes[:3, 0], stack.axes[:3, 1])
+    stack.axes[:3, 2] = normal / np.linalg.norm(normal) * spacing
+    grid: ImageGrid = {"shape": [*stack.plane, 1], "affine_mm": stack.axes.tolist()}
+    if stack.frame:
+        grid["frame_uid"] = stack.frame
+    return grid

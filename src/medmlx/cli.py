@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import json
+import os
+import re
+import secrets
+import stat
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -16,11 +21,16 @@ from medmlx_core.declarations import ImageInput
 from medmlx_core.files import write_atomic
 
 from medmlx import api, families, outputs
+from medmlx.diagnostics import DoctorReport
 from medmlx.payloads import MAX_COHORT_BATCH_SIZE, JsonValue
 
-DEFAULT_HTTP_PORT = 8765
+DEFAULT_HTTP_PORT = 8766
 type OutputFormat = Literal["table", "compact", "json"]
-_FORMAT_COMMANDS = frozenset({"models", "packages", "memory", "checkpoints", "setup", "recommend"})
+_FORMAT_COMMANDS = frozenset({
+    "models", "packages", "memory", "checkpoints", "setup", "recommend", "doctor",
+    "run", "describe", "check", "summarize",
+})
+_NEGATIVE_WINDOW_RE = re.compile(r"^-\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$")
 
 
 def _reject_constant(value: str) -> NoReturn:
@@ -122,7 +132,7 @@ def _add_scan_options(command: argparse.ArgumentParser) -> None:
     scans.add_argument("--available-inputs", type=_available_inputs,
                        help="JSON array of available images, one object per scan.")
     scans.add_argument("--dicom-dir", type=Path,
-                       help="Match headers in one DICOM folder by study, without conversion.")
+                       help="Match headers in a DICOM folder and its subfolders by study.")
 
 
 def _add_argument_options(command: argparse.ArgumentParser, help_file: str) -> None:
@@ -216,16 +226,29 @@ def _parser() -> argparse.ArgumentParser:
     packages = commands.add_parser("packages", help="Show optional runtime families and versions.")
     _add_format_option(packages)
     commands.add_parser("runtime", help="Probe the MLX Metal runtime.")
+    doctor = commands.add_parser(
+        "doctor", help="Check installation, Metal, memory and cached weights without inference.",
+    )
+    doctor.add_argument("model_id", nargs="?", help="Check one model or optional workflow.")
+    _add_format_option(doctor)
     mem = commands.add_parser("memory", help="Show host memory and active MedMLX model runs.")
     _add_format_option(mem)
     describe = commands.add_parser("describe", help="Show a runner's keyword arguments.")
     describe.add_argument("model_id")
+    _add_format_option(describe)
     ready = commands.add_parser("readiness", help="Check models are installed and Metal works.")
     ready.add_argument("model_ids", nargs="*")
+    ready.add_argument("--limit", type=int, default=None,
+                       help="Maximum model rows to return (default: all).")
+    ready.add_argument("--offset", type=int, default=0,
+                       help="Pagination offset into readiness rows (default 0).")
+    ready.add_argument("--only-unready", action="store_true",
+                       help="Include only models whose runtime is not ready.")
     check = commands.add_parser(
         "check", help="Check one run's arguments, paths and weights without running it.",
     )
     _add_argument_options(check, "JSON keyword-argument file; inline pairs override it.")
+    _add_format_option(check)
     setup = commands.add_parser(
         "setup", help="Optionally pre-download model weights for offline use.",
     )
@@ -243,6 +266,9 @@ def _parser() -> argparse.ArgumentParser:
     _add_format_option(setup)
     run = commands.add_parser("run", help="Run a model and wait for its result.")
     _add_argument_options(run, "JSON keyword-argument file; inline pairs override it.")
+    run.add_argument("--progress", action="store_true",
+                     help="Stream live progress to stderr (automatic on an interactive terminal).")
+    _add_format_option(run)
     train = commands.add_parser("train", help="Train a model. Ctrl-C requests a checkpointed stop.")
     train.add_argument("model_id")
     train.add_argument("--arguments", required=True, type=Path, help="Trainer arguments as JSON.")
@@ -293,6 +319,7 @@ def _parser() -> argparse.ArgumentParser:
     summarize.add_argument("--image", help="Matching 3D NIfTI scan for per-label ROI statistics.")
     summarize.add_argument("--model-id", help="Model ID supplying declared label names.")
     _add_root_option(summarize)
+    _add_format_option(summarize)
     preview = commands.add_parser(
         "preview", help="Preview a NIfTI slice or PNG mask and print its summary.",
     )
@@ -319,6 +346,10 @@ def _parser() -> argparse.ArgumentParser:
         "dicom-series", help="List the DICOM series in a directory.",
     )
     dicom_series.add_argument("directory", help="Folder containing DICOM files.")
+    dicom_series.add_argument(
+        "--recursive", action="store_true",
+        help="Inspect nested subfolders and include each series folder.",
+    )
     _add_root_option(dicom_series)
     convert_dicom = commands.add_parser(
         "convert-dicom", help="Convert one DICOM image series to NIfTI (.nii.gz).",
@@ -417,18 +448,73 @@ def _convert(recipe: str, arguments: list[str]) -> int:
     ).returncode
 
 
+def _http_token_path() -> Path:
+    """Return ``<config>/medmlx/mcp-http-token`` using ``$XDG_CONFIG_HOME`` or ``~/.config``."""
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "medmlx" / "mcp-http-token"
+
+
+def _load_or_create_http_token() -> tuple[str, Path]:
+    """Return the persistent HTTP bearer token and its path, creating it on first use.
+
+    Creates ``<config>/medmlx`` with mode ``0o700`` and ``mcp-http-token``
+    exclusively with mode ``0o600``. Rejects existing symlinks, non-regular
+    files, files not owned by the current user, files with group or other
+    permission bits, and empty files.
+    """
+    path = _http_token_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        fd = os.open(
+            path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+    except FileExistsError:
+        pass
+    except OSError as error:
+        if error.errno != errno.ELOOP:
+            raise
+    else:
+        token = secrets.token_urlsafe(32)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(f"{token}\n")
+        return token, path
+
+    info = os.lstat(path)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or (stat.S_IMODE(info.st_mode) & 0o077) != 0
+    ):
+        raise PermissionError(
+            f"Refusing to use HTTP token file {path}: must be a regular file owned by the "
+            f"current user with no group or other permissions (run: chmod 600 {path})"
+        )
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        token = handle.read().strip()
+    if not token:
+        raise ValueError(f"HTTP token file {path} is empty")
+    return token, path
+
+
 def _serve(
     root: Path, *, restrict: bool = False, http: bool = False, port: int = DEFAULT_HTTP_PORT,
 ) -> int:
     """Serve MCP over stdio or loopback streamable HTTP; ``root`` is the workers' cwd.
 
     ``restrict`` rejects path arguments that resolve outside ``root``. When ``http``
-    is set, binds strictly to ``127.0.0.1`` so the SDK enforces localhost Host/Origin
-    headers and long-running jobs survive client disconnects.
+    is set, binds strictly to ``127.0.0.1`` with a persistent bearer token so the SDK
+    enforces localhost Host/Origin headers and long-running jobs survive client
+    disconnects.
 
     Raises:
         NotADirectoryError: ``root`` is not an existing directory.
-        ValueError: ``port`` is outside 1..65535.
+        ValueError: ``port`` is outside 1..65535 or the HTTP token file is empty.
+        PermissionError: The existing HTTP token file fails ownership, type or mode checks.
         ImportError: The optional ``mcp`` package is not installed.
     """
     if not root.is_dir():
@@ -439,12 +525,21 @@ def _serve(
         version("mcp")
     except PackageNotFoundError as error:
         raise ImportError(
-            "MCP is optional; install it with uv sync --locked --extra mcp"
+            "MCP is optional; install it with `uv pip install \"medmlx[mcp]\"` "
+            "or `pip install \"medmlx[mcp]\"`."
         ) from error
     from medmlx.server import build_server
 
-    server = build_server(root, restrict_paths=restrict)
     if http:
+        token, token_path = _load_or_create_http_token()
+        server = build_server(root, restrict_paths=restrict, http_token=token, http_port=port)
+        url = f"http://127.0.0.1:{port}/mcp"
+        print(
+            f"Serving MedMLX MCP at {url} (token file: {token_path}; "
+            "clients must send Authorization: Bearer <token>)",
+            file=sys.stderr,
+            flush=True,
+        )
         # Loopback only, with no option to widen it: the SDK enforces localhost
         # Host/Origin headers against DNS-rebinding requests from web pages.
         asyncio.run(
@@ -453,6 +548,7 @@ def _serve(
             )
         )
     else:
+        server = build_server(root, restrict_paths=restrict)
         server.run("stdio")
     return 0
 
@@ -495,7 +591,7 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
                 options.task, options.family, query=options.query,
                 output_label=options.output_label, cohort=options.cohort,
                 modality=options.modality, available_inputs=options.available_inputs,
-                dicom_series=(outputs.list_dicom_series(options.dicom_dir)
+                dicom_series=(outputs.list_dicom_series(options.dicom_dir, recursive=True)
                               if options.dicom_dir is not None else None),
                 fits_memory=options.fits_memory, cached=options.cached,
                 trainable=options.trainable, tier=options.tier,
@@ -506,7 +602,7 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
                 options.goal,
                 modality=options.modality,
                 available_inputs=options.available_inputs,
-                dicom_series=(outputs.list_dicom_series(options.dicom_dir)
+                dicom_series=(outputs.list_dicom_series(options.dicom_dir, recursive=True)
                               if options.dicom_dir is not None else None),
                 task=options.task,
                 fits_memory=options.fits_memory,
@@ -529,12 +625,20 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
             return api.list_packages(), 0
         case "runtime":
             return api.runtime_info(), 0
+        case "doctor":
+            report = api.doctor(options.model_id)
+            return report, int(report["status"] == "error")
         case "memory":
             return api.memory_status(), 0
         case "describe":
             return api.describe_model(options.model_id), 0
         case "readiness":
-            return api.model_readiness(options.model_ids), 0
+            return api.model_readiness(
+                options.model_ids or None,
+                limit=options.limit,
+                offset=options.offset,
+                only_unready=options.only_unready,
+            ), 0
         case "check":
             arguments = _arguments(options.model_id, options.arguments, options.pairs)
             check = api.check_run_arguments(
@@ -543,9 +647,18 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
             return check, int(check["run_ready"] is False)
         case "run":
             arguments = _arguments(options.model_id, options.arguments, options.pairs)
+            stream_tty = sys.stderr.isatty()
+            emit_progress = stream_tty or options.progress
+            renderer = _ProgressDisplay(options.model_id, tty=stream_tty)
             with api.start_run(
                 options.model_id, arguments, root=options.root, series_uid=options.series_uid,
             ) as model_run:
+                if emit_progress:
+                    try:
+                        for event in model_run.progress():
+                            renderer.update(event)
+                    finally:
+                        renderer.finish()
                 return model_run.wait().job, 0
         case "train":
             arguments = read_arguments(options.arguments)
@@ -609,7 +722,9 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
             return {"output_path": destination.as_posix(), "summary": summary}, 0
         case "dicom-series":
             return {
-                "series": outputs.list_dicom_series(options.directory, root=options.root),
+                "series": outputs.list_dicom_series(
+                    options.directory, root=options.root, recursive=options.recursive,
+                ),
             }, 0
         case "convert-dicom":
             return outputs.convert_dicom(
@@ -640,6 +755,65 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
             raise ValueError(f"Unknown command {options.command!r}")
 
 
+def _format_bytes(size: int | float) -> str:
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024.0
+    return f"{value:.1f} GB"
+
+
+class _ProgressDisplay:
+    """Render live byte download bars and stage transitions cleanly to stderr."""
+
+    def __init__(self, model_id: str, *, tty: bool) -> None:
+        self.model_id = model_id
+        self.tty = tty
+        self._bar_active = False
+        self._last_line = ""
+
+    def update(self, event: Mapping[str, object]) -> None:
+        if not self.tty:
+            print(json.dumps(dict(event)), file=sys.stderr, flush=True)
+            return
+        downloaded = event.get("bytes")
+        total = event.get("total_bytes")
+        message = event.get("message")
+        stage = event.get("stage")
+        if not isinstance(downloaded, bool) and isinstance(downloaded, int | float):
+            label = str(message or f"Downloading {self.model_id}…")
+            if not isinstance(total, bool) and isinstance(total, int | float) and total > 0:
+                ratio = max(0.0, min(1.0, float(downloaded) / float(total)))
+                filled = round(ratio * 24)
+                bar = "#" * filled + "-" * (24 - filled)
+                line = (
+                    f"{label} [{bar}] {ratio * 100:5.1f}% "
+                    f"({_format_bytes(downloaded)} / {_format_bytes(total)})"
+                )
+            else:
+                line = f"{label} ({_format_bytes(downloaded)})"
+            sys.stderr.write(f"\r\x1b[K{line}")
+            sys.stderr.flush()
+            self._bar_active = True
+            return
+        text = str(message or stage or "").strip()
+        if not text or text == self._last_line:
+            return
+        self._clear_bar()
+        self._last_line = text
+        print(f"{self.model_id}: {text}", file=sys.stderr, flush=True)
+
+    def _clear_bar(self) -> None:
+        if self._bar_active:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+            self._bar_active = False
+
+    def finish(self) -> None:
+        self._clear_bar()
+
+
 def _truncate(text: str, width: int) -> str:
     single = " ".join(text.split())
     return single if len(single) <= width else single[: max(1, width - 1)] + "…"
@@ -657,6 +831,49 @@ def _align_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
         for row in rows
     ]
     return "\n".join([header_line, rule_line, *body])
+
+
+def _discovery_error_note(data: Mapping[str, object]) -> str:
+    """Name the count of entry points that failed to load; JSON output lists them."""
+    errors = cast(list[object], data.get("discovery_errors", []))
+    if not errors:
+        return ""
+    return f"\n({len(errors)} discovery error(s); --format json lists them)"
+
+
+def _format_doctor(report: DoctorReport, *, compact: bool) -> str:
+    """Render only fields from the privacy-filtered diagnostic report."""
+    def gb(value: float | None) -> str:
+        return "unknown" if value is None else f"{value:g} GB"
+
+    hardware = "Apple Silicon" if report["apple_silicon"] else "Unsupported platform"
+    metal = {True: "available", False: "unavailable", None: "unverified"}
+    packages = "   ".join(
+        f"{name} {value or 'missing'}" for name, value in report["packages"].items()
+    )
+    rows = [
+        ("Python", report["python"]),
+        ("Packages", packages),
+        ("Hardware", f"{hardware}   Metal {metal[report['metal_available']]}"),
+        ("Memory", f"{gb(report['available_gb'])} available / {gb(report['total_gb'])} total"),
+    ]
+    models = report["models"]
+    if models is not None:
+        if models["peak_gb"] is not None:
+            rows.append(("Model peak", f"{gb(models['peak_gb'])} estimated"))
+        rows.append(("Providers", f"{models['passed']} of {models['total']} passed"))
+        rows.append(("Weights", (
+            f"{models['cached']} cached   {models['download']} to download   "
+            f"{models['manual']} manual   {models['not_required']} not required"
+        )))
+    rows.extend(("Error", message) for message in report["errors"])
+    rows.extend(("Warning", message) for message in report["warnings"])
+    rows.extend(("Tip", message) for message in report["tips"])
+    if compact:
+        rows.insert(0, ("Status", report["status"]))
+        return "\n".join(f"{label}\t{value}" for label, value in rows)
+    heading = f"MedMLX doctor   {report['status'].upper()}"
+    return "\n".join([heading, "", *(f"{label:<13}{value}" for label, value in rows)])
 
 
 def _format_output(
@@ -677,6 +894,8 @@ def _format_output(
     def table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
         return "\n".join("\t".join(row) for row in rows) if compact else _align_table(headers, rows)
 
+    if command == "doctor":
+        return _format_doctor(cast(DoctorReport, payload), compact=compact)
     if command == "models":
         data = cast(Mapping[str, object], payload)
         all_models = cast(list[Mapping[str, object]], data["models"])
@@ -707,10 +926,7 @@ def _format_output(
                 f"\nHidden non-human models: {hidden_count}. "
                 f"Run `medmlx models --all` for all {len(all_models)}."
             )
-        errors = cast(list[object], data.get("discovery_errors", []))
-        if errors:
-            out += f"\n({len(errors)} discovery error(s))"
-        return out
+        return out + _discovery_error_note(data)
     if command == "recommend":
         data = cast(Mapping[str, object], payload)
         recs = cast(list[Mapping[str, object]], data["recommendations"])
@@ -735,7 +951,10 @@ def _format_output(
             ]
             for idx, r in enumerate(recs, 1)
         ]
-        return _align_table(("RANK", "ID", "TASK", "PEAK GB", "CACHED", "WHY"), rows)
+        return (
+            _align_table(("RANK", "ID", "TASK", "PEAK GB", "CACHED", "WHY"), rows)
+            + _discovery_error_note(data)
+        )
     if command == "packages":
         data = cast(Mapping[str, object], payload)
         families = cast(list[Mapping[str, object]], data["families"])
@@ -822,9 +1041,185 @@ def _format_output(
                 ]
                 for m in models
             ]
-            return table(("MODEL", "REVISION", "ARGUMENTS"), rows)
+            manual = [
+                [str(row["model_id"]), " ".join(str(row["message"]).split())]
+                for row in cast(list[Mapping[str, object]], data["manual"])
+            ]
+            # Failed models and entry points that did not load; the exit code is then 1.
+            failed = [
+                [str(row["model_id"]), " ".join(str(row["error"]).split())]
+                for row in cast(list[Mapping[str, object]], data["errors"])
+            ] + [
+                [str(row["entry_point"]), " ".join(str(row["error"]).split())]
+                for row in cast(list[Mapping[str, object]], data["discovery_errors"])
+            ]
+            if compact:
+                return "\n".join([
+                    *("\t".join(row) for row in rows),
+                    *(f"{name}\tMANUAL\t{note}" for name, note in manual),
+                    *(f"{name}\tFAILED\t{error}" for name, error in failed),
+                ])
+            out = table(("MODEL", "REVISION", "ARGUMENTS"), rows)
+            if manual:
+                out += "\n\nManual:\n" + table(("MODEL", "NOTE"), manual)
+            if failed:
+                out += "\n\nFailed:\n" + table(("MODEL OR ENTRY POINT", "ERROR"), failed)
+            return out
         rows = [[str(k), str(v)] for k, v in sorted(data.items())]
         return table(("ARGUMENT", "PATH"), rows)
+    if command == "describe":
+        data = cast(Mapping[str, object], payload)
+        params = cast(list[Mapping[str, object]], data.get("parameters", []))
+        if compact:
+            return "\n".join(
+                f"{p['name']}\t{'required' if p['required'] else p['default']}\t"
+                f"{p.get('annotation') or '-'}"
+                for p in params
+            )
+        lines = [
+            f"{data['id']} ({data['label']})  task={data['task']}  "
+            f"species={data.get('species', 'human')}  "
+            f"package={data.get('package') or '-'}  "
+            f"peak_memory_gb={data.get('effective_peak_memory_gb') or '-'}",
+        ]
+        if data.get("tier"):
+            lines.append(f"Tier: {data['tier']}")
+        if data.get("superseded_by"):
+            lines.append(f"Superseded by: {data['superseded_by']}")
+        if data.get("summary"):
+            lines.append(f"Summary: {data['summary']}")
+        if params:
+            rows = [
+                [
+                    str(p["name"]),
+                    "yes" if p["required"] else "no",
+                    "-" if p["required"] else json.dumps(p["default"]),
+                    _truncate(str(p.get("annotation") or "-"), 28),
+                    _truncate(str(p.get("description") or "-"), 48),
+                ]
+                for p in params
+            ]
+            lines.append("")
+            lines.append(_align_table(("ARGUMENT", "REQ", "DEFAULT", "TYPE", "DESCRIPTION"), rows))
+        labels = cast(Mapping[str, str] | None, data.get("labels"))
+        if labels:
+            sample = ", ".join(f"{k}={v}" for k, v in list(labels.items())[:8])
+            suffix = f" (+{len(labels) - 8} more)" if len(labels) > 8 else ""
+            lines.append(f"\nLabels ({len(labels)}): {sample}{suffix}")
+        return "\n".join(lines)
+    if command == "check":
+        data = cast(Mapping[str, object], payload)
+        verdict = (
+            "READY" if data.get("run_ready") is True
+            else ("BLOCKED" if data.get("run_ready") is False else "PARTIAL")
+        )
+        if compact:
+            return f"{data['id']}\t{verdict}\t{data.get('reason') or 'ok'}"
+        lines = [f"{data['id']}: {verdict} (runtime_ready={data.get('runtime_ready')})"]
+        if data.get("reason"):
+            lines.append(f"Reason: {data['reason']}")
+        if data.get("setup_hint"):
+            lines.append(f"Hint: {data['setup_hint']}")
+        weights = cast(Mapping[str, object], data.get("weights", {}))
+        mem = cast(Mapping[str, object], data.get("memory", {}))
+        lines.append(
+            f"Weights: required={weights.get('required')} source={weights.get('source')}  |  "
+            f"Memory: peak={mem.get('effective_peak_memory_gb') or '-'} GB "
+            f"available={mem.get('available_gb') or '-'} GB fits={mem.get('fits')}"
+        )
+        images = cast(list[Mapping[str, object]], data.get("image_checks", []))
+        if images:
+            rows = [
+                [
+                    str(img["parameter"]),
+                    str(img.get("shape") or "-"),
+                    str(img.get("spacing_mm") or "-"),
+                    "yes" if img["valid"] else "no",
+                    str(img.get("reason") or img["path"]),
+                ]
+                for img in images
+            ]
+            header = ("INPUT", "SHAPE", "SPACING MM", "VALID", "PATH/REASON")
+            lines.append(_align_table(header, rows))
+        return "\n".join(lines)
+    if command == "summarize":
+        data = cast(Mapping[str, object], payload)
+        labels = cast(list[Mapping[str, object]], data.get("labels", []))
+        if compact:
+            return "\n".join(
+                f"{row['value']}\t{row.get('name') or '-'}\t"
+                f"{row.get('volume_ml') if row.get('volume_ml') is not None else row.get('pixels')}"
+                for row in labels
+            )
+        lines = [
+            f"Path: {data['path']}  shape={data['shape']}  spacing_mm={data['spacing_mm']}  "
+            f"dtype={data['dtype']}  kind={data['kind']}  "
+            f"names_from={data.get('names_from') or '-'}",
+        ]
+        if data.get("value_range") is not None:
+            lines.append(f"Value range: {data['value_range']}")
+        if labels:
+            rows = [
+                [
+                    str(row["value"]),
+                    str(row.get("name") or "-"),
+                    (
+                        f"{float(cast(int | float, row['volume_ml'])):.2f}"
+                        if row.get("volume_ml") is not None else "-"
+                    ),
+                    str(row["voxels"] if row.get("voxels") is not None else row.get("pixels", "-")),
+                    (
+                        f"{float(cast(int | float, row['axial_longest_diameter_mm'])):.1f}"
+                        if row.get("axial_longest_diameter_mm") is not None else "-"
+                    ),
+                ]
+                for row in labels
+            ]
+            header = ("LABEL", "NAME", "VOLUME ML", "VOXELS", "DIAMETER MM")
+            lines.append(_align_table(header, rows))
+        return "\n".join(lines)
+    if command == "run":
+        data = cast(Mapping[str, object], payload)
+        res = cast(Mapping[str, object] | None, data.get("result"))
+        # As in api.RunResult, outputs that failed validation are not listed as paths.
+        outputs_error = data.get("outputs_error")
+        raw_outputs = (
+            res.get("outputs") if isinstance(res, Mapping) and outputs_error is None else None
+        )
+        outputs_map: Mapping[str, str] = (
+            cast(Mapping[str, str], raw_outputs) if isinstance(raw_outputs, Mapping) else {}
+        )
+        if compact:
+            outs = ", ".join(f"{k}={v}" for k, v in outputs_map.items()) or "-"
+            if outputs_error is not None:
+                compact_error = " ".join(str(outputs_error).split())
+                outs = f"outputs_error={compact_error}"
+            return f"{data['model_id']}\t{data['state']}\t{data['job_id']}\t{outs}"
+        lines = [
+            f"{data['model_id']}: {data['state']} (job {data['job_id']})",
+        ]
+        stages = cast(Mapping[str, float] | None, data.get("stage_seconds"))
+        peak = data.get("measured_peak_memory_gb")
+        metrics_parts: list[str] = []
+        if stages:
+            metrics_parts.append(
+                "stages: " + ", ".join(f"{k}={v:.2f}s" for k, v in stages.items())
+            )
+        if isinstance(peak, int | float):
+            metrics_parts.append(f"peak_mlx={peak:.2f} GB")
+        if metrics_parts:
+            lines.append("  ".join(metrics_parts))
+        if outputs_map:
+            rows = [[str(role), str(path)] for role, path in outputs_map.items()]
+            lines.append(_align_table(("OUTPUT ROLE", "PATH"), rows))
+        if outputs_error is not None:
+            lines.append(f"Outputs error: {outputs_error}")
+        err = cast(Mapping[str, object] | None, data.get("error"))
+        if isinstance(err, Mapping):
+            lines.append(f"Error: {err.get('type')}: {err.get('message')}")
+            if err.get("hint"):
+                lines.append(f"Hint: {err['hint']}")
+        return "\n".join(lines)
     return json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
 
 
@@ -835,6 +1230,25 @@ def _output_format(options: argparse.Namespace) -> OutputFormat:
     if options.command in _FORMAT_COMMANDS and sys.stdout.isatty():
         return "table"
     return "json"
+
+
+def _normalize_argv(argv: list[str] | None) -> list[str]:
+    """Rewrite ``--window -150,250`` pairs so argparse does not see negative numbers as flags."""
+    raw = list(sys.argv[1:] if argv is None else argv)
+    normalized: list[str] = []
+    idx = 0
+    while idx < len(raw):
+        token = raw[idx]
+        if token == "--":
+            normalized.extend(raw[idx:])
+            break
+        if token == "--window" and idx + 1 < len(raw) and _NEGATIVE_WINDOW_RE.match(raw[idx + 1]):
+            normalized.append(f"--window={raw[idx + 1]}")
+            idx += 2
+            continue
+        normalized.append(token)
+        idx += 1
+    return normalized
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -849,7 +1263,7 @@ def main(argv: list[str] | None = None) -> int:
     through ``argparse``.
     """
     parser = _parser()
-    options, extra = parser.parse_known_args(argv)
+    options, extra = parser.parse_known_args(_normalize_argv(argv))
     if extra:
         # argparse fills the positional pairs before the first option, so
         # ``run`` and ``check`` pairs written after an option arrive here.

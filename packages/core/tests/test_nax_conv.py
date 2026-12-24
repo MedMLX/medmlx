@@ -26,7 +26,7 @@ from medmlx_core.nax_dual_conv import (
     nax_dual_conv3d,
     nax_skip_and_downsample,
 )
-from medmlx_core.runtime import import_mlx, tf32_active
+from medmlx_core.runtime import import_mlx, supports_nax, tf32_active
 
 if TYPE_CHECKING:
     from mlx.core import array
@@ -284,6 +284,20 @@ def test_nax_helpers_and_disable_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert nax_conv3d_beneficial((64, 64, 64), 96, 192, stride=2, fused=True)
     assert nax_conv3d_beneficial((16, 16, 16), 320, 320)
     assert not nax_conv3d_beneficial((16, 16, 16), 320, 320, dtype_bits=16)
+
+
+def test_nax_kernels_raise_before_m5() -> None:
+    """Earlier GPUs compile the NAX tiles with another fragment layout and return wrong values."""
+    mx = import_mlx()
+    if supports_nax(mx):
+        pytest.skip("runs only on GPUs without NAX")
+    x = mx.zeros((1, 6, 6, 32, 32), dtype=mx.float32)
+    packed = pack_weight(mx.zeros((32, 3, 3, 3, 32), dtype=mx.float32), mx, layout="ndhwc")
+    bias = mx.zeros((32,), dtype=mx.float32)
+    with pytest.raises(RuntimeError, match="generation 17"):
+        nax_conv3d(x, packed, bias, layout="ndhwc", mx=mx)
+    with pytest.raises(RuntimeError, match="generation 17"):
+        nax_dual_conv3d(x, x, packed, packed, compute_fp16=False, mx=mx)
 
 
 @pytest.mark.parametrize("layout", ["ncdhw", "ndhwc"])

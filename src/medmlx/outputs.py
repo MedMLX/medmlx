@@ -16,12 +16,15 @@ before anything is decoded. Preview PNGs are capped at 16 MiB.
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import math
 import os
 import stat
+import struct
 import textwrap
+import zlib
 from collections import Counter
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -70,6 +73,7 @@ class _SitkArrayImage(Protocol):
     def GetOrigin(self) -> tuple[float, ...]: ...
     def GetSpacing(self) -> tuple[float, ...]: ...
     def GetDirection(self) -> tuple[float, ...]: ...
+    def __getitem__(self, key: tuple[slice | int, ...], /) -> SimpleITK.Image: ...
 
 
 class _SitkArrayModule(Protocol):
@@ -199,6 +203,23 @@ def resolve_path(path: str | Path, root: str | Path | None) -> Path:
     return candidate.resolve()
 
 
+@contextmanager
+def readable_nifti(problem: str) -> Generator[None]:
+    """Raise ``ValueError("<problem>: <cause>")`` for the errors a damaged NIfTI file causes.
+
+    nibabel reports truncated or corrupt files with unrelated exception types, both
+    when it parses the header and when it first reads the voxels.
+    """
+    from nibabel.spatialimages import HeaderDataError
+
+    try:
+        yield
+    except (
+        HeaderDataError, EOFError, KeyError, gzip.BadGzipFile, zlib.error, struct.error,
+    ) as error:
+        raise ValueError(f"{problem}: {error}") from error
+
+
 def open_nifti(
     path: Path, *, loaded: nibabel.Nifti1Image | None = None, measurement: bool = False,
 ) -> nibabel.Nifti1Image:
@@ -213,7 +234,8 @@ def open_nifti(
     if not path.is_file():
         raise FileNotFoundError(path)
     try:
-        image = nib.load(path) if loaded is None else loaded
+        with readable_nifti(f"Unreadable NIfTI image {path}"):
+            image = nib.load(path) if loaded is None else loaded
     except ImageFileError as error:
         # nibabel cannot identify the file type, as for a PNG or .npy mask.
         raise ValueError(f"{path} is not a NIfTI image") from error
@@ -249,7 +271,9 @@ def open_nifti(
     if not all(math.isfinite(size) and size > 0 for size in zooms):
         raise ValueError(f"{path} has invalid spatial zooms {zooms}")
     if len(image.shape) == 2:
-        return type(image)(np.asanyarray(image.dataobj)[:, :, None], image.affine, image.header)
+        with readable_nifti(f"Unreadable NIfTI image {path}"):
+            slice_2d = np.asanyarray(image.dataobj)[:, :, None]
+        return type(image)(slice_2d, image.affine, image.header)
     return image
 
 
@@ -270,10 +294,22 @@ def _canonical_frame(path: Path, frame: int) -> tuple[nibabel.Nifti1Image, tuple
     image = open_nifti(path)
     axes = image.shape[3:]
     indices = _frame_indices(frame, axes)
-    if indices:
-        selected = (slice(None),) * 3 + indices
-        image = type(image)(image.dataobj[selected], image.affine, image.header)
-    return nib.as_closest_canonical(image), axes
+    with readable_nifti(f"Unreadable NIfTI image {path}"):
+        if indices:
+            selected = (slice(None),) * 3 + indices
+            image = type(image)(image.dataobj[selected], image.affine, image.header)
+        return nib.as_closest_canonical(image), axes
+
+
+def _load_canonical_data(
+    path: Path, frame: int,
+) -> tuple[nibabel.Nifti1Image, NDArray[np.generic], tuple[int, ...]]:
+    import numpy as np
+
+    image, axes = _canonical_frame(path, frame)
+    with readable_nifti(f"Unreadable NIfTI image {path}"):
+        data = np.asanyarray(image.dataobj)
+    return image, data, axes
 
 
 def millimetres_per_unit(image: nibabel.Nifti1Image) -> float:
@@ -365,18 +401,15 @@ def _qc_image(path: Path) -> tuple[nibabel.Nifti1Image, QCGeometry]:
 def measure_mask(image_path: Path, mask_path: Path) -> QCMetrics:
     """Measure only matched 3D label maps, without resampling or interpreting intensities."""
     import numpy as np
-    from nibabel.spatialimages import HeaderDataError
 
     from medmlx.grids import require_same
     from medmlx.mask_qc import measure_labels
 
-    try:
+    with readable_nifti("Unreadable NIfTI input"):
         _, source = _qc_image(image_path)
         mask, grid = _qc_image(mask_path)
         require_same({"image": source, "mask": grid})
         data = np.asanyarray(mask.dataobj)
-    except (HeaderDataError, EOFError, KeyError) as error:
-        raise ValueError(f"Unreadable NIfTI input: {error}") from error
     counts = label_counts(data)
     if counts is None or any(value < 0 for value, _ in counts):
         raise ValueError(f"Mask requires at most {MAX_LABELS} nonnegative integral values")
@@ -416,7 +449,6 @@ def summarize_output(
         ValueError: Unsupported file format, mask values, image dimensions or mismatched grids.
         ImportError: The required image reader is missing.
     """
-    import numpy as np
 
     file = resolve_path(path, root)
     if file.suffix.lower() == ".png":
@@ -425,8 +457,7 @@ def summarize_output(
         _frame_indices(frame, ())
         with _open_raster(file, mask=True) as image_mask:
             return _pixel_summary(file, image_mask, labels, artifact_kind)
-    image, axes = _canonical_frame(file, frame)
-    data = np.asanyarray(image.dataobj)
+    image, data, axes = _load_canonical_data(file, frame)
     summary = _summarize(file, image, data, labels, artifact_kind, axes, frame)
     if image_path is not None:
         if summary["kind"] != "labels":
@@ -725,7 +756,8 @@ def canonical_scan_volume(
     scan, orientation, _ = _open_matching_scan(path, output, output_shape, scan=scan)
     indices = _frame_indices(frame, scan.shape[3:]) if len(scan.shape) > 3 else ()
     selection: tuple[slice | int, ...] = (slice(None), slice(None), slice(None), *indices)
-    return apply_orientation(scan.dataobj[selection], orientation)
+    with readable_nifti(f"Unreadable NIfTI scan {path}"):
+        return apply_orientation(scan.dataobj[selection], orientation)
 
 
 def _scan_slice(
@@ -745,7 +777,9 @@ def _scan_slice(
     indices = _frame_indices(frame, scan.shape[3:]) if len(scan.shape) > 3 else ()
     selection: list[slice | int] = [slice(None), slice(None), slice(None), *indices]
     selection[axis] = slice(native_idx, native_idx + 1)
-    return _slice_2d(apply_orientation(scan.dataobj[tuple(selection)], orientation), axis_idx, 0)
+    with readable_nifti("Unreadable NIfTI scan"):
+        oriented = apply_orientation(scan.dataobj[tuple(selection)], orientation)
+    return _slice_2d(oriented, axis_idx, 0)
 
 
 def preview_output(
@@ -1114,9 +1148,8 @@ def _qc_panel(
     else:
         overlay = _resize_picture(overlay, size, extent_mm, grid_overlay=grid_overlay)
     canvas.paste(overlay, (side + gap + offset[0], offset[1]))
-    row = next((item for item in summary["labels"] if item["value"] == focus), None)
-    if row is None:
-        raise ValueError(f"Focus label {focus} is not present in mask summary")
+    # preview_with_summary has already rejected a focus label absent from the summary.
+    row = next(item for item in summary["labels"] if item["value"] == focus)
     name = " ".join((row["name"] or "").split())
     prefix = f"Label {focus}"
     suffix = f"   /   {row['volume_ml']} mL{detail}"
@@ -1137,7 +1170,6 @@ def preview_with_summary(
     grid_overlay: bool = False,
 ) -> tuple[bytes, OutputSummary]:
     """Render a PNG and return the summary used to choose its slice, colors and legend."""
-    import numpy as np
 
     try:
         from PIL import Image
@@ -1170,8 +1202,7 @@ def preview_with_summary(
         _frame_indices(frame, ())
         background = None if image_path is None else resolve_path(image_path, root)
         return _pixel_preview(output, background, labels, artifact_kind, names_from)
-    volume, axes = _canonical_frame(output, frame)
-    data = np.asanyarray(volume.dataobj)
+    volume, data, axes = _load_canonical_data(output, frame)
     summary = _summarize(output, volume, data, labels, artifact_kind, axes, frame)
     summary["names_from"] = names_from
     mask = summary["kind"] == "labels"
@@ -1180,6 +1211,10 @@ def preview_with_summary(
         raise ValueError("An overlay requires a mask output")
     if focus_label is not None and focus_label == 0 and summary["labels"]:
         raise ValueError("Focus label 0 requires an empty mask")
+    if focus_label not in (None, 0) and not any(
+        row["value"] == focus_label for row in summary["labels"]
+    ):
+        raise ValueError(f"Focus label {focus_label} is not present in the mask")
 
     if axis == "orthoview":
         picture = _render_orthoview(
@@ -1540,19 +1575,25 @@ def _check_slice_positions(
 
 
 def list_dicom_series(
-    directory: str | Path, *, root: str | Path | None = None,
+    directory: str | Path, *, root: str | Path | None = None, recursive: bool = False,
 ) -> list[DicomSeries]:
-    """List series in one folder with acquisition metadata for model discovery.
+    """List series in a folder (or nested folders when ``recursive=True``) for model discovery.
 
     Each row includes the original modality, a normalized image_input when usable,
-    and review notes for conflicting, unsupported or incomplete headers. No pixel
-    data is decoded. Pass these rows to list_models(dicom_series=...).
+    and review notes for conflicting, unsupported or incomplete headers. Recursive
+    listings also include each series's ``folder`` and renumber ``suggested_path``
+    across all folders. No pixel data is decoded. Pass these rows to
+    list_models(dicom_series=...).
 
     Raises:
         NotADirectoryError: ``directory`` is not a folder.
-        ValueError: The folder exceeds the medical-data policy.
+        ValueError: The folder holds a device or pipe, or a series cannot be read.
         ImportError: SimpleITK is not installed.
     """
+    if recursive:
+        from medmlx.dicom_cohort import list_series
+
+        return list_series(directory, root=root)
     from medmlx.dicom_inputs import inspect_series
 
     folder = resolve_path(directory, root)
@@ -1650,7 +1691,12 @@ def convert_dicom(
         from medmlx.dicom_inputs import inspect_series
 
         current = inspect_series(info, files, ordered_series.index(series_uid) + 1)
-        if current != expected_series:
+        # A row's folder and proposed file name depend on how it was listed, not on the scan.
+        listing_keys = ("folder", "suggested_path")
+        if (
+            {key: value for key, value in current.items() if key not in listing_keys}
+            != {key: value for key, value in expected_series.items() if key not in listing_keys}
+        ):
             raise ValueError(f"Series {series_uid} changed after discovery")
     modality = info["modality"]
     positions = _admit_dicom_decode(files)
@@ -1658,6 +1704,11 @@ def convert_dicom(
     reader.SetFileNames(files)
     image = reader.Execute()
     _check_slice_positions(image, positions)
+    volume = cast(_SitkArrayImage, image)
+    if volume.GetDimension() == 4 and image.GetSize()[3] == 1:
+        # ITK reads one multiframe instance as (x, y, z, 1); publish it as 3D.
+        image = volume[:, :, :, 0]
+    del volume
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".medmlx-dicom-", dir=target.parent) as staging:
         temporary = Path(staging) / target.name

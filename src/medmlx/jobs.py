@@ -204,7 +204,9 @@ class Jobs:
     mirror populated through pinned root descriptors. At most one worker runs
     at a time so concurrent model loads cannot exhaust Apple unified memory.
     Jobs belong to this session; ``close`` cancels active workers and removes
-    their control files.
+    their control files. A worker also kills its process group when the process
+    that started it dies, so a killed server or CLI never leaves a run holding
+    the machine-wide memory claim.
     """
 
     def __init__(
@@ -223,6 +225,8 @@ class Jobs:
         )
         self._staging_slot = threading.Lock()
         self._jobs: dict[str, Job] = {}
+        # Write ends of each running worker's lifeline pipe, closed on finalization.
+        self._lifelines: dict[str, int] = {}
         self._lock = threading.Lock()
         self._closed = False
 
@@ -362,6 +366,11 @@ class Jobs:
         environment = worker_environment(control_dir=control_dir, cwd=cwd)
         if run in _RESIDENT_RUNS:
             environment["MallocLargeCache"] = "0"
+        # Workers run in their own session, so signals to this process never reach
+        # them. The worker kills its group at EOF on this pipe, which arrives when
+        # finalization closes the write end or this process dies by any signal.
+        lifeline_read, lifeline_write = os.pipe()
+        environment["MEDMLX_WORKER_LIFELINE_FD"] = str(lifeline_read)
         try:
             payload: dict[str, object] = {"run": run, "arguments": launch_arguments}
             if dicom_wrap:
@@ -385,12 +394,18 @@ class Jobs:
                     stderr=subprocess.STDOUT,
                     env=environment,
                     start_new_session=os.name != "nt",
-                    pass_fds=tuple(fd for fd in (lock, channel_fd) if fd is not None),
+                    pass_fds=tuple(
+                        fd for fd in (lock, channel_fd, lifeline_read) if fd is not None
+                    ),
                 )
         except BaseException:
+            os.close(lifeline_write)
             if restricted_request is not None:
                 restricted_request.close()
             raise
+        finally:
+            os.close(lifeline_read)
+        self._lifelines[job_id] = lifeline_write
         job = Job(
             job_id=job_id,
             model_id=model_id,
@@ -473,6 +488,8 @@ class Jobs:
             # output files. No subprocess may outlive this session's job, even
             # when it ignored SIGTERM or the worker crashed before reporting.
             stop_worker_group(job.process, kill=True)
+            if (lifeline := self._lifelines.pop(job.job_id, None)) is not None:
+                os.close(lifeline)
             if job.holds_memory:
                 memory.release(job.job_id)
             response_path = job.control_dir / "response.json"
@@ -633,6 +650,7 @@ def latest_job_progress(control_dir: Path) -> tuple[float, float | None, str | N
                 ("completed", ("total",)),
                 ("step", ("total_steps", "steps", "total")),
                 ("epoch", ("total_epochs", "epochs", "total")),
+                ("bytes", ("total_bytes",)),
             ):
                 current = _finite_number(event.get(current_key))
                 if current is not None:

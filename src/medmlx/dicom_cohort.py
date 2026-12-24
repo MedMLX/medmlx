@@ -19,6 +19,8 @@ from medmlx import inputs, output_runner, outputs, registry
 from medmlx.payloads import CohortPlan, DicomSeries, ImageGrid, JsonValue, StudyPlan
 from medmlx.restricted import RestrictedPathError, RestrictedRoot, new_output_directory
 
+_MAX_LISTED_FOLDERS = 1024
+
 
 @dataclass(frozen=True)
 class _Source:
@@ -45,28 +47,111 @@ def _folder(path: Path, restricted: RestrictedRoot | None) -> Generator[Path]:
         yield Path(cast(str, request.arguments["input_dir"]))
 
 
+def _resolve_directory(
+    directory: str | Path, root: str | Path | None, restricted: RestrictedRoot | None,
+) -> tuple[Path, Path]:
+    base = Path.cwd() if root is None else Path(root).expanduser().resolve()
+    resolved = base / Path(directory).expanduser()
+    if restricted is None:
+        resolved = resolved.resolve()
+        if not resolved.is_dir():
+            raise NotADirectoryError(resolved)
+    return base, resolved
+
+
+def _relative_to(folder: Path, directory: Path) -> Path:
+    if folder.is_relative_to(directory):
+        return folder.relative_to(directory)
+    return folder.relative_to(directory.resolve())
+
+
+def _linked_folders(directory: Path) -> Generator[Path]:
+    """Visit nonempty folders under ``directory``, following each linked folder once."""
+    pending = [directory]
+    seen: set[tuple[int, int]] = set()
+    while pending:
+        folder = pending.pop()
+        info = folder.stat()
+        if (info.st_dev, info.st_ino) in seen:
+            continue
+        seen.add((info.st_dev, info.st_ino))
+        entries = sorted(folder.iterdir())
+        folders = [entry for entry in entries if entry.is_dir()]
+        pending.extend(reversed(folders))
+        if len(folders) < len(entries):
+            yield folder
+
+
+def _walk_series(
+    directory: Path, restricted: RestrictedRoot | None, supervised: bool,
+    *, issues: list[str] | None = None, follow_links: bool = False,
+) -> Generator[tuple[Path, list[DicomSeries]]]:
+    """Walk nonempty folders, snapshot when restricted, and list each folder's DICOM series."""
+    listing = output_runner.list_dicom_series if supervised else outputs.list_dicom_series
+    access = closing(RestrictedRoot(directory)) if restricted is None else nullcontext(restricted)
+    with access as authority:
+        folders = _linked_folders(directory) if follow_links else authority.file_folders(directory)
+        for folder in folders:
+            source = folder
+            # A restricted snapshot over its entry or byte limit becomes a folder error,
+            # like the listing's own admission errors.
+            try:
+                with _folder(folder, restricted) as source:
+                    rows = listing(source)
+            except output_runner.OutputBusyError:
+                raise
+            except (ValueError, OSError, RuntimeError) as error:
+                if issues is not None:
+                    issues.append(f"{folder.name}: {str(error).replace(str(source), folder.name)}")
+                    continue
+                relative = _relative_to(folder, directory).as_posix()
+                raise ValueError(
+                    f"{relative}: {str(error).replace(str(source), relative)}"
+                ) from error
+            yield folder, rows
+
+
+def list_series(
+    directory: str | Path, *, root: str | Path | None = None,
+    restricted: RestrictedRoot | None = None, supervised: bool = False,
+) -> list[DicomSeries]:
+    """List DICOM series recursively under ``directory`` in walk order.
+
+    Each returned row carries ``folder`` in the caller's path space and a
+    ``suggested_path`` renumbered across the whole result while preserving
+    ``None`` for excluded series. Linked folders are followed unless ``restricted``.
+    """
+    caller = Path(directory)
+    _, walked = _resolve_directory(directory, root, restricted)
+    result: list[DicomSeries] = []
+    walk = _walk_series(walked, restricted, supervised, follow_links=restricted is None)
+    for listed, (folder, rows) in enumerate(walk, 1):
+        # Bound the listing work as well as the result, unlike a cohort walk.
+        if listed > _MAX_LISTED_FOLDERS:
+            raise ValueError(
+                f"DICOM listing is limited to {_MAX_LISTED_FOLDERS} folders with files; "
+                "list a narrower folder"
+            )
+        folder_path = (caller / _relative_to(folder, walked)).as_posix()
+        for row in rows:
+            entry: DicomSeries = {**row, "folder": folder_path}
+            if entry["suggested_path"] is not None:
+                entry["suggested_path"] = f"series-{len(result) + 1:03}.nii.gz"
+            result.append(entry)
+    return result
+
+
 def _inventory(
     directory: Path, restricted: RestrictedRoot | None, supervised: bool, issues: list[str],
 ) -> dict[str, list[_Source]]:
     """Group by StudyInstanceUID across folders. A series must reside in one folder."""
-    listing = output_runner.list_dicom_series if supervised else outputs.list_dicom_series
     studies: dict[str, list[_Source]] = defaultdict(list)
-    access = closing(RestrictedRoot(directory)) if restricted is None else nullcontext(restricted)
-    with access as authority:
-        for folder in authority.file_folders(directory):
-            with _folder(folder, restricted) as source:
-                try:
-                    rows = listing(source)
-                except output_runner.OutputBusyError:
-                    raise
-                except (ValueError, OSError, RuntimeError) as error:
-                    issues.append(f"{folder.name}: {str(error).replace(str(source), folder.name)}")
-                    continue
-            for row in rows:
-                if not row["study_uid"]:
-                    issues.append(f"Series {row['series_uid']}: {', '.join(row['review'])}")
-                    continue
-                studies[row["study_uid"]].append(_Source(folder, row))
+    for folder, rows in _walk_series(directory, restricted, supervised, issues=issues):
+        for row in rows:
+            if not row["study_uid"]:
+                issues.append(f"Series {row['series_uid']}: {', '.join(row['review'])}")
+                continue
+            studies[row["study_uid"]].append(_Source(folder, row))
     return studies
 
 
@@ -230,17 +315,12 @@ def plan(
     if spec.input_requirements is None:
         raise ValueError(f"{model_id} has no declared image input requirements")
     options: list[InputOption] = json.loads(spec.input_requirements)
-    base = Path.cwd() if root is None else Path(root).expanduser().resolve()
-    directory = base / Path(directory).expanduser()
-    if restricted is None:
-        directory = directory.resolve()
-        if not directory.is_dir():
-            raise NotADirectoryError(directory)
+    base, walked = _resolve_directory(directory, root, restricted)
     report: CohortPlan = {
         "model_id": model_id, "execution": "run_cohort" if spec.cohort else "run_model",
         "counts": {}, "studies": [], "issues": [], "cases": [], "manifest_path": None,
     }
-    groups = _inventory(directory, restricted, supervised, report["issues"])
+    groups = _inventory(walked, restricted, supervised, report["issues"])
     if not groups and not report["issues"]:
         report["issues"].append("No DICOM studies found")
     counts = Counter(s.row["series_uid"] for sources in groups.values() for s in sources)

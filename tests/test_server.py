@@ -14,6 +14,7 @@ from typing import cast
 import anyio
 import pytest
 from mcp import Client, StdioServerParameters
+from mcp.types import TextResourceContents
 
 from medmlx import api, cli
 from medmlx.payloads import (
@@ -940,21 +941,62 @@ def load_model() -> _SessionModel:
     assert json.loads((tmp_path / "clicks.json").read_text()) == [2]
 
 
+def test_disconnect_during_a_session_step_stops_its_worker_promptly(
+    model_site: Path, tmp_path: Path,
+) -> None:
+    import time
+
+    from medmlx import memory
+
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+THRESHOLD["cohort"] = "fakemlx:load_model"
+class _SlowModel:
+    def run(self, *, seconds: float) -> dict[str, object]:
+        time.sleep(seconds)
+        return {}
+    def close(self) -> None:
+        pass
+def load_model() -> _SlowModel:
+    return _SlowModel()
+""")
+
+    async def body(client: Client) -> None:
+        opened = await _call(client, "open_session", {"model_id": "threshold"}, SessionPayload)
+        step = {"session_id": opened["session_id"], "arguments": {"seconds": 30}}
+        async with anyio.create_task_group() as group:
+            group.start_soon(client.call_tool, "session_step", step)
+            await anyio.sleep(0.5)
+            group.cancel_scope.cancel()
+
+    started = time.monotonic()
+    _with_client(tmp_path, body)
+    # Clients give the server about 2 s after disconnecting; the step would take 30 s.
+    assert time.monotonic() - started < 10
+    assert memory.active_runs() == []
+
+
 def test_mcp_http_server_persists_jobs_across_client_reconnect(
     model_site: Path, tmp_path: Path,
 ) -> None:
     import socket
+    import stat
     import time
+
+    import httpx2
+    from mcp.client.streamable_http import streamable_http_client
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
 
     url = f"http://127.0.0.1:{port}/mcp"
+    xdg_config = tmp_path / "xdg"
+    token_path = xdg_config / "medmlx" / "mcp-http-token"
     proc = subprocess.Popen(
         [sys.executable, "-m", "medmlx", "serve", "--root", str(tmp_path),
          "--http", "--port", str(port)],
-        env=dict(os.environ),
+        env={**os.environ, "XDG_CONFIG_HOME": str(xdg_config)},
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
@@ -969,12 +1011,26 @@ def test_mcp_http_server_persists_jobs_across_client_reconnect(
         else:
             pytest.fail("HTTP MCP server did not start listening")
 
+        assert stat.S_IMODE(os.lstat(token_path).st_mode) == 0o600
+        token = token_path.read_text(encoding="utf-8").strip()
+        assert token
+        headers = {"Authorization": f"Bearer {token}"}
+
         async def check_reconnect() -> None:
-            async with Client(url) as first_client:
+            async with httpx2.AsyncClient() as unauth:
+                denied = await unauth.post(url, json={})
+                assert denied.status_code == 401
+            async with (
+                httpx2.AsyncClient(headers=headers) as first_http,
+                Client(streamable_http_client(url, http_client=first_http)) as first_client,
+            ):
                 started = await _start(first_client, "sleeper", {"seconds": 30})
                 job_id = started["job_id"]
             # First client disconnected; reconnect with a brand-new client and find the same job.
-            async with Client(url) as second_client:
+            async with (
+                httpx2.AsyncClient(headers=headers) as second_http,
+                Client(streamable_http_client(url, http_client=second_http)) as second_client,
+            ):
                 listed = await _jobs(second_client)
                 assert [j["job_id"] for j in listed] == [job_id]
                 assert listed[0]["state"] == "running"
@@ -991,6 +1047,42 @@ def test_mcp_http_server_persists_jobs_across_client_reconnect(
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_http_serve_rejects_unsafe_token_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    xdg_config = tmp_path / "xdg"
+    token_dir = xdg_config / "medmlx"
+    token_dir.mkdir(parents=True, mode=0o700)
+    token_path = token_dir / "mcp-http-token"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_config))
+
+    token_path.write_text("secret\n", encoding="utf-8")
+    token_path.chmod(0o644)
+    assert cli.main(["serve", "--root", str(tmp_path), "--http"]) == 1
+    err = capsys.readouterr().err
+    assert str(token_path) in err and "chmod 600" in err
+
+    target = tmp_path / "real-token"
+    target.write_text("secret\n", encoding="utf-8")
+    target.chmod(0o600)
+    token_path.unlink()
+    token_path.symlink_to(target)
+    assert cli.main(["serve", "--root", str(tmp_path), "--http"]) == 1
+    err = capsys.readouterr().err
+    assert str(token_path) in err and "chmod 600" in err
+
+    token_path.unlink()
+    token_path.write_text("", encoding="utf-8")
+    token_path.chmod(0o600)
+    assert cli.main(["serve", "--root", str(tmp_path), "--http"]) == 1
+    assert str(token_path) in capsys.readouterr().err
+
+    with pytest.raises(ValueError, match="http_port"):
+        build_server(tmp_path, http_token="secret")
+    with pytest.raises(ValueError, match="http_token"):
+        build_server(tmp_path, http_port=8766)
 
 
 def test_mcp_restricted_session_persists_inputs_and_cleans_workspace(
@@ -1187,3 +1279,109 @@ def load_model(image_path: str | None = None) -> _PersistentSessionModel:
         assert json.loads((root / name).read_text()) == {
             "data": [1, 2, 3], "same_stage": True,
         }
+
+
+def test_mcp_resources_compact_rows_readiness_pages_and_default_wait(
+    model_site: Path, tmp_path: Path,
+) -> None:
+    async def body(client: Client) -> None:
+        # Compact list_models emits booleans and omits module:attr strings.
+        page = await _call(client, "list_models", {"limit": 10}, ModelListPagePayload)
+        for item in page["models"]:
+            assert isinstance(item.get("cohort_supported"), bool)
+            assert isinstance(item.get("trainable"), bool)
+            assert not (set(item) & {"run", "readiness", "entry_point", "package", "version",
+                                      "cohort", "train"})
+
+        # Default model_readiness paginates + includes summary instead of full dump.
+        readiness = await _call(client, "model_readiness", {"limit": 1}, ReadinessPayload)
+        assert len(readiness["models"]) == 1
+        assert readiness.get("has_more") is True
+        summary = readiness.get("summary")
+        assert summary is not None and summary["total_models"] >= 2
+
+        resources = (await client.list_resources()).resources
+        assert any(str(r.uri) == "medmlx://models" for r in resources)
+        models_res = await client.read_resource("medmlx://models")
+        models_content = models_res.contents[0]
+        assert isinstance(models_content, TextResourceContents)
+        assert "threshold" in models_content.text
+
+        # Default get_job waits up to 30s so short jobs complete without wait_seconds.
+        started = await _start(client, "sleeper", {"seconds": 0.15})
+        polled = await _call(client, "get_job", {"job_id": started["job_id"]}, JobPayload)
+        assert polled["state"] == "completed"
+        job_res = await client.read_resource(f"medmlx://jobs/{started['job_id']}")
+        job_content = job_res.contents[0]
+        assert isinstance(job_content, TextResourceContents)
+        assert json.loads(job_content.text)["state"] == "completed"
+
+    _with_client(tmp_path, body)
+
+
+def test_restricted_paths_resolve_dotdot_after_symlinks_and_create_folders_on_publish(
+    model_site: Path, tmp_path: Path,
+) -> None:
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b" / "child").mkdir(parents=True)
+    (tmp_path / "a" / "scan.json").write_text("[0.9]")
+    (tmp_path / "b" / "scan.json").write_text("[0.9, 0.9]")
+    (tmp_path / "a" / "link").symlink_to("../b/child")
+
+    async def body(client: Client) -> None:
+        # As the operating system resolves it, a/link/.. is b, not a.
+        arguments: dict[str, object] = {
+            "image_path": "a/link/../scan.json", "output_path": "a/link/../new/mask.json",
+        }
+        job = await _finish(client, "threshold", arguments)
+        assert job["state"] == "completed", job["log_tail"]
+        assert job.get("result") == {"output_path": "a/link/../new/mask.json", "foreground": 2}
+        # A request that fails before publication leaves no new folders in the root.
+        failed = await client.call_tool(
+            "convert_dicom", {"directory": "missing", "output_path": "fresh/deep/ct.nii.gz"},
+        )
+        assert failed.is_error
+
+    _with_client(tmp_path, body, restricted=True)
+    assert json.loads((tmp_path / "b" / "new" / "mask.json").read_text()) == [True, True]
+    assert not (tmp_path / "a" / "new").exists()
+    assert not (tmp_path / "fresh").exists()
+
+
+def test_restricted_cohort_publishes_finished_cases_without_checkpoints(
+    model_site: Path, tmp_path: Path,
+) -> None:
+    provider = model_site / "fakemlx" / "__init__.py"
+    provider.write_text(
+        provider.read_text()
+        + '\nTHRESHOLD["cohort"] = "fakemlx:load_model"\n'
+        + "class _CohortModel:\n"
+        + "    def run(self, *, image_path, output_path):\n"
+        + "        if Path(image_path).read_text() == 'crash':\n"
+        + "            os._exit(3)\n"
+        + "        return run(image_path, output_path)\n"
+        + "    def close(self):\n"
+        + "        pass\n"
+        + "def load_model():\n"
+        + "    return _CohortModel()\n"
+    )
+    (tmp_path / "a.json").write_text("[0.9]")
+    (tmp_path / "b.json").write_text("crash")
+
+    async def body(client: Client) -> None:
+        cases: list[dict[str, object]] = [
+            {"image_path": "a.json", "output_path": "out/a.json"},
+            {"image_path": "b.json", "output_path": "out/b.json"},
+        ]
+        started = await _call(
+            client, "run_cohort", {"model_id": "threshold", "cases": cases}, JobPayload,
+        )
+        job = await _call(
+            client, "get_job", {"job_id": started["job_id"], "wait_seconds": 60}, JobPayload,
+        )
+        assert job["state"] == "failed" and job["exit_code"] == 3, job
+
+    _with_client(tmp_path, body, restricted=True)
+    # As in an unrestricted run, the finished case's output stays; the crashed case has none.
+    assert json.loads((tmp_path / "out" / "a.json").read_text()) == [True]
+    assert not (tmp_path / "out" / "b.json").exists()

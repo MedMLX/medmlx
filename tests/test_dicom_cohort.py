@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+from typing import TypedDict
 
 import anyio
 import pytest
@@ -12,7 +14,7 @@ from pydicom.filereader import dcmread
 
 import medmlx
 from medmlx import cli
-from medmlx.payloads import CohortPlan
+from medmlx.payloads import CohortPlan, DicomSeries, ModelListPayload
 from medmlx.server import build_server
 from tests.conftest import tool_json
 from tests.dicom import write_series as _series
@@ -124,6 +126,41 @@ def test_individual_run_cli_and_mcp(
     anyio.run(check_server)
 
 
+def test_listing_follows_links_once(scans: Path, tmp_path: Path) -> None:
+    """Exports assembled from linked files or folders list like ordinary ones."""
+    source = tmp_path / "archive"
+    source.mkdir()
+    _series(source / "one", 1, "CT", "Arterial", PixelSpacing=[1, 1])
+    _series(source / "two", 2, "CT", "Venous", PixelSpacing=[1, 1])
+    (scans / "files").mkdir()
+    for file in (source / "one").iterdir():
+        (scans / "files" / file.name).symlink_to(file)
+    (scans / "folder").symlink_to(source / "two", target_is_directory=True)
+    (scans / "again").symlink_to(scans, target_is_directory=True)
+    rows = medmlx.list_dicom_series(scans, recursive=True)
+    assert sorted(Path(row.get("folder", "")).name for row in rows) == ["files", "folder"]
+
+
+def test_restricted_plan_reports_an_unreadable_folder(scans: Path, tmp_path: Path) -> None:
+    """An MCP plan names a folder it cannot stage and still plans the study."""
+    _series(scans / "one", 1, "CT", "Arterial", PixelSpacing=[1, 1])
+    notes = scans / "notes"
+    notes.mkdir()
+    os.mkfifo(notes / "pipe")
+
+    async def check_server() -> None:
+        async with Client(build_server(tmp_path, restrict_paths=True)) as client:
+            report = await client.call_tool(
+                "discover_cohort", {"model_id": "sleeper", "directory": "studies"},
+            )
+            plan = tool_json(report, CohortPlan)
+            assert plan["counts"] == {"ready": 1}
+            issue, = plan["issues"]
+            assert issue.startswith("notes: ")
+
+    anyio.run(check_server)
+
+
 def test_check_run_finds_shifted_nifti(scans: Path) -> None:
     import nibabel as nib
     import numpy as np
@@ -174,7 +211,6 @@ def test_conversion_rechecks_acquisition_and_isolates_failure(
     scans: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from medmlx import outputs
-    from medmlx.payloads import DicomSeries
 
     _pair(scans, 1)
     _pair(scans, 2)
@@ -232,6 +268,61 @@ def test_nifti2_shape_spacing_and_sform_priority(tmp_path: Path) -> None:
     nib.save(second, paths["second"])
     with pytest.raises(ValueError, match=r"dimensions .*spacing"):
         check_paths(paths)
+
+
+class _SeriesPayload(TypedDict):
+    series: list[DicomSeries]
+
+
+@pytest.mark.parametrize("restrict_paths", [False, True])
+def test_recursive_dicom_listing_and_model_matching(
+    scans: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], restrict_paths: bool,
+) -> None:
+    first = scans / "p1" / "st1" / "a"
+    second = scans / "p1" / "st1" / "b"
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+    (scans / "p1" / "empty").mkdir()
+    _series(first, 1, "MR", "T1", study=1, PixelSpacing=[1, 2])
+    _series(second, 2, "MR", "T2", study=1, PixelSpacing=[1, 2])
+
+    assert medmlx.list_dicom_series(scans) == []
+    rows = medmlx.list_dicom_series(scans, recursive=True)
+    assert [row.get("folder") for row in rows] == [first.as_posix(), second.as_posix()]
+    assert [row["suggested_path"] for row in rows] == ["series-001.nii.gz", "series-002.nii.gz"]
+    # A recursive row still rechecks the acquisition before conversion.
+    medmlx.convert_dicom(second, tmp_path / "t2.nii.gz", expected_series=rows[1])
+
+    assert cli.main(["dicom-series", "studies", "--recursive", "--root", str(tmp_path)]) == 0
+    cli_payload: _SeriesPayload = json.loads(capsys.readouterr().out)
+    expected_folders = ["studies/p1/st1/a", "studies/p1/st1/b"]
+    assert [row.get("folder") for row in cli_payload["series"]] == expected_folders
+    assert [row["suggested_path"] for row in cli_payload["series"]] == [
+        "series-001.nii.gz", "series-002.nii.gz",
+    ]
+
+    async def check_server() -> None:
+        async with Client(build_server(tmp_path, restrict_paths=restrict_paths)) as client:
+            listed = await client.call_tool(
+                "list_dicom_series", {"directory": "studies", "recursive": True},
+            )
+            mcp_series = tool_json(listed, _SeriesPayload)["series"]
+            assert [row.get("folder") for row in mcp_series] == expected_folders
+            assert [row["suggested_path"] for row in mcp_series] == [
+                "series-001.nii.gz", "series-002.nii.gz",
+            ]
+
+    anyio.run(check_server)
+
+    code = cli.main(["models", "--dicom-dir", str(scans), "--format", "json"])
+    matched: ModelListPayload = json.loads(capsys.readouterr().out)
+    assert code == int(bool(matched["discovery_errors"]))
+    threshold = next(model for model in matched["models"] if model["id"] == "threshold")
+    dicom_matches = threshold.get("dicom_matches") or []
+    assert len(dicom_matches) == 1
+    assert dicom_matches[0]["candidates"] == {
+        "image_paths.t1": ["1.2.1.1"], "image_paths.t2": ["1.2.1.2"],
+    }
 
 
 def test_cohort_acquisitions_are_checked_before_initialization(

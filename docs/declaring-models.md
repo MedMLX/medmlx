@@ -45,7 +45,7 @@ is returned as `instructions`.
 | `labels` | Integer label names, such as `{"1": "spleen"}`, for output summaries. |
 | `input_requirements` | [Image combinations](#image-combinations) accepted by the runner. |
 | `example_arguments` | One runnable argument object. |
-| `estimate_peak_bytes` | Optional `module:function` for `check`. Receives keyword arguments `arguments` (bound runner arguments), `images` (ordered `EstimateImage` header records), and `device` (MLX device info). An estimator that declares `reference_peak_bytes` also receives the declaration’s measured peak converted to bytes. Return a positive integer estimate of peak MLX allocations in bytes, or `None` outside the supported domain. Use metadata only. |
+| `estimate_peak_bytes` | Optional `module:function` for `check`. Receives keyword arguments `arguments` (bound runner arguments, with path arguments resolved against the run's root), `images` (ordered `EstimateImage` header records), and `device` (MLX device info). An estimator that declares `reference_peak_bytes` also receives the declaration’s measured peak converted to bytes. Return a positive integer estimate of peak MLX allocations in bytes, or `None` outside the supported domain. Use metadata only. |
 | `peak_memory_gb` | Measured peak memory in GB; readiness reports fit without blocking runs. |
 | `cohort` | The package's `load_model`, for prepared cohorts; see [Reusing a loaded model](#reusing-a-loaded-model). |
 | `weights_from` | Map workflow weight arguments to model IDs, such as `{"detector_weights_path": "lung-nodule"}`. Setup prepares each model; resolve omitted paths with `medmlx_core.weights.weights_dir(model_id)`. |
@@ -164,7 +164,7 @@ keywords, so no runner may name a parameter `root`.
 | `output_dir` | Required. Directory for the output files, created if missing. |
 | `weights_path=None` | The model's weights folder, as published. `None` downloads the pinned folder on first use. |
 | `overwrite=False` | Replace existing outputs only when true. |
-| `precision` | `<arithmetic>-<dtype>`, where the model offers more than one mode. Arithmetic is `source` (the reference implementation's operation order), `fast` (MLX-native kernels in the same dtype) or `compensated` (error-compensated sums); dtype is `fp32`, `tf32`, `bf16` or `fp48`. A runtime with one arithmetic per dtype uses the bare dtype: `fp32`, `tf32`, `bf16`. |
+| `precision` | `<arithmetic>-<dtype>`, where the model offers more than one mode. Arithmetic is `source` (the reference implementation's operation order), `fast` (MLX-native kernels in the same dtype) or `compensated` (error-compensated sums); dtype is `fp32`, `tf32`, `fp16`, `bf16` or `fp48`. A runtime with one arithmetic per dtype uses the bare dtype: `fp32`, `tf32`, `fp16`, `bf16`. |
 | `scratch_dir=None` | Parent folder for temporary memory-mapped files. |
 | `seed` | Integer seed for stochastic models. |
 | `prompt` | Text the model reads, such as a question or a target description. |
@@ -253,7 +253,9 @@ on first use report that work under `loading` for the case. One-shot
 provider work in `medmlx_core.timing.measure_stage("loading")`, `"preprocessing"`,
 `"inference"` or `"writing"` and finish lazy inference within its measured block.
 Only measured stages appear. Repeated work accumulates. Stages on different
-threads can overlap.
+threads can overlap. `medmlx_core.weights.weights_dir` and `measure_stage` also
+forward download bytes and stage transitions to `medmlx_core.progress` when a
+supervised run or TTY CLI consumer is active.
 
 ### Testing provider outputs
 

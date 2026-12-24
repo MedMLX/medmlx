@@ -25,10 +25,16 @@ from medmlx.payloads import (
 def _declared_names(
     model_id: str | None, labels: Mapping[int, str] | None,
 ) -> tuple[Mapping[int, str] | None, OutputNamesFrom]:
-    """Names from ``model_id``'s declaration when given, otherwise ``labels`` without provenance."""
+    """Explicit ``labels`` without provenance, otherwise ``model_id``'s declared names.
+
+    Explicit names win, so the output of a model whose labels depend on its prompt
+    can be named; an unknown ``model_id`` still raises LookupError.
+    """
     if model_id is None:
         return labels, None
     declared = registry.get_model(model_id).label_names()
+    if labels is not None:
+        return labels, None
     return declared, "declaration" if declared else None
 
 
@@ -148,9 +154,9 @@ def summarize_output(
 
     For NIfTI, shape retains all axes and measurements describe the selected
     zero-based frame. The fourth axis varies fastest for higher-dimensional files.
+    Explicit ``labels`` supply names and leave ``names_from`` None; otherwise
     ``model_id`` names labels from that model's declaration and sets
-    ``names_from`` to ``declaration``; otherwise ``labels`` supplies names and
-    ``names_from`` is None. Supply ``image_path`` on a matching 3D NIfTI grid to
+    ``names_from`` to ``declaration``. Supply ``image_path`` on a matching 3D NIfTI grid to
     include per-label ROI intensity statistics, 3D bounding box, centroid,
     equivalent diameter and axial longest diameter. Relative paths resolve against
     ``root`` (the current directory by default). ``RunResult.summarize`` names
@@ -225,11 +231,11 @@ def export_dicom_seg(
 ) -> ExportedDicomSeg:
     """Export a 3D NIfTI segmentation mask as a bit-packed ``BINARY`` DICOM SEG file.
 
-    ``model_id`` names labels from that model's declaration, sets
-    ``names_from`` to ``declaration``, and defaults ``algorithm_type`` to
-    ``"AUTOMATIC"``; otherwise ``labels`` supplies names, ``names_from`` is
-    None, and ``algorithm_type`` defaults to ``"MANUAL"`` (no AI algorithm
-    identification). Pass ``algorithm_type`` explicitly (``"AUTOMATIC"``,
+    ``model_id`` names the algorithm and defaults ``algorithm_type`` to
+    ``"AUTOMATIC"``; without it ``algorithm_type`` defaults to ``"MANUAL"`` (no
+    AI algorithm identification). Explicit ``labels`` name the segments and leave
+    ``names_from`` None; otherwise ``model_id``'s declaration names them and sets
+    ``names_from`` to ``declaration``. Pass ``algorithm_type`` explicitly (``"AUTOMATIC"``,
     ``"SEMIAUTOMATIC"``, or ``"MANUAL"``) to override. ``RunResult`` and
     ``CaseResult`` ``export_dicom_seg`` methods name labels from run outputs.
     The NIfTI mask must align physically with the source DICOM series without

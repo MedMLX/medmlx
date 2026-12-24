@@ -6,14 +6,17 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import cast
+from types import TracebackType
+from typing import TYPE_CHECKING, Self, cast
 
 from medmlx_core.files import publish, publish_new_files
 from medmlx_core.outputs import Artifact, OutputLabel, artifact, validate_outputs
@@ -21,10 +24,23 @@ from medmlx_core.timing import measure_stage
 
 from medmlx import dicom_seg, inputs, outputs, provenance, registry
 from medmlx._worker_memory import run_provider
-from medmlx.payloads import DicomSeries, ImageCheck, ImageGrid, JsonValue, OutputNamesFrom
+from medmlx.payloads import (
+    ConvertedSeries,
+    DicomSeries,
+    ImageCheck,
+    ImageGrid,
+    JsonValue,
+    OutputNamesFrom,
+)
+
+if TYPE_CHECKING:
+    import nibabel
 
 type SeriesUid = str | dict[str, str] | None
 type SeriesUidInput = str | Mapping[str, str] | None
+type _FileStamp = tuple[str, int, int, int, int, int]
+type _FolderStamp = tuple[tuple[int, int], tuple[_FileStamp, ...]]
+type _ConversionKey = tuple[Path, str | None, _FolderStamp]
 
 IMAGE_INPUT_KEYS = frozenset({
     "image_path",
@@ -60,6 +76,131 @@ class _ConvertedInput:
     dicom_dir: Path
     nifti_path: Path
     series_uid: str
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedConversion:
+    directory: Path
+    nifti_path: Path
+    info: ConvertedSeries
+
+
+def _folder_stamp(folder: Path) -> _FolderStamp:
+    """Fingerprint a DICOM folder and every file conversion may read, hidden ones included."""
+    folder_stat = folder.stat()
+    files: list[_FileStamp] = []
+    with os.scandir(folder) as listing:
+        for entry in listing:
+            if entry.is_dir(follow_symlinks=False):
+                continue
+            details = entry.stat(follow_symlinks=True)
+            files.append((
+                entry.name,
+                details.st_mode,
+                details.st_ino,
+                details.st_size,
+                details.st_mtime_ns,
+                details.st_ctime_ns,
+            ))
+    files.sort()
+    return (folder_stat.st_dev, folder_stat.st_ino), tuple(files)
+
+
+class DicomConversions:
+    """Session-lifetime cache of converted DICOM series with stable NIfTI paths.
+
+    Reusing the same path and file identity lets resident models keep encoded
+    inputs and KV prefixes across steps on an unchanged DICOM folder.
+    """
+
+    def __init__(self) -> None:
+        self._scratch: TemporaryDirectory[str] | None = None
+        self._entries: dict[_ConversionKey, _CachedConversion] = {}
+        self._next_id = 0
+        self._closed = False
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc_val, exc_tb
+        self.close()
+
+    def _root(self) -> Path:
+        if self._closed:
+            raise RuntimeError("DicomConversions is closed")
+        if self._scratch is None:
+            self._scratch = TemporaryDirectory(
+                prefix="medmlx-dicom-in-", dir=_scratch_parent(),
+            )
+        return Path(self._scratch.name)
+
+    def _evict_unused(self, keep: set[_ConversionKey]) -> None:
+        stale = [key for key in self._entries if key not in keep]
+        for key in stale:
+            entry = self._entries.pop(key)
+            if entry.directory.exists():
+                shutil.rmtree(entry.directory)
+
+    def convert_step(
+        self, requests: Sequence[tuple[_DirectorySlot, str | None]],
+        rows: Mapping[_DirectorySlot, DicomSeries],
+    ) -> list[tuple[Path, ConvertedSeries]]:
+        """Reuse unchanged series, checking the chosen headers again on each cache miss."""
+        planned: dict[_DirectorySlot, _ConversionKey] = {}
+        for slot, uid in requests:
+            if slot in rows:
+                uid = rows[slot]["series_uid"]
+            planned[slot] = (slot.folder, uid, _folder_stamp(slot.folder))
+        self._evict_unused(set(planned.values()))
+        results: list[tuple[Path, ConvertedSeries]] = []
+        for slot, key in planned.items():
+            cached = self._entries.get(key)
+            if cached is None:
+                cached = self._convert_and_store(key, rows.get(slot))
+            results.append((cached.nifti_path, cached.info))
+        return results
+
+    def _convert_and_store(
+        self, key: _ConversionKey, expected: DicomSeries | None,
+    ) -> _CachedConversion:
+        folder, series_uid, _ = key
+        slot_dir = self._root() / f"in-{self._next_id}"
+        self._next_id += 1
+        slot_dir.mkdir()
+        succeeded = False
+        try:
+            nifti_path = slot_dir / f"{_nifti_stem(folder)}.nii.gz"
+            info = outputs.convert_dicom(
+                folder, nifti_path, series_uid=series_uid, expected_series=expected,
+            )
+            if _folder_stamp(folder) != key[2]:
+                raise ValueError(f"DICOM folder changed during conversion; run it again: {folder}")
+            entry = _CachedConversion(
+                directory=slot_dir,
+                nifti_path=nifti_path.resolve(),
+                info=info,
+            )
+            self._entries[key] = entry
+            succeeded = True
+            return entry
+        finally:
+            if not succeeded and slot_dir.exists():
+                shutil.rmtree(slot_dir)
+
+    def close(self) -> None:
+        """Remove all cached conversions and the session scratch directory."""
+        self._closed = True
+        self._entries.clear()
+        scratch = self._scratch
+        self._scratch = None
+        if scratch is not None:
+            scratch.cleanup()
 
 
 def active_dicom_source(path: str | Path | None) -> Path | None:
@@ -356,34 +497,21 @@ def _is_segmentation_model(model_id: str) -> bool:
         return False
 
 
-def _is_3d_nifti(path: Path) -> bool:
-    """Return True when ``path`` is a readable 3D NIfTI volume (excluding 2D/4D+ masks)."""
+def _load_nifti(path: Path) -> nibabel.Nifti1Image | None:
+    """Return the NIfTI-1 image at ``path`` (any dimensionality), or None for another format.
+
+    Raises:
+        ValueError: The file is not a recognized NIfTI or is truncated or corrupt.
+    """
+    import nibabel as nib
+    from nibabel.filebasedimages import ImageFileError
+
     try:
-        import nibabel as nib
-
-        image = nib.load(path)
-    except Exception:
-        return False
-    return isinstance(image, nib.Nifti1Image) and len(image.shape) == 3
-
-
-def _matches_nifti_grid(mask_file: Path, source_nifti: Path) -> bool:
-    """Return True when two 3D NIfTI volumes share shape and physical affine."""
-    try:
-        import nibabel as nib
-        import numpy as np
-
-        mask_img = nib.load(mask_file)
-        src_img = nib.load(source_nifti)
-    except Exception:
-        return False
-    if not isinstance(mask_img, nib.Nifti1Image) or not isinstance(src_img, nib.Nifti1Image):
-        return False
-    if len(mask_img.shape) != 3 or mask_img.shape != src_img.shape:
-        return False
-    if mask_img.affine is None or src_img.affine is None:
-        return False
-    return bool(np.allclose(mask_img.affine, src_img.affine, atol=1e-3, rtol=1e-5))
+        with outputs.readable_nifti(f"{path.name} is unreadable"):
+            image = nib.load(path)
+    except ImageFileError as error:
+        raise ValueError(f"{path.name} is not a NIfTI image") from error
+    return image if isinstance(image, nib.Nifti1Image) else None
 
 
 def _scratch_parent() -> Path | None:
@@ -406,8 +534,8 @@ def _export_run_segs(
     """Export ``seg.dcm`` transactionally beside each 3D NIfTI mask from a DICOM input."""
     try:
         paths, artifacts = validate_outputs(cast(Mapping[str, object], result))
-    except ValueError:
-        return result
+    except ValueError as error:
+        return _with_skip_note(result, f"result outputs are invalid: {error}")
 
     candidates: list[tuple[str, str, Artifact | None]] = [
         (role, paths[role], entry)
@@ -423,25 +551,37 @@ def _export_run_segs(
         candidates.append(("mask", paths["mask"], None))
 
     nifti_masks: list[tuple[str, str, Path, Path, Artifact | None]] = []
+    unusable_reasons: dict[str, str] = {}
     for role, raw_path, entry in candidates:
         raw_obj = Path(raw_path).expanduser()
         if raw_obj.is_symlink():
             continue
         mask_parent = raw_obj.parent.resolve()
         mask_file = mask_parent / raw_obj.name
-        if (
-            mask_file.name.lower().endswith(_NIFTI_SUFFIXES)
-            and mask_file.is_file()
-            and _is_3d_nifti(mask_file)
-        ):
-            nifti_masks.append((role, raw_path, mask_parent, mask_file, entry))
+        if not (mask_file.name.lower().endswith(_NIFTI_SUFFIXES) and mask_file.is_file()):
+            continue
+        try:
+            image = _load_nifti(mask_file)
+        except ValueError as error:
+            unusable_reasons[role] = str(error)
+            continue
+        if image is None:
+            continue
+        if len(image.shape) != 3:
+            unusable_reasons[role] = (
+                f"{role} is a {len(image.shape)}D NIfTI; DICOM SEG export needs a 3D mask"
+            )
+            continue
+        nifti_masks.append((role, raw_path, mask_parent, mask_file, entry))
 
     if not nifti_masks:
+        if unusable_reasons:
+            return _with_skip_note(result, unusable_reasons)
         return result
 
     updated_outputs = dict(paths)
     updated_artifacts: dict[str, Artifact] = dict(artifacts)
-    skipped_reasons: dict[str, str] = {}
+    skipped_reasons: dict[str, str] = dict(unusable_reasons)
     stale_targets: list[Path] = []
     staged_exports: list[tuple[Path, Path, str, str, Artifact]] = []
     used_targets: set[Path] = set()
@@ -470,15 +610,6 @@ def _export_run_segs(
 
                 seg_target = mask_parent / seg_name
                 if seg_target in used_targets:
-                    continue
-                if (
-                    entry is not None
-                    and entry.get("grid_of") is None
-                    and not _matches_nifti_grid(mask_file, source.nifti_path)
-                ):
-                    skipped_reasons[seg_role] = f"{role} is not on the source DICOM image grid"
-                    if overwrite and seg_target.exists() and not seg_target.is_symlink():
-                        stale_targets.append(seg_target)
                     continue
                 if seg_target.is_symlink():
                     raise FileExistsError(seg_target)
@@ -512,7 +643,9 @@ def _export_run_segs(
                         artifact_kind=artifact_kind,
                         algorithm_name=producer,
                     )
-                except dicom_seg.EmptyMaskError as error:
+                except ValueError as error:
+                    # EmptyMaskError and source-series or grid mismatches: the model run has
+                    # finished, so record why no SEG was written instead of losing the result.
                     skipped_reasons[seg_role] = str(error)
                     if overwrite and seg_target.exists() and not seg_target.is_symlink():
                         stale_targets.append(seg_target)
@@ -565,16 +698,25 @@ def _export_run_segs(
         updated["outputs"] = cast(JsonValue, updated_outputs)
         updated["artifacts"] = cast(JsonValue, updated_artifacts)
     if skipped_reasons:
-        raw_details = updated.get("details")
-        note: JsonValue = (
-            next(iter(skipped_reasons.values()))
-            if len(skipped_reasons) == 1
-            else cast(JsonValue, skipped_reasons)
-        )
-        if raw_details is None:
-            updated["details"] = {"dicom_seg_skipped": note}
-        elif isinstance(raw_details, dict):
-            updated["details"] = {**raw_details, "dicom_seg_skipped": note}
+        return _with_skip_note(updated, skipped_reasons)
+    return updated
+
+
+def _with_skip_note(
+    result: dict[str, JsonValue], reasons: str | Mapping[str, str],
+) -> dict[str, JsonValue]:
+    """Return ``result`` with ``details["dicom_seg_skipped"]`` recording why no SEG was written."""
+    note: JsonValue = (
+        reasons
+        if isinstance(reasons, str)
+        else next(iter(reasons.values())) if len(reasons) == 1 else dict(reasons)
+    )
+    updated = dict(result)
+    raw_details = updated.get("details")
+    if raw_details is None:
+        updated["details"] = {"dicom_seg_skipped": note}
+    elif isinstance(raw_details, dict):
+        updated["details"] = {**raw_details, "dicom_seg_skipped": note}
     return updated
 
 
@@ -648,6 +790,7 @@ def run_with_dicom(
     *,
     model_id: str,
     series_uid: SeriesUid = None,
+    conversions: DicomConversions | None = None,
     preparation: Mapping[str, JsonValue] | None = None,
 ) -> object:
     """Convert any DICOM directory image inputs, invoke ``runner``, and export DICOM SEG."""
@@ -668,26 +811,17 @@ def run_with_dicom(
         call_arguments.update(mode)
     source_map: dict[Path, _ConvertedInput] = {}
 
-    with TemporaryDirectory(prefix="medmlx-dicom-in-", dir=_scratch_parent()) as scratch:
-        scratch_root = Path(scratch)
+    # A one-shot run owns its conversions and removes them on return.
+    with DicomConversions() if conversions is None else nullcontext(conversions) as cache:
         with measure_stage("preprocessing"):
-            for idx, (slot, slot_uid) in enumerate(selected):
-                slot_dir = scratch_root / f"in-{idx}"
-                slot_dir.mkdir()
-                nifti_path = slot_dir / f"{_nifti_stem(slot.folder)}.nii.gz"
-                expected = rows.get(slot)
-                info = outputs.convert_dicom(
-                    slot.folder, nifti_path,
-                    series_uid=expected["series_uid"] if expected else slot_uid,
-                    expected_series=expected,
-                )
+            step_results = cache.convert_step(selected, rows)
+            for (slot, _), (nifti_path, info) in zip(selected, step_results, strict=True):
                 _replace_slot(call_arguments, slot, nifti_path)
-                resolved = nifti_path.resolve()
-                source_map[resolved] = _ConvertedInput(
+                source_map[nifti_path] = _ConvertedInput(
                     param=slot.param,
                     uid_keys=slot.uid_keys,
                     dicom_dir=slot.folder,
-                    nifti_path=resolved,
+                    nifti_path=nifti_path,
                     series_uid=info["series_uid"],
                 )
 
@@ -746,7 +880,7 @@ def _inspect_inputs(
     *, spec: registry.ModelSpec | None, supplied: Mapping[str, object], same_grid: bool = False,
 ) -> tuple[list[ImageCheck], list[str], dict[_DirectorySlot, DicomSeries], dict[str, JsonValue]]:
     """Inspect only selected series, then check their roles and physical grids together."""
-    from medmlx.dicom_inputs import inspect_series, require_same_patient
+    from medmlx.dicom_inputs import inspect_series, require_same_patient, series_grid
 
     checks: list[ImageCheck] = []
     reasons: list[str] = []
@@ -763,11 +897,19 @@ def _inspect_inputs(
         checks.append(entry)
         try:
             uid, files, info, ordered = outputs.select_dicom_series(slot.folder, slot_uid)
-            row = inspect_series(info, files, ordered.index(uid) + 1, patient_ids=patient_ids)
-            rows[slot] = row
-            if "grid_error" in row:
-                raise ValueError(row["grid_error"])
-            grid = row.get("grid")
+            if spec and spec.input_requirements:
+                row = inspect_series(
+                    info, files, ordered.index(uid) + 1, patient_ids=patient_ids,
+                )
+                rows[slot] = row
+                if "grid_error" in row and len(files) != 1:
+                    raise ValueError(row["grid_error"])
+                grid = series_grid(files) if len(files) == 1 else row.get("grid")
+            else:
+                grid = series_grid(files)
+                if grid is None:
+                    checks.pop()
+                    continue
             if grid is not None:
                 grids[key] = _lps_grid_to_ras(grid)
                 entry["shape"] = list(grid["shape"])

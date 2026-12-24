@@ -1,5 +1,14 @@
 # medmlx-core release notes
 
+## 0.3.11
+
+Reports download and stage progress to supervising programs and pins the interactive SAM 3 weights.
+
+### Highlights
+- **Progress events.** `medmlx_core.progress` forwards download bytes and stage changes from `weights_dir` and `measure_stage` to a file. It does nothing unless a program asks for it.
+- **Interactive SAM 3 weights.** `sam3-interactive` now downloads on first use.
+
+
 ## 0.3.10
 
 Runs larger scans by basing size limits on the Mac's memory, and works with Hugging Face Hub 2.

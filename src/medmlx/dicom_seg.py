@@ -1079,20 +1079,18 @@ def export_dicom_seg(
         raise ImportError("highdicom is required; install medmlx[dicom]") from error
     try:
         import numpy as np
-        from nibabel.spatialimages import HeaderDataError
         from pydicom.uid import generate_uid
     except ImportError as error:
         raise ImportError("pydicom and nibabel are required; install medmlx[dicom]") from error
 
     from medmlx.grids import header_grid
+    from medmlx.outputs import readable_nifti
 
     stack = _load_source_stack(folder, series_uid)
-    try:
+    with readable_nifti("Unreadable NIfTI mask"):
         mask_image = outputs.open_nifti(mask_file)
         grid = header_grid(mask_image.header)
         mask_data = np.asanyarray(mask_image.dataobj)
-    except (HeaderDataError, EOFError, KeyError) as error:
-        raise ValueError(f"Unreadable NIfTI mask: {error}") from error
 
     mask_affine_mm = np.asarray(grid["affine_mm"], dtype=np.float64)
     counts = outputs.label_counts(mask_data)
@@ -1191,14 +1189,11 @@ def export_dicom_seg(
     )
     segmentation.SeriesDescription = resolved_description
 
-    anchor = target.parent
-    while not anchor.exists():
-        anchor = anchor.parent
-    with TemporaryDirectory(prefix=".medmlx-seg-", dir=anchor) as staging:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".medmlx-seg-", dir=target.parent) as staging:
         temporary = Path(staging) / target.name
         segmentation.save_as(temporary, enforce_file_format=True)
         outputs.check_output_bytes("Exported DICOM SEG", temporary.stat().st_size)
-        target.parent.mkdir(parents=True, exist_ok=True)
         publish_new(temporary, target)
 
     return {

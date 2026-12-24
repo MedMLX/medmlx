@@ -35,14 +35,23 @@ def _file_state(path: Path) -> list[JsonValue]:
     return [info.st_size, info.st_mtime_ns]
 
 
+def _finder_metadata(path: Path) -> bool:
+    """Detect Finder's ``.DS_Store`` and the ``._*`` AppleDouble files of non-Mac volumes."""
+    return path.name == ".DS_Store" or path.name.startswith("._")
+
+
 def _state(path: Path) -> JsonValue:
-    """Record file metadata without rereading volumes or model weights on resume."""
+    """Record file metadata without rereading volumes or model weights on resume.
+
+    Folder states leave out ``.DS_Store`` and ``._*`` AppleDouble files, so
+    opening a DICOM or weights folder in Finder does not block a resume.
+    """
     if path.is_file():
         return _file_state(path)
     if path.is_dir():
         return {
             str(child.relative_to(path)): _file_state(child)
-            for child in path.rglob("*") if child.is_file()
+            for child in path.rglob("*") if child.is_file() and not _finder_metadata(child)
         }
     return None
 
@@ -223,7 +232,10 @@ class Checkpoints:
                 raise ValueError(f"Invalid cohort manifest in {directory}")
             self.run_id = run_id
         else:
-            if directory.exists() and any(directory.iterdir()):
+            if directory.exists() and any(
+                not _finder_metadata(child) or child.is_symlink() or not child.is_file()
+                for child in directory.iterdir()
+            ):
                 raise ValueError("Use an empty checkpoint directory or resume the saved cohort")
             self.run_id = uuid4().hex
 

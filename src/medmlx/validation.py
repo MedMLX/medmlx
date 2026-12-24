@@ -7,6 +7,7 @@ import inspect
 import math
 import os
 import struct
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import cast
@@ -24,6 +25,7 @@ from medmlx.payloads import (
     ModelReadiness,
     PathCheck,
     ReadinessPayload,
+    ReadinessSummary,
     RunCheck,
     WeightsCheck,
 )
@@ -66,31 +68,66 @@ def _install_check(
     }
 
 
-def model_readiness(model_ids: Sequence[str] | None = None) -> ReadinessPayload:
+def model_readiness(
+    model_ids: Sequence[str] | None = None,
+    *,
+    limit: int | None = None,
+    offset: int = 0,
+    only_unready: bool = False,
+) -> ReadinessPayload:
     """Check that models are installed and that MLX can use Metal, without running them.
 
     ``runtime_ready`` combines the provider's ``readiness`` (or, without one, an
     import of its runner) with the Metal probe. ``weights`` says where a run
     without ``weights_path`` would get its weights and ``memory`` whether a run
-    would be admitted now. Use ``check_run`` to check one run's arguments.
-
-    Args:
-        model_ids: Models to check; all discovered models when omitted or empty.
+    would be admitted now. ``summary`` counts every checked model; ``limit`` and
+    ``offset`` page through ``models`` (all rows by default) and ``only_unready``
+    keeps models whose runtime is not ready.
 
     Raises:
         LookupError: A requested id is not discovered.
+        ValueError: ``limit`` or ``offset`` is out of bounds.
     """
+    if offset < 0:
+        raise ValueError("offset must be non-negative")
+    if limit is not None and limit < 1:
+        raise ValueError("limit must be at least 1")
     discovery = registry.discover()
     if model_ids:
         specs = [discovery.get_model(model_id) for model_id in model_ids]
     else:
         specs = sorted(discovery.models.values(), key=lambda item: item.id)
     mlx = runtime_info()["mlx"]
-    rows: list[ModelReadiness] = []
+    checked: list[ModelReadiness] = []
     if specs:
         snapshot = memory.ReadinessMemory()
-        rows = [_install_check(spec, mlx, snapshot) for spec in specs]
-    return {"mlx_usable": mlx["usable"], "models": rows}
+        checked = [_install_check(spec, mlx, snapshot) for spec in specs]
+    summary: ReadinessSummary = {
+        "total_models": len(checked),
+        "runtime_ready_count": sum(1 for row in checked if row["runtime_ready"]),
+        "runtime_not_ready_count": sum(1 for row in checked if not row["runtime_ready"]),
+        "weights_cached_count": sum(1 for row in checked if row["weights"]["source"] == "cache"),
+        "weights_download_count": sum(
+            1 for row in checked if row["weights"]["source"] == "download"
+        ),
+        "weights_manual_count": sum(1 for row in checked if row["weights"]["source"] == "manual"),
+        "not_ready_ids": [row["id"] for row in checked if not row["runtime_ready"]],
+        "manual_weights_ids": [
+            row["id"] for row in checked if row["weights"]["source"] == "manual"
+        ],
+    }
+    filtered = [row for row in checked if not row["runtime_ready"]] if only_unready else checked
+    total_count = len(filtered)
+    page = filtered[offset:] if limit is None else filtered[offset : offset + limit]
+    has_more = offset + len(page) < total_count
+    return {
+        "mlx_usable": mlx["usable"],
+        "models": page,
+        "total_count": total_count,
+        "offset": offset,
+        "has_more": has_more,
+        "summary": summary,
+    }
 
 
 def check_run(
@@ -144,9 +181,10 @@ def check_run_arguments(
     download first. A true ``run_ready`` does not prove that the weights and
     images are compatible.
 
-    Input/weight parameters ending in ``_path``, ``_paths``, ``_dir``, ``_dirs``,
-    ``_directory`` or ``_directories`` are checked for existence; output parameters
-    are excluded. NIfTI inputs
+    Supplied input/weight arguments named ``mask`` or ``checkpoint``, or ending in
+    ``_path``, ``_paths``, ``_dir``, ``_dirs``, ``_directory``, ``_directories``,
+    ``_file`` or ``_files``, are checked for existence; output parameters and
+    provider defaults are excluded. NIfTI inputs
     (``.nii``, ``.nii.gz``) have their headers read. Named channels declared
     on a shared grid must have matching shapes and affines. A name the runner lacks,
     ``root`` included, sets ``arguments_valid=False`` instead of raising.
@@ -189,7 +227,8 @@ def check_run_arguments(
                 reasons.append(f"{spec.id}: {child['reason']}")
             check["memory"] = child["memory"]
         values = plan.effective
-        check["path_checks"] = _check_paths(values, directory)
+        supplied: dict[str, object] = dict(plan.arguments)
+        check["path_checks"] = _check_paths(supplied, directory)
         check["weights"] = weights_check(spec, values, directory)
         check["image_checks"] = _check_images(
             check["path_checks"], measurement=model_id == "measure",
@@ -222,7 +261,14 @@ def check_run_arguments(
                  "spacing_mm": image.get("spacing_mm")}
                 for image in check["image_checks"] if image["shape"] is not None
             ]
-            predicted = estimate_peak_bytes(spec, values, images, mlx.get("device_info", {}))
+            # Estimators read paths such as weights_path from the run's root.
+            located = {
+                key: directory / Path(value).expanduser()
+                if is_path_key(key) and isinstance(value, str | Path) and str(value).strip()
+                else value
+                for key, value in values.items()
+            }
+            predicted = estimate_peak_bytes(spec, located, images, mlx.get("device_info", {}))
             if predicted is not None:
                 snapshot.apply_estimate(check["memory"], predicted)
             elif images and check["memory"]["fits"] is True:
@@ -460,7 +506,7 @@ def _check_images(paths: list[PathCheck], *, measurement: bool = False) -> list[
             shape, spacing = _nifti_dimensions(item["path"])
             if len(shape) == 3 or (len(shape) == 4 and shape[3] == 1):
                 _admit_volume(item["path"], item["parameter"])
-        except (OSError, ValueError, EOFError, struct.error) as error:
+        except (OSError, ValueError, EOFError, struct.error, zlib.error) as error:
             checks.append({"parameter": item["parameter"], "path": item["path"],
                            "shape": None, "valid": False, "reason": str(error)})
             continue

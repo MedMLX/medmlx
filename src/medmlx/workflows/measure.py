@@ -199,6 +199,21 @@ def _resolve_segmentation_call(
             raise ValueError(f"{target_model_id} does not support the mode argument")
         call_args["mode"] = mode
 
+    # The organs network predicts every structure these presets measure, so skip
+    # TotalSegmentator's other four. In a full run those networks can relabel organ
+    # voxels when the parts are merged, so volumes can differ slightly from it.
+    if (
+        target_model_id == "totalsegmentator"
+        and explicit_model_id is None
+        and classes is None
+        and preset in ("liver", "spleen", "kidneys")
+        and mode in (None, "standard")
+        and "model_part" in params
+        and "model_part" not in call_args
+        and "roi_subset" not in call_args
+    ):
+        call_args["model_part"] = "organs"
+
     try:
         if preparation is not None:
             return registry.bind_prepared(spec, preparation, call_args)

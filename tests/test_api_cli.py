@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import huggingface_hub
+import nibabel as nib
+import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -18,6 +20,7 @@ from tqdm.auto import tqdm
 import medmlx
 from medmlx import api, cli, registry
 from medmlx.cli import read_arguments
+from medmlx.jobs import Jobs
 from medmlx.payloads import JsonValue
 from tests.conftest import add_distribution
 
@@ -173,7 +176,7 @@ def test_setup_cli_emits_only_progress_json_on_stderr(
             "complete": True, "models": [{
                 "model_id": "threshold", "arguments": arguments,
                 "source_url": "https://huggingface.co/MedMLX/threshold", "revision": "a" * 40,
-            }], "errors": [], "discovery_errors": [],
+            }], "manual": [], "errors": [], "discovery_errors": [],
         }
     else:
         assert json.loads(captured.out) == arguments
@@ -272,12 +275,9 @@ def test_cli_memory_cohort_summarize_preview_and_dicom(
     _ = capsys.readouterr()
 
 
-def test_cli_formats_table_compact_json_and_siam_checkpoint(
+def test_cli_formats_table_compact_and_json_when_piped(
     model_site: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    siam = medmlx.list_checkpoints("siam")["checkpoints"]
-    assert len(siam) == 1 and siam[0]["id"] == "siam-hf" and siam[0]["model_id"] == "siam"
-
     for command in (
         ["models", "--family", "segment"],
         ["packages"],
@@ -305,9 +305,21 @@ def test_cli_formats_table_compact_json_and_siam_checkpoint(
     assert tty_out.startswith("Memory:")
 
 
-def test_cli_model_table_species_and_tier_filters(
-    model_site: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+def test_cli_window_negative_range_and_tty_models_curation(
+    model_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Negative CT HU range with space-separated --window -150,250.
+    scan = np.linspace(-1000.0, 400.0, 64, dtype=np.float32).reshape((4, 4, 4))
+    nib.save(nib.Nifti1Image(scan, np.eye(4)), tmp_path / "ct.nii.gz")
+    out_png = tmp_path / "win.png"
+    assert cli.main([
+        "preview", "ct.nii.gz", "--output", str(out_png), "--window", "-150,250",
+        "--root", str(tmp_path),
+    ]) == 0
+    _ = capsys.readouterr()
+    assert out_png.read_bytes().startswith(b"\x89PNG")
+
     # Tier is an explicit filter. The default table only hides non-human models.
     with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
         stream.write("""
@@ -346,6 +358,59 @@ MOUSE_SEG = {
         json_models = json.loads(capsys.readouterr().out)
         assert {"threshold", "sleeper"} <= {row["id"] for row in json_models["models"]}
 
+    # TTY table/compact formatting for describe, check, and summarize.
+    cli.main(["describe", "threshold", "--format", "table"])
+    assert "ARGUMENT" in capsys.readouterr().out
+    cli.main(["summarize", "ct.nii.gz", "--root", str(tmp_path), "--format", "table"])
+    assert "Value range:" in capsys.readouterr().out
+    cli.main([
+        "check", "threshold", "image_path=missing.json", "output_path=out.json",
+        "--root", str(tmp_path), "--format", "table",
+    ])
+    assert "BLOCKED" in capsys.readouterr().out
+
+
+def test_run_streams_stage_progress(model_site: Path, tmp_path: Path) -> None:
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+from medmlx_core.timing import measure_stage
+
+def run(image_path, output_path):
+    with measure_stage("inference"):
+        return {}
+""")
+    (tmp_path / "in.json").write_text("[0.5]")
+    arguments: dict[str, JsonValue] = {"image_path": "in.json", "output_path": "out.json"}
+    with api.start_run("threshold", arguments, root=tmp_path) as model_run:
+        assert "inference" in [event.get("stage") for event in model_run.progress()]
+
+
+def test_explicit_label_names_win_over_a_declaration(model_site: Path, tmp_path: Path) -> None:
+    mask_path = tmp_path / "mask.nii.gz"
+    nib.save(nib.Nifti1Image(np.ones((2, 2, 2), dtype=np.uint8), np.eye(4)), mask_path)
+    named = api.summarize_output(mask_path, model_id="threshold", labels={1: "liver"})
+    assert (named["names_from"], named["labels"][0]["name"]) == (None, "liver")
+
+
+def test_check_ignores_provider_default_paths(model_site: Path, tmp_path: Path) -> None:
+    """A provider default naming a file inside its model folder is not a root input path."""
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+def run(image_path, output_path, *, checkpoint="model.safetensors"):
+    return {}
+""")
+    (tmp_path / "in.json").write_text("[0.5]")
+    check = api.check_run("threshold", image_path="in.json", output_path="out.json", root=tmp_path)
+    assert [row["parameter"] for row in check["path_checks"]] == ["image_path"]
+
+
+def test_readiness_cli_pages(model_site: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["readiness", "--limit", "1", "--offset", "1"]) == 0
+    page = json.loads(capsys.readouterr().out)
+    assert len(page["models"]) == 1 and page["offset"] == 1
+    assert cli.main(["readiness"]) == 0
+    full_page = json.loads(capsys.readouterr().out)
+    assert len(full_page["models"]) == full_page["total_count"] > 1
 
 
 def test_recommendations_match_modalities_and_species(
@@ -460,8 +525,8 @@ MRI_LIVER = {
     assert "human-liver" in human_only and "mouse-liver" not in human_only
 
 
-def test_cli_formats_preserve_query_ranking_and_declared_tiers(
-    model_site: Path, capsys: pytest.CaptureFixture[str],
+def test_cli_text_formats_keep_ranking_every_row_and_setup_failures(
+    model_site: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
         stream.write("""
@@ -493,3 +558,90 @@ BENCH = dict(TITLE_MATCH, id="bb-zebrafin", tier="benchmark", superseded_by="zz-
     assert recs["bb-zebrafin"].get("superseded_by") == "zz-zebrafin"
     cli.main(["models", "--format", "compact"])
     assert "bb-zebrafin" in {line.split("\t")[0] for line in capsys.readouterr().out.splitlines()}
+
+    # Text formats name manual models and discovery failures, not only JSON.
+    manual = registry.ModelSpec(
+        id="manual-model", label="Manual", task="segmentation", run="fakemlx:run",
+        readiness=None, summary=None, package=None, version=None,
+        entry_point="manual-model = fakemlx:MANUAL", setup_supported=False,
+    )
+    discovery = registry.Discovery(
+        {manual.id: manual}, [{"entry_point": "bad = broken:MODEL", "error": "ImportError: x"}],
+    )
+    monkeypatch.setattr(registry, "discover", lambda: discovery)
+    for mode in ("table", "compact"):
+        assert cli.main(["setup", "--all", "--format", mode]) == 1
+        out = capsys.readouterr().out
+        assert "manual-model" in out and "supplied by hand" in out
+        assert "bad = broken:MODEL" in out and "ImportError: x" in out
+
+    class _FakeRun:
+        def __enter__(self) -> _FakeRun:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+        def progress(self) -> list[dict[str, object]]:
+            return []
+
+        def wait(self) -> SimpleNamespace:
+            return SimpleNamespace(job={
+                "model_id": "manual-model", "state": "completed", "job_id": "j1",
+                "outputs_error": "missing mask\nmissing\tmetrics",
+            })
+
+    def _fake_start_run(*_args: object, **_kwargs: object) -> _FakeRun:
+        return _FakeRun()
+
+    monkeypatch.setattr(api, "start_run", _fake_start_run)
+    assert cli.main(["run", "manual-model", "--format", "compact"]) == 0
+    assert capsys.readouterr().out == (
+        "manual-model\tcompleted\tj1\toutputs_error=missing mask missing metrics\n"
+    )
+
+
+def test_cohort_job_id_names_labels_from_case_artifacts(
+    model_site: Path, tmp_path: Path,
+) -> None:
+    """A summary addressed by a cohort's job_id takes label names from the case artifact."""
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+class _MaskCohort:
+    def run(self, *, image_path, output_path):
+        import nibabel as nib
+        import numpy as np
+        mask = np.zeros((4, 4, 4), dtype=np.uint8)
+        mask[1:3, 1:3, 1:3] = 1
+        nib.save(nib.Nifti1Image(mask, np.eye(4)), output_path)
+        return {
+            "outputs": {"mask": output_path},
+            "artifacts": {"mask": {
+                "kind": "label_map", "coordinate_space": "image_voxel",
+                "labels": [{"value": 1, "name": "liver"}],
+            }},
+        }
+
+    def close(self):
+        pass
+
+def load_model():
+    return _MaskCohort()
+
+THRESHOLD["cohort"] = "fakemlx:load_model"
+""")
+    registry.clear_cache()
+    (tmp_path / "in.json").write_text("[0.5]")
+    jobs = Jobs(tmp_path)
+    try:
+        job = api.start_cohort_job(
+            jobs, "threshold", {}, [{"image_path": "in.json", "output_path": "case0.nii.gz"}],
+        )
+        assert jobs.get(job["job_id"], wait_seconds=None).state == "completed"
+        summary = api.summarize_job_output(
+            jobs, "./case0.nii.gz", job_id=job["job_id"], model_id=None,
+        )
+    finally:
+        jobs.close()
+    assert summary["names_from"] == "outputs"
+    assert [row["name"] for row in summary["labels"]] == ["liver"]

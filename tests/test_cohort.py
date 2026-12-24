@@ -14,6 +14,7 @@ import pytest
 
 import medmlx
 from medmlx import cli, memory
+from medmlx.cohort_files import input_state
 from medmlx.payloads import JsonValue
 
 _PROVIDER = '''
@@ -348,6 +349,9 @@ def test_resume_checks_configuration_and_file_changes(
             checkpoint_dir="saved", resume=resume,
         ).wait(timeout=10)
 
+    # Opening the new checkpoint folder in Finder leaves only its metadata there.
+    (tmp_path / "saved").mkdir()
+    (tmp_path / "saved" / ".DS_Store").write_bytes(b"Bud1")
     assert run(False).cases[0].ok
     with pytest.raises(medmlx.ModelRunError, match="empty checkpoint"):
         run(False)
@@ -371,6 +375,39 @@ def test_resume_checks_configuration_and_file_changes(
     with pytest.raises(medmlx.ModelRunError, match="mismatch in weights"):
         run(True)
     assert output.read_text() == "changed"
+
+
+def test_folder_inputs_ignore_finder_metadata_on_resume(tmp_path: Path) -> None:
+    """A DICOM folder opened in Finder or copied to exFAT still matches its saved state."""
+    series = tmp_path / "series"
+    series.mkdir()
+    (series / "IM0001.dcm").write_bytes(b"slice")
+    case: dict[str, JsonValue] = {"image_path": str(series)}
+    saved = input_state(case)
+    (series / ".DS_Store").write_bytes(b"Bud1")
+    (series / "._IM0001.dcm").write_bytes(b"AppleDouble")
+    assert input_state(case) == saved
+    (series / "IM0002.dcm").write_bytes(b"slice")
+    assert input_state(case) != saved
+
+
+def test_checkpoint_refuses_finder_named_subdirectory(
+    prepared: dict[str, JsonValue], tmp_path: Path,
+) -> None:
+    sub = tmp_path / "saved" / "._sub"
+    sub.mkdir(parents=True)
+    (sub / "data.txt").write_text("keep")
+    with pytest.raises(medmlx.ModelRunError, match="empty checkpoint"):
+        medmlx.start_cohort(
+            "threshold",
+            root=tmp_path,
+            cases=[{"image_path": "in.json", "output_path": "out.json"}],
+            preparation=prepared,
+            checkpoint_dir="saved",
+            resume=False,
+        ).wait(timeout=10)
+    assert not (tmp_path / "saved" / "manifest.json").exists()
+    assert not (tmp_path / "out.json").exists()
 
 
 def test_csv_preserves_nested_measurements_and_checks_all_output_roles(

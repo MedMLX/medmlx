@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import faulthandler
 import json
+import os
+import signal
 import sys
+import threading
 import traceback
+from contextlib import nullcontext
 from pathlib import Path
-from typing import cast
+from types import FrameType
+from typing import NoReturn, cast
 
 from medmlx_core.files import write_atomic
+from medmlx_core.progress import progress_to_file
 from medmlx_core.timing import collect_stages
 
 from medmlx._json import require_string_keys, worker_error
@@ -17,6 +23,32 @@ from medmlx._worker_memory import WorkerMemory
 from medmlx.dicom_run import SeriesUid, run_with_dicom
 from medmlx.payloads import JsonValue
 from medmlx.registry import resolve
+
+
+def _stop_with_supervisor() -> None:
+    """Kill this worker's process group once the supervisor's lifeline pipe reaches EOF.
+
+    ``Jobs`` passes the read end in ``MEDMLX_WORKER_LIFELINE_FD`` and keeps the
+    only write end, which it never writes to. The read therefore returns only at
+    EOF: when the supervisor finalizes the job or dies by any signal, SIGKILL
+    included. Popping the variable keeps descendants from reading a descriptor
+    number they do not own. A worker started by hand has no lifeline.
+    """
+    raw = os.environ.pop("MEDMLX_WORKER_LIFELINE_FD", None)
+    if raw is None:
+        return
+    descriptor = int(raw)
+
+    def watch() -> None:
+        os.read(descriptor, 1)
+        os.killpg(os.getpgrp(), signal.SIGKILL)
+
+    threading.Thread(target=watch, name="medmlx-supervisor-lifeline", daemon=True).start()
+
+
+def _terminate(signum: int, _frame: FrameType | None) -> NoReturn:
+    """Convert SIGTERM into SystemExit so context managers and finally blocks run."""
+    raise SystemExit(128 + signum)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -38,14 +70,26 @@ def main(argv: list[str] | None = None) -> int:
     if len(arguments) != 2:
         print("usage: python -m medmlx.worker REQUEST_JSON RESPONSE_JSON", file=sys.stderr)
         return 2
+    _stop_with_supervisor()
+    # Unwind staging folders and rollback blocks on cancel; this runs only once
+    # control returns to Python, so a native MLX call past the grace period still
+    # ends with SIGKILL.
+    signal.signal(signal.SIGTERM, _terminate)
     request_path, response_path = map(Path, arguments)
     request = json.loads(request_path.read_text(encoding="utf-8"))
     measurements = WorkerMemory()
     measurements.start()
     try:
         try:
-            with collect_stages() as stages:
-                target = resolve(request["run"])
+            control_dir = os.environ.get("MEDMLX_WORKER_CONTROL_DIR")
+            run_target = request["run"]
+            progress_cm = (
+                progress_to_file(Path(control_dir) / "progress.jsonl", bind_env=True)
+                if control_dir and run_target not in ("medmlx.training:run", "medmlx.cohort:run")
+                else nullcontext()
+            )
+            with progress_cm, collect_stages() as stages:
+                target = resolve(run_target)
                 if request.get("dicom_wrap"):
                     result = run_with_dicom(
                         target,

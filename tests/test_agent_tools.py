@@ -114,9 +114,11 @@ def _row(model_id: str, arguments: dict[str, object], root: Path) -> RunCheck:
     return medmlx.check_run(model_id, root=root, **cast(dict[str, JsonValue], arguments))
 
 
-def _with_client(root: Path, body: Callable[[Client], Awaitable[None]], **options: bool) -> None:
+def _with_client(
+    root: Path, body: Callable[[Client], Awaitable[None]], *, restrict_paths: bool = False,
+) -> None:
     async def run() -> None:
-        async with Client(build_server(root, **options)) as client:
+        async with Client(build_server(root, restrict_paths=restrict_paths)) as client:
             await body(client)
 
     anyio.run(run)
@@ -204,6 +206,25 @@ def test_header_estimate_controls_memory_fit(
     assert (peak["peak_memory_source"], peak["effective_peak_memory_gb"], peak["fits"]) == (
         "input_estimate", 6.0, False,
     )
+
+
+def test_estimate_receives_paths_resolved_against_root(
+    agent_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An estimator reading weights_path metadata sees the file under root, not the cwd."""
+    seen: dict[str, object] = {}
+
+    def record(*, arguments: dict[str, object], images: object, device: object) -> None:
+        seen.update(arguments)
+
+    path = write_nifti(tmp_path / "scan.nii", (3, 4, 5))
+    header = bytearray(path.read_bytes())
+    struct.pack_into("<3f", header, 80, 1, 1, 2)
+    path.write_bytes(header)
+    monkeypatch.setattr("fakemlx.estimate_shape", record)
+    monkeypatch.chdir(tmp_path.parent)
+    medmlx.check_run("shape", image_path=path.name, root=tmp_path)
+    assert seen["image_path"] == tmp_path / "scan.nii"
 
 
 def test_check_cli_rejects_provider_argument_error(

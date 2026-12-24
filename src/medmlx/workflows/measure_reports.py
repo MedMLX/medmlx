@@ -216,11 +216,10 @@ def _select_preview_window(
     import numpy as np
 
     # Only apply CT HU presets when the scan intensity range actually includes air HU.
+    # The masked minimum avoids copying the scan.
     scan = loaded.scan_data
-    finite = scan[np.isfinite(scan)]
-    if finite.size and float(finite.min()) < -500.0:
-        return window
-    return None
+    low = float(np.min(scan, initial=np.inf, where=np.isfinite(scan)))
+    return window if low < -500.0 else None
 
 
 def _source_path(path: Path) -> str:

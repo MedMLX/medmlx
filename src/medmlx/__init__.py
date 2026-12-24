@@ -1,6 +1,6 @@
 """MedMLX model discovery and execution without importing model frameworks."""
 
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 
 from medmlx.api import (
     CaseResult,
@@ -14,6 +14,7 @@ from medmlx.api import (
     check_run,
     describe_model,
     discover_cohort,
+    doctor,
     export_dicom_seg,
     list_checkpoints,
     list_models,
@@ -39,7 +40,11 @@ from medmlx.api import (
 from medmlx.outputs import convert_dicom, list_dicom_series
 from medmlx.probe import runtime_info
 
-__version__ = version("medmlx")
+try:
+    __version__ = version("medmlx")
+except PackageNotFoundError:
+    # Keep doctor available when the source imports but installation metadata is absent.
+    __version__ = "unknown"
 __all__ = [
     "CaseResult",
     "CohortRun",
@@ -53,6 +58,7 @@ __all__ = [
     "convert_dicom",
     "describe_model",
     "discover_cohort",
+    "doctor",
     "export_dicom_seg",
     "list_checkpoints",
     "list_dicom_series",

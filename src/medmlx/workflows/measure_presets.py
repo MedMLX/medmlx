@@ -426,13 +426,16 @@ def build_clinical_summary(
         if not present:
             return {"spleen_volume_ml": 0.0}
         spleen = _whole(present)
-        rl, ap, si = spleen["extent_rl_mm"], spleen["extent_ap_mm"], spleen["extent_si_mm"]
+        length = spleen["extent_si_mm"]
+        width, thickness = spleen["axial_longest_diameter_mm"], spleen["axial_short_diameter_mm"]
         return {
             "spleen_volume_ml": spleen["volume_ml"],
-            "craniocaudal_length_mm": si,
+            "craniocaudal_length_mm": length,
             "max_3d_diameter_mm": spleen["max_3d_diameter_mm"],
             "axial_longest_diameter_mm": spleen["axial_longest_diameter_mm"],
-            "splenic_index_cm3": round(rl * ap * si / 1000.0, 2),
+            # Prassopoulos et al., Eur Radiol 1997;7:246: length x width x thickness, with
+            # thickness perpendicular to width in the axial plane.
+            "splenic_index_cm3": round(length * width * thickness / 1000.0, 2),
         }
 
     # preset == "liver"

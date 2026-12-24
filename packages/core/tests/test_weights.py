@@ -1343,3 +1343,39 @@ def test_weights_dir_rejects_group_writable_lock_and_protects_hardlinked_sentine
     assert (hub_cache / "radimagenet-resnet50").is_symlink()
     assert stat.S_IMODE(ext_file.stat().st_mode) == 0o664
     assert stat.S_IMODE(ext_model.stat().st_mode) == 0o775
+
+
+def test_unwritable_ambient_progress_sink_does_not_abort_or_skip_callback(
+    cache: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del cache
+    unwritable = tmp_path / "dir_not_file"
+    unwritable.mkdir()
+    monkeypatch.setenv("MEDMLX_PROGRESS_FILE", str(unwritable))
+
+    def download(
+        repo: str, *, revision: str, local_dir: Path, tqdm_class: Callable[..., object],
+        **_kwargs: object,
+    ) -> str:
+        assert repo == "MedMLX/test-model" and revision == REVISION
+        (local_dir / "network.safetensors").write_bytes(b"weights")
+        (local_dir / "README.md").write_bytes(b"hello\n")
+        bar = tqdm_class(total=7, unit="B")
+        update = getattr(bar, "update", None)
+        close = getattr(bar, "close", None)
+        if callable(update):
+            update(7)
+        if callable(close):
+            close()
+        return str(local_dir)
+
+    hub(monkeypatch, download)
+    seen: list[str] = []
+    dl_events: list[DownloadProgress] = []
+    folder = weights_dir("test-model", progress=seen.append, download_progress=dl_events.append)
+    assert folder.is_dir()
+    assert seen == ["Downloading MedMLX/test-model…", "Weights are available for test-model."]
+    assert dl_events and dl_events[-1]["bytes"] == 7
+    seen.clear()
+    assert weights_dir("test-model", progress=seen.append) == folder
+    assert seen == ["Using cached weights for test-model."]

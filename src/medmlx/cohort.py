@@ -31,7 +31,12 @@ from medmlx.cohort_files import (
     restore_measurement,
     validate_destinations,
 )
-from medmlx.dicom_run import extract_series_uid, run_with_dicom, validate_case_acquisitions
+from medmlx.dicom_run import (
+    DicomConversions,
+    extract_series_uid,
+    run_with_dicom,
+    validate_case_acquisitions,
+)
 from medmlx.payloads import MAX_COHORT_BATCH_SIZE, CohortProgress, JsonValue
 from medmlx.registry import case_arguments, operation_signature, resolve
 from medmlx.restricted import relative_values
@@ -240,7 +245,10 @@ def serve(
     """Serve named session method calls over a private socket until closed."""
     with Connection(channel_fd) as channel:
         started = perf_counter()
-        with _prepared_model(prepare, operation, preparation) as model:
+        with (
+            DicomConversions() as conversions,
+            _prepared_model(prepare, operation, preparation) as model,
+        ):
             methods = sorted(
                 name for name in SESSION_METHODS | {operation}
                 if callable(getattr(model, name, None))
@@ -266,6 +274,7 @@ def serve(
                         allow_none=(method != operation),
                         preparation=preparation if method == operation else None,
                         model_id=model_id,
+                        conversions=conversions,
                     )
                 else:
                     result = {
@@ -287,6 +296,7 @@ def serve(
 def _run_case(
     index: int, runner: Callable[..., object], case: dict[str, JsonValue],
     *, allow_none: bool = False, model_id: str = "", preparation: Row | None = None,
+    conversions: DicomConversions | None = None,
     validated: bool = False,
 ) -> dict[str, JsonValue]:
     """Return detached JSON, letting failed-case arrays and tracebacks leave scope."""
@@ -304,6 +314,7 @@ def _run_case(
         with collect_stages() as stages:
             result = run_with_dicom(
                 runner, runner_case, model_id=model_id, series_uid=case_series_uid,
+                conversions=conversions,
                 preparation=preparation,
             )
         if result is None and allow_none:

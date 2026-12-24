@@ -136,11 +136,19 @@ def registry() -> Path:
 
 
 def max_runs() -> int:
-    """Return how many model runs may hold memory at once on this machine (at least 1)."""
+    """Return how many model runs may hold memory at once on this machine (1 when unset).
+
+    Raises:
+        ValueError: ``MEDMLX_MAX_RUNS`` is set but is not a positive integer.
+    """
+    raw = os.environ.get("MEDMLX_MAX_RUNS", "1")
     try:
-        return max(1, int(os.environ.get("MEDMLX_MAX_RUNS", "1")))
+        limit = int(raw)
     except ValueError:
-        return 1
+        limit = 0
+    if limit < 1:
+        raise ValueError(f"MEDMLX_MAX_RUNS must be a positive integer, not {raw!r}")
+    return limit
 
 
 def total_bytes() -> int | None:

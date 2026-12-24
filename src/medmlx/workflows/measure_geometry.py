@@ -11,7 +11,7 @@ Geometric conventions:
   and projects voxel footprints onto RAS axes on oblique grids).
 - ``abc2``: Kothari ABC/2 reference on the largest-area canonical acquisition slice
   (``a_mm`` longest in-plane diameter, ``b_mm`` perpendicular short diameter,
-  ``c_mm`` occupied slice count times perpendicular slice spacing
+  ``c_mm`` area-weighted slice count times perpendicular slice spacing
   ``voxel_mm3 / pixel_area_mm2``, so oblique gantry tilt does not inflate ``C``).
 - ``axial_longest_diameter_mm``, ``axial_short_diameter_mm`` and
   ``max_3d_diameter_mm``: center-to-center Euclidean distances between foreground
@@ -42,6 +42,7 @@ from medmlx.outputs import (
     label_counts,
     millimetres_per_unit,
     open_nifti,
+    readable_nifti,
     roi_centroid_ijk,
     slice_hull_ij,
     spatial_module,
@@ -171,14 +172,13 @@ def load_canonical_volumes(
     """
     import nibabel as nib
     from nibabel.affines import voxel_sizes
-    from nibabel.spatialimages import HeaderDataError
 
     try:
         raw_mask = open_nifti(
             mask_path, measurement=True,
             loaded=volumes.get(mask_path.resolve()) if volumes else None,
         )
-    except (ValueError, HeaderDataError, EOFError, KeyError) as error:
+    except ValueError as error:
         raise InvalidInputError(str(error)) from error
 
     canonical = nib.as_closest_canonical(raw_mask)
@@ -208,7 +208,11 @@ def load_canonical_volumes(
         raise InvalidInputError(f"{mask_path} has a degenerate axial plane transform")
     slice_thickness_mm = voxel_mm3 / pixel_area_mm2
 
-    data = np.asanyarray(canonical.dataobj)
+    try:
+        with readable_nifti(f"Unreadable NIfTI image {mask_path}"):
+            data = np.asanyarray(canonical.dataobj)
+    except ValueError as error:
+        raise InvalidInputError(str(error)) from error
     counts = label_counts(data)
     if counts is None or any(value < 0 for value, _ in counts):
         raise InvalidInputError(
@@ -223,7 +227,7 @@ def load_canonical_volumes(
                 loaded=volumes.get(image_path.resolve()) if volumes else None,
             )
             scan_data = canonical_scan_volume(image_path, canonical, data.shape, 0, scan=raw_scan)
-        except (ValueError, HeaderDataError, EOFError, KeyError) as error:
+        except ValueError as error:
             raise InvalidInputError(str(error)) from error
 
     spacing_mm = [round(float(size), 6) for size in voxel_sizes(affine_mm)]
@@ -402,8 +406,12 @@ def measure_binary_roi(
     centroid_ijk = np.array(roi_centroid_ijk(roi, box, count), dtype=np.float64)
     centroid_ras = linear @ centroid_ijk + loaded.affine_mm[:3, 3]
 
-    # Perpendicular slice thickness avoids inflating C with in-plane width on oblique scans.
-    abc2_c_mm = int(occupied_z.size) * loaded.slice_thickness_mm
+    # Kothari et al., Stroke 1996;27:1304: slices with at least 75% of the largest slice area
+    # count 1, those with 25-75% count 0.5 and smaller slices count 0. Perpendicular slice
+    # thickness avoids inflating C with in-plane width on oblique scans.
+    area_ratio = z_counts[occupied_z] / float(z_counts[max_area_local_z])
+    slice_weights = np.where(area_ratio >= 0.75, 1.0, np.where(area_ratio >= 0.25, 0.5, 0.0))
+    abc2_c_mm = float(slice_weights.sum()) * loaded.slice_thickness_mm
     abc2_volume_ml = (abc2_a * abc2_b * abc2_c_mm) / 2000.0
     scan_crop = None if loaded.scan_data is None else loaded.scan_data[box]
     intensity = _intensity_stats(scan_crop, roi)

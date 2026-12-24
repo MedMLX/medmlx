@@ -144,6 +144,10 @@ class ModelRun:
         """Release the session, cancelling an unfinished worker."""
         self.close()
 
+    def progress(self) -> Iterator[dict[str, JsonValue] | CohortProgress]:
+        """Yield structured stage and download progress events until the worker exits."""
+        return self._events("progress.jsonl")
+
     def _events(self, filename: str) -> Iterator[dict[str, JsonValue]]:
         """Yield provider events from the beginning until the worker exits."""
         job = self._jobs.get(self.job_id)

@@ -302,6 +302,23 @@ def test_output_summary_treats_many_uint16_values_as_an_image(tmp_path: Path) ->
     assert summary["value_range"] == [float(data.min()), float(data.max())]
 
 
+def test_nifti_admission_prices_voxels_at_their_decoded_dtype(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 4096 int16 voxels decode to 8192 bytes unscaled and 32768 bytes (float64) when scaled.
+    monkeypatch.setenv("MEDMLX_MAX_VOLUME_BYTES", "8192")
+    mask = np.zeros((16, 16, 16), dtype=np.int16)
+    mask[4:8, 4:8, 4:8] = 1
+    scaled = tmp_path / "scaled.nii"
+    nib.save(nib.Nifti1Image(mask, np.eye(4)), scaled)
+    assert medmlx.summarize_output(scaled)["labels"][0]["voxels"] == 64
+    raw = bytearray(scaled.read_bytes())
+    struct.pack_into("<2f", raw, 112, 2.0, 0.0)  # scl_slope, scl_inter
+    scaled.write_bytes(raw)
+    with pytest.raises(ValueError, match="32768 bytes"):
+        medmlx.summarize_output(scaled)
+
+
 def test_multiframe_summary_and_preview_select_the_requested_frame(tmp_path: Path) -> None:
     reference, series = tmp_path / "reference.nii.gz", tmp_path / "series.nii.gz"
     frame = np.arange(24, dtype=np.int16).reshape(2, 3, 4)
@@ -480,7 +497,10 @@ def test_enhanced_ct_checks_each_frame_position(tmp_path: Path) -> None:
     image.SetSpacing((0.5, 0.5, 2.0))
     image.SetMetaData("0008|0060", "CT")
     sitk.WriteImage(image, str(file))
-    medmlx.convert_dicom(folder, tmp_path / "regular.nii")
+    converted = medmlx.convert_dicom(folder, tmp_path / "regular.nii")
+    # One multiframe instance converts to a 3D volume, not (x, y, z, 1).
+    assert converted["shape"] == [5, 4, 3] and converted["spacing_mm"] == [0.5, 0.5, 2.0]
+    assert cast(nib.Nifti1Image, nib.load(tmp_path / "regular.nii")).shape == (5, 4, 3)
     header = dcmread(file)
     groups = cast(list[Dataset], header.PerFrameFunctionalGroupsSequence)
     planes = cast(list[Dataset], groups[1].PlanePositionSequence)
@@ -774,3 +794,31 @@ def test_preview_output_axes_montage_windows_focus_and_grid(tmp_path: Path) -> N
         medmlx.preview_output("ct.nii.gz", root=tmp_path, axis="orthoview", slice_index=1)
     with pytest.raises(ValueError, match="montage"):
         medmlx.preview_output("ct.nii.gz", root=tmp_path, slice_index=1, montage=4)
+    with pytest.raises(ValueError, match="Focus label 7 is not present"):
+        medmlx.preview_output("mask.nii.gz", root=tmp_path, montage=4, focus_label=7)
+
+
+def test_corrupt_gzip_nifti_raises_clean_value_error(
+    model_site: Path, tmp_path: Path,
+) -> None:
+    from medmlx import grids
+
+    # A .nii.gz whose gzip stream ends before its trailer.
+    src = tmp_path / "valid.nii.gz"
+    nib.save(nib.Nifti1Image(np.ones((4, 4, 4), dtype=np.uint8), np.eye(4)), src)
+    raw = src.read_bytes()
+    corrupt = tmp_path / "corrupt.nii.gz"
+    corrupt.write_bytes(raw[: max(24, len(raw) - 6)])
+
+    for call in (
+        lambda: medmlx.summarize_output(corrupt),
+        lambda: medmlx.preview_output(corrupt),
+        lambda: grids.check_paths({"scan": corrupt}),
+    ):
+        with pytest.raises(ValueError):
+            call()
+
+    checked = medmlx.check_run(
+        "threshold", image_path=corrupt.name, output_path="out.json", root=tmp_path,
+    )
+    assert checked["image_checks"] and checked["image_checks"][0]["valid"] is False

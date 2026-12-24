@@ -78,9 +78,9 @@ and `compute_importance_map`. Scalar/per-axis overlap and sigma, fallback ROI
 components, all four Torch padding modes, supplied ROI maps, window batching
 across images, predictor arguments, and `with_coord` are supported. Batch size
 is used as supplied. The existing `sw_device` parameter accepts None, `"gpu"`
-or an MLX GPU device; CPU prediction is rejected. `device` is None or `"cpu"`
-because NumPy accumulation stays on the host. `import_mlx()` admits Metal before
-the predictor is invoked.
+or an MLX GPU device. Prediction requires Metal. Use `device=None` or
+`device="cpu"` for the returned host array. The `accumulation` option controls
+where the windows are blended.
 
 Window stride is `max(int(roi * (1-overlap)), 1)`, with the final window shifted
 onto the edge. Small inputs receive symmetric padding, with an extra voxel on
@@ -88,8 +88,8 @@ the right for odd deficits. Gaussian maps use FP32 separable factors, center
 `(size-1)/2`, sigma `size*sigma_scale`, no peak normalization, and minimum 0.001.
 Predictions are weighted in predictor dtype before ordered input-dtype accumulation.
 
-Multiple/scaled outputs, positive `buffer_steps`, `process_fn`, progress bars,
-and MetaTensor metadata are unsupported and fail explicitly where applicable.
+Positive `buffer_steps`, a `process_fn` and `progress=True` raise before prediction.
+Multiple or scaled outputs and MetaTensor metadata are unsupported.
 No background threshold or class-ID mapping is applied by the shared stitcher.
 Recorded postprocessing references use MONAI `AsDiscrete(argmax=True)` only.
 
@@ -136,7 +136,7 @@ affected cases from `tests/test_equivalence.py`, `tests/test_channel_last.py` or
 Generators require macOS arm64. `--output-dir` permits regeneration in a temporary
 directory for review. Missing references fail with a regeneration hint.
 
-Numerical policy is versioned in `tests/numerical_contract.json`. Every comparison
+Numerical policy is in `tests/numerical_contract.json`. Every comparison
 checks shape, FP32 dtype and finite values. Copies, permutations, nearest-neighbor
 replication and discrete outputs compare exactly. Arithmetic compares with
 operation-specific absolute and relative bounds, accounting for reduction order,
