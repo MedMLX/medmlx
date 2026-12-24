@@ -2,16 +2,18 @@
 
 import json
 import os
+import platform
 import subprocess
 import sys
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from medmlx_core import errors, runtime
+from medmlx_core.precision_tiers import Precision
 
 
 @contextmanager
@@ -122,6 +124,34 @@ def test_reduced_float32_is_refused_without_opt_in(
             runtime.require_full_float32()
 
 
+@pytest.mark.parametrize("initial", [None, "1"])
+def test_linux_host_import_preserves_precision_environment(initial: str | None) -> None:
+    # Simulate the platform only after importing NumPy with its native configuration.
+    code = f"""
+import os
+import sys
+import numpy
+sys.platform = "linux"
+assert os.environ.get("MLX_ENABLE_TF32") == {initial!r}
+import medmlx_core.outputs
+import medmlx_core.geometry
+import medmlx_core.volumes
+import medmlx_core.transforms
+assert os.environ.get("MLX_ENABLE_TF32") == {initial!r}
+assert "mlx" not in sys.modules and "mlx.core" not in sys.modules
+"""
+    environment = dict(os.environ)
+    if initial is None:
+        environment.pop("MLX_ENABLE_TF32", None)
+    else:
+        environment["MLX_ENABLE_TF32"] = initial
+    subprocess.run([sys.executable, "-c", code], check=True, env=environment)
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or platform.machine() != "arm64",
+    reason="Requires MLX on Apple silicon",
+)
 def test_import_selects_full_float32_before_mlx_reads_it() -> None:
     # MLX fixes the setting at its first matmul, so each case needs a fresh process.
     code = """
@@ -168,7 +198,8 @@ def test_evaluate_and_apple_gpu_generation_helpers() -> None:
 
     backend = SimpleNamespace(
         metal=SimpleNamespace(is_available=lambda: True),
-        device_info=lambda: {"architecture": "applegpu_g17s"},
+        gpu="gpu",
+        device_info={"gpu": {"architecture": "applegpu_g17s"}}.__getitem__,
         eval=_record_eval,
     )
     typed_backend = cast(MlxRuntime, backend)
@@ -185,7 +216,8 @@ def test_evaluate_and_apple_gpu_generation_helpers() -> None:
         MlxRuntime,
         SimpleNamespace(
             metal=SimpleNamespace(is_available=lambda: True),
-            device_info=lambda: {"architecture": "applegpu_g15g"},
+            gpu="gpu",
+            device_info={"gpu": {"architecture": "applegpu_g15g"}}.__getitem__,
         ),
     )
     with patch.object(runtime, "_macos_release", return_value=(26, 2)):
@@ -244,6 +276,73 @@ def test_apply_default_cache_limit_honors_env_overrides_and_rejects_invalid_valu
     assert limits[-1] == 64 << 20
     with pytest.raises(errors.InvalidInputError, match="limit_bytes"):
         runtime.apply_default_cache_limit(backend, limit_bytes=-1)
+
+
+@pytest.mark.parametrize(
+    ("setting", "caller", "inside"),
+    [
+        (None, 8 << 30, 2 << 30),
+        ("  ", 8 << 30, 2 << 30),
+        (None, 128 << 20, 128 << 20),
+        ("256", 8 << 30, 256 << 20),
+        (" 4096 ", 1 << 30, 1 << 30),
+        ("0", 8 << 30, 0),
+        ("OFF", 8 << 30, None),
+        ("unlimited", 1 << 30, None),
+    ],
+)
+@pytest.mark.parametrize("fails", [False, True])
+def test_bounded_cache_limit_keeps_stricter_limits_and_restores(
+    monkeypatch: pytest.MonkeyPatch,
+    setting: str | None,
+    caller: int,
+    inside: int | None,
+    fails: bool,
+) -> None:
+    from typing import cast
+
+    from medmlx_core.typing import MlxRuntime
+
+    limit = caller
+
+    def set_cache_limit(value: int) -> int:
+        nonlocal limit
+        previous, limit = limit, value
+        return previous
+
+    backend = cast(MlxRuntime, SimpleNamespace(set_cache_limit=set_cache_limit))
+    if setting is None:
+        monkeypatch.delenv(runtime.CACHE_LIMIT_VARIABLE, raising=False)
+    else:
+        monkeypatch.setenv(runtime.CACHE_LIMIT_VARIABLE, setting)
+    with (
+        pytest.raises(ZeroDivisionError) if fails else nullcontext(),
+        runtime.bounded_cache_limit(backend, 2 << 30) as applied,
+    ):
+        assert applied == inside
+        assert limit == (caller if inside is None else inside)
+        if fails:
+            raise ZeroDivisionError
+    assert limit == caller
+
+
+@pytest.mark.parametrize("setting", ["-1", "1.5", "1GiB", "\u0661\u0662"])
+def test_bounded_cache_limit_rejects_invalid_values_before_changing_mlx(
+    monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    from typing import cast
+
+    from medmlx_core.typing import MlxRuntime
+
+    limits: list[int] = []
+    backend = cast(MlxRuntime, SimpleNamespace(set_cache_limit=limits.append))
+    monkeypatch.setenv(runtime.CACHE_LIMIT_VARIABLE, setting)
+    with (
+        pytest.raises(errors.InvalidInputError, match=runtime.CACHE_LIMIT_VARIABLE),
+        runtime.bounded_cache_limit(backend, 2 << 30),
+    ):
+        pass
+    assert limits == []
 
 
 def test_import_mlx_applies_cache_limit_once_per_env_setting(
@@ -345,6 +444,9 @@ def test_reduced_float32_matmul_skips_probe_without_metal_and_uses_gpu_stream() 
         "    expected_fp32 = 2.0 + 3.0 * eps\n"
         "    rounded = abs(cell - expected_fp32) > eps * 0.5\n"
         "    gen = apple_gpu_generation(mx)\n"
+        "    assert mx.default_device() == mx.cpu\n"
+        "    mx.set_default_device(mx.gpu)\n"
+        "    assert gen == apple_gpu_generation(mx)\n"
         "    if gen is not None and gen >= 15:\n"
         "        assert active is True and rounded is True\n"
         "    else:\n"
@@ -369,9 +471,11 @@ def test_reduced_float32_matmul_skips_probe_without_metal_and_uses_gpu_stream() 
     subprocess.run([sys.executable, "-c", fp32_code], check=True, env=fp32_env)
 
 
+@pytest.mark.parametrize(("profile", "variable"), [("tf32", "1"), ("source-fp32", "0")])
 def test_require_runtime_serializes_concurrent_tf32_updates(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, profile: Precision, variable: str,
 ) -> None:
+    """A waiting check must not observe a failing one's MLX_ENABLE_TF32=1 before rollback."""
     import threading
     from typing import Protocol, cast
 
@@ -438,7 +542,7 @@ def test_require_runtime_serializes_concurrent_tf32_updates(
     def run_succeeding() -> None:
         try:
             assert failing_entered.wait(timeout=2.0)
-            precision_tiers.require_runtime("tf32", mx=yes_metal)
+            precision_tiers.require_runtime(profile, mx=yes_metal)
         except BaseException as exc:  # pragma: no cover - surfaced below
             errors_seen.append(exc)
 
@@ -459,37 +563,4 @@ def test_require_runtime_serializes_concurrent_tf32_updates(
     assert tracked_lock.acquire(blocking=False)
     tracked_lock.release()
     assert not errors_seen and second_entered.is_set()
-    assert os.environ.get(runtime.TF32_VARIABLE) == "1"
-
-    # A concurrent source-fp32 check must not observe transient MLX_ENABLE_TF32=1 before rollback.
-    failing_entered.clear()
-    second_acquiring.clear()
-    release_fail.clear()
-    second_entered.clear()
-    monkeypatch.setenv(runtime.TF32_VARIABLE, "0")
-
-    def run_fp32() -> None:
-        try:
-            assert failing_entered.wait(timeout=2.0)
-            precision_tiers.require_runtime("source-fp32", mx=yes_metal)
-        except BaseException as exc:  # pragma: no cover - surfaced below
-            errors_seen.append(exc)
-
-    t3 = threading.Thread(target=run_failing)
-    t4 = threading.Thread(target=run_fp32)
-    waiter_threads.add(t4)
-    t3.start()
-    t4.start()
-    try:
-        assert failing_entered.wait(timeout=2.0)
-        assert tracked_lock.acquire(blocking=False) is False
-        assert second_acquiring.wait(timeout=2.0)
-        assert not second_entered.is_set()
-    finally:
-        release_fail.set()
-        t3.join(timeout=2.0)
-        t4.join(timeout=2.0)
-    assert tracked_lock.acquire(blocking=False)
-    tracked_lock.release()
-    assert not errors_seen and second_entered.is_set()
-    assert os.environ.get(runtime.TF32_VARIABLE) == "0"
+    assert os.environ.get(runtime.TF32_VARIABLE) == variable

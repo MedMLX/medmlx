@@ -88,7 +88,9 @@ __all__ = [
 ]
 
 _LABELS = (("L", "R"), ("P", "A"), ("I", "S"))
-_THREADS = min(8, os.cpu_count() or 1)
+# Every CPU: row blocks are independent of the thread count, and 18 threads resampled
+# a CT 1.24x faster than 8 on an 18-core M5 Max (perfkit).
+_THREADS = os.cpu_count() or 1
 # Values (voxels times channels) per resampling block. Argmax blocks are larger:
 # they keep one output channel and amortize the reductions over more voxels.
 _BLOCK_VALUES = 1 << 18

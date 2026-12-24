@@ -132,8 +132,8 @@ def test_setup_cli_emits_only_progress_json_on_stderr(
     monkeypatch.setattr(registry, "discover", lambda: registry.Discovery({model.id: model}, []))
 
     class Hub:
-        def model_info(self, repo: str) -> SimpleNamespace:
-            assert repo == "MedMLX/threshold"
+        def model_info(self, repo: str, *, revision: str | None = None) -> SimpleNamespace:
+            assert (repo, revision) == ("MedMLX/threshold", None)
             return SimpleNamespace(sha="a" * 40)
 
     def download(

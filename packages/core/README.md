@@ -8,7 +8,7 @@ Shared MLX building blocks for MedMLX medical imaging models on Apple Silicon.
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/medmlx-core.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
 [![MedMLX](https://img.shields.io/badge/MedMLX-core-A51C30)](https://github.com/MedMLX/medmlx)
 
-[MedMLX](https://github.com/MedMLX/medmlx) · [Browse models](https://medmlx.org/models/) · [Weights](https://huggingface.co/MedMLX)
+[MedMLX](https://github.com/MedMLX/medmlx) · [Get started](https://medmlx.org/get-started/) · [Browse models](https://medmlx.org/models/) · [Weights](https://huggingface.co/MedMLX)
 
 **Apple Silicon · Metal · Python 3.13 / 3.14** · [uv](https://docs.astral.sh/uv/)
 
@@ -74,13 +74,10 @@ and linked model cards. Hub `main` updates do not change those downloads or thei
 label maps. Unlisted model IDs resolve `MedMLX/<model_id>` at `main` once on first
 use.
 
-A folder without a matching revision marker can be reused after
-`weights_dir` checks every selected file against the installed Hub commit's LFS
-SHA-256 or Git blob hash. Missing or mismatched files use the resumable download
-path. Verified files from the older top-level cache layout are copied into the
-current layout, preserving the originals; copies keep later refreshes independent.
-`refresh=True` forces a download. This verification needs network access once;
-the completed folder is reused offline afterwards.
+A folder without a matching revision marker needs network access once: files that
+already match the selected revision are kept and the rest are downloaded.
+`refresh=True` downloads every file again. Both raise `AssetNotReadyError` when the
+Hub cannot be reached.
 
 Check the cache without downloading:
 

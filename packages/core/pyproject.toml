@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "medmlx-core"
-version = "0.3.9"
+version = "0.3.10"
 description = "Shared MLX runtime for MedMLX model packages"
 readme = "README.md"
 requires-python = ">=3.13,<3.15"
@@ -15,19 +15,19 @@ classifiers = [
   "Operating System :: MacOS :: MacOS X",
   "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Typing :: Typed",
 ]
 dependencies = [
   "mlx>=0.32.4,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "numpy>=2.0,<3",
   "packaging>=24",
-  "huggingface-hub>=0.34,<2",
-  "httpx>=0.23,<1",
+  "huggingface-hub>=1.33,<3",
 ]
 
 [project.urls]
 Homepage = "https://medmlx.org"
-Documentation = "https://github.com/MedMLX/medmlx/blob/core-v0.3.9/packages/core/README.md"
+Documentation = "https://github.com/MedMLX/medmlx/blob/core-v0.3.10/packages/core/README.md"
 Repository = "https://github.com/MedMLX/medmlx"
 Issues = "https://github.com/MedMLX/medmlx/issues"
 

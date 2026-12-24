@@ -684,26 +684,6 @@ def test_channel_chunked_mlx_slab_matches_monolithic_across_ties_wraps_and_image
     actual_labels = run_labels(chunk_size, apply_importance)
     np.testing.assert_array_equal(actual_labels, expected_labels)
 
-    # Host float32 sink must also match monolithic float32 scores bit-for-bit.
-    def run_scores(channel_chunk: int | None) -> np.ndarray:
-        out = np.empty(
-            (2, channels, crop[0].stop - crop[0].start, shape[1], shape[2]), dtype=np.float32
-        )
-
-        def sink(image: int, first: int, values: FloatArray) -> None:
-            out[image, :, first : first + values.shape[1]] = values
-
-        with MlxSlabAccumulator(
-            shape, roi, crop, channels, importance, sink, channel_chunk_size=channel_chunk,
-        ) as acc:
-            for image, img_patches in enumerate(patches_by_image):
-                for window, patch in zip(windows, img_patches, strict=True):
-                    acc.add(image, window, mx.array(patch), apply_importance=True)
-            acc.finish()
-        return out
-
-    np.testing.assert_array_equal(run_scores(chunk_size), run_scores(None))
-
 
 def test_channel_chunked_label_reduction_propagates_nonfinite_and_bad_count_guards() -> None:
     shape = (4, 3, 2)
@@ -742,6 +722,10 @@ def test_channel_chunked_label_reduction_propagates_nonfinite_and_bad_count_guar
         MlxSlabAccumulator(
             shape, roi, crop, channels, importance, None,
             mlx_sink=sink, label_ids=label_ids, channel_chunk_size=0,
+        )
+    with pytest.raises(ValueError, match="requires label_ids"):
+        MlxSlabAccumulator(
+            shape, roi, crop, channels, importance, mlx_sink=sink, channel_chunk_size=3,
         )
 
 

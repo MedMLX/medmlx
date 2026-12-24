@@ -1,5 +1,6 @@
 """Shared MLX runtime for MedMLX model packages."""
 
+import sys as _sys
 from importlib.metadata import version as _distribution_version
 from typing import TYPE_CHECKING
 
@@ -53,6 +54,8 @@ if TYPE_CHECKING:
         MlxHostReport,
         apple_gpu_generation,
         apply_default_cache_limit,
+        bounded_cache_limit,
+        cache_limit_bytes,
         evaluate,
         import_mlx,
         mlx_default_device_name,
@@ -79,7 +82,8 @@ from medmlx_core.runtime import default_full_float32
 
 # Set the default before this package runs MLX operations. An earlier MLX
 # operation elsewhere in the process may already have fixed its setting.
-default_full_float32()
+if _sys.platform == "darwin":
+    default_full_float32()
 
 __version__ = _distribution_version("medmlx-core")
 
@@ -98,6 +102,8 @@ _LAZY: dict[str, str] = {
     "ModelExecutionError": "medmlx_core.errors",
     "apple_gpu_generation": "medmlx_core.runtime",
     "apply_default_cache_limit": "medmlx_core.runtime",
+    "bounded_cache_limit": "medmlx_core.runtime",
+    "cache_limit_bytes": "medmlx_core.runtime",
     "apply_rope": "medmlx_core.rope_2d",
     "apply_rope_keys": "medmlx_core.rope_2d",
     "as_fp32": "medmlx_core.ops",
@@ -169,6 +175,8 @@ __all__ = [
     "apply_rope_keys",
     "as_fp32",
     "avg_pool3d_ncdhw",
+    "bounded_cache_limit",
+    "cache_limit_bytes",
     "compute_importance_map",
     "concat_channels_ncdhw",
     "conv3d_ncdhw",

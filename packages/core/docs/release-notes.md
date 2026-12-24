@@ -1,5 +1,26 @@
 # medmlx-core release notes
 
+## 0.3.10
+
+Runs larger scans by basing size limits on the Mac's memory, and works with Hugging Face Hub 2.
+
+### Highlights
+- **Larger scans are accepted.** `read_volume` used to reject volumes over 256 million voxels or 1 GiB. A decoded volume can now use half of physical memory. Set `MEDMLX_MAX_VOLUME_BYTES` to a size such as `96G`, or to `unlimited`.
+- **Check a scan without loading it.** `inspect_volume` checks the shape, size, units and geometry from the file header.
+- **Faster volume I/O.** NIfTI compression and resampling now use every CPU core. On an 18-core M5 Max, writing a float32 CT is 1.75x faster and resampling is 1.24x faster.
+- **One cache setting for every model.** `bounded_cache_limit` in `medmlx_core.runtime` limits MLX's memory cache during a run and restores your setting afterwards.
+- **Hugging Face Hub 2 support.** Works with Hub 1.33 through 2.x.
+
+### Fixes
+- **Sheared scans can be opened again.** Files with a sheared orientation were written with two conflicting grids, which strict readers rejected.
+- **Offline refreshes keep the right version.** Refreshing weights without a connection could record old files as the new version. It now raises `AssetNotReadyError`.
+
+### Upgrade notes
+- **Some models download again.** Weights in the older top-level cache folder are no longer reused. You can delete the old files.
+- **Size errors read differently.** Update code that matches the old `voxels; limit is` text.
+- **`MlxSlabAccumulator` changes.** `channel_chunk_size` now requires `label_ids`, and the `workspace` argument is gone.
+- Requires [Hugging Face Hub 1.33](https://github.com/huggingface/huggingface_hub/releases/tag/v1.33.0) or later.
+
 ## 0.3.9
 
 MedMLX runtimes can now save and replace outputs on exFAT and FAT drives that don’t support hard links.

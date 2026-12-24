@@ -56,28 +56,6 @@ class VolumeWorkspace:
         self._count += 1
         return cast(FloatArray, np.memmap(path, mode="w+", dtype=dtype, shape=tuple(shape)))
 
-    def map_channels(
-        self,
-        data: Float32Array,
-        operation: Callable[[Float32Array], Float32Array],
-        *,
-        block_voxels: int = 65536,
-    ) -> Float32Array:
-        """Apply a channel-wise point operation in spatial blocks to mapped storage.
-
-        Blocks are multiples of eight so UNesT's source softmax retains its global
-        vector/scalar exponential boundary. Channel order and reduction order stay
-        with ``operation``; this routine does not substitute another softmax.
-        """
-        if type(block_voxels) is not int or block_voxels < 8 or block_voxels % 8:
-            raise ValueError("block_voxels must be a positive multiple of eight")
-        output = cast(Float32Array, self.empty(data.shape))
-        source, destination = data.reshape(data.shape[0], -1), output.reshape(data.shape[0], -1)
-        for start in range(0, source.shape[1], block_voxels):
-            stop = min(start + block_voxels, source.shape[1])
-            destination[:, start:stop] = operation(source[:, start:stop])
-        return output
-
     def float32(self, data: FloatArray, *, block_voxels: int = 65536) -> Float32Array:
         """Round wide blended logits once at export without copying the complete volume."""
         if type(block_voxels) is not int or block_voxels < 1:

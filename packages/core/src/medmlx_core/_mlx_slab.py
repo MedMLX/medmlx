@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Buffer, Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import suppress
 from functools import lru_cache
 from typing import Literal, Self, cast
 
@@ -67,56 +68,25 @@ if (POSITIVE_ONLY && !(best_val > 0.0f)) {
 
 
 _REDUCE_LABEL_CHUNK_SOURCE = r"""
-uint voxel = thread_position_in_grid.x;
-ulong d_size = ulong(scores_shape[CHANNEL_AXIS == 0 ? 1 : 0]);
-ulong c_size = ulong(scores_shape[CHANNEL_AXIS == 0 ? 0 : 1]);
-ulong h_size = ulong(scores_shape[2]);
-ulong w_size = ulong(scores_shape[3]);
-ulong hw = h_size * w_size;
-ulong voxels = d_size * hw;
-if (ulong(voxel) >= voxels) return;
+ulong voxel = thread_position_in_grid.x;
+ulong c_size = ulong(scores_shape[0]);
+ulong voxels = ulong(scores_shape[1]) * ulong(scores_shape[2]) * ulong(scores_shape[3]);
+if (voxel >= voxels) return;
 
-float best_val = 0.0f;
-uint16_t best_label = uint16_t(0);
-if (!FIRST_CHUNK) {
-    best_label = prev_labels[voxel];
-    if (best_label == uint16_t(65535)) {
-        out_vals[voxel] = 0.0f;
-        out_labels[voxel] = uint16_t(65535);
-        return;
-    }
-    best_val = prev_vals[voxel];
-}
-
+float best_val = FIRST_CHUNK ? 0.0f : prev_vals[voxel];
+uint16_t best_label = FIRST_CHUNK ? uint16_t(0) : prev_labels[voxel];
 float cnt = counts[voxel];
-if (!(cnt > 0.0f) || !metal::isfinite(cnt)) {
-    out_vals[voxel] = 0.0f;
-    out_labels[voxel] = uint16_t(65535);
-    return;
-}
-
-ulong d_idx = ulong(voxel) / hw;
-ulong hw_idx = ulong(voxel) % hw;
-ulong base = (CHANNEL_AXIS == 0) ? (d_idx * hw + hw_idx) : (d_idx * c_size * hw + hw_idx);
-ulong c_stride = (CHANNEL_AXIS == 0) ? (d_size * hw) : hw;
-
-for (ulong c = 0; c < c_size; ++c) {
-    float val = scores[base + c * c_stride] / cnt;
-    if (!metal::isfinite(val)) {
-        out_vals[voxel] = 0.0f;
-        out_labels[voxel] = uint16_t(65535);
-        return;
-    }
+bool valid = best_label != uint16_t(65535) && cnt > 0.0f && metal::isfinite(cnt);
+for (ulong c = 0; valid && c < c_size; ++c) {
+    float val = scores[voxel + c * voxels] / cnt;
+    valid = metal::isfinite(val);
     if ((FIRST_CHUNK && c == 0) || val > best_val) {
         best_val = val;
         best_label = class_ids[c];
     }
 }
-if (FINAL_CHUNK && POSITIVE_ONLY && !(best_val > 0.0f)) {
-    best_label = uint16_t(0);
-}
-out_vals[voxel] = best_val;
-out_labels[voxel] = best_label;
+out_vals[voxel] = valid ? best_val : 0.0f;
+out_labels[voxel] = valid ? best_label : uint16_t(65535);
 """
 
 
@@ -147,7 +117,8 @@ def _prepare_label_reduction_inputs(
     counts: mx.array,
     class_ids: mx.array,
     channel_axis: Literal[0, 1],
-) -> tuple[mx.array, int, int, int, int]:
+) -> tuple[mx.array, tuple[int, int, int]]:
+    """Return ``(D, H, W)`` counts and the dispatch grid after checking the inputs."""
     if scores.ndim != 4 or scores.dtype != mx.float32:
         raise ValueError("reduce_label_slab requires a 4D float32 scores array")
     if channel_axis not in (0, 1):
@@ -170,9 +141,7 @@ def _prepare_label_reduction_inputs(
     )
     if counts_3d.shape != (depth, height, width):
         counts_3d = mx.broadcast_to(counts_3d, (depth, height, width))
-    voxels = depth * height * width
-    grid_x = ((voxels + 255) // 256) * 256
-    return counts_3d, depth, height, width, grid_x
+    return counts_3d, ((counts_3d.size + 255) // 256 * 256, 1, 1)
 
 
 def reduce_label_slab(
@@ -199,67 +168,82 @@ def reduce_label_slab(
         Uint16 Metal array shaped ``(D, H, W)``; any non-finite normalized score or
         non-positive/non-finite count yields :data:`INVALID_LABEL` (``65535``).
     """
-    counts_3d, depth, height, width, grid_x = _prepare_label_reduction_inputs(
-        scores, counts, class_ids, channel_axis
-    )
+    counts_3d, grid = _prepare_label_reduction_inputs(scores, counts, class_ids, channel_axis)
     return _label_reduction_kernel()(
         inputs=[scores, counts_3d, class_ids],
         template=[("CHANNEL_AXIS", channel_axis), ("POSITIVE_ONLY", positive_only)],
-        grid=(grid_x, 1, 1),
+        grid=grid,
         threadgroup=(256, 1, 1),
-        output_shapes=[(depth, height, width)],
+        output_shapes=[counts_3d.shape],
         output_dtypes=[mx.uint16],
     )[0]
 
 
 def _reduce_label_slab_chunk(
-    scores: mx.array,
-    counts: mx.array,
-    class_ids: mx.array,
-    *,
-    best_vals: mx.array | None,
-    best_labels: mx.array | None,
-    is_final: bool,
-    positive_only: bool = False,
-    channel_axis: Literal[0, 1] = 0,
+    scores: mx.array, counts: mx.array, class_ids: mx.array,
+    best: tuple[mx.array, mx.array] | None,
 ) -> tuple[mx.array, mx.array]:
-    """Advance a running Metal argmax across one channel chunk, preserving exact ties and guards."""
-    counts_3d, depth, height, width, grid_x = _prepare_label_reduction_inputs(
-        scores, counts, class_ids, channel_axis
-    )
-    is_first = best_vals is None
-    if (best_vals is None) != (best_labels is None):
-        raise ValueError("best_vals and best_labels must be provided together")
-    if is_first:
-        prev_vals = mx.zeros((1,), dtype=mx.float32)
-        prev_labels = mx.zeros((1,), dtype=mx.uint16)
-    else:
-        assert best_vals is not None and best_labels is not None
-        prev_vals = best_vals
-        prev_labels = best_labels
-    out_vals, out_labels = _label_reduction_chunk_kernel()(
-        inputs=[scores, counts_3d, class_ids, prev_vals, prev_labels],
-        template=[
-            ("CHANNEL_AXIS", channel_axis),
-            ("POSITIVE_ONLY", positive_only),
-            ("FIRST_CHUNK", is_first),
-            ("FINAL_CHUNK", is_final),
-        ],
-        grid=(grid_x, 1, 1),
+    """Advance running ``(values, labels)`` across one ``(C, D, H, W)`` channel chunk."""
+    counts_3d, grid = _prepare_label_reduction_inputs(scores, counts, class_ids, 0)
+    previous = best or (mx.zeros((1,), dtype=mx.float32), mx.zeros((1,), dtype=mx.uint16))
+    values, labels = _label_reduction_chunk_kernel()(
+        inputs=[scores, counts_3d, class_ids, *previous],
+        template=[("FIRST_CHUNK", best is None)],
+        grid=grid,
         threadgroup=(256, 1, 1),
-        output_shapes=[(depth, height, width), (depth, height, width)],
+        output_shapes=[counts_3d.shape, counts_3d.shape],
         output_dtypes=[mx.float32, mx.uint16],
     )
-    return out_vals, out_labels
+    return values, labels
 
 
-def _axis_coverage(windows: tuple[slice, ...], size: int) -> NDArray[np.intp]:
+def axis_coverage(windows: tuple[slice, ...], size: int) -> NDArray[np.intp]:
+    """Count the windows covering each voxel along one axis."""
     starts = np.fromiter((window.start for window in windows), dtype=np.intp, count=len(windows))
     stops = starts + (windows[0].stop - windows[0].start)
     change = np.zeros(size + 1, dtype=np.intp)
     np.add.at(change, starts, 1)
     np.add.at(change, stops, -1)
     return np.cumsum(change[:-1])
+
+
+class _HostRing:
+    """File-backed score ring; large updates run one channel per thread."""
+
+    def __init__(self, shape: tuple[int, ...]) -> None:
+        self._workspace = VolumeWorkspace()
+        self._workspace.__enter__()
+        try:
+            self.scores = cast(
+                NDArray[np.float32], self._workspace.empty(shape, dtype=np.float32)
+            )
+        except BaseException:
+            self._workspace.__exit__(None, None, None)
+            raise
+        self._pool = ThreadPoolExecutor(max_workers=_CHUNK_ADD_WORKERS)
+
+    def _each_channel(self, work: Callable[[int], None], channels: int, nbytes: int) -> None:
+        if nbytes >= _PARALLEL_CHUNK_BYTES:
+            list(self._pool.map(work, range(channels)))
+        else:
+            for channel in range(channels):
+                work(channel)
+
+    def add(self, first: int, selected: tuple[slice, ...], values: NDArray[np.float32]) -> None:
+        def add_channel(offset: int) -> None:
+            self.scores[(first + offset, *selected)] += values[offset]
+
+        self._each_channel(add_channel, values.shape[0], values.nbytes)
+
+    def clear(self, planes: slice) -> None:
+        def clear_channel(channel: int) -> None:
+            self.scores[channel, planes] = 0.0
+
+        self._each_channel(clear_channel, len(self.scores), self.scores[:, planes].nbytes)
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=True)
+        self._workspace.__exit__(None, None, None)
 
 
 class MlxSlabAccumulator:
@@ -272,12 +256,12 @@ class MlxSlabAccumulator:
     thread while Metal advances to later windows. With ``label_ids``, the
     ``mlx_sink`` receives reduced uint16 label planes from a 3D score grid.
 
-    When ``channel_chunk_size`` (or ``workspace``) is supplied, the score ring
-    lives in a file-backed :class:`~medmlx_core.volume_workspace.VolumeWorkspace`
-    instead of a monolithic Metal buffer and only ``channel_chunk_size`` channels
-    are materialized on Metal at a time during weighting and label reduction.
-    Pass ``apply_importance=True`` to :meth:`add` or :meth:`add_batch` to apply
-    ``importance`` per chunk without allocating a full-channel weighted window.
+    When ``channel_chunk_size`` is supplied with ``label_ids``, the score ring
+    lives in a temporary file-backed array instead of a monolithic Metal buffer
+    and only ``channel_chunk_size`` channels are materialized on Metal at a time
+    during weighting and label reduction. Pass ``apply_importance=True`` to
+    :meth:`add` or :meth:`add_batch` to apply ``importance`` per chunk without
+    allocating a full-channel weighted window.
     """
 
     def __init__(
@@ -294,7 +278,6 @@ class MlxSlabAccumulator:
         unit_axes: tuple[tuple[slice, ...], ...] | None = None,
         copier: ThreadPoolExecutor | None = None,
         channel_chunk_size: int | None = None,
-        workspace: VolumeWorkspace | None = None,
     ) -> None:
         if (sink is None) == (mlx_sink is None):
             raise ValueError("MlxSlabAccumulator requires exactly one of sink or mlx_sink")
@@ -304,6 +287,8 @@ class MlxSlabAccumulator:
             type(channel_chunk_size) is not int or channel_chunk_size < 1
         ):
             raise ValueError("channel_chunk_size must be a positive integer")
+        if channel_chunk_size is not None and label_ids is None:
+            raise ValueError("channel_chunk_size requires label_ids")
         if label_ids is not None and (
             mlx_sink is None or len(image_shape) != 3
             or label_ids.shape != (channels,) or label_ids.dtype != mx.uint16
@@ -317,58 +302,34 @@ class MlxSlabAccumulator:
         self._label_ids = label_ids
         self._copier = copier
         self._pending_copy: Future[None] | None = None
-        self._axis0_counts: mx.array | None = None
-        self._rest_counts: mx.array | None = None
-        self.counts: mx.array | None
+        self._finished = False
+        self._closed = False
+        self._unit_counts: tuple[mx.array, mx.array] | None = None
+        self.counts: mx.array | None = None
         if unit_axes is not None:
-            factors = [
-                _axis_coverage(windows, size)
+            planes, *factors = [
+                axis_coverage(windows, size)
                 for windows, size in zip(unit_axes, self.shape, strict=True)
             ]
-            a0 = np.minimum(factors[0], _FP32_COUNT_LIMIT).astype(np.int64, copy=False)
-            self._axis0_counts = mx.array(a0, dtype=mx.int64)
-            if len(factors) == 2:
-                rest = np.minimum(factors[1][self.crop[1]], _FP32_COUNT_LIMIT).astype(
-                    np.int64, copy=False
-                )
-                self._rest_counts = mx.array(rest[None, :], dtype=mx.int64)
-            elif len(factors) == 3:
-                rest = np.multiply.outer(factors[1][self.crop[1]], factors[2][self.crop[2]])
-                rest = np.minimum(rest, _FP32_COUNT_LIMIT).astype(np.int64, copy=False)
-                self._rest_counts = mx.array(rest[None, :, :], dtype=mx.int64)
-            self.counts = None
+            rest = np.ones(1, dtype=np.intp)
+            for factor, kept in zip(factors, self.crop[1:], strict=True):
+                rest = np.multiply.outer(rest, factor[kept])
+            self._unit_counts = (
+                mx.array(planes.reshape(-1, *[1] * len(factors)), dtype=mx.int64),
+                mx.array(np.minimum(rest, _FP32_COUNT_LIMIT), dtype=mx.int64),
+            )
         else:
             self.counts = mx.zeros((self.depth, *self.shape[1:]), dtype=mx.float32)
 
-        self._owned_workspace: VolumeWorkspace | None = None
-        self._host_scores: NDArray[np.float32] | None = None
-        self._add_pool: ThreadPoolExecutor | None = None
-        self._finished = False
-        self._closed = False
+        ring_shape = (channels, self.depth, *self.shape[1:])
         self.channel_chunk_size: int | None = None
-        self.scores: mx.array | None
-        if channel_chunk_size is not None or workspace is not None:
-            self.channel_chunk_size = (
-                min(channel_chunk_size, channels) if channel_chunk_size is not None else channels
-            )
-            if workspace is None:
-                owned = VolumeWorkspace()
-                owned.__enter__()
-                self._owned_workspace = owned
-                backing = owned
-            else:
-                backing = workspace
-            try:
-                self._host_scores = cast(
-                    NDArray[np.float32],
-                    backing.empty((channels, self.depth, *self.shape[1:]), dtype=np.float32),
-                )
-            except BaseException:
-                self.close()
-                raise
-            self.scores = None
+        self._ring: _HostRing | None = None
+        self.scores: mx.array | None = None
+        if channel_chunk_size is None:
+            self.scores = mx.zeros(ring_shape, dtype=mx.float32)
         else:
-            self.scores = mx.zeros((channels, self.depth, *self.shape[1:]), dtype=mx.float32)
+            self.channel_chunk_size = min(channel_chunk_size, channels)
+            self._ring = _HostRing(ring_shape)
         self.image: int = 0
         self.start = 0
 
@@ -380,58 +341,10 @@ class MlxSlabAccumulator:
 
     def close(self) -> None:
         """Release any owned channel-chunk workspace and worker threads."""
-        if self._closed:
-            return
         self._closed = True
-        pool = self._add_pool
-        self._add_pool = None
-        if pool is not None:
-            pool.shutdown(wait=True)
-        self._host_scores = None
-        owned = self._owned_workspace
-        self._owned_workspace = None
-        if owned is not None:
-            owned.__exit__(None, None, None)
-
-    def _get_add_pool(self) -> ThreadPoolExecutor:
-        if self._add_pool is None:
-            self._add_pool = ThreadPoolExecutor(max_workers=_CHUNK_ADD_WORKERS)
-        return self._add_pool
-
-    def _add_host_chunk(
-        self, channel_start: int, selected: tuple[slice, ...], values: NDArray[np.float32]
-    ) -> None:
-        assert self._host_scores is not None
-        ring = self._host_scores
-        count = values.shape[0]
-        if count > 1 and values.nbytes >= _PARALLEL_CHUNK_BYTES:
-            def _add_one(offset: int) -> None:
-                ring[(channel_start + offset, *selected)] += values[offset]
-
-            list(self._get_add_pool().map(_add_one, range(count)))
-        else:
-            ring[(slice(channel_start, channel_start + count), *selected)] += values
-
-    def _zero_host_ring(self, physical: slice | None = None) -> None:
-        assert self._host_scores is not None
-        ring = self._host_scores
-        target_bytes = (
-            ring.nbytes
-            if physical is None
-            else ring.nbytes * (physical.stop - physical.start) // self.depth
-        )
-        if self.channels > 1 and target_bytes >= _PARALLEL_CHUNK_BYTES:
-            def _zero_one(ch: int) -> None:
-                if physical is None:
-                    ring[ch] = 0.0
-                else:
-                    ring[ch, physical] = 0.0
-
-            list(self._get_add_pool().map(_zero_one, range(self.channels)))
-        elif physical is None:
-            ring[...] = 0.0
-        else:
-            ring[:, physical] = 0.0
+        if self._ring is not None:
+            self._ring.close()
+            self._ring = None
 
     def _export_slab(self, image: int, first: int, values: mx.array) -> None:
         assert self.sink is not None
@@ -447,12 +360,9 @@ class MlxSlabAccumulator:
     def _count_slice(self, lower: int, upper: int, selected: tuple[slice, ...]) -> mx.array:
         if self.counts is not None:
             return self.counts[selected]
-        assert self._axis0_counts is not None
-        c0 = self._axis0_counts[lower:upper]
-        if self._rest_counts is None:
-            return c0.astype(mx.float32)
-        c0_reshaped = mx.reshape(c0, (upper - lower, *([1] * (len(self.shape) - 1))))
-        return mx.minimum(c0_reshaped * self._rest_counts, _FP32_COUNT_LIMIT).astype(mx.float32)
+        assert self._unit_counts is not None
+        planes, rest = self._unit_counts
+        return mx.minimum(planes[lower:upper] * rest, _FP32_COUNT_LIMIT).astype(mx.float32)
 
     def _spans(self, start: int, stop: int) -> Iterator[tuple[slice, slice]]:
         """Pair global depth intervals with contiguous physical spans in the ring."""
@@ -462,107 +372,48 @@ class MlxSlabAccumulator:
             yield slice(start, end), slice(offset, offset + end - start)
             start = end
 
-    def _drain_chunked(self, stop: int, *, clear: bool) -> None:
-        assert self._host_scores is not None
+    def _channel_chunks(self) -> Iterator[slice]:
         assert self.channel_chunk_size is not None
-        lower = max(self.start, self.crop[0].start)
-        upper = min(stop, self.crop[0].stop)
-        chunk_size = self.channel_chunk_size
-        crop_spatial = tuple(
-            stop_i - start_i
-            for s, size in zip(self.crop[1:], self.shape[1:], strict=True)
-            for start_i, stop_i, _ in (s.indices(size),)
-        )
-        for logical, physical in self._spans(lower, upper):
-            selected = (physical, *self.crop[1:])
-            counts = self._count_slice(logical.start, logical.stop, selected)
-            first = logical.start - self.crop[0].start
-            if self._label_ids is not None:
-                best_vals: mx.array | None = None
-                best_labels: mx.array | None = None
-                for c0 in range(0, self.channels, chunk_size):
-                    c1 = min(c0 + chunk_size, self.channels)
-                    chunk_np = np.ascontiguousarray(self._host_scores[(slice(c0, c1), *selected)])
-                    chunk_mx = _RUNTIME.array(chunk_np, mx.float32)
-                    del chunk_np
-                    best_vals, best_labels = _reduce_label_slab_chunk(
-                        chunk_mx,
-                        counts,
-                        self._label_ids[c0:c1],
-                        best_vals=best_vals,
-                        best_labels=best_labels,
-                        is_final=c1 == self.channels,
-                        channel_axis=0,
-                    )
-                    _eval(best_vals, best_labels)
-                    del chunk_mx
-                assert best_labels is not None
-                del best_vals, counts
-                assert self._mlx_sink is not None
-                self._mlx_sink(self.image, first, best_labels)
-            elif self._mlx_sink is not None:
-                parts: list[mx.array] = []
-                for c0 in range(0, self.channels, chunk_size):
-                    c1 = min(c0 + chunk_size, self.channels)
-                    chunk_np = np.ascontiguousarray(self._host_scores[(slice(c0, c1), *selected)])
-                    part = _RUNTIME.array(chunk_np, mx.float32) / counts
-                    del chunk_np
-                    _eval(part)
-                    parts.append(part)
-                del counts
-                values = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=0)
-                del parts
-                self._mlx_sink(self.image, first, values)
-            else:
-                assert self.sink is not None
-                slab_depth = int(logical.stop - logical.start)
-                out_slab = np.empty((self.channels, slab_depth, *crop_spatial), dtype=np.float32)
-                for c0 in range(0, self.channels, chunk_size):
-                    c1 = min(c0 + chunk_size, self.channels)
-                    chunk_np = np.ascontiguousarray(self._host_scores[(slice(c0, c1), *selected)])
-                    part = _RUNTIME.array(chunk_np, mx.float32) / counts
-                    del chunk_np
-                    _eval(part)
-                    out_slab[c0:c1] = np.asarray(memoryview(cast(Buffer, part)))
-                    del part
-                del counts
-                if self._copier is not None:
-                    self.drain_copies()
-                    self._pending_copy = self._copier.submit(self.sink, self.image, first, out_slab)
-                else:
-                    self.sink(self.image, first, out_slab)
-        if clear:
-            if stop - self.start >= self.depth:
-                self._zero_host_ring(None)
-                if self.counts is not None:
-                    self.counts = mx.zeros(self.counts.shape, dtype=mx.float32)
-            else:
-                for _, physical in self._spans(self.start, stop):
-                    self._zero_host_ring(physical)
-                    if self.counts is not None:
-                        self.counts[physical] = 0
-        self.start = stop
+        for first in range(0, self.channels, self.channel_chunk_size):
+            yield slice(first, min(first + self.channel_chunk_size, self.channels))
+
+    def _reduce_ring(
+        self, ring: _HostRing, selected: tuple[slice, ...], counts: mx.array
+    ) -> mx.array:
+        """Reduce the host ring to labels one channel chunk at a time."""
+        assert self._label_ids is not None
+        best: tuple[mx.array, mx.array] | None = None
+        for chunk in self._channel_chunks():
+            scores = _RUNTIME.array(
+                np.ascontiguousarray(ring.scores[(chunk, *selected)]), mx.float32
+            )
+            best = _reduce_label_slab_chunk(scores, counts, self._label_ids[chunk], best)
+            _eval(*best)
+            del scores
+        assert best is not None
+        return best[1]
 
     def _drain(self, stop: int, *, clear: bool = True) -> None:
         if stop < self.start:
             raise ValueError(f"Slab stop {stop} precedes current start {self.start}")
         if stop == self.start:
             return
-        if self._host_scores is not None:
-            self._drain_chunked(stop, clear=clear)
-            return
-        assert self.scores is not None
         lower = max(self.start, self.crop[0].start)
         upper = min(stop, self.crop[0].stop)
         for logical, physical in self._spans(lower, upper):
             selected = (physical, *self.crop[1:])
-            scores = self.scores[(slice(None), *selected)]
             counts = self._count_slice(logical.start, logical.stop, selected)
-            values = (
-                scores / counts if self._label_ids is None
-                else reduce_label_slab(scores, counts, self._label_ids, channel_axis=0)
-            )
-            del scores, counts
+            if self._ring is not None:
+                values = self._reduce_ring(self._ring, selected, counts)
+            else:
+                assert self.scores is not None
+                scores = self.scores[(slice(None), *selected)]
+                values = (
+                    scores / counts if self._label_ids is None
+                    else reduce_label_slab(scores, counts, self._label_ids, channel_axis=0)
+                )
+                del scores
+            del counts
             first = logical.start - self.crop[0].start
             if self._mlx_sink is not None:
                 self._mlx_sink(self.image, first, values)
@@ -576,17 +427,25 @@ class MlxSlabAccumulator:
             else:
                 self._export_slab(self.image, first, values)
         if clear:
-            if stop - self.start >= self.depth:
-                self.scores = mx.zeros(self.scores.shape, dtype=mx.float32)
-                if self.counts is not None:
-                    self.counts = mx.zeros(self.counts.shape, dtype=mx.float32)
-            else:
-                # Carried planes stay in their original slots until finalized.
-                for _, physical in self._spans(self.start, stop):
-                    self.scores[:, physical] = 0
-                    if self.counts is not None:
-                        self.counts[physical] = 0
+            self._clear(stop)
         self.start = stop
+
+    def _clear(self, stop: int) -> None:
+        """Zero the ring planes finalized before ``stop``."""
+        whole = stop - self.start >= self.depth
+        if whole:
+            if self.scores is not None:
+                self.scores = mx.zeros(self.scores.shape, dtype=mx.float32)
+            if self.counts is not None:
+                self.counts = mx.zeros(self.counts.shape, dtype=mx.float32)
+        # Carried planes stay in their original slots until finalized.
+        for _, physical in self._spans(self.start, min(stop, self.start + self.depth)):
+            if self._ring is not None:
+                self._ring.clear(physical)
+            if self.scores is not None and not whole:
+                self.scores[:, physical] = 0
+            if self.counts is not None and not whole:
+                self.counts[physical] = 0
 
     def _accumulate_window(
         self,
@@ -602,50 +461,31 @@ class MlxSlabAccumulator:
             self._drain(self.shape[0])
             self.image, self.start = image, 0
         self._drain(window[0].start)
-        if self._host_scores is not None:
-            assert self.channel_chunk_size is not None
-            chunk_size = self.channel_chunk_size
-            for logical, physical in self._spans(self.start, window[0].stop):
-                tile = slice(logical.start - self.start, logical.stop - self.start)
-                selected = (physical, *window[1:])
-                w_tile = (
-                    None
-                    if not apply_importance
-                    else (self.importance if self.importance.ndim == 0 else self.importance[tile])
-                )
-                for c0 in range(0, self.channels, chunk_size):
-                    c1 = min(c0 + chunk_size, self.channels)
-                    chunk = weighted[c0:c1, tile]
-                    if w_tile is not None:
-                        chunk = chunk * w_tile
-                    if chunk.dtype != mx.float32:
-                        chunk = chunk.astype(mx.float32)
-                    _eval(chunk)
-                    np_chunk = cast(
-                        NDArray[np.float32], np.asarray(memoryview(cast(Buffer, chunk)))
-                    )
-                    self._add_host_chunk(c0, selected, np_chunk)
-                    del np_chunk, chunk
-                if self.counts is not None:
-                    self.counts = cast(IndexedUpdates, self.counts.at)[selected].add(
-                        self.importance[tile]
-                    )
-            return
-        assert self.scores is not None
         for logical, physical in self._spans(self.start, window[0].stop):
             tile = slice(logical.start - self.start, logical.stop - self.start)
             selected = (physical, *window[1:])
-            patch_tile = weighted[:, tile]
-            if apply_importance:
-                w_tile = self.importance if self.importance.ndim == 0 else self.importance[tile]
-                patch_tile = patch_tile * w_tile
-            self.scores = cast(IndexedUpdates, self.scores.at)[(slice(None), *selected)].add(
-                patch_tile
-            )
-            if self.counts is not None:
-                self.counts = cast(IndexedUpdates, self.counts.at)[selected].add(
-                    self.importance[tile]
+            weights = self.importance if self.importance.ndim == 0 else self.importance[tile]
+            if self._ring is not None:
+                for channels in self._channel_chunks():
+                    chunk = weighted[channels, tile]
+                    if apply_importance:
+                        chunk = chunk * weights
+                    chunk = chunk.astype(mx.float32)
+                    _eval(chunk)
+                    self._ring.add(
+                        channels.start, selected, np.asarray(memoryview(cast(Buffer, chunk)))
+                    )
+                    del chunk
+            else:
+                assert self.scores is not None
+                patch = weighted[:, tile]
+                if apply_importance:
+                    patch = patch * weights
+                self.scores = cast(IndexedUpdates, self.scores.at)[(slice(None), *selected)].add(
+                    patch
                 )
+            if self.counts is not None:
+                self.counts = cast(IndexedUpdates, self.counts.at)[selected].add(weights)
 
     def add(
         self,
@@ -661,13 +501,7 @@ class MlxSlabAccumulator:
         predictions so ``importance`` is applied per channel chunk.
         """
         self._accumulate_window(image, window, weighted, apply_importance=apply_importance)
-        if self.scores is not None:
-            if self.counts is not None:
-                _eval(self.scores, self.counts)
-            else:
-                _eval(self.scores)
-        elif self.counts is not None:
-            _eval(self.counts)
+        _eval(self.scores, self.counts)
 
     def add_batch(
         self,
@@ -681,31 +515,20 @@ class MlxSlabAccumulator:
             self._accumulate_window(
                 int(coord[0].start), coord[2:], patch, apply_importance=apply_importance
             )
-        if self.scores is not None:
-            if self.counts is not None:
-                _async_eval(self.scores, self.counts)
-            else:
-                _async_eval(self.scores)
-        elif self.counts is not None:
-            _async_eval(self.counts)
+        _async_eval(self.scores, self.counts)
 
     def finish(self) -> None:
         """Export the final image's remaining planes, wait for copies, and close storage."""
         if self._finished:
             self.close()
             return
-        primary_error: BaseException | None = None
         try:
             self._drain(self.shape[0], clear=False)
             self._finished = True
-        except BaseException as exc:
-            primary_error = exc
+            self.drain_copies()
+        except BaseException:
+            with suppress(Exception):
+                self.drain_copies()
             raise
         finally:
-            try:
-                self.drain_copies()
-            except Exception:
-                if primary_error is None:
-                    raise
-            finally:
-                self.close()
+            self.close()

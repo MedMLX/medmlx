@@ -78,6 +78,9 @@ class ModelDeclaration(TypedDict):
     example_arguments: NotRequired[Mapping[str, object] | None]
     peak_memory_gb: NotRequired[float | None]
     estimate_peak_bytes: NotRequired[str | None]
+    # Other consumers of the same entry point validate these optional fields.
+    devices: NotRequired[list[str] | tuple[str, ...]]
+    tensor_contract: NotRequired[Mapping[str, object]]
     weights_from: NotRequired[Mapping[str, str] | None]
 
 

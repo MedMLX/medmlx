@@ -63,16 +63,3 @@ def test_workspace_cleanup_on_failure(tmp_path: Path) -> None:
         workspace.empty((2, 3, 4))[:] = 1
         raise RuntimeError("cancelled")
     assert not list(tmp_path.iterdir())
-
-
-def test_blocked_channel_mapping_keeps_global_eight_lane_tail(tmp_path: Path) -> None:
-    values = np.arange(3 * 39, dtype=np.float32).reshape(3, 3, 13)
-
-    def source_softmax(block: np.ndarray[tuple[int, ...], np.dtype[np.float32]]):
-        shifted = np.exp(block - block.max(axis=0, keepdims=True))
-        return shifted / shifted.sum(axis=0, keepdims=True)
-
-    with VolumeWorkspace(tmp_path) as workspace:
-        actual = workspace.map_channels(values, source_softmax, block_voxels=16)
-        expected = source_softmax(values.reshape(3, -1)).reshape(values.shape)
-        np.testing.assert_array_equal(actual, expected)
