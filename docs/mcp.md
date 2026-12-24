@@ -477,7 +477,7 @@ The same arguments work in Python and MCP.
 MedMLX reads headers recursively and groups series by Study Instance UID.
 Two visits by the same patient stay separate. The series for one study can
 occupy different folders. Keep each series in one folder. The scan rejects
-nested symbolic links. Each folder can have up to 4,096 entries and 256 series.
+nested symbolic links.
 
 Check `issues` for folders or series that could not be inspected. Review
 `counts` and use `studies` to match each `case_id` to its study and series UIDs.

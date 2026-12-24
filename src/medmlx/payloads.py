@@ -760,12 +760,6 @@ class PackageListPayload(TypedDict):
     discovery_warnings: list[DiscoveryWarning]
 
 
-class JobListPayload(TypedDict):
-    """Jobs retained by the current supervisor session."""
-
-    jobs: list[JobPayload]
-
-
 class CheckpointPayload(TypedDict):
     """Checkpoint source metadata; discovery of the runner does not qualify weights."""
 
