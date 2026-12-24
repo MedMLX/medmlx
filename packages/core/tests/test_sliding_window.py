@@ -348,7 +348,8 @@ def test_cached_gaussian_map_and_coordinate_predictor_are_bitwise_equal(
     assert isinstance(expected, torch.Tensor)
     actual = sliding_window_inference(mx.array(inputs), (6, 4), 4, predict_mlx, overlap=(0.5, 0.25),
                                       roi_weight_map=weight, with_coord=True, scale=0.5,
-                                      bias=0.125, device="cpu", accumulation=accumulation)
+                                      bias=0.125, device="cpu", buffer_steps=None, buffer_dim=0,
+                                      progress=False, process_fn=None, accumulation=accumulation)
     assert actual_coords == expected_coords
     assert_parity(actual, expected.numpy(), exact=True)
 
@@ -473,6 +474,8 @@ def test_gpu_device_forms_are_explicitly_admitted(
     [
         ({"overlap": 1}, ValueError),
         ({"buffer_steps": 2}, NotImplementedError),
+        ({"progress": True}, NotImplementedError),
+        ({"process_fn": np.abs}, NotImplementedError),
         ({"device": "gpu"}, ValueError),
         ({"sw_device": mx.cpu}, ValueError),
         ({"accumulation": "mlx", "predictor_input": "numpy"}, ValueError),

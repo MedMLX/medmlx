@@ -13,6 +13,8 @@ import pytest
 
 from medmlx_core.cli import main
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError
+from medmlx_core.progress import ProgressEvent, emit_progress, progress_context, progress_to_file
+from medmlx_core.timing import collect_stages, measure_stage
 
 if TYPE_CHECKING:
     from medmlx_core.outputs import RunResult
@@ -90,12 +92,27 @@ def test_json_option_reads_a_file(tmp_path: Path, capsys: pytest.CaptureFixture[
         ["--image-path", "a", "--output-dir", "out", "--mode", "slow"],
         ["--image-path", "a", "--output-dir", "out", "--steps", "x"],
         ["--image-path", "a", "--output-dir", "out", "--channels", "t1"],
+        # A NaN threshold would compare false everywhere and empty the mask.
+        ["--image-path", "a", "--output-dir", "out", "--threshold", "nan"],
+        ["--image-path", "a", "--output-dir", "out", "--center", "1", "inf", "2"],
     ],
 )
 def test_invalid_usage_exits_with_status_two(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as exit_info:
         main(run, prog=PROG, argv=argv)
     assert exit_info.value.code == 2
+
+
+def test_non_finite_result_is_reported_like_a_runner_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def empty_mask_metric() -> dict[str, object]:
+        return {"dice": float("nan")}
+
+    assert main(empty_mask_metric, prog=PROG, argv=[]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(f"{PROG}: ValueError: Out of range float values")
 
 
 def test_runner_errors_become_one_stderr_line_and_status_one(
@@ -129,3 +146,40 @@ def test_bound_parameter_is_fixed_and_not_an_option(capsys: pytest.CaptureFixtur
     with pytest.raises(SystemExit) as usage:
         main(fast, prog="fast-segment", distribution=PROG, argv=[*argv, "--mode", "standard"])
     assert usage.value.code == 2
+
+
+def test_progress_to_file_streams_deduped_stages(tmp_path: Path) -> None:
+    log = tmp_path / "progress.jsonl"
+    with progress_to_file(log), collect_stages() as stages:
+        with measure_stage("loading"):
+            pass
+        # Back-to-back identical stage must not duplicate progress lines.
+        with measure_stage("loading"):
+            pass
+        with measure_stage("inference"):
+            pass
+    assert set(stages) == {"loading", "inference"}
+    events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert [event["stage"] for event in events] == ["loading", "inference"]
+
+
+def test_progress_contexts_isolate_stages_tolerate_unwritable_env_and_preserve_big_ints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first: list[ProgressEvent] = []
+    second: list[ProgressEvent] = []
+    with progress_context(first.append), measure_stage("loading"):
+        pass
+    with progress_context(second.append), measure_stage("loading"):
+        pass
+    assert [e.get("stage") for e in first] == ["loading"]
+    assert [e.get("stage") for e in second] == ["loading"]
+
+    # Unwritable ambient progress sink (directory path) must not crash emit_progress.
+    monkeypatch.setenv("MEDMLX_PROGRESS_FILE", str(tmp_path))
+    emit_progress({"stage": "loading", "message": "ignored failure"})
+
+    huge_events: list[ProgressEvent] = []
+    with progress_context(huge_events.append):
+        emit_progress({"stage": "inference", "completed": 10**400, "total": 10**401})
+    assert huge_events == [{"stage": "inference", "completed": 10**400, "total": 10**401}]

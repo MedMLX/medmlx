@@ -1,9 +1,4 @@
 {
-  "schema_version": 1,
-  "dtype": "float32",
-  "shape": "reference",
-  "allow_nan": false,
-  "allow_inf": false,
   "budgets": {
     "exact": {
       "rtol": 0.0,

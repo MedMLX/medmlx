@@ -35,8 +35,8 @@ def assert_reference(actual: HostArray, expected: HostArray, *, budget: str) -> 
     if rule.rtol == rule.atol == 0:
         np.testing.assert_array_equal(actual, expected)
         return
-    # The explicit per-operation bound and its reason live in the versioned
-    # numerical contract. Relative error alone is unstable around cancellation.
+    # The explicit per-operation bound and its reason live in the numerical
+    # contract. Relative error alone is unstable around cancellation.
     np.testing.assert_allclose(
         actual,
         expected,

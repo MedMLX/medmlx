@@ -357,6 +357,8 @@ _SMALL_GRID_SIMDGROUP_ROWS = 4
 _SPLIT_TARGET_THREADGROUPS = 192
 _SPLIT_MIN_CHANNELS = 256
 _PACK_THREADS = 256
+# Threadgroup memory limit of every Apple GPU.
+_THREADGROUP_BYTES = 32 * 1024
 _SLAB_PACK_BYTES = 512 * 1024**2
 _ACTIVATIONS: dict[PackActivation, int] = {"none": 0, "silu": 1, "relu": 2, "leaky_relu": 3}
 
@@ -373,6 +375,24 @@ def nax_available(mx: MlxRuntime, *, disable_env: str | None = None) -> bool:
     if disable_env is not None and os.environ.get(disable_env, "1") == "0":
         return False
     return supports_nax(mx)
+
+
+@lru_cache(maxsize=4)
+def _nax_hardware(mx: MlxRuntime) -> bool:
+    return supports_nax(mx)
+
+
+def require_nax(mx: MlxRuntime, caller: str) -> None:
+    """Raise ``RuntimeError`` unless the GPU can run the ``NAX_MMA_HEADER`` kernels.
+
+    The header's fragment layout holds only on NAX hardware. Earlier GPUs still
+    compile ``matmul2d`` but scramble the fragments and return wrong values.
+    """
+    if not _nax_hardware(mx):
+        raise RuntimeError(
+            f"{caller} requires an Apple GPU of generation 17 or newer (M5) on macOS 26.2 "
+            "or newer; check nax_available() and use mx.conv3d on other GPUs"
+        )
 
 
 def nax_eligible(weight: Array, *, layout: ConvLayout = "ncdhw") -> bool:
@@ -705,8 +725,11 @@ def nax_conv3d(
 
     Float16 ``x`` runs native FP16 matrix tiles with FP32 accumulation and
     returns float16. Float32 ``x`` runs split-FP16 exact mode (~2^-22 relative
-    error) and returns float32. Set ``match_single`` to keep the single-sample
-    tap partition when batching independent inputs.
+    error) and returns float32; it needs packed values, after any fused affine
+    and activation, below 65504 in magnitude, and a larger value turns every
+    output it reaches into NaN. Set ``match_single`` to keep the single-sample
+    tap partition when batching independent inputs. GPUs before M5 raise
+    ``RuntimeError``; route them with :func:`nax_available`.
     """
     if silu:
         if activation != "none":
@@ -777,6 +800,15 @@ def nax_conv3d(
             f"nax_conv3d affine must have float16/float32 size {2 * batch * in_channels}, "
             f"got shape {affine.shape} dtype {affine.dtype}"
         )
+    # The ncdhw pack kernel stages a whole row of at least 8 channels, plus a
+    # 2-channel bank pad, in threadgroup memory (hi and lo halves in FP32).
+    row_bytes = (8 + 2) * (4 if exact else 2)
+    if not channels_last and w * row_bytes > _THREADGROUP_BYTES:
+        raise ValueError(
+            f"nax_conv3d ncdhw input width {w} exceeds {_THREADGROUP_BYTES // row_bytes} "
+            f"for {x.dtype}; use layout='ndhwc' or mx.conv3d"
+        )
+    require_nax(mx, "nax_conv3d")
     # Split fragments in registers, preserving the packed kernel's tap order.
     # The decoder can concatenate two branches. Four- and 24-channel inputs
     # use padded filters but keep their original input and output strides.

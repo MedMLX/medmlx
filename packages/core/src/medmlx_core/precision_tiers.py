@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import os
 import threading
-import weakref
 from dataclasses import dataclass
+from functools import cache
 from importlib import import_module
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
@@ -165,33 +165,25 @@ def _float32_subclass(
     return type(name, (base,), {"__call__": __call__})
 
 
-_PRECISION_LAYERS_CACHE: list[
-    tuple[weakref.ref[object], weakref.ref[object], PrecisionLayers]
-] = []
-
-
 def precision_layers(
     nn_module: object | None = None, *, mx: MlxRuntime | None = None
 ) -> PrecisionLayers:
-    """Build and cache ``Autocast*`` / ``Float32*`` layer subclasses for ``nn_module``."""
+    """Build ``Autocast*`` / ``Float32*`` layer subclasses for ``nn_module``.
+
+    Calls with the same ``nn_module`` and ``mx`` return the same instance, so
+    ``isinstance`` checks against its classes agree across callers.
+    """
     nn = import_module("mlx.nn") if nn_module is None else nn_module
     runtime = import_mlx() if mx is None else mx
-    alive: list[tuple[weakref.ref[object], weakref.ref[object], PrecisionLayers]] = []
-    cached: PrecisionLayers | None = None
-    for nn_ref, rt_ref, layers in _PRECISION_LAYERS_CACHE:
-        if nn_ref() is None or rt_ref() is None:
-            continue
-        alive.append((nn_ref, rt_ref, layers))
-        if nn_ref() is nn and rt_ref() is runtime:
-            cached = layers
-    _PRECISION_LAYERS_CACHE[:] = alive
-    if cached is not None:
-        return cached
+    return _build_precision_layers(nn, runtime)
 
+
+@cache
+def _build_precision_layers(nn: object, runtime: MlxRuntime) -> PrecisionLayers:
     def cls(attr: str) -> type[object]:
         return cast(type[object], getattr(nn, attr))
 
-    built = PrecisionLayers(
+    return PrecisionLayers(
         linear=_autocast_subclass("AutocastLinear", cls("Linear")),
         conv2d=_autocast_subclass("AutocastConv2d", cls("Conv2d")),
         conv_transpose2d=_autocast_subclass("AutocastConvTranspose2d", cls("ConvTranspose2d")),
@@ -206,15 +198,6 @@ def precision_layers(
         ),
         gelu=_float32_subclass("Float32GELU", cls("GELU"), cast_back=True, mx=runtime),
     )
-    try:
-        nn_ref: weakref.ref[object] = weakref.ref(cast(object, nn))
-        rt_ref: weakref.ref[object] = weakref.ref(cast(object, runtime))
-    except TypeError:
-        return built
-    if len(_PRECISION_LAYERS_CACHE) >= 8:
-        del _PRECISION_LAYERS_CACHE[0]
-    _PRECISION_LAYERS_CACHE.append((nn_ref, rt_ref, built))
-    return built
 
 
 __all__ = [

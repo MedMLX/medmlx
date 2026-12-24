@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, MissingDependencyError
 from medmlx_core.files import write_atomic
+from medmlx_core.progress import ProgressSink, current_progress_sink
 
 if TYPE_CHECKING:
     import mlx.core as mx
@@ -489,6 +490,9 @@ _SOURCES = {
     "sam3": _HubSource(
         "mlx-community/sam3-image", revision="b72a14d8127e17e6f2a3d2e075bbbf4307ba146e"
     ),
+    "sam3-interactive": _HubSource(
+        "MedMLX/sam3-interactive", revision="de6650651c902f42dfa58d6ebc75ec2ddf9e6aa2"
+    ),
     "segresnet-renal-cect": _HubSource(
         "MedMLX/segresnet-renal-cect-mlx", revision="56338646d0f56ae39e565aabfaaec9f9aca05e70"
     ),
@@ -609,7 +613,31 @@ def weights_dir(
         raise MissingDependencyError(
             "Automatic model downloads require a macOS or Unix host.",
         ) from error
-    notify: Callable[[str], None] = progress or (lambda _message: None)
+    active_sink: ProgressSink | None = current_progress_sink()
+
+    def notify(message: str) -> None:
+        if active_sink is not None:
+            with suppress(OSError, ValueError):
+                active_sink({"stage": "weights", "model_id": model_id, "message": message})
+        if progress is not None:
+            progress(message)
+
+    def on_download(event: DownloadProgress) -> None:
+        if active_sink is not None:
+            with suppress(OSError, ValueError):
+                active_sink({
+                    "stage": "download",
+                    "model_id": event["model_id"],
+                    "message": event["message"],
+                    "bytes": event["bytes"],
+                    "total_bytes": event["total_bytes"],
+                })
+        if download_progress is not None:
+            download_progress(event)
+
+    byte_callback: Callable[[DownloadProgress], None] | None = (
+        on_download if download_progress is not None or active_sink is not None else None
+    )
     cache, target, folder = _locations(model_id, source)
     cache.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not _cache_root_is_private(cache):
@@ -666,7 +694,7 @@ def weights_dir(
             (folder / _REVISION_FILE).unlink(missing_ok=True)
             try:
                 with download_progress_bar(
-                    model_id, f"Downloading {repo}…", download_progress,
+                    model_id, f"Downloading {repo}…", byte_callback,
                 ) as tqdm_class:
                     hub.snapshot_download(
                         repo, revision=revision, local_dir=target, force_download=refresh,

@@ -197,12 +197,21 @@ WINOGRAD_OUTPUT_SOURCE = (
 
 
 def uses_winograd(batch: int, height: int, width: int, c_in: int, c_out: int) -> bool:
-    """Return whether MLX 0.32 runs this 3x3, stride-1 convolution through Winograd."""
+    """Return whether MLX 0.32 runs this 3x3, stride-1 convolution through Winograd.
+
+    Applies MLX's size and channel tests and reads its ``MLX_CONV_WINOGRAD``
+    switch through ``mx.config``, as MLX does. It does not model MLX's memory
+    check, which also skips Winograd when one image's transformed tiles do not
+    fit in three quarters of the GPU working set.
+    """
+    import mlx.core as mx
+
     return (
         batch * height * width >= 4096
         and c_in + c_out >= 256
         and c_in % 32 == 0
         and c_out % 32 == 0
+        and mx.config.get("MLX_CONV_WINOGRAD", 1) != 0
     )
 
 

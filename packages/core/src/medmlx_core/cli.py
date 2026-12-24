@@ -10,7 +10,7 @@ when it has no default. The annotation selects the parser:
 
 - ``str``, ``Path`` and path-like unions: text (``Path`` annotations receive a
   ``Path``; every other path-like receives ``str``).
-- ``int`` and ``float``: numbers.
+- ``int`` and ``float``: numbers; a float must be finite.
 - ``bool``: ``--name`` and ``--no-name``.
 - ``Literal[...]``: the listed choices.
 - ``X | None``: the option for ``X``, optional.
@@ -29,6 +29,7 @@ import argparse
 import functools
 import inspect
 import json
+import math
 import os
 import re
 import sys
@@ -69,7 +70,8 @@ def main(
     the installed version of ``distribution``, which defaults to ``prog``; name it
     when the command is not called after its distribution. The result prints on stdout
     as indented JSON and the status is 0. An ``OSError``, ``ValueError``,
-    ``RuntimeError`` or ``ImportError`` from ``run`` prints
+    ``RuntimeError`` or ``ImportError`` from ``run``, or a result holding NaN or
+    infinity, prints
     ``prog: ErrorType: message`` on stderr, then ``prog: hint: ...`` when the
     error has a ``hint``, and the status is 1. Usage errors exit with status 2.
     """
@@ -115,18 +117,19 @@ def call(run: Runner, arguments: argparse.Namespace) -> object:
 def execute(prog: str, action: Callable[[], object]) -> int:
     """Run ``action``, print its result as JSON and return the exit status.
 
-    Failures are reported exactly as ``main`` reports them, so hand-written
+    Failures, including the ``ValueError`` for a result holding NaN or
+    infinity, are reported exactly as ``main`` reports them, so hand-written
     subcommands behave like the generated one.
     """
     try:
-        result = action()
+        text = json.dumps(action(), indent=2, allow_nan=False)
     except _FAILURES as error:
         print(f"{prog}: {type(error).__name__}: {error}", file=sys.stderr)
         hint: object = getattr(error, "hint", None)
         if isinstance(hint, str) and hint:
             print(f"{prog}: hint: {hint}", file=sys.stderr)
         return 1
-    print(json.dumps(result, indent=2, allow_nan=False))
+    print(text)
     return 0
 
 
@@ -313,9 +316,22 @@ def _convert(members: list[object]) -> Converter | None:
         return Path
     if members and all(_text_like(member) for member in members):
         return str
-    if len(members) == 1 and (members[0] is int or members[0] is float):
-        return cast(Converter, members[0])
+    if members == [int]:
+        return int
+    if members == [float]:
+        return _finite_float
     return None
+
+
+def _finite_float(text: str) -> float:
+    """Parse a float option, refusing NaN and infinities as JSON options do."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid float value: {text!r}") from None
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"{text} is not allowed; use finite numbers")
+    return value
 
 
 def _scalar(annotation: object) -> Converter | None:
