@@ -2,12 +2,17 @@
 
 ## 0.3.11
 
-Reports download and stage progress to supervising programs and pins the interactive SAM 3 weights.
+Reports download and stage progress, and stops wrong results from M5-only kernels on older Macs.
 
 ### Highlights
-- **Progress events.** `medmlx_core.progress` forwards download bytes and stage changes from `weights_dir` and `measure_stage` to a file. It does nothing unless a program asks for it.
-- **Interactive SAM 3 weights.** `sam3-interactive` now downloads on first use.
+- **Follow a run's progress.** Programs can receive download bytes and stage changes while a model runs. See `medmlx_core.progress`.
+- **Interactive SAM 3 weights download automatically.** The `sam3-interactive` weights are fetched on first use.
 
+### Fixes
+- **M5-only convolutions stop on older GPUs.** Calling them directly on an M4 or earlier returned wrong values. They now raise `RuntimeError`.
+- **Label resampling rejects wide label types.** `nearest_labels` used to wrap values above 255. It now requires uint8 labels.
+- **Commands reject NaN and infinity.** Model commands report them as an error in options and results instead of a traceback.
+- **MLX's Winograd switch is respected.** `uses_winograd` now returns false when `MLX_CONV_WINOGRAD=0`.
 
 ## 0.3.10
 
