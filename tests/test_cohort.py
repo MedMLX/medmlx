@@ -206,6 +206,34 @@ def test_session_accepts_later_cases_and_releases_reservation(
     assert memory.active_runs() == []
 
 
+@pytest.mark.parametrize("declared", [False, True])
+def test_session_passes_case_id_only_to_operations_that_declare_it(
+    model_site: Path, tmp_path: Path, declared: bool,
+) -> None:
+    """A cohort case works unchanged in a session; other session methods stay strict."""
+    path = model_site / "fakemlx" / "__init__.py"
+    parameter = ", case_id=None" if declared else ""
+    path.write_text(
+        path.read_text()
+        + '\nTHRESHOLD["cohort"] = "fakemlx:load_model"\n'
+        + "class Model:\n"
+        + f"    def run(self, *, value{parameter}):\n"
+        + f"        return {{'value': value, 'seen': {'case_id' if declared else None}}}\n"
+        + "    def refine(self, *, label):\n"
+        + "        return {'label': label}\n"
+        + "    def close(self):\n"
+        + "        pass\n"
+        + "def load_model():\n"
+        + "    return Model()\n"
+    )
+    with medmlx.open_session("threshold", root=tmp_path) as session:
+        case = session.submit(case_id="scan-1", value=3)
+        assert case.ok, case.error
+        assert case.result == {"value": 3, "seen": "scan-1" if declared else None}
+        refined = session.step("refine", case_id="scan-1", label=1)
+        assert not refined.ok and refined.error and refined.error["type"] == "TypeError"
+
+
 def test_session_worker_crash_releases_model(model_site: Path, tmp_path: Path) -> None:
     _provider(model_site)
     (tmp_path / "weights").write_text("0")

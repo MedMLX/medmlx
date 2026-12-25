@@ -308,6 +308,8 @@ def _run_case(
             declared_params = inspect.signature(runner).parameters
         except (TypeError, ValueError):
             declared_params = None
+        if not allow_none:
+            case = case_arguments(case, declared_params)
         runner_case, case_series_uid = extract_series_uid(
             case, declared_params=declared_params,
         )
