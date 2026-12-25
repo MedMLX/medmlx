@@ -33,8 +33,9 @@ class SetupPlan(TypedDict):
     ``cached`` reports whether ``weights_dir`` can reuse the local download.
     It is ``None`` for weight-free or manual setup. ``revision`` is the cached
     commit, and ``weights_path`` is its folder; both are ``None`` without a cache.
-    A workflow lists the models it uses in ``weights_from``; it is cached when
-    all of them are, and has no single ``weights_path`` or ``revision``.
+    ``weights_from`` lists weights registered under other IDs. A workflow that
+    uses several is cached when all of them are, and has no single
+    ``weights_path`` or ``revision``.
     """
 
     model_id: str
@@ -45,7 +46,7 @@ class SetupPlan(TypedDict):
     cached: bool | None
     weights_path: str | None
     revision: str | None
-    #: Models whose weights a workflow uses; empty for single-folder models.
+    #: Other IDs whose weights the model or workflow uses.
     weights_from: list[str]
     message: str
 
@@ -102,24 +103,24 @@ def _supports_automatic_setup(spec: registry.ModelSpec) -> bool:
         return False
     if not spec.requires_weights:
         return True
-    if spec.weights_from:
-        return all(weights_repo(model_id) is not None for _, model_id in spec.weights_from)
-    return weights_repo(spec.id) is not None
+    sources = [model_id for _, model_id in spec.weights_from] or [spec.id]
+    return all(weights_repo(model_id) is not None for model_id in sources)
 
 
 def _plan(spec: registry.ModelSpec) -> SetupPlan:
     """Describe the core-mapped source, or explain why setup is manual."""
     ready = registry.readiness(spec)
     shared = [model_id for _, model_id in spec.weights_from]
+    weights_id = spec.weights_id
     repo = (
-        weights_repo(spec.id)
-        if spec.requires_weights and spec.setup_supported and not shared else None
+        weights_repo(weights_id)
+        if weights_id and spec.requires_weights and spec.setup_supported else None
     )
     supported = _supports_automatic_setup(spec)
-    folder = None if repo is None else cached_weights(spec.id)
+    folder = None if weights_id is None or repo is None else cached_weights(weights_id)
     cached = (
         (all(cached_weights(model_id) is not None for model_id in shared) if supported else None)
-        if shared else None if repo is None else folder is not None
+        if weights_id is None else None if repo is None else folder is not None
     )
     return {
         "model_id": spec.id,
@@ -189,18 +190,19 @@ def _prepare(spec: registry.ModelSpec, download: Callable[[str], Path]) -> Setup
         )
     if not spec.requires_weights:
         return {"model_id": spec.id, "arguments": {}, "source_url": None, "revision": None}
-    if spec.weights_from:
+    weights_id = spec.weights_id
+    if weights_id is None:
         # Each argument gets the same folder its model's own runner would use.
         arguments: dict[str, JsonValue] = {
             argument: str(download(model_id)) for argument, model_id in spec.weights_from
         }
         return {"model_id": spec.id, "arguments": arguments, "source_url": None, "revision": None}
-    repo = weights_repo(spec.id)
+    repo = weights_repo(weights_id)
     if repo is None:
         raise ValueError(
             f"{spec.id} does not support automatic setup; see its runner instructions for assets"
         )
-    directory = download(spec.id)
+    directory = download(weights_id)
     return {
         "model_id": spec.id,
         "arguments": {"weights_path": str(directory)},

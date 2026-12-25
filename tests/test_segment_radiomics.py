@@ -18,7 +18,11 @@ import pytest
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.outputs import OutputLabel, artifact
 
-from medmlx.workflows.segment_radiomics import run
+from medmlx import cohort, provenance
+from medmlx.cohort_files import Record, export_csv
+from medmlx.payloads import JsonValue
+from medmlx.restricted import relative_values
+from medmlx.workflows.segment_radiomics import load_model, run
 
 
 @pytest.mark.parametrize("resample", [False, True])
@@ -107,7 +111,10 @@ def _install_fake_providers(
     *,
     on_segment: Callable[[Path], None] | None = None,
     fault: str = "",
-) -> None:
+) -> list[str]:
+    """Install both providers and return the log of segmenter loads and closes."""
+    log: list[str] = []
+
     def segment(*, output_dir: Path, **kwargs: object) -> dict[str, object]:
         output_dir.mkdir()
         if on_segment is not None:
@@ -116,7 +123,8 @@ def _install_fake_providers(
         image = Path(str(kwargs["image_path"]))
         affine = np.eye(4)
         volume = np.ones((2, 3, 4), dtype=np.uint8)
-        nib.save(nib.Nifti1Image(volume, affine), image)
+        if not image.exists():
+            nib.save(nib.Nifti1Image(volume, affine), image)
         if fault == "shifted":
             affine[0, 3] = 5.0
         nib.save(nib.Nifti1Image(volume, affine), mask)
@@ -129,13 +137,14 @@ def _install_fake_providers(
         }
 
     def extract_radiomics(*, output_dir: Path, **kwargs: object) -> dict[str, object]:
+        output_dir = Path(output_dir)
         features = output_dir / "features.json"
-        features.write_text('{"features": {"Mean": 1.0}}', encoding="utf-8")
+        features.write_text('{"features": {"Mean": -1.0}}', encoding="utf-8")
         table = output_dir / "features.csv"
         if fault == "removed_mask":
             (output_dir / "mask.nii.gz").unlink()
         if fault != "missing_table":
-            table.write_text("Mean\n1.0\n", encoding="utf-8")
+            table.write_text("Mean\n-1.0\n", encoding="utf-8")
         return {
             "details": {"label": 1},
             "outputs": {"features": str(features), "features_table": str(table)},
@@ -150,13 +159,25 @@ def _install_fake_providers(
                     "details": {"label": 2 if fault == "wrong_label" else 1},
                     "features": {"minus": "-Infinity", "undefined": "NaN"}}}
 
+    class Segmenter:
+        def __init__(self, *, weights_path: object = None) -> None:
+            log.append(f"load {weights_path}")
+
+        def run(self, *, output_dir: Path, image_path: Path, classes: list[str], mode: str,
+                ) -> dict[str, object]:
+            log.append(f"{classes} {mode}")
+            return segment(output_dir=output_dir, image_path=image_path)
+
+        def close(self) -> None:
+            log.append("close")
 
     radiomics = ModuleType("mlxradiomics.medmlx")
     radiomics.__dict__.update(run=extract_radiomics, extract_regions=extract_regions)
     totalseg = ModuleType("totalsegmentator_mlx.medmlx")
-    totalseg.__dict__["run"] = segment
+    totalseg.__dict__.update(run=segment, load_model=Segmenter)
     monkeypatch.setitem(sys.modules, "mlxradiomics.medmlx", radiomics)
     monkeypatch.setitem(sys.modules, "totalsegmentator_mlx.medmlx", totalseg)
+    return log
 
 
 def test_empty_worker_control_dir_does_not_stage_in_cwd(
@@ -204,7 +225,7 @@ def test_cross_volume_publish_copies_via_hidden_sibling_and_cleans_up(
     }
     assert (destination / "mask.nii.gz").is_file()
     assert json.loads((destination / "features.json").read_text(encoding="utf-8")) == {
-        "features": {"Mean": 1.0},
+        "features": {"Mean": -1.0},
     }
     assert not any(child.name.startswith(".segment-radiomics-") for child in tmp_path.iterdir())
 
@@ -235,12 +256,136 @@ def test_numeric_feature_cells_preserve_nonfinite_values(
     assert float(row["minus"]) == -math.inf and math.isnan(float(row["undefined"]))
 
 
-def test_missing_multi_region_interface_stops_before_segmentation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("interface", ["run", "extract_regions"])
+def test_missing_radiomics_interface_stops_before_segmentation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interface: str,
 ) -> None:
     stages: list[Path] = []
     _install_fake_providers(monkeypatch, on_segment=stages.append)
-    monkeypatch.delattr(sys.modules["mlxradiomics.medmlx"], "extract_regions")
+    monkeypatch.delattr(sys.modules["mlxradiomics.medmlx"], interface)
     with pytest.raises(InvalidInputError, match="mlxradiomics"):
         run(image_path=tmp_path / "ct.nii.gz", structure=["liver"], output_dir=tmp_path / "out")
     assert not stages and not (tmp_path / "out").exists()
+
+
+def test_cohort_table_leaves_a_feature_missing_from_one_region_empty(tmp_path: Path) -> None:
+    table, study = tmp_path / "features.csv", tmp_path / "study.csv"
+    table.write_text("case_id,structure,label,Mean,Variance\na,liver,1,-1.5,\na,spleen,2,2,3\n")
+    entry: dict[str, JsonValue] = {
+        "index": 0, "ok": True, "result": {"outputs": {"features_table": str(table)}},
+    }
+    export_csv(study, "segment-radiomics", ["a"], [Record(entry, 1, 1.0)],
+               directory=None, replace=False)
+    with study.open(newline="") as stream:
+        row, = csv.DictReader(stream)
+    assert {key: value for key, value in row.items() if key.startswith("features.")} == {
+        "features.liver.Mean": "-1.5", "features.liver.Variance": "",
+        "features.spleen.Mean": "2", "features.spleen.Variance": "3",
+    }
+
+
+def test_cohort_table_reads_a_folder_named_tilde_inside_the_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, worker = tmp_path / "home", tmp_path / "worker"
+    for folder, value in ((home, "1"), (worker / "~", "2")):
+        folder.mkdir(parents=True)
+        (folder / "features.csv").write_text(f"Mean\n{value}\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(worker)
+    entry = relative_values({"index": 0, "ok": True, "result": {
+        "outputs": {"features_table": str(Path.cwd() / "~" / "features.csv")}}})
+    export_csv(Path("study.csv"), "mlxradiomics", ["a"], [Record(entry, 1, 1.0)],
+               directory=None, replace=False)
+    with Path("study.csv").open(newline="") as stream:
+        assert next(csv.DictReader(stream))["features.Mean"] == "2"
+
+
+@pytest.mark.parametrize("structure", ["liver", ["liver"]])
+def test_loaded_model_matches_single_runs_and_loads_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, structure: str | list[str],
+) -> None:
+    log = _install_fake_providers(monkeypatch)
+    image = tmp_path / "ct.nii.gz"
+    alone = run(
+        image_path=image, structure=structure, output_dir=tmp_path / "alone", mode="fast",
+        weights_path="weights",
+    )
+    with load_model(weights_path="weights") as model:
+        for name in ("a", "b"):
+            result = model.run(
+                image_path=image, structure=structure, output_dir=tmp_path / name, mode="fast",
+            )
+            assert result["details"] == alone["details"]
+            assert result["artifacts"] == alone["artifacts"]
+            for file in ("features.json", "features.csv"):
+                assert (tmp_path / name / file).read_bytes() == (
+                    tmp_path / "alone" / file).read_bytes()
+    assert log == ["load weights", *["['liver'] fast"] * 2, "close"]
+    with pytest.raises(RuntimeError, match="closed"):
+        model.run(image_path=image, structure=structure, output_dir=tmp_path / "late")
+
+
+def test_cohort_writes_one_feature_row_per_case_and_refuses_mixed_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = _install_fake_providers(monkeypatch)
+    versions = {"totalsegmentator-mlx": "1.0", "mlxradiomics": "1.0"}
+    def installed(name: str) -> str:
+        return versions.get(name, "0")
+
+    monkeypatch.setattr(provenance, "installed", installed)
+    monkeypatch.setenv("MEDMLX_WORKER_CONTROL_DIR", str(tmp_path))
+    images = [tmp_path / f"{name}.nii.gz" for name in ("one", "several", "bad")]
+    for image in images:
+        nib.save(nib.Nifti1Image(np.ones((2, 3, 4), dtype=np.uint8), np.eye(4)), image)
+    structures: list[JsonValue] = ["liver", ["liver"], "spleen"]
+    cases: list[dict[str, JsonValue]] = [
+        {"case_id": image.name[:-7], "image_path": str(image), "structure": structure,
+         "output_dir": str(tmp_path / f"{image.name[:-7]}-out")}
+        for image, structure in zip(images, structures, strict=True)
+    ]
+
+    def study(*, resume: bool) -> dict[str, JsonValue]:
+        return cohort.run(
+            prepare="medmlx.workflows.segment_radiomics:load_model", operation="run",
+            preparation={}, cases=cases, model_id="segment-radiomics", version="1",
+            output_checkpoint_dir=str(tmp_path / "state"),
+            output_csv_path=str(tmp_path / "study.csv"), resume=resume,
+        )
+
+    result = study(resume=False)
+    assert (result["succeeded"], result["failed"]) == (2, 1)
+    assert (log.count("load None"), log.count("close")) == (1, 1)
+    with (tmp_path / "study.csv").open(newline="") as stream:
+        one, several, bad = csv.DictReader(stream)
+    assert [row["case_id"] for row in (one, several, bad)] == ["one", "several", "bad"]
+    assert one["features.Mean"] == "-1.0" and one["features.liver.minus"] == ""
+    assert several["features.liver.minus"] == "-Infinity"
+    assert several["features.liver.undefined"] == "NaN" and several["features.Mean"] == ""
+    assert bad["status"] == "failed" and bad["features.Mean"] == ""
+
+    table = (tmp_path / "study.csv").read_bytes()
+    assert study(resume=True)["succeeded"] == 2
+    assert (tmp_path / "study.csv").read_bytes() == table
+    assert log.count("load None") == 1  # Finished cases never load the segmenter again.
+
+    # A deleted file is restored beside its unchanged siblings; an edited one is refused.
+    folder = tmp_path / "several-out"
+    kept, lost = folder / "features.json", folder / "features.csv"
+    before, content = kept.stat(), lost.read_bytes()
+    lost.unlink()
+    assert study(resume=True)["succeeded"] == 2
+    assert lost.read_bytes() == content and kept.stat() == before
+    lost.unlink()
+    edited = kept.read_bytes()
+    kept.write_text("{}")
+    with pytest.raises(ValueError, match="Outputs changed"):
+        study(resume=True)
+    assert kept.read_text() == "{}" and not lost.exists()
+    kept.write_bytes(edited)
+    os.utime(kept, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert study(resume=True)["succeeded"] == 2 and lost.read_bytes() == content
+    versions["mlxradiomics"] = "2.0"
+    with pytest.raises(ValueError, match=r"[Cc]heckpoint|changed|differ"):
+        study(resume=True)

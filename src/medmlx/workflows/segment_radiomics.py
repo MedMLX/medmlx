@@ -8,6 +8,8 @@ import json
 import os
 import shutil
 import tempfile
+from collections.abc import Callable, Mapping
+from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -15,6 +17,7 @@ from typing import TYPE_CHECKING, Literal, cast
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.outputs import CheckedOutputs, artifact, validate_outputs
+from medmlx_core.runtime import import_mlx
 from packaging.version import Version
 
 from medmlx.cohort_files import csv_cell
@@ -23,12 +26,16 @@ from medmlx.provenance import installed, radiomics
 
 if TYPE_CHECKING:
     from mlxradiomics.contracts.types import RegionReport
+    from totalsegmentator_mlx.medmlx import TotalSegmentatorModel
+
+Mode = Literal["standard", "fast", "coarse"]
 
 MODEL: ModelDeclaration = {
     "id": "segment-radiomics",
     "label": "CT segmentation and ROI radiomics",
     "task": "workflow",
     "run": "medmlx.workflows.segment_radiomics:run",
+    "cohort": "medmlx.workflows.segment_radiomics:load_model",
     "validate_arguments": "medmlx.workflows.segment_radiomics:validate_arguments",
     "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     "readiness": "medmlx.workflows.segment_radiomics:readiness",
@@ -170,9 +177,11 @@ def run(
     *, image_path: str | Path, structure: str | list[str], output_dir: str | Path,
     case_id: str | None = None,
     weights_path: str | Path | None = None, params_path: str | Path | None = None,
-    mode: Literal["standard", "fast", "coarse"] = "standard",
+    mode: Mode = "standard",
 ) -> dict[str, object]:
     """Segment once and publish the source-grid mask, feature JSON and CSV together.
+
+    To process several CTs without reloading the segmenter, use :func:`load_model`.
 
     Args:
         image_path: Original 3D CT in Hounsfield units, in NIfTI format.
@@ -185,18 +194,97 @@ def run(
     """
     from totalsegmentator_mlx.medmlx import run as segment
 
+    return _run_case(
+        segment, image_path=image_path, structure=structure, output_dir=output_dir,
+        case_id=case_id, weights_path=weights_path, params_path=params_path, mode=mode,
+    )
+
+
+class SegmentRadiomicsModel:
+    """Segmentation and radiomics with TotalSegmentator kept loaded until closed.
+
+    :meth:`run` has the :func:`run` contract without ``weights_path``. CTs run one at a time.
+    """
+
+    def __init__(self, *, weights_path: str | Path | None = None) -> None:
+        """Check both providers and resolve the weights folder, downloading it if omitted."""
+        from totalsegmentator_mlx.medmlx import load_model as load_segmenter
+
+        _require_extractors()
+        self._weights_path = weights_path
+        self._segmenter: TotalSegmentatorModel | None = load_segmenter(weights_path=weights_path)
+
+    def run(
+        self, *, image_path: str | Path, structure: str | list[str], output_dir: str | Path,
+        case_id: str | None = None, params_path: str | Path | None = None,
+        mode: Mode = "standard",
+    ) -> dict[str, object]:
+        """Segment one CT and extract its features; see :func:`run`.
+
+        Raises:
+            RuntimeError: The model is closed.
+        """
+        if self._segmenter is None:
+            raise RuntimeError("Segmentation and radiomics model is closed")
+        try:
+            return _run_case(
+                self._segmenter.run, image_path=image_path, structure=structure,
+                output_dir=output_dir, case_id=case_id, weights_path=self._weights_path,
+                params_path=params_path, mode=mode, loaded=True,
+            )
+        finally:
+            # Return this case's freed buffers before the next case.
+            import_mlx().clear_cache()
+
+    def close(self) -> None:
+        """Release the networks; later :meth:`run` calls raise ``RuntimeError``."""
+        if self._segmenter is not None:
+            self._segmenter.close()
+            self._segmenter = None
+
+    def __enter__(self) -> SegmentRadiomicsModel:
+        """Return this model for a ``with`` block that closes it on exit."""
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        """Close the model."""
+        self.close()
+
+
+def load_model(*, weights_path: str | Path | None = None) -> SegmentRadiomicsModel:
+    """Load TotalSegmentator once to measure several CTs, or for a MedMLX cohort."""
+    return SegmentRadiomicsModel(weights_path=weights_path)
+
+
+def _require_extractors() -> None:
+    """Refuse a radiomics package without the multi-region interface before segmenting."""
+    try:
+        provider = import_module("mlxradiomics.medmlx")
+        _ = provider.run, provider.extract_regions
+    except (ImportError, AttributeError) as error:
+        raise InvalidInputError(
+            "Install medmlx[segment,vision] with mlxradiomics 1.5.0 or later"
+        ) from error
+
+
+def _run_case(
+    segment: Callable[..., Mapping[str, object]], *, image_path: str | Path,
+    structure: str | list[str], output_dir: str | Path, case_id: str | None,
+    weights_path: str | Path | None, params_path: str | Path | None, mode: Mode,
+    loaded: bool = False,
+) -> dict[str, object]:
+    """Run one CT through ``segment``, which already holds its weights when ``loaded``."""
+    from totalsegmentator_mlx.medmlx import run as declared_segment
+
     names = _names(structure)
     identifier = _case_id(image_path, case_id)
     destination = Path(output_dir).expanduser().absolute()
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"Output directory already exists: {destination}")
-    try:
-        from mlxradiomics.medmlx import extract_regions
-        from mlxradiomics.medmlx import run as extract_radiomics
-    except ImportError as error:
-        raise InvalidInputError(
-            "Install medmlx[segment,vision] with mlxradiomics 1.5.0 or later"
-        ) from error
+    _require_extractors()
+    from mlxradiomics.medmlx import extract_regions
+    from mlxradiomics.medmlx import run as extract_radiomics
+
     destination.parent.mkdir(parents=True, exist_ok=True)
     # A supervised worker owns this directory and cleans it after cancellation.
     control = os.environ.get("MEDMLX_WORKER_CONTROL_DIR")
@@ -205,9 +293,9 @@ def run(
     ) as temporary:
         # Providers can return canonical paths even when the output parent is a symlink.
         stage = Path(temporary).resolve() / "results"
+        weights = {} if loaded else {"weights_path": weights_path}
         segmented = segment(
-            image_path=image_path, output_dir=stage, weights_path=weights_path,
-            classes=names, mode=mode,
+            image_path=image_path, output_dir=stage, classes=names, mode=mode, **weights,
         )
         seg_paths, seg_artifacts = validate_outputs(segmented)
         mask_path = _staged_file(stage, seg_paths, "mask")
@@ -251,7 +339,7 @@ def run(
             raise ModelExecutionError("Mask and radiomics results must use distinct files")
         details["provenance"] = radiomics(
             segmented, weights_path, labels, mode, multiple=not isinstance(structure, str),
-            segment=segment,
+            segment=declared_segment,
         )
         # Publish atomically by rename; across volumes, stage a hidden sibling copy first.
         _publish_directory(stage, destination)

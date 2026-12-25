@@ -429,7 +429,7 @@ def weights_check(
 ) -> WeightsCheck:
     """Report where a run's weights would come from, without downloading anything.
 
-    A workflow that declares ``weights_from`` takes one folder per weight argument,
+    A workflow that uses several models takes one folder per weight argument,
     each defaulting to the named model's automatic download, so it has no single
     ``path``. Its ``source`` is ``"argument"`` when every folder is supplied, and
     otherwise the least ready omitted folder: ``"manual"``, ``"download"``, then
@@ -437,7 +437,8 @@ def weights_check(
     """
     if not spec.requires_weights:
         return {"required": False, "source": None, "path": None}
-    if spec.weights_from:
+    weights_id = spec.weights_id
+    if weights_id is None:
         values = arguments or {}
         omitted = [
             model_id for name, model_id in spec.weights_from
@@ -456,7 +457,7 @@ def weights_check(
     path: Path | None = None
     if isinstance(supplied, str | Path) and str(supplied).strip():
         path = (root / Path(supplied).expanduser()).resolve()
-    elif not spec.setup_supported or weights_repo(spec.id) is None:
+    elif not spec.setup_supported or weights_repo(weights_id) is None:
         return {"required": True, "source": "manual", "path": None}
     if spec.missing_cached_files and arguments is not None:
         options = arguments if path is None else {**arguments, "weights_path": path}
@@ -474,12 +475,12 @@ def weights_check(
                     "missing_files": list(cast(tuple[str, ...], missing))}
         if path is None:
             # A selected subset may be complete without the default setup bundle.
-            cached = cached_weights(spec.id)
+            cached = cached_weights(weights_id)
             return {"required": True, "source": "cache",
                     "path": None if cached is None else cached.as_posix()}
     if path is not None:
         return {"required": True, "source": "argument", "path": path.as_posix()}
-    folder = cached_weights(spec.id)
+    folder = cached_weights(weights_id)
     if folder is None:
         return {"required": True, "source": "download", "path": None}
     return {"required": True, "source": "cache", "path": folder.as_posix()}

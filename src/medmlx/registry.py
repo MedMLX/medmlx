@@ -142,6 +142,14 @@ class ModelSpec:
     species: str | None = None
     license: str | None = None
 
+    @property
+    def weights_id(self) -> str | None:
+        """The weight ID behind ``weights_path``, or ``None`` for a multi-model workflow."""
+        if not self.weights_from:
+            return self.id
+        sources = dict(self.weights_from)
+        return sources["weights_path"] if set(sources) == {"weights_path"} else None
+
     def effective_species(self) -> str:
         """Return normalized declared species, curated default species, or ``human``."""
         return default_species(self.id, self.species)

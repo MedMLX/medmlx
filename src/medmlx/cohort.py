@@ -65,7 +65,10 @@ def _attempt(
             index, call, arguments, model_id=model_id, preparation=preparation, validated=True,
         )
 
-    recovery = model_id == "measure" and previous is not None and previous.missing_output
+    recovery = (
+        model_id in ("measure", "segment-radiomics")
+        and previous is not None and previous.missing_output
+    )
     inputs: list[JsonValue] = []
     elapsed = 0.0
     try:

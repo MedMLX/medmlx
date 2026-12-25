@@ -62,6 +62,11 @@ def input_state(case: Row) -> list[JsonValue]:
     return [_state(path) for path in path_arguments(normalized, outputs=False)]
 
 
+def _result_path(text: str) -> Path:
+    """Read a reported path; ``relative_values`` writes a folder literally named ~ as ``./~``."""
+    return Path(text) if text.startswith("./~") else Path(text).expanduser()
+
+
 def _outputs(case: Row, entry: Row) -> list[JsonValue]:
     """Only inspect this case's requested destinations, even on replay."""
     result = entry["result"]
@@ -70,7 +75,7 @@ def _outputs(case: Row, entry: Row) -> list[JsonValue]:
     paths, _ = validate_outputs(result)
     targets = path_arguments(case, outputs=True)
     # Receipt JSON uses sorted keys, while a provider can return roles in any order.
-    files = [Path(paths[role]).expanduser().resolve() for role in sorted(paths)] or targets
+    files = [_result_path(paths[role]).resolve() for role in sorted(paths)] or targets
     states: list[JsonValue] = []
     for path in files:
         if not any(path.is_relative_to(target) for target in targets):
@@ -113,7 +118,7 @@ def measure_recovery(case: Row, record: Record) -> dict[str, Path]:
     if root.is_symlink() or not root.is_dir():
         raise ValueError("Invalid measurement directory")
     paths, _ = validate_outputs(result)
-    targets = {role: Path(path).expanduser().absolute() for role, path in paths.items()}
+    targets = {role: _result_path(path).absolute() for role, path in paths.items()}
     if any(target.parent != root for target in targets.values()):
         raise ValueError("Measurement checkpoint references an unexpected directory")
     for child in root.iterdir():
@@ -155,13 +160,13 @@ def restore_measurement(
         raise ValueError("Measurement result changed during recovery")
     writes: dict[Path, Path] = {}
     for role, raw_target in previous.items():
-        target = Path(raw_target).absolute()
+        target = _result_path(raw_target).absolute()
         source = Path(paths[role]).absolute()
         if source != stage / target.name or source.is_symlink() or not source.is_file():
             raise ValueError(f"Unexpected recovery output for {role}")
         if role == "measurements" and "mask" in previous:
             document = json.loads(source.read_text(encoding="utf-8"))
-            mask = Path(previous["mask"]).resolve()
+            mask = _result_path(previous["mask"]).resolve()
             if mask.is_relative_to(Path.cwd()):
                 mask = mask.relative_to(Path.cwd())
             document["source"]["mask_path"] = mask.as_posix()
@@ -178,6 +183,22 @@ def restore_measurement(
     publish_new_files(writes)
 
 
+def _pinned(model: str) -> str | None:
+    """Return the Hub commit of the weights a model downloads for itself."""
+    weights_id = registry.get_model(model).weights_id
+    return None if weights_id is None else pinned_revision(weights_id)
+
+
+def _dependencies(model: str, preparation: Row, cases: list[Row]) -> Row:
+    """Record the packages behind a workflow, whose own version is only MedMLX's."""
+    if model == "measure":
+        return _measure_dependencies(preparation, cases)
+    if model == "segment-radiomics":
+        return {name: provenance.installed(name)
+                for name in ("totalsegmentator-mlx", "mlxradiomics")}
+    return {}
+
+
 def _measure_dependencies(preparation: Row, cases: list[Row]) -> Row:
     """Record all segmenters that supply predictions or a mask label vocabulary."""
     from medmlx.workflows.measure_presets import measurement_model
@@ -190,7 +211,7 @@ def _measure_dependencies(preparation: Row, cases: list[Row]) -> Row:
         spec = registry.get_model(target)
         dependencies[target] = {
             "package": spec.package, "version": spec.version,
-            "revision": pinned_revision(target) if not preparation.get("weights_path") else None,
+            "revision": None if preparation.get("weights_path") else _pinned(target),
             "run": spec.run, "cohort": spec.cohort,
             "labels": _argument_key(spec.label_names()),
         }
@@ -208,9 +229,9 @@ class Checkpoints:
         weights = {key: value for key, value in preparation.items() if key.endswith("weights_path")}
         self.identity: Row = {
             "format": 2, "model": model, "version": version, "prepare": prepare,
-            "operation": operation, "revision": pinned_revision(model),
+            "operation": operation, "revision": _pinned(model),
             "core": provenance.installed("medmlx-core"),
-            "dependencies": _measure_dependencies(preparation, cases) if model == "measure" else {},
+            "dependencies": _dependencies(model, preparation, cases),
             "preparation": _argument_key(preparation), "weights": input_state(weights),
             "cases": _argument_key([ids, cases]),
         }
@@ -347,13 +368,33 @@ def csv_cell(value: JsonValue) -> str:
     return "" if value is None else _json(value)
 
 
+def _column(name: str) -> str:
+    return name.replace("~", "~0").replace(".", "~1")
+
+
 def _fields(row: dict[str, str], prefix: str, value: JsonValue) -> None:
     if isinstance(value, dict):
         for key, child in value.items():
-            name = key.replace("~", "~0").replace(".", "~1")
-            _fields(row, f"{prefix}.{name}", child)
+            _fields(row, f"{prefix}.{_column(key)}", child)
     else:
         row[prefix] = csv_cell(value)
+
+
+def _features(row: dict[str, str], table: Path) -> None:
+    """Add a case's radiomics table: one unnamed region, or one row per ``structure``."""
+    with table.open(encoding="utf-8", newline="") as stream:
+        for region in csv.DictReader(stream):
+            prefix = "features"
+            if "structure" in region:
+                prefix += "." + _column(region.pop("structure"))
+                del region["case_id"], region["label"]
+            for name, value in region.items():
+                try:
+                    float(value)
+                except ValueError:
+                    # Regions can lack a feature; csv_cell would quote a number's minus sign.
+                    value = csv_cell(value)
+                row[f"{prefix}.{_column(name)}"] = value
 
 
 def check_table(path: Path, directory: Path | None, resume: bool) -> bool:
@@ -374,7 +415,7 @@ def export_csv(
     path: Path, model: str, ids: list[str], records: list[Record], *,
     directory: Path | None, replace: bool,
 ) -> None:
-    """Export one row per case, keeping structured arrays together in JSON cells."""
+    """Export one row per case, with radiomics features as columns and arrays as JSON cells."""
     columns = ["case_id", "index", "model", "status", "attempts", "seconds",
                "error.type", "error.message"]
     rows: list[dict[str, str]] = []
@@ -394,6 +435,9 @@ def export_csv(
                     _fields(row, key, value)
                 elif key != "artifacts":
                     _fields(row, f"result.{key}", value)
+            outputs = result.get("outputs")
+            if entry["ok"] and isinstance(outputs, dict) and "features_table" in outputs:
+                _features(row, _result_path(str(outputs["features_table"])))
         rows.append(row)
     columns.extend(sorted({key for row in rows for key in row} - set(columns)))
 

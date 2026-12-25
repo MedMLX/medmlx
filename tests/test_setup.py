@@ -12,7 +12,7 @@ import pytest
 from medmlx_core import weights
 
 import medmlx
-from medmlx import cli, registry, setup
+from medmlx import cli, cohort_files, registry, setup, validation
 from medmlx.payloads import DiscoveryError
 
 
@@ -201,6 +201,40 @@ def test_workflow_prepares_each_model_it_uses(
     assert forwarded == [report] * 3  # Byte events reach the caller for every model.
     assert medmlx.setup_all()["complete"]
     assert requested == models * 2
+
+
+def test_one_weight_source_under_another_id_reports_like_the_models_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    own = spec("lung-nodule")
+    renamed = replace(spec("renamed"), weights_from=(("weights_path", "lung-nodule"),))
+    models = {model.id: model for model in (own, renamed)}
+    monkeypatch.setattr(registry, "discover", lambda: registry.Discovery(models, []))
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path))
+    folder = tmp_path / "lung-nodule" / "MedMLX--retinanet-lung-nodule-mlx"
+    folder.mkdir(parents=True)
+    (folder / "network.safetensors").write_bytes(b"model")
+    (folder / ".medmlx-revision").write_text(f"{_LUNG_NODULE_REVISION}\n")
+
+    plan = medmlx.setup_plan("renamed")
+    assert plan["weights_from"] == ["lung-nodule"]
+    fields = ("supported", "source_url", "cached", "weights_path", "revision")
+    expected = medmlx.setup_plan("lung-nodule")
+    assert [plan[field] for field in fields] == [expected[field] for field in fields]
+    assert plan["weights_path"] == str(folder)
+    prepared = medmlx.setup_model("renamed")
+    assert {**prepared, "model_id": "lung-nodule"} == medmlx.setup_model("lung-nodule")
+    choices: list[dict[str, object]] = [{}, {"weights_path": str(folder)}]
+    for arguments in choices:
+        check = validation.weights_check(renamed, arguments, tmp_path)
+        assert check == validation.weights_check(own, arguments, tmp_path)
+        assert check["path"] == folder.as_posix()
+
+    store = cohort_files.Checkpoints(
+        tmp_path / "cohort", model="renamed", version="1.0", prepare="fake:load",
+        operation="run", preparation={}, cases=[], ids=[], resume=False,
+    )
+    assert store.identity["revision"] == _LUNG_NODULE_REVISION
 
 
 @pytest.mark.parametrize(

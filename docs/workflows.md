@@ -73,6 +73,23 @@ medmlx run segment-radiomics image_path=ct.nii.gz 'structure:=["liver","spleen"]
 
 Use `params_path=settings.yaml` to select features and extraction settings.
 
+For a study, list the scans in `cases.json` and run them as a [cohort](#run-a-cohort).
+TotalSegmentator loads once per batch, and `study.csv` holds every scan's features.
+
+```json
+[
+  {"case_id": "CT-A", "image_path": "ct-a.nii.gz", "structure": ["liver", "spleen"], "output_dir": "out-a"},
+  {"case_id": "CT-B", "image_path": "ct-b.nii.gz", "structure": ["liver", "spleen"], "output_dir": "out-b"}
+]
+```
+
+```sh
+medmlx cohort segment-radiomics --cases cases.json --checkpoint-dir study-state --csv study.csv
+```
+
+Each scan is one row. Feature columns are named `features.liver.original_firstorder_Mean`, or
+`features.original_firstorder_Mean` when `structure` is a single name.
+
 ## Measure organ and lesion volumes
 
 `measure` calculates exact 3D volume, RL x AP x SI extents, axial longest and
@@ -280,7 +297,8 @@ outcome as it finishes. Exiting the Python context early cancels the worker.
 
 The CSV has one row per case in input order. It includes the unique string
 `case_id` (or the zero-based index), status, attempt count, cumulative case
-time in seconds, errors, output paths and measurements the model reports.
+time in seconds, errors, output paths, radiomics features and measurements the
+model reports.
 Nested results become columns such as `details.volume_ml`. Lists stay in JSON
 cells. A resumed run can update its own unchanged CSV. Choose another filename
 to keep an edited copy.
