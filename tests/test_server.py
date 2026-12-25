@@ -606,7 +606,7 @@ def test_list_packages_shows_families_sub_packages_and_their_models(
     async def body(client: Client) -> None:
         tree = await _call(client, "list_packages", {}, PackageListPayload)
         families = {family["name"]: family["packages"] for family in tree["families"]}
-        assert list(families) == ["segment", "generate", "vision"]
+        assert list(families) == ["segment", "generate", "vision", "vlm"]
         assert [(row["name"], row["models"]) for row in families["segment"]] == [
             ("fakemlx", _SERVED)]
         assert [(row["name"], row["version"]) for row in families["generate"]] == [
@@ -1299,6 +1299,16 @@ def test_mcp_resources_compact_rows_readiness_pages_and_default_wait(
         assert readiness.get("has_more") is True
         summary = readiness.get("summary")
         assert summary is not None and summary["total_models"] >= 2
+
+        prompt_names = {prompt.name for prompt in (await client.list_prompts()).prompts}
+        assert {
+            "segment-ct", "measure-organ", "prepare-cohort",
+            "review-mask", "register-scans", "radiomics-workflow",
+        } <= prompt_names
+        got_prompt = await client.get_prompt(
+            "segment-ct", {"image_path": "ct.nii.gz", "anatomy": "liver"},
+        )
+        assert "ct.nii.gz" in str(got_prompt.messages[0].content)
 
         resources = (await client.list_resources()).resources
         assert any(str(r.uri) == "medmlx://models" for r in resources)

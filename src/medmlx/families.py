@@ -12,7 +12,7 @@ from typing import cast
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
-FAMILIES = ("segment", "generate", "vision")
+FAMILIES = ("segment", "generate", "vision", "vlm")
 _UTILITY_DISTRIBUTIONS = frozenset({"nibabel", "numpy", "pillow", "pydantic", "scipy"})
 
 

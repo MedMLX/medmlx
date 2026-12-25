@@ -1,11 +1,13 @@
 # Run MedGemma with MedMLX
 
-Install [`med-vlm-mlx>=0.6.1`](https://github.com/MedMLX/med-vlm-mlx) in the same
-environment as `medmlx` to register `medgemma` (versions 1 and 1.5) and
-`medgemma-2` (E4B and 26B-A4B) natively through Python, CLI, and MCP:
+The `vlm` and `all` extras install [`med-vlm-mlx`](https://github.com/MedMLX/med-vlm-mlx),
+which registers `medgemma` (versions 1 and 1.5) and `medgemma-2` (E4B and
+26B-A4B) natively through Python, CLI, and MCP:
 
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]" --with "med-vlm-mlx>=0.6.1"
+uv tool install --python 3.13 "medmlx[all,mcp]"
+# or MedGemma alone:
+uv tool install --python 3.13 "medmlx[vlm,mcp]"
 ```
 
 Both models import from `med_vlm_mlx`, declare `load_model` for `medmlx cohort`

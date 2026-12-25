@@ -1284,13 +1284,20 @@ def _encode_preview(picture: Image.Image, summary: OutputSummary) -> bytes:
     if len(legend) > _MAX_LEGEND_LINES:
         raise ValueError(f"Preview legends are limited to {_MAX_LEGEND_LINES} wrapped lines")
     if legend and "axial_index" not in summary:
-        canvas = Image.new("RGB", (max(picture.width, 400), picture.height + 18 * len(legend) + 8))
+        # Long legends use up to three columns, as many as fit the widest line.
+        width = max(picture.width, 400 if len(legend) <= 10 else 750)
+        measure = ImageDraw.Draw(picture)
+        line_width = 28 + math.ceil(max(measure.textlength(line) for _, line in legend))
+        columns = 1 if len(legend) <= 10 else max(1, min(3, width // line_width))
+        rows = math.ceil(len(legend) / columns)
+        canvas = Image.new("RGB", (width, picture.height + 18 * rows + 8))
         canvas.paste(picture, ((canvas.width - picture.width) // 2, 0))
         draw = ImageDraw.Draw(canvas)
         for index, (value, line) in enumerate(legend):
-            top = picture.height + 4 + index * 18
-            draw.rectangle((4, top, 14, top + 10), fill=PALETTE[value % len(PALETTE)])
-            draw.text((20, top), line, fill="white")
+            column, row = divmod(index, rows)
+            left, top = 4 + column * (width // columns), picture.height + 4 + row * 18
+            draw.rectangle((left, top, left + 10, top + 10), fill=PALETTE[value % len(PALETTE)])
+            draw.text((left + 16, top), line, fill="white")
         picture = canvas
     metadata = PngImagePlugin.PngInfo()
     metadata.add_text("labels", json.dumps(summary["labels"]))

@@ -88,8 +88,7 @@ def test_benchmark_rejects_failed_missing_or_incompatible_export(backend: str) -
             backend, {"features": reference + np.float32(0.01)},
         ))
         passed = json.loads(receipt.read_text())
-        for invalid in ({**passed, "schema_version": passed["schema_version"] + 1},
-                        {**passed, "model": "other"}, {**passed, "build_profile": "other"}):
+        for invalid in ({**passed, "model": "other"}, {**passed, "build_profile": "other"}):
             receipt.write_text(json.dumps(invalid))
             with pytest.raises(ValueError):
                 Workload.load(stem, fixture, backend)

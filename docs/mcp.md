@@ -40,8 +40,7 @@ Runners with automatic assets download their configured Hub files when
 `weights_path` is omitted. Optionally run `medmlx setup --all` before working
 offline, or pass your own local folder as `weights_path`. The setup command
 reports models and workflows that need manual assets. Readiness never downloads
-weights. MedGemma requires local weights and registers natively when
-[`med-vlm-mlx`](medvlm-bridge.md) is installed.
+weights. [MedGemma](medvlm-bridge.md) requires local weights.
 
 Choose a working directory for inputs and results. The examples below create
 `~/medmlx-work`; replace it with your own folder. `--root` sets the workers'
@@ -49,6 +48,13 @@ working directory, so relative input and output paths resolve there. It must
 already exist. If omitted, the server uses its startup working directory, which
 may differ from the directory where you interact with the client. Add
 `--restrict-root` to reject path arguments that resolve outside that directory.
+
+### Claude Desktop
+
+Build the `.mcpb` desktop extension in a [source checkout](#source-checkout-development)
+with `uv run python scripts/build_mcpb.py`, which also needs Node.js for `npx`.
+Open `dist/medmlx.mcpb` in Claude Desktop and choose a work folder, which
+becomes the server root. Claude Desktop provisions Python and dependencies automatically.
 
 ### Claude Code
 
@@ -59,6 +65,13 @@ path from `uv tool dir --bin`:
 mkdir -p "$HOME/medmlx-work"
 claude mcp add --scope user medmlx -- "$(uv tool dir --bin)/medmlx" serve --root "$HOME/medmlx-work"
 claude mcp list
+```
+
+Or install it as a Claude Code plugin, which also adds the bundled `skills/medmlx` Agent Skill:
+
+```text
+/plugin marketplace add MedMLX/medmlx
+/plugin install medmlx@medmlx-tools
 ```
 
 ### Codex
@@ -156,8 +169,8 @@ client setting; installing MedMLX does not register it automatically.
 ## Source checkout (development)
 
 For development and unreleased changes, install from a source checkout. This
-example installs MCP and the segmentation family; use `generate`, `vision`, or
-`all` in place of `segment` for other families:
+example installs MCP and the segmentation family; use `generate`, `vision`,
+`vlm` or `all` in place of `segment` for other families:
 
 ```sh
 git clone https://github.com/MedMLX/medmlx.git
@@ -462,8 +475,9 @@ run is blocked, inspect `runtime_info`, the `check_run` reason and setup hint, a
 the job's error and log tail. `list_checkpoints` is a source catalog, not a list
 of installed or validated model weights.
 
-The server also exposes MCP resources: `medmlx://models`,
-`medmlx://models/{model_id}` and `medmlx://jobs/{job_id}`.
+The server also exposes MCP resources (`medmlx://models`, `medmlx://models/{model_id}`,
+`medmlx://jobs/{job_id}`) and workflow prompts (`segment-ct`, `measure-organ`,
+`prepare-cohort`, `review-mask`, `register-scans`, `radiomics-workflow`).
 
 ## Prepare a DICOM cohort
 

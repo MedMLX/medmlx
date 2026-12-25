@@ -28,8 +28,6 @@ from medmlx_convert.boundary import (
     as_str_dict,
 )
 from medmlx_convert.evidence import (
-    EXPORT_EVIDENCE_SCHEMA_VERSION,
-    RUNTIME_FIXTURE_SCHEMA_VERSION,
     InputTensor,
     LabelRequirement,
     OutputComparison,
@@ -40,15 +38,12 @@ from medmlx_convert.guidance import (
     BuildProfile,
     native_comparison_verdict,
 )
-from medmlx_convert.provenance import SourceRevision
 
 if TYPE_CHECKING:
     from coreai.runtime import AIModel, InferenceFunction, NDArray
     from coreai.runtime._ndarray import StorageKind
     from coremltools.models import MLModel
     from PIL.Image import Image
-
-RUNTIME_RUN_SCHEMA_VERSION = 4
 
 
 class Profile(StrEnum):
@@ -64,7 +59,6 @@ class Profile(StrEnum):
     COREAI_REUSE_BYTES = "coreai-reuse-bytes"
     COREAI_REUSE_METAL = "coreai-reuse-metal"
     COREAI_REUSE_IOSURFACE = "coreai-reuse-iosurface"
-    MLX_GPU = "mlx-gpu"
 
     @property
     def backend(self) -> str:
@@ -117,11 +111,7 @@ class Workload:
             raise ValueError("Use paths relative to the repository root")
         if fixture != stem.with_suffix(".runtime.npz"):
             raise ValueError("Fixture does not match the build")
-        # MLX shares the native source oracle and admits its checkpoint before loading.
-        native_backend = "coreml" if backend == "mlx" else backend
         receipt = as_str_dict(json.loads(stem.with_suffix(".verification.json").read_text()))
-        if as_int(receipt["schema_version"]) != EXPORT_EVIDENCE_SCHEMA_VERSION:
-            raise ValueError("Unsupported export receipt schema")
         if as_str(receipt["model"]) != stem.name:
             raise ValueError("Export evidence model does not match the build")
         build_profile = BuildProfile(as_str(receipt["build_profile"]))
@@ -142,7 +132,7 @@ class Workload:
             comparison = as_str_dict(raw)
             if Verdict(as_str(comparison["verdict"])) != Verdict.PASS:
                 raise ValueError("Refusing to benchmark a failed export")
-            if as_str(comparison["framework"]) != native_backend:
+            if as_str(comparison["framework"]) != backend:
                 continue
             name = as_str(comparison["output"])
             if name in tolerances:
@@ -157,10 +147,6 @@ class Workload:
         if not inputs or not tolerances or len({spec.name for spec in inputs}) != len(inputs):
             raise ValueError("Receipt requires unique inputs and passing backend outputs")
         with np.load(fixture, allow_pickle=False) as archive:
-            schema = as_array(archive["schema_version"])
-            if (schema.shape != () or schema.dtype.kind not in ("i", "u")
-                    or schema != RUNTIME_FIXTURE_SCHEMA_VERSION):
-                raise ValueError("Unsupported runtime fixture schema")
             arrays = {spec.name: as_array(archive[f"input/{spec.name}"]) for spec in inputs}
             refs = {name: as_array(archive[f"output/{name}"]) for name in tolerances}
         for spec in inputs:
@@ -356,7 +342,6 @@ def _check_call(workload: Workload, backend: str, phase: CallPhase,
 class Run:
     """A measured run with every completed call's phase and comparison verdict."""
 
-    schema_version: int
     recorded_at: str
     model: str
     fixture: str
@@ -373,12 +358,10 @@ class Run:
     scope: str = "Batch-one; host input to completed host output; no image pipeline"
     cache_state: str = "Fresh process; OS caches retained; no cache-hit claim"
     inspection: str = "Performed after timings when requested; never used to rank latency"
-    implementation: tuple[SourceRevision, ...] = ()
 
 
-async def measure(workload: Workload, profile: Profile, runs: int, warmup: int, *,
-                  mlx_root: Path | None = None,
-                  mlx_weights: Path | None = None) -> tuple[Run, Session]:
+async def measure(workload: Workload, profile: Profile, runs: int,
+                  warmup: int) -> tuple[Run, Session]:
     """Check every first, warm-up and timed call; stop at the first failed decision.
 
     Comparisons run between inference intervals and are excluded from their
@@ -390,17 +373,8 @@ async def measure(workload: Workload, profile: Profile, runs: int, warmup: int, 
     load_average = os.getloadavg()
     started = perf_counter()
     reused_input_setup = 0.0
-    implementation: tuple[SourceRevision, ...] = ()
     if profile.backend == "coreml":
         session: Session = load_coreml(workload, profile)
-    elif profile.backend == "mlx":
-        from medmlx_convert.mlx_runtime import load_mlx
-
-        if mlx_root is None:
-            raise ValueError("MLX requires an explicit --mlx-root checkout directory")
-        mlx_session = load_mlx(workload, mlx_root, mlx_weights)
-        session = mlx_session
-        implementation = mlx_session.implementation
     else:
         session, reused_input_setup = await load_coreai(workload, profile)
     load_s = perf_counter() - started - reused_input_setup
@@ -417,7 +391,7 @@ async def measure(workload: Workload, profile: Profile, runs: int, warmup: int, 
         if calls[-1].verdict != Verdict.PASS:
             break
     report = Run(
-        RUNTIME_RUN_SCHEMA_VERSION, datetime.now(UTC).isoformat(),
+        datetime.now(UTC).isoformat(),
         str(workload.stem), str(workload.fixture), profile,
         load_s, reused_input_setup,
         warmup, runs, tuple(calls), calls[-1].verdict,
@@ -431,13 +405,7 @@ async def measure(workload: Workload, profile: Profile, runs: int, warmup: int, 
         scope=("Repeated identical prepared input to completed host output; setup excluded"
                if profile.reuses_inputs else
                "Batch-one; host input to completed host output; no image pipeline"),
-        implementation=implementation,
     )
-    if profile.backend == "mlx":
-        report = replace(report, environment={**report.environment, "mlx": version("mlx"),
-                                              "mlx-metal": version("mlx-metal"),
-                                              **({"mlx_weights": str(mlx_weights)}
-                                                 if mlx_weights is not None else {})})
     return report, session
 
 
@@ -529,16 +497,11 @@ def main() -> None:
     parser.add_argument("out", type=Path)
     parser.add_argument("--runs", type=int, default=10)
     parser.add_argument("--warmup", type=int, default=3)
-    parser.add_argument("--mlx-root", type=Path, help="Explicit sibling MLX source checkout root")
-    parser.add_argument("--mlx-weights", type=Path,
-                        help="Native safetensors file for MLX comparison")
     parser.add_argument("--inspect", action="store_true",
                         help="Collect a separate diagnostic call/plan")
     args = parser.parse_args()
     if args.out.is_absolute():
         parser.error("Require a repository-relative output path")
-    if args.profile.backend == "mlx" and args.inspect:
-        parser.error("MLX does not expose the native Core AI profiler/Core ML compute-plan API")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     # Admission/runtime errors must not leave an old passing run at this path.
     args.out.unlink(missing_ok=True)
@@ -546,8 +509,7 @@ def main() -> None:
     workload = Workload.load(args.stem, args.fixture, args.profile.backend)
 
     async def run() -> Run:
-        report, session = await measure(workload, args.profile, args.runs, args.warmup,
-                                        mlx_root=args.mlx_root, mlx_weights=args.mlx_weights)
+        report, session = await measure(workload, args.profile, args.runs, args.warmup)
         if args.inspect and report.verdict == Verdict.PASS:
             check = None
             if args.profile.backend == "coreai":
@@ -555,7 +517,7 @@ def main() -> None:
             else:
                 diagnostic = inspect_coreml(session, args.profile)
             args.out.with_suffix(".inspection.json").write_text(json.dumps(
-                {"schema_version": 2, "profile": args.profile, "data": [
+                {"profile": args.profile, "data": [
                     asdict(value) for value in diagnostic],
                  "call": None if check is None else asdict(check)}, indent=2, allow_nan=False,
             ) + "\n")

@@ -1,0 +1,11 @@
+# Claude Desktop extension wrapper. scripts/build_mcpb.py sets both versions
+# from src/medmlx/__init__.py and locks dependencies before packing.
+[project]
+name = "medmlx-desktop-extension"
+version = "0.15.0"
+description = "Claude Desktop extension that runs MedMLX"
+requires-python = ">=3.13,<3.14"
+dependencies = ["medmlx[all,mcp]==0.15.0"]
+
+[tool.uv]
+package = false

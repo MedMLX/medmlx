@@ -13,16 +13,14 @@ from medmlx_convert.boundary import as_array, as_tensor
 from medmlx_convert.evidence import OutputComparison, Verdict, compare_output, write_evidence
 from medmlx_convert.provenance import BuildSource
 from medmlx_convert.radimagenet_weights import (
-    ARCHIVE_SHA256,
     DRIVE_ID,
     MEMBER,
-    MODEL_SHA256,
-    VerifiedWriter,
+    BoundedWriter,
     release_checkpoint,
 )
 
 
-def download_release(writer: VerifiedWriter) -> None:
+def download_release(writer: BoundedWriter) -> None:
     """Stream the authors' public Google Drive release without account credentials."""
     gdown.download(id=DRIVE_ID, output=writer, use_cookies=False)
 
@@ -79,8 +77,8 @@ def main() -> None:
         model, {"image": image}, names, out_dir / "radimagenet_resnet50", tolerance=1e-3,
         source=BuildSource.capture(
             Path(__file__), MEMBER, origin=f"https://drive.google.com/file/d/{DRIVE_ID}",
-            configuration={"tensorflow_reference": "radimagenet-tensorflow.npz",
-                           "archive_sha256": ARCHIVE_SHA256, "checkpoint_sha256": MODEL_SHA256},
+            unverified_checkpoint=True,
+            configuration={"tensorflow_reference": "radimagenet-tensorflow.npz"},
         ),
         profile=options.profile, source_device=options.source_device,
         coreml_profile=options.coreml_profile,

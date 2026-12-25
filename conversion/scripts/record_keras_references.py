@@ -152,10 +152,9 @@ def provenance(
 
 def record_radimagenet(checkpoint: Path, output: Path, xray: Path) -> None:
     """Recompute RadImageNet features from a sourced chest X-ray."""
-    from medmlx_convert.radimagenet_weights import MODEL_SHA256, verified_checkpoint
+    from medmlx_convert.radimagenet_weights import verified_checkpoint
 
     identity = provenance(checkpoint)
-    identity.update(checkpoint_identity="verified", checkpoint_sha256=MODEL_SHA256)
     fixture = output / "radimagenet-tensorflow.npz"
     with Image.open(xray) as source:
         image = (
@@ -166,7 +165,7 @@ def record_radimagenet(checkpoint: Path, output: Path, xray: Path) -> None:
         encoder = load_model(verified)
     spatial = model_array(encoder, image)
     np.savez_compressed(
-        fixture, schema_version=np.array(3), provenance=np.array(json.dumps(identity)), image=image,
+        fixture, provenance=np.array(json.dumps(identity)), image=image,
         features=spatial.mean((1, 2)), spatial_features=spatial,
     )
 
@@ -182,7 +181,7 @@ def record_synthseg(checkpoint: Path, source: Path, output: Path, ct: Path) -> N
 
     graph_path = output / "synthseg-v1-graph.json"
     # Identify this invocation instead of inheriting metadata from an earlier graph.
-    metadata = dict(schema_version=3, provenance=provenance(checkpoint, verified_source))
+    metadata = dict(provenance=provenance(checkpoint, verified_source))
     source_label = f"{verified_source.revision}:{verified_source.path}"
     tree = ast.parse(verified_source.text, filename=source_label)
     required_functions = {"unet", "conv_enc", "conv_dec"}
@@ -222,7 +221,7 @@ def record_synthseg(checkpoint: Path, source: Path, output: Path, ct: Path) -> N
         metadata["model"] = json.loads(load_model(full_model).to_json())
     graph_path.write_text(json.dumps(metadata, indent=2) + "\n")
     np.savez_compressed(
-        output / "synthseg-v1-tensorflow.npz", schema_version=np.array(3),
+        output / "synthseg-v1-tensorflow.npz",
         provenance=np.array(json.dumps(metadata["provenance"])),
         image=image, logits=logits, labels=labels,
     )

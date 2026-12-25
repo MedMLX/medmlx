@@ -221,6 +221,30 @@ def test_output_summary_and_preview_preserve_labels_above_signed_int64(
         np.testing.assert_array_equal(pixels[png.width - 1, -1], (0.55 * swatch).astype(np.uint8))
 
 
+@pytest.mark.parametrize(
+    ("name", "columns"), [("rib", 3), ("structure " * 5 + "left", 2), ("w" * 50, 1)],
+)
+def test_preview_lists_every_label_in_legend_columns(
+    tmp_path: Path, name: str, columns: int,
+) -> None:
+    data = np.zeros((10, 10, 10), dtype=np.uint8)
+    data.flat[1:101] = np.arange(1, 101)
+    path = tmp_path / "atlas.nii"
+    nib.save(nib.Nifti1Image(data, np.eye(4)), path)
+
+    labels = {value: name for value in range(1, 101)}
+    with Image.open(io.BytesIO(medmlx.preview_output(path, labels=labels))) as png:
+        pixels = np.asarray(png.convert("RGB"))
+    rows = -(-100 // columns)
+    top = pixels.shape[0] - 18 * rows - 4
+    swatches = [
+        pixels[top + 5 + 18 * (index % rows), 9 + index // rows * (pixels.shape[1] // columns)]
+        for index in range(100)
+    ]
+
+    assert all(swatch.any() for swatch in swatches)
+
+
 @pytest.mark.parametrize(("dtype", "label"), [(np.uint8, 255), (np.uint16, 65535)])
 def test_output_summary_counts_sparse_unsigned_labels(
     tmp_path: Path, dtype: type[np.uint8] | type[np.uint16], label: int,

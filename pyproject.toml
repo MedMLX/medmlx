@@ -8,10 +8,26 @@ version = "0.15.0"
 description = "MedMLX Python API, CLI, and MCP for independent medical imaging runtimes"
 readme = "README.md"
 classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Healthcare Industry",
+  "Intended Audience :: Science/Research",
   "Operating System :: MacOS :: MacOS X",
   "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Scientific/Engineering :: Medical Science Apps.",
+  "Typing :: Typed",
+]
+keywords = [
+  "medical-imaging",
+  "mlx",
+  "apple-silicon",
+  "dicom",
+  "nifti",
+  "segmentation",
+  "radiomics",
+  "mcp",
 ]
 requires-python = ">=3.13,<3.15"
 license = "Apache-2.0"
@@ -76,7 +92,10 @@ vision = [
   "lung-nodule-mlx>=0.4.1,<0.5",
   "unigradicon-mlx>=0.2.0,<0.3",
 ]
-all = ["medmlx[segment,generate,vision,reason-tools,dicom]"]
+vlm = [
+  "med-vlm-mlx>=0.6.1,<0.7",
+]
+all = ["medmlx[segment,generate,vision,vlm,reason-tools,dicom]"]
 mcp = [
   "mcp>=2.2,<3",
 ]

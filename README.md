@@ -17,7 +17,7 @@ Run medical imaging models on Apple Silicon with Python, the command line or an 
 | Extract radiomic features and generate voxel maps | [MLX Radiomics](https://github.com/MedMLX/mlx-radiomics) · `mlxradiomics` |
 | Segment head tissues on MRI or CT | [SIAM v4](https://github.com/MedMLX/nnunet-mlx/blob/main/docs/technical.md#siam-v4) · `siam-v4` |
 | Detect and measure lung nodules on chest CT | [Reason-CT tools](https://github.com/MedMLX/medmlx/blob/main/docs/reason-ct-tools.md) · `reason-ct-tools` |
-| Ask questions about medical images | [MedGemma 2](https://github.com/MedMLX/medmlx/blob/main/docs/medvlm-bridge.md) · `medgemma-2` (separate install) |
+| Ask questions about medical images | [MedGemma 2](https://github.com/MedMLX/medmlx/blob/main/docs/medvlm-bridge.md) · `medgemma-2` |
 
 [Full catalog with inputs and peak memory](https://github.com/MedMLX/medmlx/blob/main/docs/models.md) · Run `medmlx models` to see what’s installed.
 
@@ -31,6 +31,9 @@ uv tool install --python 3.13 "medmlx[all,mcp]"
 
 <details>
 <summary><a name="segment-a-sample-ct"></a>Segment a sample abdominal CT</summary>
+
+`medmlx demo` downloads a small public CT, segments it, prints the organ
+volumes and writes a preview image. To run the same steps yourself:
 
 ```sh
 work=$(mktemp -d "$HOME/medmlx-work.XXXXXX") && cd "$work" && pwd &&

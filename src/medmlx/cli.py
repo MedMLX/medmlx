@@ -13,14 +13,16 @@ import stat
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Literal, NoReturn, cast
 
 from medmlx_core.declarations import ImageInput
 from medmlx_core.files import write_atomic
 
-from medmlx import api, families, outputs
+from medmlx import api, families, outputs, registry
 from medmlx.diagnostics import DoctorReport
 from medmlx.payloads import MAX_COHORT_BATCH_SIZE, JsonValue
 
@@ -28,8 +30,12 @@ DEFAULT_HTTP_PORT = 8766
 type OutputFormat = Literal["table", "compact", "json"]
 _FORMAT_COMMANDS = frozenset({
     "models", "packages", "memory", "checkpoints", "setup", "recommend", "doctor",
-    "run", "describe", "check", "summarize",
+    "run", "describe", "check", "summarize", "demo",
 })
+_DEMO_CT_URL = (
+    "https://raw.githubusercontent.com/wasserth/TotalSegmentator/"
+    "d89e47f73d24f5fba732a715aeb6fdc0ae34526b/tests/reference_files/example_ct_sm.nii.gz"
+)
 _NEGATIVE_WINDOW_RE = re.compile(r"^-\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$")
 
 
@@ -320,6 +326,22 @@ def _parser() -> argparse.ArgumentParser:
     summarize.add_argument("--model-id", help="Model ID supplying declared label names.")
     _add_root_option(summarize)
     _add_format_option(summarize)
+    demo = commands.add_parser(
+        "demo",
+        help="Download a sample CT, run fast CT segmentation, summarize organs, and save a PNG.",
+    )
+    demo.add_argument(
+        "--model",
+        help="CT segmentation model ID (defaults to installed totalsegmentator or mlx-segment-ct).",
+    )
+    demo.add_argument(
+        "--output", type=Path, default=Path("medmlx-demo"),
+        help="Output folder or destination .png path (default: ./medmlx-demo).",
+    )
+    demo.add_argument("--no-preview", action="store_true", help="Skip rendering the preview PNG.")
+    demo.add_argument("--overwrite", action="store_true", help="Replace an existing preview PNG.")
+    _add_root_option(demo)
+    _add_format_option(demo)
     preview = commands.add_parser(
         "preview", help="Preview a NIfTI slice or PNG mask and print its summary.",
     )
@@ -660,6 +682,8 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
                     finally:
                         renderer.finish()
                 return model_run.wait().job, 0
+        case "demo":
+            return _run_demo(options), 0
         case "train":
             arguments = read_arguments(options.arguments)
             if options.resume:
@@ -812,6 +836,166 @@ class _ProgressDisplay:
 
     def finish(self) -> None:
         self._clear_bar()
+
+
+def _is_cached_sample(sample_path: Path) -> bool:
+    """Return whether ``sample_path`` is a readable 3D NIfTI; a bad cache is downloaded again."""
+    if not sample_path.is_file():
+        return False
+    try:
+        shape = outputs.open_nifti(sample_path).shape
+    except (OSError, ValueError):
+        return False
+    return len(shape) >= 3 and all(int(dim) > 0 for dim in shape[:3])
+
+
+def _demo_sample_ct(display: _ProgressDisplay) -> Path:
+    from huggingface_hub.utils import httpx
+
+    cache_root = Path(os.environ.get("MEDMLX_ASSET_CACHE", Path.home() / ".cache/medmlx"))
+    sample_path = cache_root.expanduser() / "samples" / "example_ct_sm.nii.gz"
+    if _is_cached_sample(sample_path):
+        display.update({"stage": "sample", "message": f"Using cached sample CT ({sample_path})"})
+        return sample_path
+    sample_path.parent.mkdir(parents=True, exist_ok=True)
+    display.update({"stage": "download", "message": "Downloading sample CT…"})
+    try:
+        with httpx.stream("GET", _DEMO_CT_URL, follow_redirects=True, timeout=60.0) as response:
+            response.raise_for_status()
+            total_header = response.headers.get("Content-Length")
+            total_bytes = int(total_header) if total_header and total_header.isdigit() else None
+            downloaded = 0
+            chunks: list[bytes] = []
+            for chunk in response.iter_bytes():
+                chunks.append(chunk)
+                downloaded += len(chunk)
+                display.update({
+                    "stage": "download",
+                    "message": "Downloading sample CT…",
+                    "bytes": downloaded,
+                    "total_bytes": total_bytes,
+                })
+    except httpx.HTTPError as error:
+        raise OSError(
+            f"Could not download the sample CT from {_DEMO_CT_URL}: {error}"
+        ) from error
+    finally:
+        display.finish()
+    payload = b"".join(chunks)
+    if not payload.startswith(b"\x1f\x8b"):
+        raise ValueError("Downloaded sample CT is not a valid .nii.gz archive")
+    temp_path: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            dir=sample_path.parent, prefix=".sample-", suffix=".nii.gz", delete=False,
+        ) as handle:
+            handle.write(payload)
+            temp_path = Path(handle.name)
+        if not _is_cached_sample(temp_path):
+            raise ValueError("Downloaded sample CT is not a valid NIfTI archive")
+        os.replace(temp_path, sample_path)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            with suppress(OSError):
+                temp_path.unlink(missing_ok=True)
+    return sample_path
+
+
+def _select_demo_mask_role(completed: api.RunResult) -> str:
+    mask_kinds = frozenset({"label_map", "binary_mask", "label_mask"})
+    artifact_matches = [
+        role for role in completed.outputs
+        if (art := completed.artifacts.get(role)) is not None and art["kind"] in mask_kinds
+    ]
+    for preferred in ("mask", "segmentation"):
+        if preferred in artifact_matches:
+            return preferred
+    if artifact_matches:
+        return artifact_matches[0]
+    for preferred in ("mask", "segmentation"):
+        if preferred in completed.outputs:
+            art = completed.artifacts.get(preferred)
+            if art is None or art["kind"] in mask_kinds:
+                return preferred
+    raise RuntimeError(f"{completed.job['model_id']} produced no mask output")
+
+
+def _pick_demo_model(requested: str | None) -> str:
+    if requested is not None:
+        registry.get_model(requested)
+        return requested
+    discovery = registry.discover()
+    for candidate in ("totalsegmentator", "mlx-segment-ct", "mlx-segment-ctmr"):
+        if candidate in discovery.models:
+            return candidate
+    raise LookupError(
+        "No CT segmentation model is installed for `medmlx demo`. "
+        'Install one with `uv tool install "medmlx[segment,mcp]"`, or add the '
+        '`segment` extra where medmlx is installed.'
+    )
+
+
+def _run_demo(options: argparse.Namespace) -> dict[str, object]:
+    model_id = _pick_demo_model(options.model)
+    stream_tty = sys.stderr.isatty()
+    display = _ProgressDisplay(model_id, tty=stream_tty)
+    sample_ct = _demo_sample_ct(display)
+
+    raw_output = cast(Path, options.output)
+    resolved_output = _preview_destination(raw_output, options.root)
+    if resolved_output.suffix.lower() == ".png":
+        preview_path = resolved_output
+        out_dir = preview_path.parent / f"{preview_path.stem}-outputs"
+    else:
+        out_dir = resolved_output
+        preview_path = out_dir / "preview.png"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if not options.no_preview and preview_path.exists() and not options.overwrite:
+        raise FileExistsError(
+            f"Preview exists: {preview_path}; pass --overwrite or a new --output path"
+        )
+
+    spec = registry.get_model(model_id)
+    param_names = {p["name"] for p in registry.parameters(spec)}
+    arguments: dict[str, JsonValue] = {"image_path": sample_ct.as_posix()}
+    if "output_dir" in param_names:
+        arguments["output_dir"] = out_dir.as_posix()
+    elif "output_path" in param_names:
+        arguments["output_path"] = (out_dir / "mask.nii.gz").as_posix()
+    if model_id == "totalsegmentator" and "mode" in param_names:
+        arguments["mode"] = "fast"
+    if model_id == "mlx-segment-ctmr" and "modality" in param_names:
+        arguments["modality"] = "CT_BODY"
+    if "overwrite" in param_names:
+        arguments["overwrite"] = bool(options.overwrite)
+
+    with api.start_run(model_id, arguments, root=options.root) as model_run:
+        if stream_tty:
+            try:
+                for event in model_run.progress():
+                    display.update(event)
+            finally:
+                display.finish()
+        completed = model_run.wait()
+
+    mask_role = _select_demo_mask_role(completed)
+    mask_path = (completed.root / completed.outputs[mask_role]).resolve()
+    summary = completed.summarize(mask_role, image_path=sample_ct)
+    written_preview: str | None = None
+    if not options.no_preview:
+        png = completed.preview(mask_role, image_path=sample_ct, window="soft_tissue")
+        write_atomic(preview_path, lambda tmp: tmp.write_bytes(png), overwrite=options.overwrite)
+        written_preview = preview_path.as_posix()
+    return {
+        "model_id": model_id,
+        "image_path": sample_ct.as_posix(),
+        "mask_path": mask_path.as_posix(),
+        "preview_path": written_preview,
+        "job_id": completed.job["job_id"],
+        "stage_seconds": completed.job.get("stage_seconds", {}),
+        "summary": summary,
+    }
 
 
 def _truncate(text: str, width: int) -> str:
@@ -1177,6 +1361,48 @@ def _format_output(
             ]
             header = ("LABEL", "NAME", "VOLUME ML", "VOXELS", "DIAMETER MM")
             lines.append(_align_table(header, rows))
+        return "\n".join(lines)
+    if command == "demo":
+        data = cast(Mapping[str, object], payload)
+        summary = cast(Mapping[str, object], data.get("summary", {}))
+        labels = cast(list[Mapping[str, object]], summary.get("labels", []))
+        nonzero = sorted(
+            [
+                row for row in labels
+                if isinstance(row.get("voxels"), int) and cast(int, row.get("voxels")) > 0
+            ],
+            key=lambda row: float(cast(int | float, row.get("volume_ml") or 0.0)),
+            reverse=True,
+        )
+        if compact:
+            return "\n".join(
+                f"{row['value']}\t{row.get('name') or '-'}\t"
+                f"{float(cast(int | float, row.get('volume_ml') or 0.0)):.2f}"
+                for row in nonzero
+            )
+        lines = [
+            f"Demo model: {data['model_id']} (job {data['job_id']})",
+            f"Sample CT:  {data['image_path']}",
+            f"Mask NIfTI: {data['mask_path']}",
+        ]
+        if nonzero:
+            shown = nonzero[:20]
+            rows = [
+                [
+                    str(row["value"]),
+                    str(row.get("name") or "-"),
+                    f"{float(cast(int | float, row.get('volume_ml') or 0.0)):.2f}",
+                    str(row.get("voxels") or 0),
+                ]
+                for row in shown
+            ]
+            lines.append("")
+            lines.append(_align_table(("LABEL", "STRUCTURE", "VOLUME ML", "VOXELS"), rows))
+            if len(nonzero) > len(shown):
+                lines.append(f"(+{len(nonzero) - len(shown)} smaller structures omitted)")
+        if data.get("preview_path"):
+            lines.append(f"\nPreview PNG: {data['preview_path']}")
+            lines.append(f"Open with:   open {data['preview_path']}")
         return "\n".join(lines)
     if command == "run":
         data = cast(Mapping[str, object], payload)

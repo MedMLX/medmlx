@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import huggingface_hub
 import nibabel as nib
 import numpy as np
 import pytest
+from huggingface_hub.utils import httpx
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from medmlx_core import _download_progress
@@ -303,6 +306,136 @@ def test_cli_formats_table_compact_and_json_when_piped(
     cli.main(["memory"])
     tty_out = capsys.readouterr().out
     assert tty_out.startswith("Memory:")
+
+
+def test_cli_demo_and_single_run_progress(
+    model_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    provider = model_site / "fakemlx" / "__init__.py"
+    with provider.open("a") as stream:
+        stream.write("""
+from pathlib import Path as _Path
+import types as _types
+import nibabel as _nib
+import numpy as _np
+from medmlx_core.timing import measure_stage as _measure_stage
+
+def _demo_run(*, image_path, output_dir, overwrite=False):
+    with _measure_stage("inference"):
+        pass
+    out = _Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "overwrites.txt").write_text(str(bool(overwrite)), encoding="utf-8")
+    img = _nib.load(image_path)
+    mask = _np.zeros(img.shape, dtype=_np.uint8)
+    mask[1:3, 1:3, 1:3] = 1
+    mask_path = out / "seg_result.nii.gz"
+    report_path = out / "report.json"
+    report_path.write_text('{"ok": true}', encoding="utf-8")
+    _nib.save(_nib.Nifti1Image(mask, img.affine), mask_path)
+    return {
+        "outputs": {"report": str(report_path), "seg_output": str(mask_path)},
+        "artifacts": {
+            "report": {"kind": "report", "coordinate_space": "not_applicable"},
+            "seg_output": {
+                "kind": "label_map", "coordinate_space": "image_voxel",
+                "labels": [{"value": 1, "name": "liver"}],
+            },
+        },
+        "details": {"ok": True},
+    }
+
+demo_mod = _types.SimpleNamespace(run=_demo_run)
+
+THRESHOLD.update(
+    run="fakemlx:demo_mod.run",
+    labels={"1": "liver"},
+    requires_weights=False,
+)
+""")
+    registry.clear_cache()
+
+    with pytest.raises(SystemExit) as help_exit:
+        cli.main(["demo", "--help"])
+    assert help_exit.value.code == 0
+    _ = capsys.readouterr()
+
+    # Create sample NIfTI archive returned by mocked httpx.stream.
+    ct_file = tmp_path / "src_ct.nii.gz"
+    nib.save(nib.Nifti1Image(np.zeros((4, 4, 4), dtype=np.float32), np.eye(4)), ct_file)
+    ct_bytes = ct_file.read_bytes()
+
+    class _FakeResp:
+        def __init__(self, content: bytes = ct_bytes) -> None:
+            self._content = content
+            self.headers = {"Content-Length": str(len(content))}
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def iter_bytes(self) -> list[bytes]:
+            return [self._content[:64], self._content[64:]]
+
+    def _fake_stream(*_args: object, **_kwargs: object) -> _FakeResp:
+        return _FakeResp()
+
+    cache_dir = tmp_path / "asset-cache"
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(cache_dir))
+
+    # Corrupt downloaded gzip (valid gzip magic, non-NIfTI payload) is rejected without caching.
+    bad_gz = gzip.compress(b"corrupt nifti body" * 4)
+
+    def _bad_stream(*_args: object, **_kwargs: object) -> _FakeResp:
+        return _FakeResp(bad_gz)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(httpx, "stream", _bad_stream)
+        assert cli.main([
+            "demo", "--model", "threshold", "--output", str(tmp_path / "bad-dl"),
+            "--root", str(tmp_path),
+        ]) == 1
+        _ = capsys.readouterr()
+    sample_cache = cache_dir / "samples" / "example_ct_sm.nii.gz"
+    assert not sample_cache.exists()
+
+    # Corrupt cached .nii.gz (valid gzip header, invalid NIfTI) triggers clean re-download.
+    sample_cache.parent.mkdir(parents=True, exist_ok=True)
+    sample_cache.write_bytes(bad_gz)
+    monkeypatch.setattr(httpx, "stream", _fake_stream)
+
+    # Single-case ModelRun streams progress & selects label_map artifact over report.json.
+    demo_dir = tmp_path / "demo-out"
+    assert cli.main([
+        "demo", "--model", "threshold", "--output", str(demo_dir), "--root", str(tmp_path),
+        "--format", "json",
+    ]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["model_id"] == "threshold"
+    assert Path(cast(str, payload["mask_path"])).name == "seg_result.nii.gz"
+    assert (demo_dir / "overwrites.txt").read_text(encoding="utf-8") == "False"
+    assert Path(cast(str, payload["preview_path"])).read_bytes().startswith(b"\x89PNG")
+    assert payload["summary"]["labels"][0]["name"] == "liver"
+
+    # Re-run with --overwrite and --format table verifies cached CT reuse & overwrite=True.
+    def _unexpected_stream(*_args: object, **_kwargs: object) -> _FakeResp:
+        raise AssertionError("should reuse cached CT")
+
+    monkeypatch.setattr(httpx, "stream", _unexpected_stream)
+    demo_dir2 = tmp_path / "demo-out-2"
+    assert cli.main([
+        "demo", "--model", "threshold", "--output", str(demo_dir2), "--root", str(tmp_path),
+        "--overwrite", "--format", "table",
+    ]) == 0
+    table_out = capsys.readouterr().out
+    assert "liver" in table_out and "Preview PNG:" in table_out
+    assert (demo_dir2 / "overwrites.txt").read_text(encoding="utf-8") == "True"
 
 
 def test_cli_window_negative_range_and_tty_models_curation(

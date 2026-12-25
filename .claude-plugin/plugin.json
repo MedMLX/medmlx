@@ -1,0 +1,18 @@
+{
+  "name": "medmlx",
+  "version": "0.15.0",
+  "description": "Local medical imaging segmentation, detection, registration, radiomics, clinical volumetry, and DICOM/NIfTI workflows on Apple Silicon.",
+  "author": {
+    "name": "Joseph Sandoval and Alfredo Sandoval Jr."
+  },
+  "repository": "https://github.com/MedMLX/medmlx",
+  "homepage": "https://medmlx.org",
+  "license": "Apache-2.0",
+  "keywords": ["medical-imaging", "mlx", "apple-silicon", "dicom", "nifti", "mcp"],
+  "mcpServers": {
+    "medmlx": {
+      "command": "uvx",
+      "args": ["--python", "3.13", "--from", "medmlx[all,mcp]", "medmlx", "serve"]
+    }
+  }
+}

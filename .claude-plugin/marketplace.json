@@ -1,0 +1,16 @@
+{
+  "name": "medmlx-tools",
+  "owner": {
+    "name": "MedMLX"
+  },
+  "metadata": {
+    "description": "Local medical imaging inference, volumetry, radiomics, and DICOM/NIfTI workflows on Apple Silicon."
+  },
+  "plugins": [
+    {
+      "name": "medmlx",
+      "source": "./",
+      "description": "MedMLX MCP server and Agent Skill for local medical imaging workflows on Apple Silicon."
+    }
+  ]
+}

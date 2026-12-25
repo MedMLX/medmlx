@@ -33,11 +33,11 @@ The <a href="../README.md">coverage table</a> lists component limits and models
 that still need a recipe or complete pipeline qualification.</p>
 <p>A recipe now writes <code>.aimodel</code>, <code>.mlpackage</code>,
 <code>.verification.json</code> and <code>.runtime.npz</code> beside one another
-under ignored <code>build/</code>. The fixture contains <code>schema_version=1</code>,
+under ignored <code>build/</code>. The fixture contains
 <code>input/&lt;name&gt;</code> and <code>output/&lt;name&gt;</code> arrays. Outputs come
 from the source model, before either conversion. Integer inputs are stored as
 int32, matching both Apple runtime interfaces. Floating-point inputs remain FP32.</p>
-<p>The benchmark refuses a failed export receipt, unknown schemas, changed input
+<p>The benchmark refuses a failed export receipt, changed input
 shape or dtype, nonfinite inputs and a mismatched output dtype. It checks every
 first, warm-up and timed output against the source fixture using the recipe's
 existing tolerance and PSNR policy. The separate Core AI profiling call is also
@@ -75,7 +75,7 @@ already materialize them inside <code>predict</code>, so stage boundaries differ
 <tr><td><code>total_s</code></td><td>Completed call across the declared boundary.
 Use this value when comparing matching call scopes.</td></tr>
 </tbody></table>
-<p>Run JSON uses <code>schema_version=4</code>, including the declared
+<p>Run JSON includes the declared
 <code>build_profile</code> for FP32 or FP16. Its <code>calls</code> list retains
 each call's <code>phase</code>, one-based <code>iteration</code>,
 <code>timing</code>, per-output <code>comparisons</code> and <code>verdict</code>.
@@ -178,46 +178,6 @@ claiming ANE execution from an allowed-device setting is unsupported; ranking
 SwinUNETR across its currently different MLX and MONAI patch-merging graphs violates
 the matching-output requirement.</p>
 
-<h2>7. Compare the actual MLX ports with both native formats</h2>
-<p>Install the lock-pinned environment, which includes MLX:</p>
-<pre>make env
-
-bash environment/setup.sh --run python -m medmlx_convert.runtime_benchmark \
-  build/flexible_unet/flexible_unet_endoscopic \
-  build/flexible_unet/flexible_unet_endoscopic.runtime.npz \
-  mlx-gpu build/runtime-tuning/flexible-mlx.json \
-  --mlx-root .. --warmup 3 --runs 10
-</pre>
-<p>Run from a quiet host after other model jobs finish. Use the same saved fixture
-with the native profiles in Section 2, keeping a separate output file for each
-profile and pass. Follow the reverse-order comparison in Section 4.
-The supported ports are
-FlexibleUNet endoscopy, renal SegResNet, nnU-Net liver, SynthSeg v1 and automatic
-VISTA3D. The explicit checkout root must contain their owning packages and
-<code>medmlx-core</code>. Source checkout revisions and dirty state are recorded;
-the native report records source revisions. For renal SegResNet, SynthSeg v1 and
-VISTA3D, supply their published native safetensors file with <code>--mlx-weights</code>;
-the path is recorded in the runtime report, and each output is compared with the
-independent source fixture. These adapters reject
-FP16 builds because their current MLX execution is FP32.</p>
-<p>nnU-Net follows its owning native runner's qualified compilation default;
-the other ports use their owning model calls without an external compile wrapper.</p>
-<p>The runtime checks every completed call outside its timing interval. Keep
-the checkpoint and source checkout fixed across passes. A dirty flag does not
-identify individual uncommitted edits. Per-process medians and p95 values
-describe these samples; they are not confidence intervals across independent
-machines.</p>
-<p>Compare <code>total_s</code>: host input through completed host output, including
-required layout conversion, transfer and materialization. MLX is explicitly
-evaluated and synchronized. Loading and process peak RSS remain diagnostics:
-MLX weight conversion loads the upstream checkpoint, while native runtimes load
-saved assets, so these setup peaks do not measure comparable resident-model memory.</p>
-<p><strong>Rejected comparisons:</strong> SynthSeg probabilities versus exported
-logits compare different outputs; use its shared public <code>logits()</code>
-path. VISTA3D's fixed-class embedding cache removes work performed by the native
-graph; supply class IDs on every MLX invocation. Checking only the last result
-can hide an intermittent failure; every call must pass.</p>
-
 <h2>Historical evidence and API references</h2>
 <p>The following October 13 experiments retain their original failures and
 scope. They are not current paired timing results. Current build qualification
@@ -249,7 +209,7 @@ utilization or energy measurement.</p>
 <p>The implemented policies were checked against installed coreai-core
 1.0.0b3 runtime source and stubs, coreai-torch 0.4.3, and coremltools 9.0.
 Read the corresponding installed API again before changing versions.</p>
-<footer>Procedure schema_version: 2 · Updated 2026-10-16 · Synthetic engineering
+<footer>Updated 2026-10-16 · Synthetic engineering
 qualification; full diffusion and language pipeline qualification remains separate.</footer>
 </main>
 </html>

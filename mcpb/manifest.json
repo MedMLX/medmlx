@@ -1,0 +1,88 @@
+{
+  "manifest_version": "0.4",
+  "name": "medmlx",
+  "display_name": "MedMLX",
+  "version": "0.15.0",
+  "description": "Run medical imaging models natively on Apple Silicon from Claude Desktop with MLX and Metal.",
+  "long_description": "MedMLX runs local medical imaging models on Apple Silicon with MLX and Metal: CT/MRI organ and tumor segmentation, deformable registration, radiomics, clinical volumetry, and DICOM/NIfTI cohort pipelines. Research software; outputs require human review and are not for clinical use.",
+  "author": {
+    "name": "Joseph Sandoval and Alfredo Sandoval Jr.",
+    "url": "https://medmlx.org"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MedMLX/medmlx"
+  },
+  "homepage": "https://medmlx.org",
+  "support": "https://github.com/MedMLX/medmlx/issues",
+  "icon": "icon.png",
+  "server": {
+    "type": "uv",
+    "entry_point": "src/server.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": [
+        "run", "--directory", "${__dirname}", "--frozen", "src/server.py",
+        "--root", "${user_config.work_dir}"
+      ]
+    }
+  },
+  "user_config": {
+    "work_dir": {
+      "type": "directory",
+      "title": "Work folder",
+      "description": "Existing folder for input images and outputs; relative paths resolve against it.",
+      "required": true
+    }
+  },
+  "tools": [
+    {
+      "name": "recommend_models",
+      "description": "Rank installed models for a clinical goal, modality, available scans, and memory budget."
+    },
+    {
+      "name": "list_models",
+      "description": "Search discovered models by task, family, label, modality, or DICOM study matching."
+    },
+    {
+      "name": "describe_model",
+      "description": "Inspect runner parameters, declared labels, input requirements, and peak memory."
+    },
+    {
+      "name": "model_readiness",
+      "description": "Summarize installed model readiness and Metal availability."
+    },
+    {
+      "name": "check_run",
+      "description": "Validate run arguments, input files, NIfTI headers, and memory before inference."
+    },
+    {
+      "name": "run_model",
+      "description": "Start a supervised MLX model worker and return its job ID."
+    },
+    {
+      "name": "get_job",
+      "description": "Wait for or inspect job status, progress, log tail, and results."
+    },
+    {
+      "name": "summarize_output",
+      "description": "Quantify mask label volumes, ROI intensities, and geometry metrics."
+    },
+    {
+      "name": "preview_output",
+      "description": "Render an annotated PNG preview overlay with label legend."
+    },
+    {
+      "name": "export_dicom_seg",
+      "description": "Export a 3D NIfTI mask as a bit-packed DICOM Segmentation (.dcm) object."
+    }
+  ],
+  "compatibility": {
+    "platforms": ["darwin"],
+    "runtimes": {
+      "python": ">=3.13,<3.14"
+    }
+  },
+  "keywords": ["medical-imaging", "mlx", "apple-silicon", "dicom", "nifti", "mcp"],
+  "license": "Apache-2.0"
+}

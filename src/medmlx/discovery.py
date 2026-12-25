@@ -39,7 +39,7 @@ def _runtime_package(spec: registry.ModelSpec) -> str:
 def list_packages() -> PackageListPayload:
     """Describe the optional runtime families, what is installed and what each declares.
 
-    ``families`` lists the ``segment``, ``generate`` and ``vision`` extras. Each
+    ``families`` lists the ``segment``, ``generate``, ``vision`` and ``vlm`` extras. Each
     carries the installed ``medmlx`` version and one row per runtime requirement:
     its name, its source (a Git URL or a version specifier), its installed
     version (``None`` when absent) and the sorted ids of the models it declares.

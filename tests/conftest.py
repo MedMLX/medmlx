@@ -99,6 +99,7 @@ _FAMILIES = {
     "segment": ["fakemlx"],
     "generate": ["absent-mlx @ git+https://example.invalid/absent-mlx.git@v9.0.0"],
     "vision": [],
+    "vlm": [],
 }
 
 USABLE_MLX = """

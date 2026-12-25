@@ -1,4 +1,4 @@
-"""Numerical export decisions and their durable, versioned evidence."""
+"""Numerical export decisions and their durable evidence."""
 
 from __future__ import annotations
 
@@ -16,9 +16,6 @@ from torch import Tensor
 
 from medmlx_convert.boundary import Array, as_str_dict
 from medmlx_convert.provenance import BuildSource
-
-RUNTIME_FIXTURE_SCHEMA_VERSION = 1
-EXPORT_EVIDENCE_SCHEMA_VERSION = 3
 
 
 class Verdict(StrEnum):
@@ -127,7 +124,6 @@ class ExportEvidence:
     not cover. ``source`` carries the checkpoint and revision provenance.
     """
 
-    schema_version: int
     recorded_at: str
     model: str
     inputs: tuple[InputTensor, ...]
@@ -216,7 +212,6 @@ def write_evidence(
 ) -> None:
     """Persist decisions and input metadata without reading or transferring input values."""
     evidence = ExportEvidence(
-        schema_version=EXPORT_EVIDENCE_SCHEMA_VERSION,
         recorded_at=datetime.now(UTC).isoformat(),
         model=out_stem.name,
         inputs=tuple(InputTensor(name, tuple(a.shape), str(a.dtype).removeprefix("torch."))
@@ -243,6 +238,4 @@ def write_runtime_fixture(
     values = {f"input/{name}": value if value.dtype.kind == "f" else value.astype(np.int32)
               for name, value in inputs.items()}
     values.update({f"output/{name}": value for name, value in references.items()})
-    np.savez(out_stem.with_suffix(".runtime.npz"),
-             schema_version=np.array(RUNTIME_FIXTURE_SCHEMA_VERSION),
-             allow_pickle=False, **values)
+    np.savez(out_stem.with_suffix(".runtime.npz"), allow_pickle=False, **values)

@@ -92,8 +92,6 @@ def main() -> None:
 
     fixtures = Path(__file__).resolve().parents[2] / "tests/fixtures"
     graph = as_str_dict(json.loads((fixtures / "synthseg-v1-graph.json").read_text()))
-    if graph["schema_version"] != 3:
-        raise ValueError("Unsupported SynthSeg graph schema")
     encoder = keras.models.model_from_json(json.dumps(graph["model"]))
     weights = Path(torch.hub.get_dir()) / "synthseg_1.0.h5"
     if not weights.is_file():

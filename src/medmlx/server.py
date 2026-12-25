@@ -1032,6 +1032,116 @@ def build_server(
         with _tool_errors(missing="unknown_job"):
             return json.dumps(_jobs(ctx).get(job_id).to_payload())
 
+    @server.prompt(
+        name="segment-ct",
+        title="Segment CT Anatomy",
+        description=(
+            "Find the right CT segmentation model, validate inputs, run, and inspect outputs."
+        ),
+    )
+    def segment_ct_prompt(image_path: str, anatomy: str = "abdominal organs") -> str:
+        return (
+            f"Segment {anatomy} on CT image `{image_path}` with MedMLX:\n"
+            f"1. Call `recommend_models` for goal=\"segment {anatomy} on CT\".\n"
+            "2. Call `describe_model` on the top candidate and inspect `input_requirements` "
+            "and `labels`.\n"
+            f"3. Call `check_run` with image_path=`{image_path}` and a fresh `output_dir`.\n"
+            "4. Call `run_model`, wait via `get_job`, then summarize and render a preview PNG "
+            "with `summarize_output` and `preview_output`."
+        )
+
+    @server.prompt(
+        name="measure-organ",
+        title="Clinical 3D Volumetry & Indices",
+        description=(
+            "Run MedMLX clinical volumetry presets "
+            "(liver, kidneys, spleen, prostate, hemorrhage, effusion)."
+        ),
+    )
+    def measure_organ_prompt(preset: str, input_path: str, image_path: str = "") -> str:
+        extra = f" and matching image `{image_path}`" if image_path else ""
+        return (
+            f"Run 3D volumetry with preset `{preset}` on `{input_path}`{extra}:\n"
+            "1. Call `describe_model` for `measure` to review preset rules "
+            "(`prostate`, `kidneys`, `hemorrhage`, `effusion`, `spleen`, `liver`) "
+            "and clinical parameters (`psa`, `height_cm`).\n"
+            "2. Call `check_run` on `measure` with a fresh `output_dir`, then "
+            "`run_model` and `get_job`.\n"
+            "3. Review `measurements.json`, `measurements.csv`, and `report.txt`, "
+            "and use `export_dicom_seg` if a source DICOM series is present."
+        )
+
+    @server.prompt(
+        name="prepare-cohort",
+        title="Discover & Run DICOM Cohort",
+        description=(
+            "Inspect nested DICOM studies, convert eligible cases, run batch inference, "
+            "and run QC."
+        ),
+    )
+    def prepare_cohort_prompt(model_id: str, dicom_dir: str, output_dir: str) -> str:
+        return (
+            f"Process DICOM cohort `{dicom_dir}` with `{model_id}`:\n"
+            f"1. Call `discover_cohort` for `model_id={model_id}` and "
+            f"`directory={dicom_dir}` and review missing series, ambiguity, and grid errors.\n"
+            f"2. Call `prepare_cohort` into `{output_dir}` and inspect `execution` "
+            "(`run_cohort` vs `run_model`).\n"
+            "3. Run inference with `checkpoint_dir` and `csv_path`, wait via `get_job`, "
+            "then run `qc_cohort`."
+        )
+
+    @server.prompt(
+        name="review-mask",
+        title="Review Segmentation Mask",
+        description="Quantify label volumes, ROI intensities, and render a preview overlay PNG.",
+    )
+    def review_mask_prompt(mask_path: str, image_path: str = "", model_id: str = "") -> str:
+        overlay = f" overlaid on `{image_path}`" if image_path else ""
+        model_hint = f" using label names from `{model_id}`" if model_id else ""
+        return (
+            f"Review segmentation mask `{mask_path}`{overlay}{model_hint}:\n"
+            "1. Call `summarize_output` (pass `job_id` or `model_id`, and `image_path` "
+            "if available).\n"
+            "2. Call `preview_output` (`axis=\"orthoview\"` or `montage=6` with an "
+            "appropriate CT `window`).\n"
+            "3. Check voxel counts, volumes in mL, and label alignment before downstream use."
+        )
+
+    @server.prompt(
+        name="register-scans",
+        title="Deformable 3D Registration",
+        description=(
+            "Choose between multigradicon (cross-modality) and unigradicon "
+            "(same-modality) registration."
+        ),
+    )
+    def register_scans_prompt(
+        moving_path: str, fixed_path: str, multimodal: bool = True,
+    ) -> str:
+        chosen = "multigradicon" if multimodal else "unigradicon"
+        return (
+            f"Register `{moving_path}` to `{fixed_path}`:\n"
+            f"1. Call `describe_model` for `{chosen}` (`multigradicon` for CT<->MRI; "
+            "`unigradicon` for same-modality CT/CT or MRI/MRI).\n"
+            "2. Call `check_run`, then `run_model` and `get_job`, and inspect the warped "
+            "image with `preview_output`."
+        )
+
+    @server.prompt(
+        name="radiomics-workflow",
+        title="CT Segmentation & Radiomics",
+        description="Segment target structures and extract native MLX ROI radiomics tables.",
+    )
+    def radiomics_workflow_prompt(image_path: str, structures: str = "spleen, liver") -> str:
+        return (
+            f"Extract CT radiomics for `{structures}` from `{image_path}`:\n"
+            "1. Call `describe_model` on `segment-radiomics` (or inspect "
+            "`totalsegmentator` + `mlxradiomics`).\n"
+            f"2. Call `check_run` for `segment-radiomics` with `image_path={image_path}` "
+            "and a fresh `output_dir`, then `run_model` and wait via `get_job`.\n"
+            "3. Verify structure labels in `preview_output` before accepting `features.csv`."
+        )
+
     return server
 
 

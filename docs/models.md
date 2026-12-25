@@ -145,8 +145,8 @@ Run `medmlx models` to see which models are installed.
 | `mlx-generate-ctmr-ct`, `-mr`, `-mr-brain` | Synthetic CT and MRI | Label maps or anatomy | generate |
 | `lesiondiffusion` | Synthetic CT lesions | CT and organ mask | generate |
 | `fdg-pet-ct` | Synthetic FDG PET (weight-free) | CT and labels | generate |
-| `medgemma-2` | MedGemma 2 E4B and 26B-A4B image-to-text | 2D images | [med-vlm-mlx](medvlm-bridge.md#medgemma-2) |
-| `medgemma` | MedGemma 1 and 1.5 image-to-text | 2D images | [med-vlm-mlx](medvlm-bridge.md) |
+| `medgemma-2` | MedGemma 2 E4B and 26B-A4B image-to-text | 2D images | [vlm](medvlm-bridge.md#medgemma-2) |
+| `medgemma` | MedGemma 1 and 1.5 image-to-text | 2D images | [vlm](medvlm-bridge.md) |
 
 Find the model packages in the [MedMLX organization](https://github.com/MedMLX).
 `medgemma`, `medgemma-2` and `mrsegmentator` require local weights.
@@ -170,6 +170,7 @@ which can cause swapping or failure. The table lists each model's declared peak.
 | `mlx-generate-ctmr-mr`, `nnunet-brats2021` | 7.5 GB |
 | `nnunet-pancreas` | 7.2 GB |
 | `mlx-generate-ctmr-mr-brain`, `nnunet-toothfairy3` | 7.0 GB |
+| `medgemma-2` | 6.6 GB |
 | `swin-unetr` | 6.3 GB |
 | `nninteractive` | 6.2 GB |
 | `nnunet-duke-liver` | 6.0 GB |
@@ -180,7 +181,7 @@ which can cause swapping or failure. The table lists each model's declared peak.
 | `totalsegmentator` | 5.0 GB |
 | `nnunet-autopet`, `nnunet-spider`, `nnunet-toothfairy2`, `nnunet-verse2020` | 4.8 GB |
 | `nnunet-mama-mia` | 4.7 GB |
-| `nnunet-ctspine1k`, `nnunet-msd-spleen` | 4.5 GB |
+| `medgemma`, `nnunet-ctspine1k`, `nnunet-msd-spleen` | 4.5 GB |
 | `nnunet-aortaseg2024`, `sam3` | 4.4 GB |
 | `nnunet-lld-mmri`, `nnunet-msd-colon`, `nnunet-promise12` | 4.3 GB |
 | `nnunet-amos2022`, `nnunet-crossmoda2022-cet1`, `nnunet-flare2022` | 4.2 GB |
@@ -221,8 +222,8 @@ which can cause swapping or failure. The table lists each model's declared peak.
 Models without a declared peak (`measure`, `mrsegmentator`, `nnunet`, `reason-ct-tools`, `segment-radiomics`) record their measured peak after each run, and `medmlx describe` reports it.
 <!-- memory-table:end -->
 
-Installing `med-vlm-mlx>=0.6.1` adds two models to the registry. The declared
-peaks depend on the variant.
+The MedGemma peaks above cover the smaller variants, so `medmlx check`
+underestimates the 27B and 26B-A4B checkpoints:
 
 | Model | Variant | Peak MLX memory |
 | :--- | :--- | ---: |
@@ -289,16 +290,14 @@ Update the installed tool with `uv tool upgrade medmlx`. For a smaller installat
 
 | Extra | Installs |
 | :--- | :--- |
-| `all` | All bundled runtimes (`segment`, `generate`, `vision`, `dicom` and `reason-tools`) |
+| `all` | All bundled runtimes (`segment`, `generate`, `vision`, `vlm`, `dicom` and `reason-tools`) |
 | `segment` | Segmentation runtimes, including nnInteractive and SAM 3 video |
 | `generate` | Reason-CT, NV-Generate, LesionDiffusion and FDG PET synthesis |
 | `vision` | Merlin CT features and reports, uniGradICON registration, lung nodule detection, RadImageNet features and radiomics |
+| `vlm` | MedGemma 1, 1.5 and 2 through [`med-vlm-mlx`](medvlm-bridge.md), with local weights |
 | `reason-tools` | Reason-CT with lung nodule detection and MedSAM2 segmentation |
 | `dicom` | SimpleITK, pydicom and NiBabel for DICOM discovery, NIfTI conversion and grid checks |
 | `mcp` | The MCP server |
-
-To run MedGemma 1, 1.5 or 2, add [`med-vlm-mlx`](medvlm-bridge.md) to the
-install and supply local weights.
 
 ## Related guides
 

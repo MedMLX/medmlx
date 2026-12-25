@@ -83,7 +83,7 @@ def test_any_failed_call_disqualifies_the_run(
     assert all(call.verdict == Verdict.PASS for call in report.calls[:-1])
     # Malformed/nonfinite tensors remain serializable failure evidence.
     persisted = json.loads(json.dumps(asdict(report), allow_nan=False))
-    assert persisted["verdict"] == "fail" and persisted["schema_version"] == 4
+    assert persisted["verdict"] == "fail"
 
 
 @given(warmup=st.integers(0, 3), runs=st.integers(1, 5))
@@ -97,14 +97,3 @@ def test_passing_run_retains_every_call_outside_its_timing_interval(warmup: int,
     assert all(call.timing == timing and call.verdict == Verdict.PASS for call in report.calls)
     assert sum(call.phase == benchmark.CallPhase.WARMUP for call in report.calls) == warmup
     assert sum(call.phase == benchmark.CallPhase.TIMED for call in report.calls) == runs
-
-
-def test_mlx_comparison_requires_native_safetensors(tmp_path: Path) -> None:
-    from medmlx_convert.mlx_runtime import load_mlx
-
-    workload = benchmark.Workload(Path("synthseg_v1"), Path("fixture"), (), {}, {}, {})
-    for path in (None, tmp_path / "weights.npz"):
-        with pytest.raises(ValueError):
-            load_mlx(workload, Path("missing-source"), path)
-    with pytest.raises(FileNotFoundError):
-        load_mlx(workload, Path("missing-source"), tmp_path / "missing.safetensors")

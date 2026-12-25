@@ -8,8 +8,8 @@ and the [release notes](release-notes.md) for source-only features.
 
 Install the [CLI and MCP server](../README.md#install) or add MedMLX to a
 [Python project](../README.md#python). You can choose a smaller
-[model group](models.md#package-options). MedGemma requires a separate
-[`med-vlm-mlx` installation](medvlm-bridge.md).
+[model group](models.md#package-options). [MedGemma](medvlm-bridge.md)
+installs with the `vlm` or `all` group.
 
 Most models download their weights on first use to
 `~/.cache/medmlx/<model_id>`. To use a local copy, pass its folder as

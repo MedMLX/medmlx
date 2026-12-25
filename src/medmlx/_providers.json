@@ -17,6 +17,10 @@
   "lung-nodule-mlx": [
     "lung-nodule"
   ],
+  "med-vlm-mlx": [
+    "medgemma",
+    "medgemma-2"
+  ],
   "medsam2-mlx": [
     "medsam2"
   ],
