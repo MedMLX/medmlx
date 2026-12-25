@@ -712,6 +712,31 @@ def test_registered_bundles_use_release_pins_and_reuse_completed_caches_offline(
     assert marker.read_text() == pinned + "\n"
 
 
+def test_reason_ct_bf16_cache_needs_every_file_and_leaves_the_fp32_entry_alone(
+    cache: Path,
+) -> None:
+    # Published mlx-reason-ct releases refuse BF16 shards, so their entry must not move.
+    assert weights_repo("mlx-reason-ct") == "MedMLX/MLX-Reason-CT"
+    assert pinned_revision("mlx-reason-ct") == "e76cd726e3b355e6d0fc6981810d35d89327d26e"
+    folder = cache / "mlx-reason-ct-bf16"
+    names = [
+        "config.json", "generation_config.json", "chat_template.jinja", "tokenizer.json",
+        "image_processor_3d/preprocessor_config.json",
+        *(f"mlx/{name}.safetensors" for name in (
+            "vision", "embedding", "norm", *(f"layer_{index:02d}" for index in range(32)),
+        )),
+    ]
+    for name in names:
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(name)
+    (folder / ".medmlx-revision").write_text(f"{pinned_revision('mlx-reason-ct-bf16')}\n")
+    assert cached_weights("mlx-reason-ct-bf16") == folder
+    for name in names:
+        (folder / name).write_bytes(b"")
+        assert cached_weights("mlx-reason-ct-bf16") is None, name
+        (folder / name).write_text(name)
+
+
 def test_complete_folder_downloaded_once_then_usable_offline(
     cache: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

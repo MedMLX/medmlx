@@ -145,8 +145,18 @@ _SOURCES = {
         "MedMLX/mlx-generate-ctmr", "mr-brain", "model.safetensors",
         revision="08f664c9b31245001cd0536e0ba91447ae77428d",
     ),
+    # Keep on FP32 weights: mlx-reason-ct 0.10.1 and earlier refuse BF16 shards.
     "mlx-reason-ct": _HubSource(
         "MedMLX/MLX-Reason-CT", revision="e76cd726e3b355e6d0fc6981810d35d89327d26e"
+    ),
+    "mlx-reason-ct-bf16": _HubSource(
+        "MedMLX/mlx-reason-ct-bf16", revision="dbaf3dd1eb289dfe3567ba263fd1b2ba2bb4642e",
+        required_files=(
+            "config.json", "generation_config.json", "chat_template.jinja", "tokenizer.json",
+            "image_processor_3d/preprocessor_config.json", "mlx/vision.safetensors",
+            "mlx/embedding.safetensors", "mlx/norm.safetensors",
+            *(f"mlx/layer_{index:02d}.safetensors" for index in range(32)),
+        ),
     ),
     "mlx-segment-ct": _HubSource(
         "MedMLX/vista3d-ct-mlx", revision="eb01771f17f66bb4e0e3c6a62db7615d9991b74c"
@@ -809,7 +819,7 @@ def model_folder(model_id: str, weights_path: str | os.PathLike[str] | None) -> 
         raise AssetNotReadyError(
             f"weights_path {problem}: {folder}; pass the {model_id} model folder",
             reason=f"weights_path {problem}",
-            hint=f"Omit weights_path to download it, or run medmlx setup {model_id}.",
+            hint="Omit weights_path to download it.",
         )
     return folder
 
