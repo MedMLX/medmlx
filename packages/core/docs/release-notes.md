@@ -1,5 +1,16 @@
 # medmlx-core release notes
 
+## 0.3.12
+
+Fixes small normalization errors in padded scans and adds smaller weights for MLX-Reason-CT.
+
+### Highlights
+- **BF16 weights for MLX-Reason-CT.** `mlx-reason-ct-bf16` is an 8.7 GB download for later `mlx-reason-ct` versions. Version 0.10.1 and earlier keep using the FP32 weights.
+
+### Fixes
+- **Padded scans are normalized precisely.** When the first voxel was far from the rest of the scan, group and instance normalization scales were off by up to 0.6% on real CT. In tests on three contrast CTs, SwinUNETR and UNesT masks changed by 0 to 2 voxels.
+- **Clearer `weights_path` error.** The message no longer suggests a `medmlx setup` command that could name the wrong model.
+
 ## 0.3.11
 
 Reports download and stage progress, and stops wrong results from M5-only kernels on older Macs.
