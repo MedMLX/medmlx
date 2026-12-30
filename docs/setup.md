@@ -57,8 +57,8 @@ medmlx setup mlx-segment-ct --progress
 ```
 
 The first command pre-downloads installed models. The second pre-downloads one.
-Normal runs use the same helper. Models that require manual asset setup are
-reported as unsupported; `--all` records them as failures. It continues after
+Normal runs use the same helper. `--all` lists models whose weights you supply
+yourself under `manual`, which does not count as a failure. It continues after
 individual failures and exits nonzero for partial completion or discovery errors.
 Successful caches remain usable on retry. Setup downloads weights without running the model.
 To update or repair a cached model, run `medmlx setup MODEL_ID --refresh`.

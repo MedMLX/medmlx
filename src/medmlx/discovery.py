@@ -10,7 +10,6 @@ from medmlx_core.declarations import ImageInput, InputOption
 from packaging.utils import canonicalize_name
 
 from medmlx import catalog, curation, families, inputs, memory, registry
-from medmlx.curation import ModelTier
 from medmlx.dicom_cohort import plan as plan_dicom_cohort
 from medmlx.payloads import (
     CheckpointListPayload,
@@ -328,7 +327,7 @@ def list_models(
     modality: str | None = None, available_inputs: list[ImageInput] | None = None,
     dicom_series: list[DicomSeries] | None = None,
     fits_memory: bool | None = None, cached: bool | None = None,
-    trainable: bool | None = None, tier: ModelTier | None = None,
+    trainable: bool | None = None,
 ) -> ModelListPayload:
     """List installed model declarations and every failed declaration.
 
@@ -355,7 +354,6 @@ def list_models(
         cached: True keeps models whose automatic weights are cached locally (or
             that require no weights); False keeps models without cached weights.
         trainable: True keeps models declaring a trainer; False keeps non-trainable ones.
-        tier: Keep only models whose declared tier equals this value.
 
     Returns:
         ``models`` contains one row per matching declaration in ID order, ranked by relevance when
@@ -384,8 +382,6 @@ def list_models(
     unmatched: list[UnmatchedInputs] = []
     for spec in discovery.models.values():
         if task is not None and spec.task != task:
-            continue
-        if tier is not None and spec.tier != tier:
             continue
         if cohort is not None and (spec.cohort is not None) != cohort:
             continue
@@ -715,8 +711,6 @@ def recommend_models(
             "trainable": spec.train is not None,
             "species": spec.effective_species(),
         }
-        if spec.tier is not None:
-            rec["tier"] = spec.tier
         if (superseded_by := spec.effective_superseded_by()) is not None:
             rec["superseded_by"] = superseded_by
         if dicom_plans is not None:

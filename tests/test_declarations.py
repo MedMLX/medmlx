@@ -162,34 +162,32 @@ def test_curation_metadata_and_broken_providers(model_site: Path) -> None:
     module.write_text(
         module.read_text()
         + '\nCURATED = {"id": "curated-primary", "label": "Curated", "task": "segmentation",'
-        ' "run": "fakemlx:run", "requires_weights": False, "tier": "primary",'
-        ' "species": "Mouse", "license": "Apache-2.0", "superseded_by": "threshold"}\n'
-        'BAD_TIER = {"id": "bad-tier", "label": "BadTier", "task": "segmentation",'
-        ' "run": "fakemlx:run", "tier": "gold"}\n'
+        ' "run": "fakemlx:run", "requires_weights": False,'
+        ' "species": "Mouse", "superseded_by": "threshold"}\n'
+        'BAD_REPLACEMENT = {"id": "bad-replacement", "label": "Bad", "task": "segmentation",'
+        ' "run": "fakemlx:run", "superseded_by": "Not An ID"}\n'
     )
     add_distribution(
         model_site,
         "curated-mlx",
-        "[medmlx.models]\ncurated-primary = fakemlx:CURATED\nbad-tier = fakemlx:BAD_TIER\n"
+        "[medmlx.models]\ncurated-primary = fakemlx:CURATED\n"
+        "bad-replacement = fakemlx:BAD_REPLACEMENT\n"
         "nnunet-broken-provider = missing_provider_module:MODEL\n",
     )
     registry.clear_cache()
     spec = registry.get_model("curated-primary")
-    assert spec.license == "Apache-2.0"
     assert spec.effective_superseded_by() == "threshold"
 
     listed = api.list_models()
     found = {row["id"]: row for row in listed["models"]}
-    assert found["curated-primary"].get("tier") == "primary"
-    assert "threshold" not in {row["id"] for row in api.list_models(tier="specialist")["models"]}
     assert found["curated-primary"]["species"] == "mouse"
-    assert "bad-tier" not in found
-    assert any("field 'tier'" in err["error"] for err in listed["discovery_errors"])
+    assert "bad-replacement" not in found
+    assert any("superseded_by 'Not An ID'" in err["error"] for err in listed["discovery_errors"])
 
     # An installed provider that fails to load reports its error, not an install command.
     for model_id, cause in (
         ("nnunet-broken-provider", "No module named 'missing_provider_module'"),
-        ("bad-tier", "field 'tier' must be one of"),
+        ("bad-replacement", "superseded_by 'Not An ID' must be"),
     ):
         with pytest.raises(LookupError, match="installed but cannot be used") as failure:
             registry.get_model(model_id)

@@ -75,7 +75,7 @@ from medmlx_core.cli import argument_descriptions, evaluate_annotation
 
 from medmlx import families, inputs
 from medmlx._process import worker_command
-from medmlx.curation import ModelTier, default_species, default_superseded_by
+from medmlx.curation import default_species, default_superseded_by
 from medmlx.payloads import (
     DiscoveryError,
     DiscoveryWarning,
@@ -104,8 +104,7 @@ WORKFLOW_TASK = "workflow"
 MODEL_ARGUMENT = "model"
 _OPTIONAL = (
     "run", "readiness", "summary", "cohort", "train", "validate_arguments", "estimate_peak_bytes",
-    "tier", "superseded_by", "species", "license",
-    "missing_cached_files",
+    "superseded_by", "species", "missing_cached_files",
 )
 
 
@@ -137,10 +136,8 @@ class ModelSpec:
     estimate_peak_bytes: str | None = None
     missing_cached_files: str | None = None
     input_requirements: str | None = None
-    tier: ModelTier | None = None
     superseded_by: str | None = None
     species: str | None = None
-    license: str | None = None
 
     @property
     def weights_id(self) -> str | None:
@@ -183,13 +180,9 @@ class ModelSpec:
             "requires_weights": self.requires_weights,
             "species": self.effective_species(),
         }
-        if self.tier is not None:
-            payload["tier"] = self.tier
         superseded_by = self.effective_superseded_by()
         if superseded_by is not None:
             payload["superseded_by"] = superseded_by
-        if self.license is not None:
-            payload["license"] = self.license
         if self.cohort is not None:
             payload["cohort"] = self.cohort
         if self.train is not None:
@@ -739,7 +732,7 @@ def _spec(
     if not _ID.match(model_id):
         raise ValueError(f"id {model_id!r} must be lowercase letters, digits, '.', '_', or '-'")
     for key in _OPTIONAL:
-        if key in ("summary", "tier", "superseded_by", "species", "license"):
+        if key in ("summary", "superseded_by", "species"):
             continue
         reference = fields[key]
         if reference is not None and not _REFERENCE.match(reference):
@@ -751,12 +744,6 @@ def _spec(
     setup_supported = raw.get("setup_supported", True)
     if not isinstance(setup_supported, bool):
         raise ValueError("field 'setup_supported' must be a boolean")
-    tier: ModelTier | None
-    match fields["tier"]:
-        case None | "primary" | "specialist" | "benchmark" as tier:
-            pass
-        case _:
-            raise ValueError("field 'tier' must be one of: primary, specialist, benchmark")
     superseded_by = fields["superseded_by"]
     if superseded_by is not None and not _ID.match(superseded_by):
         raise ValueError(
@@ -790,10 +777,8 @@ def _spec(
         train=fields["train"],
         validate_arguments=fields["validate_arguments"],
         estimate_peak_bytes=fields["estimate_peak_bytes"],
-        tier=tier,
         superseded_by=superseded_by,
         species=normalized_species,
-        license=fields["license"],
         missing_cached_files=fields["missing_cached_files"],
     )
     return spec, unknown

@@ -132,7 +132,7 @@ def test_outputs_reject_1d_and_nonfinite_zoom_and_range(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="zoom"):
         outputs.summarize_output(pzero, root=tmp_path)
     with pytest.raises(ValueError, match="zoom"):
-        outputs.preview_output(pzero, root=tmp_path)
+        api.preview_output(pzero, root=tmp_path)
 
 
 def test_corrupt_response_json_marks_job_failed(

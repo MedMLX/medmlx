@@ -187,6 +187,15 @@ def preview_output(
     as in ``summarize_output``. PNG text fields contain
     ``labels`` as JSON and ``names_from`` as ``declaration`` or ``null``.
 
+    Volumes are reoriented to RAS and shown radiologically: patient right on the
+    image left for axial and coronal views, superior at the top for coronal and
+    sagittal views, and anterior at the top for axial views. ``axis="orthoview"``
+    shows all three planes. ``slice_index`` picks a canonical slice and
+    ``montage`` tiles 2 to 25 evenly spaced slices. ``window`` accepts
+    ``"soft_tissue"``, ``"lung"``, ``"bone"``, ``"brain"``, ``"liver"`` or
+    ``[low, high]``. ``focus_label`` isolates one label and ``grid_overlay``
+    draws a millimeter coordinate grid.
+
     Raises:
         LookupError: ``model_id`` is unknown.
         ValueError: Unsupported image format, invalid preview options or mismatched grids.
@@ -376,11 +385,12 @@ class _ResultOutputs:
             ImportError: nibabel or Pillow is not installed.
         """
         path, names, source, kind = _role_output(self.outputs, self.artifacts, role)
-        return outputs.preview_output(
+        png, _ = outputs.preview_with_summary(
             path, image_path=image_path, labels=names, names_from=source, root=self.root,
             artifact_kind=kind, frame=frame, axis=axis, slice_index=slice_index,
             montage=montage, window=window, focus_label=focus_label, grid_overlay=grid_overlay,
         )
+        return png
 
     def export_dicom_seg(
         self,

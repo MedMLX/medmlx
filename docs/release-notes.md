@@ -1,5 +1,9 @@
 # Release notes
 
+## Unreleased
+
+- **`tier` and `license` are removed from model declarations.** No runtime set them. `medmlx models --tier` and `list_models(tier=...)` are gone, and a package that still declares either field gets a discovery warning.
+
 ## 0.16.0
 
 Includes MedGemma in the full install, extracts radiomics from a whole study in one command, and halves the Reason-CT download.

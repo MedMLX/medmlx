@@ -18,7 +18,7 @@ import pytest
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.outputs import OutputLabel, artifact
 
-from medmlx import cohort, provenance
+from medmlx import cohort, families
 from medmlx.cohort_files import Record, export_csv
 from medmlx.payloads import JsonValue
 from medmlx.restricted import relative_values
@@ -334,7 +334,7 @@ def test_cohort_writes_one_feature_row_per_case_and_refuses_mixed_versions(
     def installed(name: str) -> str:
         return versions.get(name, "0")
 
-    monkeypatch.setattr(provenance, "installed", installed)
+    monkeypatch.setattr(families, "installed_version", installed)
     monkeypatch.setenv("MEDMLX_WORKER_CONTROL_DIR", str(tmp_path))
     images = [tmp_path / f"{name}.nii.gz" for name in ("one", "several", "bad")]
     for image in images:

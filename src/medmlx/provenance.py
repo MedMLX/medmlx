@@ -5,13 +5,12 @@ from __future__ import annotations
 import inspect
 import math
 from collections.abc import Callable, Mapping
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import cast
 
 from medmlx_core.weights import weights_revision
 
-from medmlx import registry
+from medmlx import families, registry
 from medmlx.payloads import JsonValue
 
 
@@ -34,14 +33,6 @@ def segmentation_producer(model_id: str | None, details: JsonValue) -> str | Non
         except LookupError:
             pass
     return model_id or None
-
-
-def installed(package: str) -> str | None:
-    """A source-only provider can be importable without distribution metadata."""
-    try:
-        return version(package)
-    except PackageNotFoundError:
-        return None
 
 
 def _setting(value: object) -> JsonValue:
@@ -106,7 +97,8 @@ def workflow(
 ) -> dict[str, JsonValue]:
     """Create a JSON-safe record shared by the workflow report and run details."""
     return {
-        "medmlx": installed("medmlx"), "medmlx_core": installed("medmlx-core"),
+        "medmlx": families.installed_version("medmlx"),
+        "medmlx_core": families.installed_version("medmlx-core"),
         "providers": providers, "parameters": settings, "transformations": transformations,
     }
 
@@ -119,12 +111,12 @@ def radiomics(
     return workflow(
         {
             "totalsegmentator": provider(
-                "totalsegmentator-mlx", installed("totalsegmentator-mlx"),
+                "totalsegmentator-mlx", families.installed_version("totalsegmentator-mlx"),
                 parameters({"classes": list(labels), "mode": mode}, segment),
                 weights_path=weights_path, result=segmented,
             ),
             "mlxradiomics": provider(
-                "mlxradiomics", installed("mlxradiomics"),
+                "mlxradiomics", families.installed_version("mlxradiomics"),
                 parameters({"labels": labels, "voxel": False, "precision": "float32"}),
             ),
         },

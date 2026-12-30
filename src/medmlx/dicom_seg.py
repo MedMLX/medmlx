@@ -24,7 +24,6 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
@@ -32,7 +31,7 @@ from typing import TYPE_CHECKING, cast
 from medmlx_core.budget import check_budget
 from medmlx_core.files import publish_new
 
-from medmlx import outputs
+from medmlx import families, outputs
 from medmlx.payloads import (
     ExportedDicomSeg,
     ExportedSegment,
@@ -117,13 +116,6 @@ def resolve_output_path(path: str | Path, root: str | Path | None) -> Path:
     except FileNotFoundError:
         return target
     raise FileExistsError(target)
-
-
-def _package_version() -> str:
-    try:
-        return version("medmlx")
-    except PackageNotFoundError:
-        return "0.0.0"
 
 
 def _sanitize_lo(text: str | None, fallback: str) -> str:
@@ -1107,7 +1099,7 @@ def export_dicom_seg(
     _check_packed_seg_budget(pixel_array, len(foreground))
     voxel_ml = _dicom_voxel_ml(stack)
 
-    pkg_version = _sanitize_lo(_package_version(), "0.0.0")
+    pkg_version = _sanitize_lo(families.installed_version("medmlx"), "0.0.0")
     algo_text = _sanitize_lo(algorithm_name, "medmlx")
     default_desc = f"MedMLX {algo_text}" if algorithm_name else "MedMLX Segmentation"
     resolved_description = _sanitize_lo(series_description, _sanitize_lo(default_desc, "MedMLX"))

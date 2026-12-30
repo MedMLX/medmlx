@@ -14,7 +14,7 @@ from medmlx_core.files import publish_new_files, write_atomic
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.weights import pinned_revision
 
-from medmlx import dicom_run, provenance, registry
+from medmlx import dicom_run, families, registry
 from medmlx.payloads import JsonValue
 from medmlx.restricted import path_arguments
 
@@ -194,7 +194,7 @@ def _dependencies(model: str, preparation: Row, cases: list[Row]) -> Row:
     if model == "measure":
         return _measure_dependencies(preparation, cases)
     if model == "segment-radiomics":
-        return {name: provenance.installed(name)
+        return {name: families.installed_version(name)
                 for name in ("totalsegmentator-mlx", "mlxradiomics")}
     return {}
 
@@ -230,7 +230,7 @@ class Checkpoints:
         self.identity: Row = {
             "format": 2, "model": model, "version": version, "prepare": prepare,
             "operation": operation, "revision": _pinned(model),
-            "core": provenance.installed("medmlx-core"),
+            "core": families.installed_version("medmlx-core"),
             "dependencies": _dependencies(model, preparation, cases),
             "preparation": _argument_key(preparation), "weights": input_state(weights),
             "cases": _argument_key([ids, cases]),

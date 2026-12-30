@@ -203,8 +203,6 @@ def _parser() -> argparse.ArgumentParser:
                         help="Filter by support for training.")
     models.add_argument("--modality", help="Require a declared input modality, e.g. CT.")
     _add_scan_options(models)
-    models.add_argument("--tier", choices=("primary", "specialist", "benchmark"),
-                        help="Filter by the tier declared by the model package.")
     models.add_argument(
         "--all", action="store_true",
         help="Include non-human models in the table.",
@@ -616,7 +614,7 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
                 dicom_series=(outputs.list_dicom_series(options.dicom_dir, recursive=True)
                               if options.dicom_dir is not None else None),
                 fits_memory=options.fits_memory, cached=options.cached,
-                trainable=options.trainable, tier=options.tier,
+                trainable=options.trainable,
             )
             return payload, int(bool(payload["discovery_errors"]))
         case "recommend":
@@ -1266,8 +1264,6 @@ def _format_output(
             f"package={data.get('package') or '-'}  "
             f"peak_memory_gb={data.get('effective_peak_memory_gb') or '-'}",
         ]
-        if data.get("tier"):
-            lines.append(f"Tier: {data['tier']}")
         if data.get("superseded_by"):
             lines.append(f"Superseded by: {data['superseded_by']}")
         if data.get("summary"):

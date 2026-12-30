@@ -782,39 +782,6 @@ def _scan_slice(
     return _slice_2d(oriented, axis_idx, 0)
 
 
-def preview_output(
-    path: str | Path, *, image_path: str | Path | None = None, root: str | Path | None = None,
-    labels: Mapping[int, str] | None = None, names_from: OutputNamesFrom = None,
-    artifact_kind: str | None = None, frame: int = 0,
-    axis: PreviewAxis = "axial", slice_index: int | None = None,
-    montage: int | None = None, window: PreviewWindow | None = None,
-    focus_label: int | None = None, grid_overlay: bool = False,
-) -> bytes:
-    """Render NIfTI slice(s) or a PNG mask, optionally over its source image.
-
-    Volumes are reoriented to RAS and shown radiologically: patient right on the
-    image left for axial and coronal views, superior at the top for coronal and
-    sagittal views, and anterior at the top for axial views. ``axis`` selects
-    ``"axial"`` (default), ``"coronal"``, ``"sagittal"``, or ``"orthoview"``
-    (three-panel axial/coronal/sagittal). ``slice_index`` picks an explicit
-    canonical slice; ``montage`` tiles 2..25 evenly spaced slices. ``window``
-    accepts ``"soft_tissue"``, ``"lung"``, ``"bone"``, ``"brain"``, ``"liver"``
-    or ``[low, high]``. ``focus_label`` isolates one label and ``grid_overlay``
-    draws a millimeter coordinate grid.
-
-    Raises:
-        FileNotFoundError: A path does not exist.
-        ValueError: Unsupported format, invalid preview options or mismatched overlay grids.
-        ImportError: nibabel or Pillow is not installed.
-    """
-    png, _ = preview_with_summary(
-        path, image_path=image_path, root=root, labels=labels, names_from=names_from,
-        artifact_kind=artifact_kind, frame=frame, axis=axis, slice_index=slice_index,
-        montage=montage, window=window, focus_label=focus_label, grid_overlay=grid_overlay,
-    )
-    return png
-
-
 def _preview_slice(
     data: NDArray[np.generic], axis_idx: int, *,
     mask: bool, focus_label: int | None, boundary: bool = False,
@@ -1730,4 +1697,4 @@ def convert_dicom(
     }
 
 
-__all__ = ["convert_dicom", "list_dicom_series", "preview_output", "summarize_output"]
+__all__ = ["convert_dicom", "list_dicom_series", "preview_with_summary", "summarize_output"]

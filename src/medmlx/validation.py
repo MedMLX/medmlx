@@ -360,7 +360,6 @@ def _judge(row: RunCheck, reasons: list[str], spec: registry.ModelSpec) -> None:
     missing = [item["path"] for item in row["path_checks"] if not item["available"]]
     if missing:
         blockers.append("Unavailable input/weight paths: " + ", ".join(missing))
-    unknown_subset = spec.id == "siam-v4" and not spec.missing_cached_files
     missing_files = row["weights"].get("missing_files")
     if missing_files:
         reasons.append(
@@ -370,20 +369,6 @@ def _judge(row: RunCheck, reasons: list[str], spec: registry.ModelSpec) -> None:
             blockers.append("The supplied weights_path is incomplete")
         elif os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}:
             blockers.append("HF_HUB_OFFLINE prevents downloading the missing weights")
-    elif unknown_subset:
-        # Older providers can run a complete folder but cannot verify the
-        # requested region in preflight. Only a known blocker means False.
-        hint = "Upgrade nnunet-mlx to verify the required SIAM v4 region weights"
-        reasons.append(f"Cannot verify SIAM v4 weight completeness. {hint}")
-        row["setup_hint"] = row["setup_hint"] or hint
-        location = row["weights"]["path"]
-        if row["weights"]["source"] == "argument" and location is not None:
-            try:
-                with os.scandir(location) as entries:
-                    if next(entries, None) is None:
-                        blockers.append("The supplied SIAM v4 weights_path is empty")
-            except OSError as error:
-                blockers.append(f"Cannot inspect SIAM v4 weights_path: {error}")
     if row["weights"]["source"] == "manual":
         blockers.append("This model needs a local weights_path folder")
     unreadable_nifti = [
@@ -418,7 +403,7 @@ def _judge(row: RunCheck, reasons: list[str], spec: registry.ModelSpec) -> None:
     ]
     if unchecked:
         reasons.append("Inputs that are not NIfTI files were not checked: " + ", ".join(unchecked))
-    if unchecked or unknown_subset or row["weights"]["source"] == "download":
+    if unchecked or row["weights"]["source"] == "download":
         row["run_ready"] = None
     else:
         row["run_ready"] = True

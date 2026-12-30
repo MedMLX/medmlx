@@ -93,7 +93,7 @@ def families() -> list[Family]:
                     SubPackage(
                         item.name,
                         item.url or str(item.specifier),
-                        _installed_version(item.name),
+                        installed_version(item.name),
                     )
                     for item in sorted(members, key=lambda item: canonicalize_name(item.name))
                 ),
@@ -111,7 +111,8 @@ def family_index(tree: list[Family]) -> dict[str, str]:
     }
 
 
-def _installed_version(name: str) -> str | None:
+def installed_version(name: str) -> str | None:
+    """Return a distribution's version, or ``None`` when it has no installed metadata."""
     try:
         return distribution(name).version
     except PackageNotFoundError:

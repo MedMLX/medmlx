@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Literal
-
-type ModelTier = Literal["primary", "specialist", "benchmark"]
-
 DEFAULT_SPECIES = "human"
 
 #: Superseded model IDs mapped to their newer recommended replacement.

@@ -453,14 +453,12 @@ def test_cli_window_negative_range_and_tty_models_curation(
     _ = capsys.readouterr()
     assert out_png.read_bytes().startswith(b"\x89PNG")
 
-    # Tier is an explicit filter. The default table only hides non-human models.
+    # The default table hides non-human models.
     with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
         stream.write("""
-THRESHOLD["tier"] = "primary"
-SLEEPER["tier"] = "benchmark"
 MOUSE_SEG = {
     "id": "mouse-seg", "label": "Mouse Seg", "task": "segmentation",
-    "run": "fakemlx:run", "requires_weights": False, "species": "mouse", "tier": "specialist",
+    "run": "fakemlx:run", "requires_weights": False, "species": "mouse",
 }
 """)
     add_distribution(model_site, "mouse-mlx", "[medmlx.models]\nmouse-seg = fakemlx:MOUSE_SEG\n")
@@ -473,15 +471,6 @@ MOUSE_SEG = {
         assert "sleeper" in tty_models
         assert "mouse-seg" not in tty_models
         assert "medmlx models --all" in tty_models
-
-        cli.main(["models", "--tier", "benchmark"])
-        benchmarks = capsys.readouterr().out
-        assert "sleeper" in benchmarks and "threshold" not in benchmarks
-
-        cli.main(["models", "--tier", "specialist"])
-        assert "mouse-seg" not in capsys.readouterr().out
-        cli.main(["models", "--tier", "specialist", "--all"])
-        assert "mouse-seg" in capsys.readouterr().out
 
         cli.main(["models", "--all"])
         all_models = capsys.readouterr().out
@@ -674,7 +663,7 @@ TITLE_MATCH = {"id": "zz-zebrafin", "label": "Zebrafin segmentation", "task": "s
 LABEL_MATCH = {"id": "aa-multi", "label": "Multi organ", "task": "segmentation",
                "run": "fakemlx:run", "requires_weights": False,
                "labels": {"1": "zebrafin", "2": "spleen"}}
-BENCH = dict(TITLE_MATCH, id="bb-zebrafin", tier="benchmark", superseded_by="zz-zebrafin")
+BENCH = dict(TITLE_MATCH, id="bb-zebrafin", superseded_by="zz-zebrafin")
 """)
     add_distribution(model_site, "zebrafin-mlx", (
         "[medmlx.models]\nzz-zebrafin = fakemlx:TITLE_MATCH\naa-multi = fakemlx:LABEL_MATCH\n"
@@ -689,7 +678,7 @@ BENCH = dict(TITLE_MATCH, id="bb-zebrafin", tier="benchmark", superseded_by="zz-
         lines = capsys.readouterr().out.splitlines()
         listed = [word for line in lines for word in line.split()[:1] if word in ranked]
         assert listed == ranked
-    # Equally relevant matches keep the same score regardless of tier or replacement.
+    # Equally relevant matches keep the same score regardless of replacement.
     recs = {
         row["id"]: row for row in api.recommend_models("zebrafin")["recommendations"]
     }

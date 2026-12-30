@@ -237,17 +237,57 @@ with medmlx.open_session("flexible-unet") as model:
 
 ## Prepare a DICOM cohort
 
-For [a folder of studies](mcp.md#prepare-a-dicom-cohort), check which
-studies have all three renal CT phases on the same grid. Review the report
-before converting eligible studies into a new directory.
+Check which studies in a folder supply every input a model needs. This example
+looks for all three renal CT phases on the same grid. Review the report before
+converting the eligible studies into a new directory.
 
 ```sh
 medmlx discover-cohort segresnet-renal-cect studies
 medmlx prepare-cohort segresnet-renal-cect studies prepared
 ```
 
-Python and MCP expose `discover_cohort` and `prepare_cohort`. Preparation writes
-NIfTI files and a list of run arguments. Inference is a separate step.
+Python and MCP expose `discover_cohort` and `prepare_cohort` with the arguments
+`model_id`, `directory` and, for preparation, `output_dir`. The model must
+declare `input_requirements`.
+
+MedMLX reads headers recursively and groups series by Study Instance UID.
+Two visits by the same patient stay separate. The series for one study can
+occupy different folders. Keep each series in one folder. The scan rejects
+nested symbolic links.
+
+Check `issues` for folders or series that could not be inspected. Review
+`counts` and use `studies` to match each `case_id` to its study and series UIDs.
+
+| Status | Meaning |
+| --- | --- |
+| `ready` | One set of series supplies the required inputs and passes the header checks. |
+| `missing` | `missing` lists the sequences, phases or other attributes needed for each alternative. |
+| `review` | Check `candidates` and `reasons` for ambiguity, inconsistent geometry or additional runner arguments. |
+
+For example, a BraTS study with T1, postcontrast T1 and T2 still needs
+`image_paths.flair`. Two FLAIR series require a choice. MedMLX leaves both
+studies out of the case list.
+
+Each selected volume needs at least two consistently positioned slices.
+When `same_grid` is true, MedMLX compares dimensions, spacing, orientation,
+position and available frame-of-reference UIDs using the
+[DICOM image plane attributes](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.2.html).
+It compares the converted NIfTI grids in millimeters using the
+[coded sform or qform](https://nipy.org/nibabel/nifti_images.html).
+Matching grids alone cannot establish anatomical alignment. Verify coverage
+and registration before inference.
+
+Preparation repeats discovery and rechecks the selected headers before
+conversion. Only `prepared` cases enter the manifest. Inspect `reasons` for
+any `failed` conversions. If no case succeeds, `manifest_path` is null.
+Preparation neither downloads weights nor runs a model.
+
+* With `execution` set to `run_cohort`, pass `model_id` and `cases` to
+  `run_cohort`. The CLI accepts the same list with
+  `medmlx cohort nnunet-brats2021 --cases prepared/cases.json`.
+* With `execution` set to `run_model`, each entry in `runs.json` contains
+  `model_id` and `arguments` for one `check_run` and `run_model` request.
+  Renal SegResNet and UNesT use this format.
 
 ## Run a cohort
 
@@ -305,16 +345,68 @@ to keep an edited copy.
 
 ## Review segmentation masks
 
-With the `all` extra, [check a cohort of 3D NIfTI masks](mcp.md#review-segmentation-masks)
-against their source images. Save the completed cohort job and reuse the
-same case list.
+With the `all` extra, check a cohort of 3D NIfTI masks against their source
+images. Save the completed cohort job and reuse the same case list.
 
 ```sh
 medmlx cohort nnunet-liver --cases cases.json > job.json
 medmlx qc-cohort --cases cases.json --job job.json --output-dir review
 ```
 
-Python and MCP expose `qc_cohort`. The new directory contains measurements
-in `qc.csv`, the full report in `qc.json` and PNGs for flagged cases with
-compatible grids. To review existing files directly, omit `--job` and give
-each case an `image_path` and a `mask_path`.
+In Python, use `medmlx.qc_cohort(cases, "review", job=result.job)`. In MCP, pass
+`qc_cohort` the completed `job_id` and the original `cases` from `run_cohort`.
+Keep the order and case IDs. Mask paths and label names come from the job.
+Use `role` for an output other than `mask` and `channel` to select the source
+scan for `image_paths`, such as `flair`.
+
+For existing masks, supply the source and mask paths directly. Compare
+cases with the same acquisition protocol and label definitions.
+
+```json
+{
+  "cases": [
+    {"case_id":"A","image_path":"A/ct.nii.gz","mask_path":"A/mask.nii.gz"},
+    {"case_id":"B","image_path":"B/ct.nii.gz","mask_path":"B/mask.nii.gz"}
+  ],
+  "output_dir":"review",
+  "rules":[{"value":1,"required":true},{"value":2,"min_largest_fraction":0}]
+}
+```
+
+Read `counts` and `flagged` first. The CLI exits with code 1 if a case
+failed. Cases marked `review` alone leave the exit code at 0.
+
+| Status | Meaning |
+| --- | --- |
+| `failed` | A case failed inference, has unreadable or incompatible inputs, has invalid labels, lacks a required label or failed to produce a preview. Empty masks fail unless `allow_empty` is true. |
+| `review` | At least one label touches an image face, is fragmented, falls outside a specified volume range or is a cohort outlier. |
+| `pass` | The configured checks found no issues. Anatomical accuracy still requires a separate assessment. |
+
+Use `required` for structures that must be present even when empty masks
+are allowed. By default, a label triggers review if its largest
+[26-connected component](https://docs.scipy.org/doc/scipy/reference/generated/scipy.ndimage.label.html)
+contains less than 99% of its voxels. Set `min_largest_fraction` between
+0 and 1 per label. The example disables this check for label 2, which
+can represent multiple separate regions.
+
+Set `min_ml` and `max_ml` per label when the study defines volume limits.
+MedMLX also compares each label with its cohort once at least eight
+nonfailed cases contain that label. It uses inclusive quartiles and
+[Tukey's inner fences](https://www.itl.nist.gov/div898/handbook/prc/section1/prc16.htm),
+1.5 interquartile ranges below Q1 and above Q3. The report records the
+limits in `fences_ml`. Missing labels contribute no volume to the distribution.
+
+The source and mask must be 3D NIfTI files with matching dimensions and
+[coded transforms](https://nipy.org/nibabel/nifti_images.html) within
+0.00001 mm per affine entry. MedMLX assumes millimeters for unspecified units.
+It never resamples a mask. A grid mismatch prevents measurement and overlay.
+
+* `qc.csv` has one row per foreground label and retains cases without a
+  measurement. `bbox_ijk` uses zero-based, half-open intervals in the stored
+  voxel axes. `i-` and `i+` denote the first and last planes of the first axis.
+* `qc.json` adds scan and mask geometry, source paths, rules, measurements
+  and failure reasons.
+* Each renderable flagged case gets one PNG. It shows the source and the
+  first flagged label, with a box marking any magnified detail. A boundary
+  flag selects an edge slice. `axial_index` is zero-based in canonical
+  orientation. Empty masks show the middle source slice.

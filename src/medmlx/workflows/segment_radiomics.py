@@ -21,8 +21,9 @@ from medmlx_core.runtime import import_mlx
 from packaging.version import Version
 
 from medmlx.cohort_files import csv_cell
+from medmlx.families import installed_version
 from medmlx.grids import check_paths
-from medmlx.provenance import installed, radiomics
+from medmlx.provenance import radiomics
 
 if TYPE_CHECKING:
     from mlxradiomics.contracts.types import RegionReport
@@ -51,7 +52,7 @@ def readiness() -> dict[str, object]:
     """Check for both independently installed providers before a run."""
     missing = [name for name in ("totalsegmentator_mlx", "mlxradiomics") if find_spec(name) is None]
     reason = f"Missing {', '.join(missing)}" if missing else None
-    version = installed("mlxradiomics")
+    version = installed_version("mlxradiomics")
     if not reason and version and Version(version) < Version("1.5.0"):
         reason = "Multi-region extraction requires mlxradiomics 1.5.0 or later"
     return {

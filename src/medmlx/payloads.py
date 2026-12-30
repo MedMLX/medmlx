@@ -6,8 +6,6 @@ from typing import Literal, NotRequired, TypedDict
 
 from medmlx_core.declarations import ImageInput, InputOption
 
-from medmlx.curation import ModelTier
-
 MAX_COHORT_BATCH_SIZE = 256
 
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
@@ -209,10 +207,8 @@ class ModelPayload(TypedDict):
     readiness: str | None
     entry_point: str
     requires_weights: bool
-    tier: NotRequired[ModelTier]
     superseded_by: NotRequired[str]
     species: str
-    license: NotRequired[str]
     input_requirements: NotRequired[list[InputOption]]
     cohort: NotRequired[str]
     train: NotRequired[str]
@@ -278,10 +274,8 @@ class CompactModelListItem(TypedDict):
     task: str
     summary: str | None
     family: str | None
-    tier: NotRequired[ModelTier]
     superseded_by: NotRequired[str]
     species: str
-    license: NotRequired[str]
     requires_weights: bool
     cohort_supported: bool
     trainable: bool
@@ -319,7 +313,6 @@ class ModelRecommendation(TypedDict):
     weights_cached: bool
     cohort_supported: bool
     trainable: bool
-    tier: NotRequired[ModelTier]
     superseded_by: NotRequired[str]
     species: str
     dicom_matches: NotRequired[list[DicomMatch]]

@@ -8,10 +8,10 @@ import platform
 import subprocess
 import sys
 from copy import deepcopy
-from importlib.metadata import PackageNotFoundError, version
 from typing import cast
 
 from medmlx._process import worker_command
+from medmlx.families import installed_version
 from medmlx.payloads import MlxProbe, RuntimePayload
 
 _TIMEOUT_SECONDS = 60
@@ -42,7 +42,7 @@ def runtime_info() -> RuntimePayload:
     does not validate a model, its input or its checkpoint.
     """
 
-    packages = {name: _version(name) for name in ("mlx", "medmlx-core", "mcp")}
+    packages = {name: installed_version(name) for name in ("mlx", "medmlx-core", "mcp")}
     cache_key: _ProbeKey = (
         sys.executable,
         tuple(sys.path),
@@ -121,13 +121,6 @@ def _probe() -> MlxProbe:
 
 def _plain(value: object) -> str | int | float | bool | None:
     return value if isinstance(value, str | int | float | bool) or value is None else str(value)
-
-
-def _version(name: str) -> str | None:
-    try:
-        return version(name)
-    except PackageNotFoundError:
-        return None
 
 
 def main() -> None:

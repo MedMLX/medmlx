@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from importlib.metadata import EntryPoint
 from pathlib import Path
+from types import SimpleNamespace
 
 import huggingface_hub
 import pytest
@@ -286,6 +287,12 @@ def test_batch_refresh_shares_downloads_and_retries_failures(
         (local_dir / "network.safetensors").write_bytes(b"model")
         return str(local_dir)
 
+    class Hub:
+        def model_info(self, repo: str, *, revision: str | None = None) -> SimpleNamespace:
+            assert repo in (flexray, lung)
+            return SimpleNamespace(sha=revision)
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Hub)
     monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
     result = medmlx.setup_all(refresh=True)
     assert not result["complete"]
