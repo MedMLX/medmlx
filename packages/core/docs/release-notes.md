@@ -1,5 +1,15 @@
 # medmlx-core release notes
 
+## 0.3.13
+
+Lets a model download only the weights a run needs.
+
+### Highlights
+- **Smaller first downloads.** `weights_dir`, `model_folder` and `cached_weights` accept `folders`, so a model with several weight folders can fetch the ones it uses and add the rest later. Later `totalsegmentator-mlx` versions use it to download 66 MB for fast mode instead of 824 MB.
+
+### Upgrade notes
+- **BiomedCLIP weights no longer download.** The model has been retired.
+
 ## 0.3.12
 
 Fixes small normalization errors in padded scans and adds smaller weights for MLX-Reason-CT.
