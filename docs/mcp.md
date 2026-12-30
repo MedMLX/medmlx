@@ -51,10 +51,9 @@ may differ from the directory where you interact with the client. Add
 
 ### Claude Desktop
 
-Build the `.mcpb` desktop extension in a [source checkout](#source-checkout-development)
-with `uv run python scripts/build_mcpb.py`, which also needs Node.js for `npx`.
-Open `dist/medmlx.mcpb` in Claude Desktop and choose a work folder, which
-becomes the server root. Claude Desktop provisions Python and dependencies automatically.
+Download [medmlx.mcpb](https://github.com/MedMLX/medmlx/releases/latest/download/medmlx.mcpb)
+and open it in Claude Desktop. Choose a folder for your scans and results.
+Claude Desktop installs Python and MedMLX for you.
 
 ### Claude Code
 

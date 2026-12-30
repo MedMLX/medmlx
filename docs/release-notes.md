@@ -13,7 +13,7 @@ Includes MedGemma in the full install, extracts radiomics from a whole study in 
 - **Radiomics for a whole study.** `medmlx cohort segment-radiomics` keeps TotalSegmentator loaded between scans and can resume after an interruption. With `--csv`, each scan is one row with a column per feature. See [Workflows](workflows.md#segment-organs-and-extract-radiomics).
 - **Half the Reason-CT download.** Reason-CT and `reason-ct-tools` now use 8.7 GB of weights instead of 17.4 GB. Reference chest and abdominal reports are the same word for word.
 - **Try MedMLX with one command.** `medmlx demo` downloads a small public CT, segments it, lists organ volumes and saves a preview image.
-- **More ways to connect Claude.** Install MedMLX as a Claude Code plugin, or build an extension for Claude Desktop from source. The MCP server also offers six prompts for common tasks, such as segmenting a CT or registering two scans. See [MCP](mcp.md#claude-desktop).
+- **More ways to connect Claude.** Install MedMLX as a Claude Code plugin, or download the Claude Desktop extension, [`medmlx.mcpb`](https://github.com/MedMLX/medmlx/releases/download/v0.16.0/medmlx.mcpb), and open it. The MCP server also offers six prompts for common tasks, such as segmenting a CT or registering two scans. See [MCP](mcp.md#claude-desktop).
 
 ### Fixes
 - **MedGemma 2 E4B downloads work again.** The publisher replaced the weights, so the download command in the guide failed.
