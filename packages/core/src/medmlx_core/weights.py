@@ -100,9 +100,6 @@ def _totalsegmentator_subtask(*folders: str) -> _HubSource:
 
 
 _SOURCES = {
-    "biomedclip": _HubSource(
-        "MedMLX/biomedclip-mlx", revision="4a7223bd9919964b92293152ffb939454bcb0fe2"
-    ),
     "biomedparse-v2": _HubSource(
         "MedMLX/biomedparse-v2-mlx", revision="399dc37a7b0ce73f5d72269148309d7759afad4a"
     ),
