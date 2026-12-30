@@ -10,9 +10,9 @@ from __future__ import annotations
 import os
 import re
 import stat
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
@@ -85,6 +85,13 @@ def _nnunet_hub(
 
 # Every TotalSegmentator weight file is identical at this commit and the earlier pins.
 _TOTALSEG_REVISION = "08028519c8f6e74feb31fe029521d7a65bed0af1"
+_TOTALSEG_FILES = (
+    "conversion.json",
+    "dataset.json",
+    "plans.json",
+    "fold_0/checkpoint_final/state.json",
+    "fold_0/checkpoint_final/weights.safetensors",
+)
 
 
 def _totalsegmentator_subtask(*folders: str) -> _HubSource:
@@ -93,9 +100,7 @@ def _totalsegmentator_subtask(*folders: str) -> _HubSource:
         "MedMLX/totalsegmentator-mlx",
         revision=_TOTALSEG_REVISION,
         allow_patterns=tuple(f"{folder}/**" for folder in folders),
-        required_files=tuple(
-            f"{folder}/fold_0/checkpoint_final/weights.safetensors" for folder in folders
-        ),
+        required_files=tuple(f"{folder}/{name}" for folder in folders for name in _TOTALSEG_FILES),
     )
 
 
@@ -565,6 +570,19 @@ def _source(model_id: str) -> _HubSource | None:
     return _SOURCES.get(model_id, _HubSource(f"MedMLX/{model_id}"))
 
 
+def _select_folders(model_id: str, source: _HubSource, folders: Sequence[str]) -> _HubSource:
+    """Narrow a bundle of separate model folders to the ones a run needs."""
+    patterns = tuple(f"{folder}/**" for folder in folders)
+    if not patterns or not set(patterns) <= set(source.allow_patterns):
+        raise ValueError(f"{model_id} has no separate model folders {list(folders)}")
+    return replace(
+        source, allow_patterns=patterns,
+        required_files=tuple(
+            name for name in source.required_files if name.partition("/")[0] in folders
+        ),
+    )
+
+
 def weights_repo(model_id: str) -> str | None:
     """Return the Hub repository, or None when automatic weights are unavailable.
 
@@ -583,6 +601,7 @@ def pinned_revision(model_id: str) -> str | None:
 def weights_dir(
     model_id: str, *, progress: Callable[[str], None] | None = None, refresh: bool = False,
     download_progress: Callable[[DownloadProgress], None] | None = None,
+    folders: Sequence[str] | None = None,
 ) -> Path:
     """Return a model folder, downloading it on first use and resuming partial work.
 
@@ -600,6 +619,11 @@ def weights_dir(
     keeps existing files that already match the selected revision and downloads
     the rest.
 
+    ``folders`` limits the download to those model folders of a bundle that holds
+    several, such as ``["297"]`` for TotalSegmentator's fast mode. The returned
+    folder may then lack the others, and each folder is downloaded once. The
+    completion marker is written when the whole bundle is present.
+
     ``progress`` receives status messages. ``download_progress`` receives byte
     events at most twice a second, plus a final event when the download stops.
     Hub totals can grow as files are discovered; unknown totals are ``None``.
@@ -614,6 +638,7 @@ def weights_dir(
             f"No automatic weights are configured for {model_id}.",
             hint="Pass a compatible local weights_path folder.",
         )
+    selected = source if folders is None else _select_folders(model_id, source, folders)
     try:
         import fcntl
     except ImportError as error:
@@ -674,7 +699,7 @@ def weights_dir(
             cache, target,
         ):
             raise _unsafe_cache(cache)
-        if not refresh and (cached := cached_weights(model_id)) is not None:
+        if not refresh and (cached := cached_weights(model_id, folders=folders)) is not None:
             notify(f"Using cached weights for {model_id}.")
             return cached
         try:
@@ -705,12 +730,12 @@ def weights_dir(
                 ) as tqdm_class:
                     hub.snapshot_download(
                         repo, revision=revision, local_dir=target, force_download=refresh,
-                        allow_patterns=_allow_patterns(source), tqdm_class=tqdm_class,
+                        allow_patterns=_allow_patterns(selected), tqdm_class=tqdm_class,
                     )
             finally:
                 if target.is_dir() and not target.is_symlink():
                     _strip_group_other_write(cache, target)
-            if missing := _missing_weights(source, target, folder):
+            if missing := _missing_weights(selected, target, folder):
                 raise FileNotFoundError(f"Missing {missing} in the downloaded model bundle")
         except AssetNotReadyError:
             raise
@@ -721,6 +746,16 @@ def weights_dir(
             ) from error
         if not managed_tree_is_private(cache, target):
             raise _unsafe_cache(cache)
+        if folders is not None:
+            # The Hub client returns existing files unchanged if the connection drops.
+            if not _complete(selected, cache, target, folder, partial=True):
+                raise AssetNotReadyError(
+                    f"Could not download every {repo} file at {revision}",
+                    hint="Retry to resume the download, or pass your own weights_path folder.",
+                )
+            if not _complete(source, cache, target, folder, partial=True):
+                notify(f"Weights are available for {model_id}.")
+                return folder
         # The marker contains one commit, not a model manifest. Write it only
         # after downloading every selected file at that revision inside a cache
         # that lower-trust users cannot modify.
@@ -796,20 +831,24 @@ def _require_private_directory(descriptor: int, path: Path) -> None:
         )
 
 
-def model_folder(model_id: str, weights_path: str | os.PathLike[str] | None) -> Path:
+def model_folder(
+    model_id: str, weights_path: str | os.PathLike[str] | None, *,
+    folders: Sequence[str] | None = None,
+) -> Path:
     """Return the weights folder a run uses: the caller's, or the managed download.
 
     ``None`` returns ``weights_dir(model_id)``, downloading the pinned folder on
-    first use. An explicit path is used as given (``~`` expanded, links kept) and
-    must be an existing folder; files and missing paths are refused without
-    downloading anything. The folder's contents are the runner's to check.
+    first use, or only its ``folders`` when given. An explicit path is used as
+    given (``~`` expanded, links kept) and must be an existing folder; files and
+    missing paths are refused without downloading anything. The folder's contents
+    are the runner's to check.
 
     Raises:
         AssetNotReadyError: ``weights_path`` is not an existing folder, or the
             automatic download failed (see ``weights_dir``).
     """
     if weights_path is None:
-        return weights_dir(model_id)
+        return weights_dir(model_id) if folders is None else weights_dir(model_id, folders=folders)
     folder = Path(weights_path).expanduser()
     if not folder.is_dir():
         problem = "is a file" if folder.is_file() else "does not exist"
@@ -821,7 +860,7 @@ def model_folder(model_id: str, weights_path: str | os.PathLike[str] | None) -> 
     return folder
 
 
-def cached_weights(model_id: str) -> Path | None:
+def cached_weights(model_id: str, *, folders: Sequence[str] | None = None) -> Path | None:
     """Return a model's completed managed folder without downloading, or ``None``.
 
     The folder must be in a current-user-owned managed tree that lower-trust
@@ -830,12 +869,19 @@ def cached_weights(model_id: str) -> Path | None:
     uses before reusing a cache. This is a local read; it takes no lock, contacts
     no Hub, creates no directories and writes no files. It does not inspect
     tensors. Models without automatic weights return ``None``.
+
+    ``folders`` asks about only those model folders of a bundle, as in ``weights_dir``.
+    Without the bundle's recorded revision, every file in them must have been
+    downloaded at the pinned commit.
     """
     source = _source(model_id)
     if source is None:
         return None
     cache, target, folder = _locations(model_id, source)
-    return folder if _complete(source, cache, target, folder) else None
+    if folders is not None:
+        source = _select_folders(model_id, source, folders)
+    partial = folders is not None
+    return folder if _complete(source, cache, target, folder, partial=partial) else None
 
 
 def _locations(model_id: str, source: _HubSource) -> tuple[Path, Path, Path]:
@@ -1064,16 +1110,38 @@ def _missing_weights(source: _HubSource, target: Path, folder: Path) -> str | No
     return None
 
 
-def _complete(source: _HubSource, cache: Path, target: Path, folder: Path) -> bool:
-    """Whether a managed folder finished downloading the selected revision."""
+def _complete(
+    source: _HubSource, cache: Path, target: Path, folder: Path, *, partial: bool = False,
+) -> bool:
+    """Whether a managed folder finished downloading the selected revision.
+
+    A bundle downloaded in parts has no marker until all of it is present. With
+    ``partial``, each required file then answers with its own recorded commit.
+    """
     if not managed_tree_is_private(cache, target):
         return False
     cached_revision = weights_revision(folder)
-    return (
-        cached_revision is not None
-        and (source.revision is None or cached_revision == source.revision)
-        and _missing_weights(source, target, folder) is None
-    )
+    if cached_revision is None:
+        current = partial and source.revision is not None and all(
+            _downloaded_commit(target, name) == source.revision for name in source.required_files
+        )
+    else:
+        current = source.revision is None or cached_revision == source.revision
+    return current and _missing_weights(source, target, folder) is None
+
+
+def _downloaded_commit(target: Path, name: str) -> str | None:
+    """Return the commit the Hub client recorded for one file, unless the file is newer.
+
+    The client replaces a file before its record, so an interrupted update leaves an
+    old record. Like the client, allow one second for file time precision.
+    """
+    record = target / ".cache/huggingface/download" / f"{name}.metadata"
+    try:
+        commit, _, recorded = record.read_text(encoding="utf-8").splitlines()[:3]
+        return commit if (target / name).stat().st_mtime - 1 <= float(recorded) else None
+    except (OSError, ValueError):
+        return None
 
 
 def download_weights(repo: str, revision: str, model_dir: Path) -> dict[str, str]:
