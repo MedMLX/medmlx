@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatch
 from importlib import import_module
 from pathlib import Path
+from time import time
 from types import SimpleNamespace
 from typing import Protocol
 
@@ -30,6 +31,7 @@ from medmlx_core.weights import (
     download_weights,
     load_tensors,
     managed_tree_is_private,
+    model_folder,
     pinned_revision,
     weights_dir,
     weights_file,
@@ -161,6 +163,10 @@ def files(
             if allow_patterns is None or any(fnmatch(name, pattern) for pattern in allow_patterns):
                 (local_dir / name).parent.mkdir(parents=True, exist_ok=True)
                 (local_dir / name).write_text(name)
+                # The Hub client records each file's commit beside the download.
+                record = local_dir / ".cache/huggingface/download" / f"{name}.metadata"
+                record.parent.mkdir(parents=True, exist_ok=True)
+                record.write_text(f"{revision}\netag\n{time()}\n")
         return str(local_dir)
 
     return download
@@ -596,6 +602,15 @@ def test_siam_v4_selective_allow_patterns_and_offline_reuse(
 
 
 _TS_PIN = "08028519c8f6e74feb31fe029521d7a65bed0af1"
+_TS_REPO = "MedMLX/totalsegmentator-mlx"
+
+
+def ts_files(*folders: str) -> list[str]:
+    """Name the files each published TotalSegmentator model folder holds."""
+    return [f"{folder}/{name}" for folder in folders for name in (
+        "conversion.json", "dataset.json", "plans.json",
+        "fold_0/checkpoint_final/state.json", "fold_0/checkpoint_final/weights.safetensors",
+    )]
 
 
 @pytest.mark.parametrize(("model_id", "folders"), [
@@ -634,7 +649,7 @@ def test_totalsegmentator_subtask_selects_only_its_folders(
     expected_pin = _TS_PIN
     assert pinned_revision(model_id) == expected_pin
     assert weights_repo(model_id) == "MedMLX/totalsegmentator-mlx"
-    required = [*(f"{folder}/fold_0/checkpoint_final/weights.safetensors" for folder in folders)]
+    required = ts_files(*folders)
     other = "850" if model_id == "totalsegmentator" else "291"
     unrelated = f"{other}/fold_0/checkpoint_final/weights.safetensors"
     calls: list[bool] = []
@@ -655,6 +670,108 @@ def test_totalsegmentator_subtask_selects_only_its_folders(
     assert cached_weights(model_id) is None
     (folder / required[-1]).unlink()
     assert cached_weights(model_id) is None
+
+
+def test_bundle_folders_download_once_each_and_complete_the_bundle(
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_id, everything = "totalsegmentator-liver-segments", ts_files("570", "298")
+    calls: list[bool] = []
+    hub(monkeypatch, files(*everything, calls=calls, expected_revision=_TS_PIN), _TS_REPO,
+        revision=_TS_PIN)
+    folder = weights_dir(model_id, folders=["298"])
+    assert [name for name in everything if (folder / name).is_file()] == ts_files("298")
+    assert cached_weights(model_id, folders=["298"]) == folder
+    assert model_folder(model_id, None, folders=["298"]) == folder
+    assert calls == [False]
+    # Part of a bundle must never pass for all of it.
+    assert weights_revision(folder) is None
+    assert cached_weights(model_id) is None
+    assert cached_weights(model_id, folders=["570"]) is None
+
+    assert weights_dir(model_id, folders=["570"]) == folder
+    assert calls == [False, False]
+    assert weights_revision(folder) == _TS_PIN
+    assert cached_weights(model_id) == folder
+
+
+@pytest.mark.parametrize("name", ts_files("298"))
+def test_bundle_folder_needs_every_file(
+    monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
+    model_id = "totalsegmentator-liver-segments"
+    hub(monkeypatch, files(*ts_files("298"), expected_revision=_TS_PIN), _TS_REPO, revision=_TS_PIN)
+    folder = weights_dir(model_id, folders=["298"])
+    (folder / name).unlink()
+    assert cached_weights(model_id, folders=["298"]) is None
+
+
+def test_updating_one_bundle_folder_does_not_certify_the_older_ones(
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_id = "totalsegmentator-liver-segments"
+    everything = ts_files("570", "298")
+    folder = cache / model_id / _TS_REPO.replace("/", "--")
+    files(*everything)(_TS_REPO, revision=REVISION, local_dir=folder)
+    (folder / ".medmlx-revision").write_text(REVISION)
+    assert cached_weights(model_id, folders=["298"]) is None
+
+    hub(monkeypatch, files(*everything, expected_revision=_TS_PIN), _TS_REPO, revision=_TS_PIN)
+    assert weights_dir(model_id, folders=["298"]) == folder
+    assert cached_weights(model_id, folders=["298"]) == folder
+    assert cached_weights(model_id, folders=["570"]) is None
+    assert cached_weights(model_id) is None
+
+
+def test_bundle_folder_rejects_a_file_newer_than_its_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An update interrupted between a file and its record leaves the old commit."""
+    model_id = "totalsegmentator-liver-segments"
+    hub(monkeypatch, files(*ts_files("298"), expected_revision=_TS_PIN), _TS_REPO, revision=_TS_PIN)
+    folder = weights_dir(model_id, folders=["298"])
+    weights = folder / ts_files("298")[-1]
+    later = weights.stat().st_mtime + 60
+    os.utime(weights, (later, later))
+    assert cached_weights(model_id, folders=["298"]) is None
+
+
+def test_bundle_folder_left_unchanged_by_the_hub_is_not_the_new_commit(
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Hub client returns existing files without an error when a connection drops."""
+    model_id = "totalsegmentator-liver-segments"
+    folder = cache / model_id / _TS_REPO.replace("/", "--")
+    files(*ts_files("298"))(_TS_REPO, revision=REVISION, local_dir=folder)
+
+    def unchanged(*_args: object, **_options: object) -> str:
+        return str(folder)
+
+    hub(monkeypatch, unchanged, _TS_REPO, revision=_TS_PIN)
+    with pytest.raises(AssetNotReadyError, match="every"):
+        weights_dir(model_id, folders=["298"])
+    assert cached_weights(model_id, folders=["298"]) is None
+
+
+def test_complete_bundle_serves_any_of_its_folders_offline(cache: Path) -> None:
+    model_id = "totalsegmentator-liver-segments"
+    folder = cache / model_id / _TS_REPO.replace("/", "--")
+    for name in ts_files("570", "298"):
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(name)
+    (folder / ".medmlx-revision").write_text(_TS_PIN)
+    assert weights_dir(model_id, folders=["298"]) == folder
+
+
+@pytest.mark.parametrize(("model_id", "folders"), [
+    ("totalsegmentator-liver-segments", ["291"]),
+    ("totalsegmentator-liver-segments", []),
+    ("totalsegmentator-liver-segments", "298"),
+    ("mlx-segment-ct", ["298"]),
+])
+def test_unknown_bundle_folders_are_refused(model_id: str, folders: list[str]) -> None:
+    with pytest.raises(ValueError, match="no separate model folders"):
+        weights_dir(model_id, folders=folders)
 
 
 def test_missing_selected_variant_is_not_marked_complete(
@@ -879,7 +996,7 @@ def test_offline_cache_requires_protected_weights(monkeypatch: pytest.MonkeyPatc
     hub(monkeypatch, files("model.safetensors"))
     folder = weights_dir("test-model")
     lock = folder / ".cache/huggingface/download/model.safetensors.lock"
-    lock.parent.mkdir(parents=True)
+    lock.parent.mkdir(parents=True, exist_ok=True)
     lock.touch(mode=0o600)
     lock.chmod(0o664)
     assert cached_weights("test-model") == folder

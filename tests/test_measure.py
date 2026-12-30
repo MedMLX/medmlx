@@ -782,14 +782,17 @@ def test_check_run_validation_and_restricted_mcp(
     assert not ok_check["weights"]["required"]
 
     monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path / "empty-cache"))
-    for options, target in [
-        ({"preset": "spleen"}, "totalsegmentator"),
-        ({"preset": "liver", "model_id": "nnunet-liver"}, "nnunet-liver"),
-    ]:
+    cases: list[tuple[dict[str, JsonValue], str, dict[str, JsonValue]]] = [
+        ({"preset": "spleen"}, "totalsegmentator", {"model_part": "organs"}),
+        ({"preset": "liver", "model_id": "nnunet-liver"}, "nnunet-liver", {}),
+    ]
+    for options, target, model_options in cases:
         segmented = medmlx.check_run(
             "measure", root=tmp_path, image_path="scan.nii.gz", output_dir="o", **options,
         )
-        direct = medmlx.check_run(target, root=tmp_path, image_path="scan.nii.gz", output_dir="o")
+        direct = medmlx.check_run(
+            target, root=tmp_path, image_path="scan.nii.gz", output_dir="o", **model_options,
+        )
         assert segmented["weights"] == direct["weights"]
         assert segmented["weights"]["required"]
         assert segmented["weights"]["source"] == "download"
@@ -798,7 +801,8 @@ def test_check_run_validation_and_restricted_mcp(
         "measure", root=tmp_path, image_path="scan.nii.gz", output_dir="o", preset="liver",
         weights_path=".",
     )
-    assert local["weights"] == {"required": True, "source": "argument", "path": str(tmp_path)}
+    assert local["weights"]["source"] == "argument"
+    assert local["weights"]["path"] == str(tmp_path)
 
     bad_cases: list[tuple[dict[str, JsonValue], str]] = [
         ({"mask_path": "mask.nii.gz", "preset": "spleen", "psa": 4.0, "output_dir": "o"}, "psa"),

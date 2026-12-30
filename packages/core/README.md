@@ -58,7 +58,7 @@ Registered runtimes call `weights_dir(model_id)` when their optional
 `weights_path` is omitted:
 
 ```python
-from medmlx_core.weights import weights_dir, weights_revision
+from medmlx_core.weights import pinned_revision, weights_dir, weights_revision
 
 folder = weights_dir("mlx-segment-ct")
 revision = weights_revision(folder)
@@ -78,6 +78,18 @@ A folder without a matching revision marker needs network access once: files tha
 already match the selected revision are kept and the rest are downloaded.
 `refresh=True` downloads every file again. Both raise `AssetNotReadyError` when the
 Hub cannot be reached.
+
+When a bundle holds several model folders, pass `folders` to download only the ones
+a run needs. Later calls add the rest without repeating a download:
+
+```python
+folder = weights_dir("totalsegmentator", folders=["297"])  # fast mode only
+revision = pinned_revision("totalsegmentator")
+```
+
+`model_folder` and `cached_weights` take the same argument. The folder's own revision
+marker is written once the whole bundle is present, so record `pinned_revision` for
+these downloads.
 
 Check the cache without downloading:
 
