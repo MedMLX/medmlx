@@ -866,7 +866,7 @@ def _demo_sample_ct(display: _ProgressDisplay) -> Path:
             total_bytes = int(total_header) if total_header and total_header.isdigit() else None
             downloaded = 0
             chunks: list[bytes] = []
-            for chunk in response.iter_bytes():
+            for chunk in response.iter_bytes(chunk_size=1 << 16):
                 chunks.append(chunk)
                 downloaded += len(chunk)
                 display.update({

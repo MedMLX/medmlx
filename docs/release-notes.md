@@ -1,5 +1,33 @@
 # Release notes
 
+## 0.16.0
+
+Includes MedGemma in the full install, extracts radiomics from a whole study in one command, and halves the Reason-CT download.
+
+### Highlights
+- **MedGemma is included.** `medmlx[all]` now installs MedGemma 1, 1.5 and 2, and the new `vlm` extra installs them alone. You still [download the weights](medvlm-bridge.md) yourself.
+- **Radiomics for a whole study.** `medmlx cohort segment-radiomics` keeps TotalSegmentator loaded between scans and can resume after an interruption. With `--csv`, each scan is one row with a column per feature. See [Workflows](workflows.md#segment-organs-and-extract-radiomics).
+- **Half the Reason-CT download.** Reason-CT and `reason-ct-tools` now use 8.7 GB of weights instead of 17.4 GB. Reference chest and abdominal reports are the same word for word.
+- **Try MedMLX with one command.** `medmlx demo` downloads a small public CT, segments it, lists organ volumes and saves a preview image.
+- **More ways to connect Claude.** Install MedMLX as a Claude Code plugin, or build an extension for Claude Desktop from source. The MCP server also offers six prompts for common tasks, such as segmenting a CT or registering two scans. See [MCP](mcp.md#claude-desktop).
+
+### Fixes
+- **MedGemma 2 E4B downloads work again.** The publisher replaced the weights, so the download command in the guide failed.
+- **Long preview legends are easier to read.** Legends with more than 10 labels now use up to three columns.
+- **Sessions accept `case_id`.** `ModelSession.submit` used to fail with a `TypeError` when a case included it.
+- **Weight instructions are correct for three nnU-Net models.** `medmlx checkpoints` now says that MRSegmentator needs local weights and that the BraTS and pancreas models download automatically.
+- **Padded scans are normalized precisely.** Small scaling errors affected scans whose first voxel was far from the rest of the image. SwinUNETR and UNesT masks can change by a voxel or two.
+
+### Runtime versions
+Updates `generate` and `reason-tools` to [`mlx-reason-ct` 0.11.0](https://github.com/MedMLX/mlx-reason-ct/releases/tag/v0.11.0) and adds [`med-vlm-mlx` 0.6.2](https://github.com/MedMLX/med-vlm-mlx/releases/tag/v0.6.2) as `vlm`. Other runtimes are unchanged from 0.15.0.
+
+### Upgrade notes
+- **Reason-CT downloads its new weights on the next run.** They are saved in `~/.cache/medmlx/mlx-reason-ct-bf16`. You can delete the older `~/.cache/medmlx/mlx-reason-ct` folder once nothing on your Mac uses `mlx-reason-ct` 0.10.1 or earlier.
+- **Finish running cohorts before you upgrade.** `--resume` refuses checkpoints made with an earlier `medmlx-core` version.
+- **MedGemma no longer needs `--with`.** Leave out `--with "med-vlm-mlx>=0.6.1"` when you install `medmlx[all]`.
+- `JobListPayload` is removed from `medmlx.payloads`. Nothing in the package used it.
+- Requires [`medmlx-core` 0.3.12](https://github.com/MedMLX/medmlx/releases/tag/core-v0.3.12).
+
 ## 0.15.0
 
 Measures organs and lesions in 3D, reads and writes DICOM directly, and runs large scans that earlier versions rejected.

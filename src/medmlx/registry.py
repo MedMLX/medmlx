@@ -35,7 +35,7 @@ available memory; measured peaks exclude NumPy and preprocessing memory. The
 comparison is reported, never enforced. Weight-free providers set ``requires_weights``
 false; providers whose assets must be supplied by hand set ``setup_supported`` false. A workflow
 that runs other models sets ``weights_from`` to a mapping from each weight
-argument to the model ID whose automatic weights it uses, such as
+argument to the ID of the automatic weights it uses, such as
 ``{"detector_weights_path": "lung-nodule"}``; setup then prepares those models.
 An optional ``cohort`` reference names the package's ``load_model`` factory, whose
 returned object provides ``run(**case)`` as a method and

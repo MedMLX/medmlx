@@ -176,7 +176,7 @@ def test_workflow_prepares_each_model_it_uses(
     def report(_event: medmlx.DownloadProgress) -> None:
         pass
 
-    cached: set[str] = {"mlx-reason-ct", "lung-nodule"}
+    cached: set[str] = {"mlx-reason-ct-bf16", "lung-nodule"}
 
     def cached_weights(model_id: str) -> Path | None:
         return tmp_path / model_id if model_id in cached else None
@@ -184,7 +184,7 @@ def test_workflow_prepares_each_model_it_uses(
     monkeypatch.setattr(registry, "entry_points", entry_points)
     monkeypatch.setattr(setup, "weights_dir", download)
     monkeypatch.setattr(setup, "cached_weights", cached_weights)
-    models = ["mlx-reason-ct", "lung-nodule", "medsam2"]
+    models = ["mlx-reason-ct-bf16", "lung-nodule", "medsam2"]
     plan = medmlx.setup_plan("reason-ct-tools")
     assert plan["supported"] and plan["source_url"] is None
     assert plan["weights_from"] == models
@@ -194,7 +194,7 @@ def test_workflow_prepares_each_model_it_uses(
     cached.add("medsam2")
     assert medmlx.setup_plan("reason-ct-tools")["cached"] is True
     assert medmlx.setup_model("reason-ct-tools", download_progress=report)["arguments"] == {
-        "reason_weights_path": str(tmp_path / "mlx-reason-ct"),
+        "reason_weights_path": str(tmp_path / "mlx-reason-ct-bf16"),
         "detector_weights_path": str(tmp_path / "lung-nodule"),
         "medsam_weights_path": str(tmp_path / "medsam2"),
     }

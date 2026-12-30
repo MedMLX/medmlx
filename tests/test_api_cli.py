@@ -380,7 +380,7 @@ THRESHOLD.update(
         def raise_for_status(self) -> None:
             pass
 
-        def iter_bytes(self) -> list[bytes]:
+        def iter_bytes(self, chunk_size: int) -> list[bytes]:
             return [self._content[:64], self._content[64:]]
 
     def _fake_stream(*_args: object, **_kwargs: object) -> _FakeResp:

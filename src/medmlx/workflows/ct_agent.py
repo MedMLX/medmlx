@@ -259,7 +259,7 @@ def execute(
         "events": events,
         "requires_human_review": True,
         "clinical_validation": False,
-        "action_decoding": "LLGuidance constrained native tool calls; greedy FP32 Metal",
+        "action_decoding": "LLGuidance constrained native tool calls; greedy Metal decoding",
     }
     journal = output_dir / "run.json"
     _write_record(journal, record)

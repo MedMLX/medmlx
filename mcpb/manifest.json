@@ -2,7 +2,7 @@
   "manifest_version": "0.4",
   "name": "medmlx",
   "display_name": "MedMLX",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "description": "Run medical imaging models natively on Apple Silicon from Claude Desktop with MLX and Metal.",
   "long_description": "MedMLX runs local medical imaging models on Apple Silicon with MLX and Metal: CT/MRI organ and tumor segmentation, deformable registration, radiomics, clinical volumetry, and DICOM/NIfTI cohort pipelines. Research software; outputs require human review and are not for clinical use.",
   "author": {

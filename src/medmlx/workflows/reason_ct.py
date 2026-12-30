@@ -12,9 +12,9 @@ if TYPE_CHECKING:
     # Type-only, so discovery still loads with a medmlx-core that predates it.
     from medmlx_core import ModelDeclaration
 
-#: Each weight argument and the model whose automatic weights it uses.
+#: Each weight argument and the ID of the automatic weights it uses.
 WEIGHTS = {
-    "reason_weights_path": "mlx-reason-ct",
+    "reason_weights_path": "mlx-reason-ct-bf16",
     "detector_weights_path": "lung-nodule",
     "medsam_weights_path": "medsam2",
 }
@@ -101,7 +101,7 @@ def run(
 ) -> dict[str, object]:
     """Run a chest-CT tool conversation inside the standard supervised worker.
 
-    Uses converted FP32 Reason-CT, RetinaNet and MedSAM2 CT-lesion weights. The
+    Uses converted Reason-CT (BF16), RetinaNet and MedSAM2 CT-lesion weights. The
     detector orders tied scores by original index; overlapping boxes can
     differ from the upstream MONAI output. The model may request detection,
     segment a returned candidate ID, or finish. LLGuidance constrains each
@@ -115,7 +115,7 @@ def run(
             unambiguous spatial transform. All tools receive the same RAS/mm CT.
         output_dir: New directory only; existing results are never replaced.
         reason_weights_path: Reason-CT model folder. Omit to use the
-            ``mlx-reason-ct`` automatic download.
+            ``mlx-reason-ct-bf16`` automatic download.
         detector_weights_path: Lung-nodule model folder.
             Omit to use the ``lung-nodule`` automatic download.
         medsam_weights_path: MedSAM2 model folder.

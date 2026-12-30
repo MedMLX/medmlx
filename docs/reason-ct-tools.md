@@ -13,7 +13,7 @@ uv pip install --python .venv/bin/python -e '.[reason-tools]'
 .venv/bin/medmlx setup reason-ct-tools --progress
 ```
 
-Setup downloads the three models: `mlx-reason-ct`, `lung-nodule` and `medsam2`.
+Setup downloads three sets of weights: `mlx-reason-ct-bf16`, `lung-nodule` and `medsam2`.
 Runs also download missing weights automatically. To use local copies instead,
 pass `reason_weights_path`, `detector_weights_path` and `medsam_weights_path`;
 each takes the model's folder, not a weights file.

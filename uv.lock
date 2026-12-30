@@ -597,7 +597,7 @@ wheels = [
 
 [[package]]
 name = "med-vlm-mlx"
-version = "0.6.1"
+version = "0.6.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jinja2" },
@@ -614,14 +614,14 @@ dependencies = [
     { name = "transformers" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a7/97/710549fe1aa21f1977beef611de42152f12275fdd93867cd8132492898f5/med_vlm_mlx-0.6.1.tar.gz", hash = "sha256:7ee3f7700c8df3bc50178f9b37d1ec03f19ca1a285c592b31bf303012aa117e6", size = 215025, upload-time = "2026-12-24T21:27:23.435Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/71/1f/78715bfc332d39a528b4897e1b06fdcde882809c0405db35f8ee0fb2bfdb/med_vlm_mlx-0.6.2.tar.gz", hash = "sha256:7d408116d5f7be0cb4951d8064206d58c2e819c555e66941c6df4e8cc3a926b0", size = 214898, upload-time = "2026-12-29T23:51:10.516Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2a/1f/dd41e7ddc73a71da5fd36186c8bb96664826cf9d05cee8baa0f2dc1d0c4f/med_vlm_mlx-0.6.1-py3-none-any.whl", hash = "sha256:c0545df14c5d821804cb4cb71521d152da46a9ca6ca5efe28499c7fa3a9ea902", size = 241520, upload-time = "2026-12-24T21:27:22.061Z" },
+    { url = "https://files.pythonhosted.org/packages/6e/a8/c74761888b7b8816ff38284a1c093a5b248ec8fbee5a15887e1f49f438e5/med_vlm_mlx-0.6.2-py3-none-any.whl", hash = "sha256:fa7c24c4c711e06227197463213807850d11da93e987e55f7f6edde56e1a2e5e", size = 241175, upload-time = "2026-12-29T23:51:09.5Z" },
 ]
 
 [[package]]
 name = "medmlx"
-version = "0.15.0"
+version = "0.16.0"
 source = { editable = "." }
 dependencies = [
     { name = "medmlx-core" },
@@ -738,15 +738,15 @@ requires-dist = [
     { name = "lung-nodule-mlx", marker = "extra == 'reason-tools'", specifier = ">=0.4.1,<0.5" },
     { name = "lung-nodule-mlx", marker = "extra == 'vision'", specifier = ">=0.4.1,<0.5" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.2,<3" },
-    { name = "med-vlm-mlx", marker = "extra == 'vlm'", specifier = ">=0.6.1,<0.7" },
+    { name = "med-vlm-mlx", marker = "extra == 'vlm'", specifier = ">=0.6.2,<0.7" },
     { name = "medmlx", extras = ["segment", "generate", "vision", "vlm", "reason-tools", "dicom"], marker = "extra == 'all'" },
     { name = "medmlx-core", editable = "packages/core" },
     { name = "medsam2-mlx", marker = "extra == 'reason-tools'", specifier = ">=0.7.0,<0.8" },
     { name = "medsam2-mlx", marker = "extra == 'segment'", specifier = ">=0.7.0,<0.8" },
     { name = "merlin-mlx", marker = "extra == 'vision'", specifier = ">=0.2.2,<0.3" },
     { name = "mlx-generate-ctmr", marker = "extra == 'generate'", specifier = ">=0.10.0,<0.11" },
-    { name = "mlx-reason-ct", marker = "extra == 'generate'", specifier = ">=0.10.1,<0.11" },
-    { name = "mlx-reason-ct", extras = ["tools"], marker = "extra == 'reason-tools'", specifier = ">=0.10.1,<0.11" },
+    { name = "mlx-reason-ct", marker = "extra == 'generate'", specifier = ">=0.11.0,<0.12" },
+    { name = "mlx-reason-ct", extras = ["tools"], marker = "extra == 'reason-tools'", specifier = ">=0.11.0,<0.12" },
     { name = "mlx-segment-ct", marker = "extra == 'segment'", specifier = ">=0.6.0,<0.7" },
     { name = "mlxradiomics", marker = "extra == 'vision'", specifier = ">=1.5.1,<1.6" },
     { name = "musclemap-mlx", marker = "extra == 'segment'", specifier = ">=0.5.1,<0.6" },
@@ -924,7 +924,7 @@ wheels = [
 
 [[package]]
 name = "mlx-reason-ct"
-version = "0.10.1"
+version = "0.11.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "huggingface-hub" },
@@ -936,9 +936,9 @@ dependencies = [
     { name = "scipy" },
     { name = "tokenizers" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/26/e4/00cf4c01323f08a05a5400710e293567727c2af1d846eb17f34c5f3d6c10/mlx_reason_ct-0.10.1.tar.gz", hash = "sha256:c67051c8715d7878ac5de41b93e2831f7ab2e7a41ff1ef5e4c84ca977e9655f1", size = 3803213, upload-time = "2026-12-24T21:27:37.728Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/dd/3f/275b30e6a4e3cb5a1ca40a9be106429b3cec5847daa41b4c78d9844fc89a/mlx_reason_ct-0.11.0.tar.gz", hash = "sha256:12619c99c23fbe9acf9e6aed9f54d05a7d519d7f998b44ff990230d3468be07c", size = 3803317, upload-time = "2026-12-30T00:15:06.471Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a9/f1/7e4cc93bec3ddebb0add59b449b0dc2809def82a1f0e019f6fa806a9095f/mlx_reason_ct-0.10.1-py3-none-any.whl", hash = "sha256:40194b5f88e060c99c0bf3eb8ca6c20289a4d69e4b2bb873d5dadf325aea0c30", size = 3806086, upload-time = "2026-12-24T21:27:36.147Z" },
+    { url = "https://files.pythonhosted.org/packages/5d/84/4a38d9787a5ab4856270e7099189751e3302e00e6531e0bd31bea3c0268f/mlx_reason_ct-0.11.0-py3-none-any.whl", hash = "sha256:71b97632124ecaa303b286d77c275b2a0cdd833295099ce1852c46ac954066c1", size = 3806200, upload-time = "2026-12-30T00:15:04.811Z" },
 ]
 
 [package.optional-dependencies]

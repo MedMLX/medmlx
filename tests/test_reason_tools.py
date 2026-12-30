@@ -476,8 +476,11 @@ def test_omitted_weights_use_each_models_automatic_download(
     source, _ = image_fixture(tmp_path, "lps")
     run(image_path=source, output_dir=tmp_path / "out", padding_mm=0.0)
     saved: dict[str, object] = json.loads((tmp_path / "out/run.json").read_text())
-    assert list(folders) == ["mlx-reason-ct", "lung-nodule", "medsam2"]
-    assert saved["weights"] == {name: str(path.resolve()) for name, path in folders.items()}
+    assert list(folders) == ["mlx-reason-ct-bf16", "lung-nodule", "medsam2"]
+    paths = [str(path.resolve()) for path in folders.values()]
+    assert saved["weights"] == dict(
+        zip(("mlx-reason-ct", "lung-nodule", "medsam2"), paths, strict=True)
+    )
 
 
 def test_explicit_weights_never_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
