@@ -31,7 +31,7 @@ _UNSUPPORTED_HINT = (
 )
 TF32_VARIABLE = "MLX_ENABLE_TF32"
 CACHE_LIMIT_VARIABLE = "MEDMLX_MLX_CACHE_LIMIT_MB"
-_MLX_VERSIONS = SpecifierSet(">=0.32.4,<0.33", prereleases=False)
+_MLX_VERSIONS = SpecifierSet(">=0.32.4,<0.34", prereleases=False)
 _GIB = 1 << 30
 _MIB = 1 << 20
 _default_cache_limit_key: tuple[int, str | None] | None = None
@@ -154,7 +154,7 @@ def probe_mlx_runtime() -> MlxHostReport:
     """Probe the host for a usable MLX Metal runtime without selecting a fallback.
 
     Checks in order: the host is Darwin arm64; ``mlx`` imports and its version is
-    at least 0.32.4 and below 0.33 (three numeric components, so pre-release
+    at least 0.32.4 and below 0.34 (three numeric components, so pre-release
     strings are rejected); and ``mlx.core.metal.is_available()``. Does not raise
     for an unsupported host; the first failed check is recorded in the report.
     Importing ``mlx`` is the only side effect, and it does not change the default
@@ -278,7 +278,7 @@ def _checked_mlx_version(version: str) -> tuple[str, str | None]:
         if version in _MLX_VERSIONS:
             return version, None
     return version, (
-        f"MLX >=0.32.4,<0.33 is required; found {version}. Upgrade MLX before inference."
+        f"MLX >=0.32.4,<0.34 is required; found {version}. Install a supported MLX version."
     )
 
 

@@ -197,7 +197,7 @@ WINOGRAD_OUTPUT_SOURCE = (
 
 
 def uses_winograd(batch: int, height: int, width: int, c_in: int, c_out: int) -> bool:
-    """Return whether MLX 0.32 runs this 3x3, stride-1 convolution through Winograd.
+    """Return whether MLX 0.32 and 0.33 run this 3x3, stride-1 convolution through Winograd.
 
     Applies MLX's size and channel tests and reads its ``MLX_CONV_WINOGRAD``
     switch through ``mx.config``, as MLX does. It does not model MLX's memory

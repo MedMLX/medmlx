@@ -6,7 +6,7 @@ Only macOS arm64 with MLX on Metal is supported. `import_mlx()` admits the host
 and selects the Metal GPU. Unsupported hosts are rejected before importing MLX;
 unavailable Metal is an error. There are no backend extras or backend fallback.
 The existing `require_mlx_device("mlx")` API checks explicit MLX readiness.
-Python is `>=3.13,<3.15`; MLX is `>=0.32.4,<0.33`. Runtime admission rejects
+Python is `>=3.13,<3.15`; MLX is `>=0.32.4,<0.34`. Runtime admission rejects
 older or unsupported MLX versions before inference.
 
 With `MLX_ENABLE_TF32` unset, MLX on M5 lets float32 matmul and some

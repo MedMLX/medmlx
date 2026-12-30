@@ -85,7 +85,7 @@ def test_report_serializes_without_backend_objects() -> None:
     assert json.loads(json.dumps(payload)) == payload
 
 
-@pytest.mark.parametrize("version", ["0.32.3", "0.32.5rc1", "0.33.0", "unknown"])
+@pytest.mark.parametrize("version", ["0.32.3", "0.33.0rc1", "0.34.0", "unknown"])
 def test_unsupported_mlx_versions_fail_before_backend_execution(version: str) -> None:
     with (
         patch.object(runtime.platform, "system", return_value="Darwin"),
