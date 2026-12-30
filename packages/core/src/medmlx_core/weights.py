@@ -173,8 +173,13 @@ _SOURCES = {
     "musclemap": _HubSource(
         "MedMLX/musclemap-mlx", revision="52bb2c3c4c5c0a9eb1e130cfa36b51d103ef0ab4"
     ),
+    # Keep on v1.0: nninteractive-mlx 0.2.0 and earlier give wrong masks with v2.0 weights.
     "nninteractive": _HubSource(
         "MedMLX/nninteractive-mlx", revision="e6d6188abc2d16faef94dd7ed1afc3bff1e25709"
+    ),
+    "nninteractive-v2": _HubSource(
+        "MedMLX/nninteractive-mlx", subfolder="nnInteractive_v2.0", filename="model.safetensors",
+        revision="d6931d3ada58281f5f0c90d1ff27528dd69f9587",
     ),
     "nnunet-acdc": _nnunet_hub(
         "acdc", "Dataset027_ACDC", "afeaf6fc5ad480f5e14ef0c5bf53705f804f7644",
