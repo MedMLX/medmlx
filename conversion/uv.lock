@@ -1114,7 +1114,7 @@ dev = [
 
 [[package]]
 name = "medmlx-core"
-version = "0.3.10"
+version = "0.3.12"
 source = { editable = "../packages/core" }
 dependencies = [
     { name = "huggingface-hub" },

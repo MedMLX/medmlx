@@ -175,7 +175,7 @@ reporting tokens per second. A vision-encoder export is not complete generation.
 make one backend faster changes the workload; lowering precision without a new
 output check can change logits; silently substituting a backend hides failures;
 claiming ANE execution from an allowed-device setting is unsupported; ranking
-SwinUNETR across its currently different MLX and MONAI patch-merging graphs violates
+SwinUNETR when MLX and MONAI use different patch merging violates
 the matching-output requirement.</p>
 
 <h2>Historical evidence and API references</h2>

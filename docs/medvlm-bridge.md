@@ -22,7 +22,7 @@ Download a 4-bit MLX checkpoint for E4B (or substitute
 
 ```sh
 uvx --from huggingface_hub hf download Xylolabs/medgemma-2-E4B-it-MLX-4bit \
-  --revision f1e045158a4c210f2017209c7ebf645bd2159868 --local-dir medgemma2
+  --revision 52e7d23baa1176be6a8510e6745a0ab614ff0181 --local-dir medgemma2
 medmlx run medgemma-2 image_path=image.png weights_path=medgemma2 \
   'prompt=Describe the image.' output_dir=report
 ```

@@ -143,9 +143,10 @@ medmlx.org (website), mlxradiomics (radiomics features).
   backend support. Core ML needs the exact `torch.subtract` alias decomposition.
 
 ### swin-unetr-mlx: Core ML verified, Core AI verified
-- Recipe: `recipes/swin_unetr`. Max difference 5.3e-5. `roll` converted in Core AI
-  without a rewrite. MONAI 1.6 dropped the bundle's `img_size` argument, which only
-  validated sizes, so the recipe removes it.
+- Recipe: `recipes/swin_unetr`. Max difference 3.6e-5. `roll` converted in Core AI
+  without a rewrite. MONAI 1.5 dropped the bundle's `img_size` argument, which only
+  validated sizes, so the recipe removes it. MONAI 1.5 also changed the default patch
+  merging. The recipe keeps the earlier merging, which the released weights expect.
 - MONAI 1.4 SwinUNETR, HF `MONAI/swin_unetr_btcv_segmentation@e3e994c2`. Fixed
   1×1×96³, 62M params.
 - coreai-torch doesn't list `roll`, which the shifted windows use. The UNETR
