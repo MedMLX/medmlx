@@ -15,7 +15,9 @@ Run medical imaging models on Apple Silicon with Python, the command line or an 
 | Task | Model or workflow |
 | :--- | :--- |
 | Segment 117 anatomical structures on CT | [TotalSegmentator](https://github.com/MedMLX/totalsegmentator-mlx) · `totalsegmentator` |
+| Export liver volumes from a CT cohort to CSV | [Measure organ volumes](https://github.com/MedMLX/medmlx/blob/main/docs/workflows.md#measure-organ-and-lesion-volumes) · `measure` with `preset=liver` |
 | Extract radiomic features and generate voxel maps | [MLX Radiomics](https://github.com/MedMLX/mlx-radiomics) · `mlxradiomics` |
+| Label brain regions on MRI or CT (3D NIfTI) | [SynthSeg](https://github.com/MedMLX/synthseg-mlx) · `synthseg` |
 | Segment head tissues on MRI or CT | [SIAM v4](https://github.com/MedMLX/nnunet-mlx/blob/main/docs/technical.md#siam-v4) · `siam-v4` |
 | Detect and measure lung nodules on chest CT | [Reason-CT tools](https://github.com/MedMLX/medmlx/blob/main/docs/reason-ct-tools.md) · `reason-ct-tools` |
 | Ask questions about medical images | [MedGemma 2](https://github.com/MedMLX/medmlx/blob/main/docs/medvlm-bridge.md) · `medgemma-2` |
@@ -84,6 +86,16 @@ Connect [Codex](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md#codex), [
 Set the server command to `medmlx serve --root /path/to/work`. Add
 `--restrict-root` to reject path arguments outside that folder.
 
+To [measure a local mask](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md#run-a-model) without running segmentation, use a 3D NIfTI mask with integer labels and a new output directory. Call `check_run` with the following arguments.
+
+```json
+{"model_id":"measure","arguments":{"mask_path":"mask.nii.gz","output_dir":"measurements"}}
+```
+
+When `run_ready` is `true`, call `run_model` with the same arguments. Pass its `job_id` to `get_job` as `{"job_id":"<returned ID>"}`. Repeat while `state` is `running`.
+
+On `completed`, read `result.outputs.measurements_table` (`measurements/measurements.csv` here). On `failed` or `cancelled`, stop and inspect the job details.
+
 For Claude Desktop, open [medmlx.mcpb](https://github.com/MedMLX/medmlx/releases/latest/download/medmlx.mcpb) and choose a folder for scans and results.
 
 The optional [MedMLX skill](https://github.com/MedMLX/medmlx/blob/main/skills/medmlx/SKILL.md) helps your agent choose a model and run it through MCP or the CLI. The Claude Code plugin already includes it. With Node.js installed, add the skill separately with
@@ -96,6 +108,14 @@ npx skills add MedMLX/medmlx --skill medmlx
 
 - [Weights and setup](https://github.com/MedMLX/medmlx/blob/main/docs/setup.md) · Download weights in advance with `medmlx setup --all --progress`.
 - [Workflows](https://github.com/MedMLX/medmlx/blob/main/docs/workflows.md) · Extract radiomics, train nnU-Net, prepare DICOM studies or review masks.
+
+To export liver volumes from 3D NIfTI CT scans in Hounsfield units, prepare a [case list](https://github.com/MedMLX/medmlx/blob/main/docs/workflows.md#run-a-cohort-with-medmlx-cohort) with a new output directory for each scan. Save `{"preset":"liver"}` in `liver.json`.
+
+```sh
+medmlx cohort measure --cases cases.json --preparation liver.json --csv volumes.csv
+```
+
+Check `status` for each case in `volumes.csv`. The `details.summary.liver_volume_ml` column gives the liver volume in milliliters.
 
 ## Citation and license
 
