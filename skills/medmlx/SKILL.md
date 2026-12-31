@@ -123,19 +123,26 @@ For a folder of scans, `list_cases` or `medmlx cases` builds this list from a
 pattern such as `image_path=scans/{case}.nii.gz output_dir=results/{case}`.
 
 Check each case with its runner arguments, omitting the cohort's `case_id`.
-Start with a fresh checkpoint directory. Pass the array as `cases` to
-`run_cohort` with `model_id`, `checkpoint_dir` and `csv_path`, or use the CLI.
+The CLI requires a model ID and `--cases`.
 
 ```sh
-medmlx cohort synthseg --cases cases.json --checkpoint-dir state \
-  --csv status.csv > job.json
+medmlx cohort synthseg --cases cases.json > job.json
 ```
 
+For MCP, `run_cohort` requires `model_id` and `cases`. Set `model_id` to
+`synthseg` and pass the array itself as `cases`. Keep `output_dir` inside
+each case.
+
+- To save progress, choose a new or empty `checkpoint_dir` (`--checkpoint-dir`)
+  on the first run. A status CSV is optional. Set `csv_path` (`--csv`) to save one.
 - Inspect `result.failed` and each case's `ok` even when the job completed.
-  The CLI exits 1 on a case failure. Reuse the checkpoint directory, case
-  list, order and settings. Use `resume=true` (`--resume`) after interruption
-  or `retry_failed=true` (`--retry-failed`) after correcting failed inputs in
-  place. Leave the status CSV intact and save the new job report separately.
+  The CLI exits 1 on a case failure.
+- To continue a checkpointed run, reuse its checkpoint directory, case list,
+  order and settings. After an interruption, run `medmlx cohort` with
+  `--resume` or call MCP `run_cohort` with `resume=true` for unfinished cases.
+  To include failed cases too, correct their inputs in place and use
+  `--retry-failed` in the CLI or `retry_failed=true` in MCP instead. Leave any
+  status CSV intact and save the new job report separately.
 - For 3D NIfTI masks, use `qc_cohort` or `medmlx qc-cohort` with a new output
   directory. For existing or resampled masks, supply `case_id`, `image_path`
   and `mask_path` on the same grid. For SynthSeg, pair `resampled_input.nii.gz`

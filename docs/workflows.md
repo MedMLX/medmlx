@@ -78,7 +78,7 @@ medmlx run segment-radiomics image_path=ct.nii.gz 'structure:=["liver","spleen"]
 Use `params_path=settings.yaml` to select features and extraction settings.
 
 For a study, list the scans in `cases.json` and run them as a [cohort](#run-a-cohort).
-TotalSegmentator loads once per batch, and `study.csv` holds every scan's features.
+TotalSegmentator loads once per batch.
 
 ```json
 [
@@ -88,11 +88,15 @@ TotalSegmentator loads once per batch, and `study.csv` holds every scan's featur
 ```
 
 ```sh
-medmlx cohort segment-radiomics --cases cases.json --checkpoint-dir study-state --csv study.csv
+medmlx cohort segment-radiomics --cases cases.json
 ```
 
-Each scan is one row. Feature columns are named `features.liver.original_firstorder_Mean`, or
-`features.original_firstorder_Mean` when `structure` is a single name.
+The CLI requires only the model ID and `--cases`. Add `--checkpoint-dir study-state`
+to save progress or `--csv study.csv` for a combined table. Both flags are optional.
+
+The combined CSV has one row per scan. Feature columns are named
+`features.liver.original_firstorder_Mean`, or `features.original_firstorder_Mean`
+when `structure` is a single name.
 
 ## Measure organ and lesion volumes
 
@@ -376,7 +380,8 @@ with medmlx.start_cohort(
         print(case.case_id, case.outputs if case.ok else case.error)
 ```
 
-Exiting the Python context early cancels the worker.
+When your Python script exits a `with medmlx.start_cohort(...)` block early,
+the context manager cancels the worker. It does not finish in the background.
 
 ### Run a cohort with `medmlx cohort`
 
@@ -394,15 +399,20 @@ in `cases.json`. Give each scan its own output directory.
 medmlx cohort nnunet-liver --cases cases.json
 ```
 
-For a resumable run, use this command instead. Start with a new or empty
-checkpoint directory. MedMLX saves each outcome as it finishes.
+Both `--checkpoint-dir` and `--csv` are optional arguments for a new run.
+To resume unfinished cases later, start with a new or empty checkpoint
+directory. MedMLX saves each outcome as it finishes.
 
 ```sh
 medmlx cohort nnunet-liver --cases cases.json --checkpoint-dir study-state
 ```
 
-To use `--resume` or `--retry-failed`, supply the original checkpoint directory
-with `--checkpoint-dir`.
+Repeat `medmlx cohort` with the original checkpoint directory (`--checkpoint-dir`).
+Add `--resume` (`resume=True`) for unfinished cases. MedMLX retains recorded failures.
+
+To retry failed cases too, correct their inputs in place and use
+`--retry-failed` (`retry_failed=True`) instead. Keep the original case list,
+order and model settings for either command.
 
 Optional flags include `--csv study.csv` for a results table and `--progress`
 for JSON progress on standard error. Use `--preparation settings.json` for
@@ -410,14 +420,9 @@ model loader arguments and `--batch-size` for cases per load (1–256, default 2
 The CLI writes the final job as JSON to standard output and exits with code 1
 if any case failed.
 
-- After an interruption, repeat the command with `--resume` (`resume=True`).
-  MedMLX runs unfinished cases and retains recorded failures.
-- To retry failures, correct their inputs in place and use `--retry-failed`
-  (`retry_failed=True`). This also runs any unfinished cases.
-- Keep the same case list, order and model settings. Resume checks file sizes
-  and modification times for explicit weights and completed cases' inputs and
-  outputs. Missing outputs put the case back in the queue. Detected changes
-  stop the run for review.
+Resume checks file sizes and modification times for explicit weights and
+completed cases' inputs and outputs. Missing outputs put the case back in
+the queue. Detected changes stop the run for review.
 
 The CSV has one row per case in input order. It includes the unique string
 `case_id` (or the zero-based index), status, attempt count, cumulative case

@@ -516,13 +516,18 @@ Optional arguments apply to the whole job.
 - `csv_path` saves a table of successes, failures and model results.
 - To save each outcome, add `"checkpoint_dir": "study-state"` to the initial
   request. Start with a new or empty directory.
-- To resume, repeat the request with the same `checkpoint_dir` and add
-  `"resume": true`. To retry failed cases too, correct their inputs in place
-  and add `"retry_failed": true` instead. Both options require saved checkpoints.
+- To resume after cancellation or interruption, repeat `run_cohort` with the
+  same `model_id`, ordered `cases`, settings and `checkpoint_dir`. Add
+  `"resume": true` to run unfinished cases. To retry failed cases too, correct
+  their inputs in place and use `"retry_failed": true` instead. Both options
+  require saved checkpoints.
 
-Poll `get_job` with the returned `job_id`. The `progress` field reports counts,
-percent, batch number and `eta_seconds`. The estimate starts after the first
-new case finishes. Check `result.failed` even when the job completed.
+Poll `get_job` with the `job_id` from each `run_cohort` call. To cancel a
+running cohort, call `cancel_job` with that ID and wait for the worker to stop.
+
+The `progress` field reports counts, percent, batch number and `eta_seconds`.
+The estimate starts after the first new case finishes. Check `result.failed`
+even when the job completed.
 
 With `--restrict-root`, the server copies each finished case's outputs, and the
 checkpoint folder when set, back to the root when it finalizes the job,
