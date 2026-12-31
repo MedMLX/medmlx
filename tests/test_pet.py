@@ -231,6 +231,23 @@ def test_series_labeled_suv_must_hold_suv(
         require_suv(cast(nib.Nifti1Image, nib.load(target)))
 
 
+def test_suv_limit_applies_after_scaling_and_on_full_tagged_reads(tmp_path: Path) -> None:
+    _pet(tmp_path / "pet", headers={"DecayCorrection": "ADMIN"},
+         agent={"RadionuclideTotalDose": 1e6})
+    target = tmp_path / "suv.nii"
+    with pytest.raises(ValueError, match="1,400, too high for SUV"):
+        medmlx.convert_dicom(tmp_path / "pet", target)
+    assert not target.exists()
+    medmlx.convert_dicom(tmp_path / "pet", target, pet_units="source")
+    assert _voxels(target) == ("PET units: BQML", [0, 1000, 5000, 20000])
+
+    image = nib.Nifti1Image(np.full((2, 2, 2), 1400, dtype=np.float32), np.eye(4))
+    image.header["descrip"] = "PET units: SUV"
+    assert require_suv(image, header_only=True)
+    with pytest.raises(ValueError, match="1,400, too high for SUV"):
+        require_suv(image)
+
+
 def test_series_already_in_suv_keeps_its_values(tmp_path: Path) -> None:
     # 9 * 0.001 - 0.009 is 9e-19 in floating point, and this padding still means no uptake.
     _pet(tmp_path / "pet", headers={

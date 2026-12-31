@@ -76,6 +76,9 @@ medmlx run segment-radiomics image_path=ct.nii.gz 'structure:=["liver","spleen"]
 ```
 
 Use `params_path=settings.yaml` to select features and extraction settings.
+Use the same `params_path` for every scan in a cohort. Check the settings in
+each feature report before combining rows. Changing the interpolation grid
+or spline boundary can change feature values.
 
 For a study, list the scans in `cases.json` and run them as a [cohort](#run-a-cohort).
 TotalSegmentator loads once per batch.
@@ -192,8 +195,16 @@ medmlx run compare-scans baseline_mask_path=january-mask.nii.gz \
   followup_mask_path=june-mask.nii.gz output_dir=mask-change
 ```
 
-Every volume and diameter comes from the original scan. The two scans can have different
-spacing and coverage. To pair lesions, uniGradICON aligns the baseline to the follow-up.
+Try the [paired masks from Longitudinal-CT case `006f52e910`](longitudinal-ct.ipynb).
+The labeled volume drops from 22.815 to 1.458 mL. Run the example with masks
+alone, then add both scans to check the match and compare mean CT values.
+
+MedMLX measures each mask on its own grid. `comparison.json` records the dimensions
+and voxel-to-world transform for each mask in `mask_grids`. To match lesions,
+each mask must share its scan’s grid. The two scans can have different spacing
+and coverage.
+
+To pair lesions, uniGradICON aligns the baseline to the follow-up.
 Lesions that overlap are paired, then the nearest ones within `max_distance_mm` (10 by
 default), even if one of them lies just past the edge of the other scan. Each lesion gets one
 status in `lesions.csv`. Set `min_lesion_ml` to filter the report after pairing. A row stays

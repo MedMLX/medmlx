@@ -75,7 +75,7 @@ segment = [
   "unest-mlx>=0.5.1,<0.6",
   "synthseg-mlx>=0.6.1,<0.7",
   "flexray-mlx>=0.4.1,<0.5",
-  "nnunet-mlx>=0.13.1,<0.14",
+  "nnunet-mlx>=0.13.1,<0.15",
   "totalsegmentator-mlx>=0.6.2,<0.7",
   "nninteractive-mlx>=0.2.0,<0.3",
 ]

@@ -13,12 +13,13 @@ from typing import TypedDict, cast
 import nibabel as nib
 import numpy as np
 import pytest
+from medmlx_core.errors import ModelExecutionError
 from medmlx_core.outputs import artifact
 from numpy.typing import NDArray
 from pydicom.filereader import dcmread
 
 import medmlx
-from medmlx import dicom_run
+from medmlx import dicom_run, registry
 from medmlx.payloads import JsonValue
 from medmlx.workflows import compare_scans
 from medmlx.workflows.lesion_pairs import find_lesions
@@ -341,6 +342,29 @@ def test_positions_follow_a_curved_displacement_both_ways(tmp_path: Path) -> Non
     np.testing.assert_allclose(edge.to_baseline(np.array([[7.0, 3, 3]])), [[7.7, 3, 3]], atol=1e-5)
 
 
+def test_inverse_checks_the_round_trip_before_matching(tmp_path: Path) -> None:
+    path = tmp_path / "field.nii"
+    field = np.zeros((64, 3, 3, 1, 3), dtype=np.float32)
+    followup = cast("LoadedVolumes", SimpleNamespace(
+        affine_mm=np.eye(4), geometry={"spacing_mm": [1.0, 1.0, 1.0]},
+    ))
+    # x -> 2x makes an undamped fixed-point iteration oscillate between 0 and 41.
+    field[..., 0, 0] = -np.arange(64)[:, None, None]
+    nib.save(nib.Nifti1Image(field, np.eye(4)), path)
+    mapping = compare_scans.ScanMapping(path, followup)
+    point = np.array([[41.0, 1.0, 1.0]])
+    np.testing.assert_allclose(mapping.to_followup(point), [[20.5, 1, 1]], atol=0.005)
+    # Neither step converges for x -> 5x. Never return the last estimate.
+    field[..., 0, 0] = -4 * np.arange(64)[:, None, None]
+    nib.save(nib.Nifti1Image(field, np.eye(4)), path)
+    with pytest.raises(ModelExecutionError, match="did not converge"):
+        compare_scans.ScanMapping(path, followup).to_followup(point)
+    field[1, 1, 1, 0, 0] = np.nan  # Between the 4 mm samples.
+    nib.save(nib.Nifti1Image(field, np.eye(4)), path)
+    with pytest.raises(ModelExecutionError, match="non-finite"):
+        compare_scans.ScanMapping(path, followup).to_followup(point)
+
+
 def test_masks_keep_large_labels_apart_and_state_their_position(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -438,7 +462,11 @@ def test_dicom_time_points_suit_the_segmentation_model(
         loads.append(options)
         return SimpleNamespace(run=predict, close=lambda: None)
 
-    monkeypatch.setattr("nnunet_mlx.named_models.kits2023.load_model", load_model)
+    def resolve(reference: str) -> Callable[..., SimpleNamespace]:
+        assert reference == registry.get_model("nnunet-kits2023").cohort
+        return load_model
+
+    monkeypatch.setattr("medmlx.cohort.resolve", resolve)
     first, second, other = series("first", "CT"), series("second", "CT"), series("mri", "MR")
     arguments: dict[str, JsonValue] = {
         "baseline_path": first, "followup_path": other, "model_id": "nnunet-kits2023",

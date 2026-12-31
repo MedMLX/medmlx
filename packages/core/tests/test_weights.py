@@ -142,6 +142,21 @@ def test_unreachable_hub_never_records_old_files_as_the_pinned_revision(
     assert weights_revision(folder) == REVISION
 
 
+def test_legacy_marker_cannot_override_a_stale_checkpoint_record(
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = "MedMLX/swin-unetr-mlx"
+    pin = pinned_revision("swin-unetr")
+    assert pin is not None
+    folder = cache / "swin-unetr" / repo.replace("/", "--")
+    files("model.safetensors").download(repo, revision=REVISION, local_dir=folder)
+    (folder / ".medmlx-revision").write_text(pin)
+    assert cached_weights("swin-unetr") is None
+    hub(monkeypatch, files("model.safetensors", expected_revision=pin), repo, revision=pin)
+    assert weights_dir("swin-unetr") == folder
+    assert cached_weights("swin-unetr") == folder
+
+
 def test_failed_file_request_cannot_relabel_an_old_bundle(
     cache: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -201,6 +216,36 @@ def test_missing_recorded_shard_invalidates_offline_cache(
     assert cached_weights("test-model") == folder
     (folder / "first.safetensors").unlink()
     assert cached_weights("test-model") is None
+
+
+def test_shard_recorded_at_another_commit_invalidates_the_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub(monkeypatch, files("first.safetensors", "second.safetensors"))
+    folder = weights_dir("test-model")
+    record_file(folder, "first.safetensors", "b" * 40)
+    assert cached_weights("test-model") is None
+    assert weights_dir("test-model") == folder
+    assert cached_weights("test-model") == folder
+    # Copies made without the Hub client's records still work offline.
+    shutil.rmtree(folder / ".cache")
+    assert cached_weights("test-model") == folder
+
+
+def test_named_weights_recorded_at_another_commit_invalidate_the_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = "unigradicon.safetensors"
+    pin = pinned_revision("unigradicon")
+    assert pin is not None
+    hub(monkeypatch, files(name, expected_revision=pin),
+        "MedMLX/unigradicon-mlx", revision=pin)
+    folder = weights_dir("unigradicon")
+    (folder / "multigradicon.safetensors").write_bytes(b"other")
+    record_file(folder, "multigradicon.safetensors", REVISION)
+    assert cached_weights("unigradicon") == folder
+    record_file(folder, name, REVISION)
+    assert cached_weights("unigradicon") is None
 
 
 def test_current_commit_does_not_certify_truncated_weights(
@@ -656,6 +701,11 @@ def test_nnunet_hub_selects_only_the_named_full_training_checkpoint(
     assert weights_revision(folder) == pinned
     assert weights_dir(model_id) == folder
     assert calls == [False]
+    target = cache / model_id / repo.replace("/", "--")
+    record_file(target, f"{prefix}/plans.json", REVISION)
+    assert cached_weights(model_id) is None
+    record_file(target, f"{prefix}/plans.json", pinned)
+    assert cached_weights(model_id) == folder
     (folder / checkpoint).unlink()
     assert cached_weights(model_id) is None
 
@@ -875,8 +925,11 @@ def test_complete_bundle_serves_any_of_its_folders_offline(cache: Path) -> None:
     ("totalsegmentator-liver-segments", []),
     ("totalsegmentator-liver-segments", "298"),
     ("mlx-segment-ct", ["298"]),
+    ("siam-v4", ["Dataset782_Ano4DS_vAllen_nolesP2"]),
 ])
 def test_unknown_bundle_folders_are_refused(model_id: str, folders: list[str]) -> None:
+    with pytest.raises(ValueError, match="no separate model folders"):
+        cached_weights(model_id, folders=folders)
     with pytest.raises(ValueError, match="no separate model folders"):
         weights_dir(model_id, folders=folders)
 
@@ -1223,6 +1276,8 @@ def test_cached_weights_requires_the_companion_file(cache: Path) -> None:
     companion.parent.mkdir()
     companion.write_bytes(b"weights")
     assert cached_weights("mlx-generate-ctmr-ct") == folder
+    record_file(target, "mask/model.safetensors", REVISION)
+    assert cached_weights("mlx-generate-ctmr-ct") is None
 
 
 def test_deleted_primary_weights_are_downloaded_again(

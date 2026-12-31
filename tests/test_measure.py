@@ -23,6 +23,7 @@ from PIL import Image
 import medmlx
 from medmlx.payloads import JobPayload, JsonValue
 from medmlx.server import build_server
+from medmlx.workflows import compare_scans
 from medmlx.workflows.measure import load_model, run
 from medmlx.workflows.measure_geometry import load_canonical_volumes, measure_structures
 from tests.conftest import add_distribution, tool_json
@@ -566,6 +567,9 @@ def registered(*, image_path, output_dir):
     aligned.parent.mkdir(parents=True, exist_ok=True)
     nib.save(nib.Nifti1Image(np.full((16, 16, 8), 75, np.float32), np.eye(4)), aligned)
     result = _write_mask(aligned, output_dir)
+    raw = Path(output_dir) / "native.nii"
+    nib.save(nib.load(result["outputs"]["mask"]), raw)
+    result["outputs"]["mask"] = str(raw)
     del result["artifacts"]["mask"]["grid_of"]
     result["outputs"]["aligned"] = str(aligned)
     result["artifacts"]["aligned"] = {
@@ -574,9 +578,10 @@ def registered(*, image_path, output_dir):
     return result
 
 fake_seg.run = registered
+_LoadedSeg.run = staticmethod(registered)
 """)
     source = _save_nifti(
-        tmp_path / "source.nii.gz", np.ones((8, 8, 4), dtype=np.float32), np.eye(4),
+        tmp_path / "source.nii.gz", np.ones((8, 8, 4), dtype=np.float32), np.diag([2., 2., 2., 1.]),
     )
     out = tmp_path / "registered"
     run(image_path=source, model_id="fake-seg", output_dir=out, preview=False)
@@ -585,6 +590,24 @@ fake_seg.run = registered
     assert report["source"]["registered_image"] == "aligned"
     assert Path(report["source"]["image_path"]) == source.resolve()
     assert "_seg/" not in json.dumps(report)
+
+    paired = tmp_path / "paired"
+    result = compare_scans.run(
+        baseline_path=source, followup_path=source, model_id="fake-seg",
+        output_dir=paired, preview=False,
+    )
+    artifacts = cast(dict[str, dict[str, object]], result["artifacts"])
+    for time in ("baseline", "followup"):
+        assert not artifacts[f"{time}_mask"].get("grid_of")
+        mask = nib.load(paired / f"{time}_mask.nii")
+        assert isinstance(mask, nib.Nifti1Image) and mask.shape == (16, 16, 8)
+    comparison = json.loads((paired / "comparison.json").read_text())
+    assert comparison["mask_grids"]["baseline"]["affine_mm"] == np.eye(4).tolist()
+    with pytest.raises(InvalidInputError, match="grid"):
+        compare_scans.run(
+            baseline_path=source, followup_path=source, model_id="fake-seg",
+            output_dir=tmp_path / "lesions", lesions="liver", modality="mri", preview=False,
+        )
 
 
 def test_volume_exchange_reuses_images_and_checks_grid(

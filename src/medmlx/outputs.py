@@ -1903,14 +1903,14 @@ def convert_dicom(
         # ITK reads one multiframe instance as (x, y, z, 1); publish it as 3D.
         image = volume[:, :, :, 0]
     del volume
-    if scale is not None:
+    if units == "SUV":
+        import numpy as np
         import SimpleITK as sitk
 
-        image = sitk.Multiply(image, scale.factor)
-    elif units == "SUV":
-        import SimpleITK as sitk
-
-        peak = float(cast(_SitkArrayModule, sitk).GetArrayViewFromImage(image).max())
+        if scale is not None:
+            image = sitk.Multiply(image, scale.factor)
+        pixels = cast(_SitkArrayModule, sitk).GetArrayViewFromImage(image)
+        peak = float(np.fmax.reduce(pixels, axis=None, initial=0.0))
         try:
             require_plausible_suv(peak)
         except ValueError as error:

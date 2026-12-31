@@ -311,7 +311,7 @@ def require_suv(image: nibabel.Nifti1Image, *, header_only: bool = False) -> boo
     """Reject a PET NIfTI that cannot hold SUV.
 
     NIfTI has no field for PET units. This reads the note ``convert_dicom`` leaves in the
-    description. Without a note it reads the largest voxel, which reveals activity
+    description. A full read also checks the largest voxel, which reveals activity
     concentrations but cannot confirm that smaller values are SUV.
 
     Returns:
@@ -326,12 +326,11 @@ def require_suv(image: nibabel.Nifti1Image, *, header_only: bool = False) -> boo
     from medmlx_core.budget import check_budget
 
     note = image.header["descrip"].tobytes().decode("latin-1").strip("\0 ")
-    if note == nifti_label("SUV"):
-        return True
-    if note.startswith(_NOTE):
+    tagged = note == nifti_label("SUV")
+    if note.startswith(_NOTE) and not tagged:
         raise ValueError(f"values are {note.removeprefix(_NOTE)}, not SUV")
     if header_only:
-        return False
+        return tagged
     check_budget("PET", math.prod(image.shape) * image.get_data_dtype().itemsize)
     # fmax skips NaN, which some converters write outside the body.
     peak = float(np.fmax.reduce(np.asanyarray(image.dataobj), axis=None, initial=0.0))

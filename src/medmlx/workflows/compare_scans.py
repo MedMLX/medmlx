@@ -21,8 +21,8 @@ from medmlx import provenance, registry
 from medmlx._roi import ndimage_module
 from medmlx._worker_memory import run_provider
 from medmlx.cohort_files import csv_cell
-from medmlx.grids import nifti_grid
-from medmlx.payloads import JsonValue
+from medmlx.grids import check_paths, nifti_grid
+from medmlx.payloads import ImageGrid, JsonValue
 from medmlx.workflows import measure, structure_names
 from medmlx.workflows.lesion_pairs import (
     Lesion,
@@ -230,6 +230,17 @@ def _align(
     import nibabel as nib
 
     assert baseline.image is not None and followup.image is not None
+    # Measurement can use a provider's resampled reference. Registration uses
+    # the original scans, so reorienting label IDs alone would misplace them.
+    for time, scan in zip(_TIMES, (baseline, followup), strict=True):
+        if scan.generated is not None and scan.generated.get("grid_of") != "image_path":
+            assert scan.image is not None
+            try:
+                check_paths({f"{time} scan": scan.image, "mask": scan.mask})
+            except ValueError as error:
+                raise InvalidInputError(
+                    f"Lesion matching requires the scan grid. {error}"
+                ) from error
     source = nib.load(baseline.image)
     affine = loaded.mask_image.affine
     if not isinstance(source, nib.Nifti1Image) or source.affine is None or affine is None:
@@ -318,10 +329,13 @@ class ScanMapping:
         grid = np.ix_(*self._samples)
         # NIfTI vector images store the displacement as LPS. It is smooth, so a coarse copy
         # is enough: the full field needs 12 bytes for each scan voxel.
-        self._shifts = [
-            sign * np.asarray(image.dataobj[:, :, :, 0, axis], dtype=np.float32)[grid]
-            for axis, sign in enumerate((-1.0, -1.0, 1.0))
-        ]
+        self._shifts: list[NDArray[np.float32]] = []
+        for axis, sign in enumerate((-1.0, -1.0, 1.0)):
+            component = np.asarray(image.dataobj[:, :, :, 0, axis], dtype=np.float32)
+            if not np.isfinite(component).all():
+                raise ModelExecutionError("Registration returned non-finite displacements")
+            self._shifts.append(sign * component[grid])
+            del component
         self._to_voxels = np.asarray(np.linalg.inv(followup.affine_mm), dtype=np.float64)
 
     def _shift(self, points: Points) -> Points:
@@ -341,13 +355,22 @@ class ScanMapping:
 
     def to_followup(self, points: Points) -> Points:
         """Find the follow-up positions that map to these baseline positions."""
-        found = points - self._shift(points)
-        for _ in range(_INVERSION_STEPS):
-            error = points - self.to_baseline(found)
-            found += error
-            if np.abs(error).max(initial=0.0) < _INVERSION_MM:
-                break
-        return found
+        # Retry with damping when a steep displacement makes full steps oscillate.
+        initial = points - self._shift(points)
+        for step in (1.0, 0.5):
+            found = initial.copy()
+            for _ in range(_INVERSION_STEPS):
+                error = points - self.to_baseline(found)
+                residual = np.abs(error).max(initial=0.0)
+                if not np.isfinite(residual):
+                    raise ModelExecutionError("Registration inverse has a non-finite residual")
+                if residual < _INVERSION_MM:
+                    return found
+                found += step * error
+        raise ModelExecutionError(
+            f"Registration inverse did not converge within {_INVERSION_MM} mm. "
+            "Cannot reliably match lesions. Check alignment or omit lesions for volumes only."
+        )
 
 
 def _mostly_inside(points: Points, scan: LoadedVolumes) -> bool:
@@ -474,7 +497,7 @@ def _report(
     case_id: str, structures: Sequence[StructureChange], lesions: Sequence[LesionRow] | None,
     alignment: Alignment | None, skipped: Sequence[int], min_lesion_ml: float,
 ) -> str:
-    lines = [f"Case: {case_id}", "", "Volume change, measured on each original scan"]
+    lines = [f"Case: {case_id}", "", "Volume change, measured on each mask grid"]
     for row in structures:
         before, after = (
             side["volume_ml"] if side else 0.0 for side in (row["baseline"], row["followup"])
@@ -554,7 +577,7 @@ def run(
     """Compare structure and lesion volumes between a baseline and a follow-up scan.
 
     Both scans are segmented with the same model, or measured from existing masks. Every
-    volume and diameter comes from the original scan grid. Name ``lesions`` to also follow
+    volume and diameter comes from the corresponding mask grid. Name ``lesions`` to also follow
     each separate lesion: uniGradICON aligns the baseline to the follow-up, and lesions that
     overlap or lie within ``max_distance_mm`` are paired. Alignment never changes a volume.
 
@@ -698,13 +721,18 @@ def _publish(
         return path
 
     providers: dict[str, JsonValue] = {}
+    mask_grids: dict[str, ImageGrid] = {}
     for time, scan in zip(_TIMES, scans, strict=True):
+        mask_grids[time] = nifti_grid(scan.mask)
         history = cast(dict[str, dict[str, JsonValue]], scan.details["provenance"])
         providers.update(history["providers"])
         if scan.generated is not None:
             entry = scan.generated.copy()
-            entry["grid_of"] = f"{time}_path"
-            path = stage / f"{time}_mask.nii.gz"
+            if entry.get("grid_of") == "image_path":
+                entry["grid_of"] = f"{time}_path"
+            else:
+                entry.pop("grid_of", None)
+            path = stage / f"{time}_{scan.mask.name}"
             scan.mask.rename(path)
             files[f"{time}_mask"] = path, entry
         if scan.preview is not None:
@@ -722,14 +750,14 @@ def _publish(
         )
 
     history = provenance.workflow(providers, provenance.parameters(settings), {
-        "volumes": "original scan grids", "aligned": "lesion pairing only" if aligned else None,
+        "volumes": "mask grids", "aligned": "lesion pairing only" if aligned else None,
     })
     counts: dict[str, int] = {}
     for row in lesions or ():
         counts[row["status"]] = counts.get(row["status"], 0) + 1
     details: dict[str, object] = {
         "case_id": case_id, "model_id": scans[1].details["model_id"],
-        "structure_count": len(structures),
+        "structure_count": len(structures), "mask_grids": mask_grids,
         "lesion_counts": counts if lesions is not None else None,
         "alignment": aligned.summary if aligned else None, "provenance": history,
     }

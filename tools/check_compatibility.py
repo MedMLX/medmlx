@@ -20,6 +20,11 @@ from packaging.version import Version
 
 ROOT = Path(__file__).resolve().parents[1]
 _TEST_PACKAGES = ("pytest", "hypothesis")
+_FULL_WORKFLOW_TESTS = (
+    ROOT / "tests/test_compare_scans.py",
+    ROOT / "tests/test_measure_seg.py",
+    ROOT / "tests/test_pet.py",
+)
 _WHEEL_TESTS = (
     ROOT / "tests/test_dicom_run.py",
     ROOT / "tests/test_providers.py",
@@ -200,11 +205,16 @@ def _run_local_candidates(work: Path, python: Path, provider_dirs: Sequence[Path
     core = _build_wheel(ROOT, wheel_dir, package="medmlx-core")
     providers = [_build_wheel(provider_dir, wheel_dir) for provider_dir in provider_dirs]
 
-    # Install only CPU test tools, hub DICOM extras, core, and the exact candidate wheels.
+    # A full candidate set must solve the same extras as the public install.
+    # For a targeted run, avoid filling in other providers from PyPI.
+    index = ROOT / "src/medmlx/_providers.json"
+    names = cast(dict[str, list[str]], json.loads(index.read_text(encoding="utf-8")))
+    complete = {canonicalize_name(name) for name in names} <= {item.name for item in providers}
+    extras = "all,mcp" if complete else "dicom,mcp"
     subprocess.run(
         [
             "uv", "pip", "install", "--python", python, *_TEST_PACKAGES,
-            "pillow", "scipy", "pydantic", f"medmlx[dicom,mcp] @ {hub.wheel.as_uri()}",
+            "pillow", "scipy", "pydantic", f"medmlx[{extras}] @ {hub.wheel.as_uri()}",
             f"medmlx-core @ {core.wheel.as_uri()}",
             *(f"{item.name} @ {item.wheel.as_uri()}" for item in providers),
         ],
@@ -243,9 +253,9 @@ def _run_local_candidates(work: Path, python: Path, provider_dirs: Sequence[Path
         env=offline_env,
         check=True,
     )
-    # Run declaration, contract and DICOM checks offline inside the isolated candidate venv.
+    tests = _WHEEL_TESTS + _FULL_WORKFLOW_TESTS if complete else _WHEEL_TESTS
     subprocess.run(
-        [python, "-I", "-m", "pytest", "-q", "-rs", *_WHEEL_TESTS],
+        [python, "-I", "-m", "pytest", "-q", "-rs", *tests],
         cwd=work,
         env={**offline_env, "MEDMLX_CHECK_DECLARATIONS": "1"},
         check=True,
@@ -263,8 +273,7 @@ def main() -> None:
         metavar="SIBLING",
         help=(
             "Build hub, core, and sibling provider wheels into a minimal clean venv "
-            "with CPU test and DICOM extras, then verify offline. "
-            "Defaults to every indexed provider."
+            "and verify offline. Defaults to every indexed provider with medmlx[all,mcp]."
         ),
     )
     options = parser.parse_args()

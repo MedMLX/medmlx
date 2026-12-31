@@ -15,6 +15,7 @@ import traceback
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
+from fnmatch import fnmatchcase
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
@@ -588,7 +589,11 @@ def _source(model_id: str) -> _HubSource | None:
 def _select_folders(model_id: str, source: _HubSource, folders: Sequence[str]) -> _HubSource:
     """Narrow a bundle of separate model folders to the ones a run needs."""
     patterns = tuple(f"{folder}/**" for folder in folders)
-    if not patterns or not set(patterns) <= set(source.allow_patterns):
+    inventory = {name.partition("/")[0] for name in source.required_files}
+    if (
+        not patterns or not set(patterns) <= set(source.allow_patterns)
+        or not set(folders) <= inventory
+    ):
         raise ValueError(f"{model_id} has no separate model folders {list(folders)}")
     return replace(
         source, allow_patterns=patterns,
@@ -1231,14 +1236,22 @@ def _complete(
         current = source.revision is None or cached_revision == source.revision
     if not current or _missing_weights(source, target, folder) is not None:
         return False
-    if source.filename or source.required_files:
-        return True
-    # Whole snapshots may have several shards. Keep supporting offline copies
-    # without Hub metadata, but do not ignore a recorded shard that disappeared.
+    if cached_revision is None:
+        return True  # The partial inventory was checked file by file above.
+    # Older clients could mark a partial refresh complete. Preserve offline
+    # copies without Hub metadata, but reject conflicting records for any
+    # selected file, including plans and configuration used with the weights.
     records = target / ".cache/huggingface/download"
-    for record in records.rglob("*.safetensors.metadata"):
-        path = target / record.relative_to(records).with_suffix("")
-        if not path.is_file():
+    patterns = _allow_patterns(source)
+    for record in records.rglob("*.metadata"):
+        name = record.relative_to(records).with_suffix("")
+        if patterns and not any(fnmatchcase(name.as_posix(), pattern) for pattern in patterns):
+            continue
+        if (target / name).is_file():
+            if _downloaded_commit(target, name.as_posix()) != cached_revision:
+                return False
+        elif name.suffix == ".safetensors":
+            # Deleted shards from older revisions can leave orphan records.
             try:
                 with record.open(encoding="utf-8") as stream:
                     if stream.readline().strip() == cached_revision:

@@ -31,9 +31,9 @@ def test_kits23_sparse_labels_survive_measurement_and_seg_export(
     mask[1:21, :, 0] = mask[26:46, :, 1] = 1
     mask[1:21, :, 1] = mask[26:46, :, 0] = 3
 
-    def predict(*, image_path: str, output_dir: str) -> dict[str, object]:
-        scan = cast(nib.Nifti1Image, nib.load(image_path))
-        path = Path(output_dir) / "mask.nii.gz"
+    def predict_mask(_runner: object, arguments: dict[str, str]) -> dict[str, object]:
+        scan = cast(nib.Nifti1Image, nib.load(arguments["image_path"]))
+        path = Path(arguments["output_dir"]) / "mask.nii.gz"
         path.parent.mkdir()
         image = nib.Nifti1Image(mask, scan.affine)
         image.header.set_xyzt_units("mm")
@@ -48,7 +48,7 @@ def test_kits23_sparse_labels_survive_measurement_and_seg_export(
             "details": {"training_labels": {"kidney": [1, 2, 3], "masses": [2, 3], "tumor": 2}},
         }
 
-    monkeypatch.setattr("nnunet_mlx.named_models.kits2023.run", predict)
+    monkeypatch.setattr(measure, "run_provider", predict_mask)
     model = "nnunet-kits2023"
     dicom_run.run_with_dicom(measure.run, {
         "image_path": str(ct), "output_dir": str(out), "model_id": model,
