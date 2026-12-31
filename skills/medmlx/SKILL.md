@@ -41,10 +41,13 @@ For chest CT, `lung-nodule` returns candidate boxes and scores while
 `totalsegmentator-lung-nodules` produces a mask.
 
 - For a plain-language goal, use `recommend_models` or `medmlx recommend`
-  when available. Verify the anatomy, parameters and output labels with
-  `describe_model` or `medmlx describe` before choosing a match. An empty
-  result means no installed model covers every anatomy and finding in the goal.
-  Report `uncovered_terms` and treat `partial_matches` as incomplete.
+  with `--format json` in the CLI. Review `unmatched_terms` even for the
+  top result. Use `describe_model` or `medmlx describe` to verify the
+  requested anatomy and output against the summary, labels and parameters.
+  If recommendations are empty, report any `uncovered_terms` and check
+  `missing_terms` for each entry in `partial_matches`. If needed, use
+  `list_models` or `medmlx models` with a short anatomy or output query
+  and fewer filters. Recheck input requirements before choosing.
 - For change over time in one patient, use `compare-scans` with `baseline_path`
   and `followup_path`. Add `lesions` and `modality` to follow separate lesions.
   Check `aligned_baseline.nii.gz` before accepting the lesion pairs.

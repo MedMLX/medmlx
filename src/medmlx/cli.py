@@ -1162,7 +1162,7 @@ def _format_output(
         if not recs:
             uncovered = cast(list[str], data["uncovered_terms"])
             closest = cast(list[Mapping[str, object]], data["partial_matches"])
-            lines = ["No installed model matches this goal."]
+            lines = ["No model recommended for this search."]
             if uncovered:
                 lines.append(f"Not covered by any candidate: {', '.join(uncovered)}")
             lines.extend(
