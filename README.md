@@ -14,6 +14,7 @@ Run medical imaging models on Apple Silicon with Python, the command line or an 
 
 | Task | Model or workflow |
 | :--- | :--- |
+| Segment 117 anatomical structures on CT | [TotalSegmentator](https://github.com/MedMLX/totalsegmentator-mlx) · `totalsegmentator` |
 | Extract radiomic features and generate voxel maps | [MLX Radiomics](https://github.com/MedMLX/mlx-radiomics) · `mlxradiomics` |
 | Segment head tissues on MRI or CT | [SIAM v4](https://github.com/MedMLX/nnunet-mlx/blob/main/docs/technical.md#siam-v4) · `siam-v4` |
 | Detect and measure lung nodules on chest CT | [Reason-CT tools](https://github.com/MedMLX/medmlx/blob/main/docs/reason-ct-tools.md) · `reason-ct-tools` |
@@ -29,11 +30,19 @@ Use [uv](https://docs.astral.sh/uv/) to install MedMLX with Python 3.13 or 3.14.
 uv tool install --python 3.13 "medmlx[all,mcp]"
 ```
 
+Try it on a sample CT:
+
+```sh
+medmlx demo
+```
+
+The first run downloads a small public CT and 66 MB of TotalSegmentator weights.
+It lists the organ volumes and saves a preview image to `medmlx-demo/preview.png`.
+
 <details>
 <summary><a name="segment-a-sample-ct"></a>Segment a sample abdominal CT</summary>
 
-`medmlx demo` downloads a small public CT, segments it, prints the organ
-volumes and writes a preview image. To run the same steps yourself:
+Download the sample CT, check the inputs and segment it with VISTA-3D:
 
 ```sh
 work=$(mktemp -d "$HOME/medmlx-work.XXXXXX") && cd "$work" && pwd &&
