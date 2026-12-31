@@ -14,7 +14,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from medmlx_core.typing import IndexedUpdates, MetalKernel, MlxRuntime
-from medmlx_core.volume_workspace import FloatArray, SlabSink, VolumeWorkspace
+from medmlx_core.volume_workspace import FloatArray, SlabSink, VolumeWorkspace, ring_spans
 
 INVALID_LABEL = 65535
 _FP32_COUNT_LIMIT = 1 << 24
@@ -97,7 +97,6 @@ def _label_reduction_kernel() -> MetalKernel:
         input_names=["scores", "counts", "class_ids"],
         output_names=["labels"],
         source=_REDUCE_LABEL_SOURCE,
-        compile_options={"math_mode": "safe"},
     )
 
 
@@ -108,7 +107,6 @@ def _label_reduction_chunk_kernel() -> MetalKernel:
         input_names=["scores", "counts", "class_ids", "prev_vals", "prev_labels"],
         output_names=["out_vals", "out_labels"],
         source=_REDUCE_LABEL_CHUNK_SOURCE,
-        compile_options={"math_mode": "safe"},
     )
 
 
@@ -364,14 +362,6 @@ class MlxSlabAccumulator:
         planes, rest = self._unit_counts
         return mx.minimum(planes[lower:upper] * rest, _FP32_COUNT_LIMIT).astype(mx.float32)
 
-    def _spans(self, start: int, stop: int) -> Iterator[tuple[slice, slice]]:
-        """Pair global depth intervals with contiguous physical spans in the ring."""
-        while start < stop:
-            offset = start % self.depth
-            end = min(stop, start + self.depth - offset)
-            yield slice(start, end), slice(offset, offset + end - start)
-            start = end
-
     def _channel_chunks(self) -> Iterator[slice]:
         assert self.channel_chunk_size is not None
         for first in range(0, self.channels, self.channel_chunk_size):
@@ -400,7 +390,7 @@ class MlxSlabAccumulator:
             return
         lower = max(self.start, self.crop[0].start)
         upper = min(stop, self.crop[0].stop)
-        for logical, physical in self._spans(lower, upper):
+        for logical, physical in ring_spans(lower, upper, self.depth):
             selected = (physical, *self.crop[1:])
             counts = self._count_slice(logical.start, logical.stop, selected)
             if self._ring is not None:
@@ -439,7 +429,8 @@ class MlxSlabAccumulator:
             if self.counts is not None:
                 self.counts = mx.zeros(self.counts.shape, dtype=mx.float32)
         # Carried planes stay in their original slots until finalized.
-        for _, physical in self._spans(self.start, min(stop, self.start + self.depth)):
+        end = min(stop, self.start + self.depth)
+        for _, physical in ring_spans(self.start, end, self.depth):
             if self._ring is not None:
                 self._ring.clear(physical)
             if self.scores is not None and not whole:
@@ -461,7 +452,7 @@ class MlxSlabAccumulator:
             self._drain(self.shape[0])
             self.image, self.start = image, 0
         self._drain(window[0].start)
-        for logical, physical in self._spans(self.start, window[0].stop):
+        for logical, physical in ring_spans(self.start, window[0].stop, self.depth):
             tile = slice(logical.start - self.start, logical.stop - self.start)
             selected = (physical, *window[1:])
             weights = self.importance if self.importance.ndim == 0 else self.importance[tile]

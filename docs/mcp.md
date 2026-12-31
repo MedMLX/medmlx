@@ -247,11 +247,15 @@ grouping series by study, and comparing slice headers. Discovery creates no file
    `input_arguments` with the remaining runner arguments, such as `output_dir`,
    in `check_run`. Adjust paths if you chose different destinations.
 
-Automatic matching covers classic single-frame CT, MR and PET series. It skips
-localizers, derived images and multiframe objects. Phase and sequence names
-can come from the series description. Conflicts require review. A contrast
-agent name alone does not establish timing. Missing attributes cannot satisfy
-requirements for those attributes.
+Automatic matching covers classic single-frame CT, MR and PET series.
+It excludes localizers, reformats and multiframe objects. Conversion rejects
+MONOCHROME1 for these modalities because the reader inverts the stored values
+for display. Use a MONOCHROME2 export.
+
+Phase and sequence names can come from the series description. A contrast
+agent name alone does not establish timing. If the description is ambiguous,
+review the scan and select the series directly. The model must be able to
+run with the confirmed attributes alone.
 
 The matcher uses the DICOM definitions for [CT units](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.8.2.html),
 [contrast phases](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.16.2.html),
@@ -281,8 +285,6 @@ behalf. A typical sequence is:
 5. Call `summarize_output` and `preview_output` on output masks with that `job_id`
    to report named label volumes and show a slice, or `export_dicom_seg` to write a
    DICOM Segmentation (`.dcm`) aligned to the source DICOM series.
-
-A DICOM folder is converted first with `convert_dicom` (see Inputs and outputs).
 
 For example, after staging a compatible converted TotalSegmentator model and a
 CT NIfTI image, a client can call the following tools with these JSON arguments.
@@ -355,7 +357,9 @@ attenuation or decay correction, the conversion is refused. Pass
 `pet_units: "source"` to keep the stored values. Models that declare SUV input also
 refuse a PET NIfTI whose values are too high to be SUV.
 
-Each slice in a stack needs a patient position within 0.001 mm of its output grid point.
+Slices must share pixel spacing and orientation. Each slice in a stack needs a
+patient position within 0.001 mm of its output grid point. For a single slice,
+conversion uses `SpacingBetweenSlices` when available, then `SliceThickness`.
 DICOM conversion uses SimpleITK and pydicom, and DICOM SEG export adds highdicom;
 all three install with `medmlx[all]` or `medmlx[dicom]`.
 
@@ -367,6 +371,9 @@ category, type and laterality codes, and refuses to replace an existing file.
 
 For multiframe NIfTIs, `frame` selects the zero-based frame to measure or preview.
 The summary includes the full canonical shape and the selected frame.
+For NIfTI masks, `bbox_ijk` and `centroid_ijk` use the same canonical RAS voxel
+grid as `slice_index`. Each bounding range includes the start and excludes the
+end. Reorient the mask to RAS before using these indices to crop it.
 After a run, `summarize_output` reports intensity ranges for NIfTI images, voxel
 counts and volumes in mL for NIfTI masks, and pixel counts for PNG masks. Pass
 `job_id` to use the matching artifact's type and label names. Paths resolve
@@ -386,8 +393,11 @@ scan. PNG masks retain source pixel orientation and accept a same-size PNG or JP
 
 ## Memory
 
-By default, one model runs at a time across all MedMLX sessions on the Mac.
-A second run returns `busy`; use `memory_status` to see the active run.
+By default, one model runs at a time across MedMLX sessions under the same
+Mac user account. A second run returns `busy`. Use `memory_status` to see
+the active run. Moving the weights cache leaves the run registry at
+`~/.cache/medmlx/.runs`. If you set `MEDMLX_RUN_REGISTRY`, use the same
+directory in every session.
 `MEDMLX_MAX_RUNS` raises this limit. Downloads can run alongside inference.
 
 Readiness reports `fits: false` when the expected peak exceeds available
@@ -408,11 +418,11 @@ omitted. Its `runtime_ready` means the provider/import checks and the Metal chec
 passed; it does not validate a run. `check_run` checks one run of one model.
 Its `run_ready` is `false` for a known blocker. It is `true` when every check
 passed: the runtime and Metal, argument binding, input and weight paths, weights
-supplied as `weights_path` or already cached, and a readable NIfTI header for
-every input file. Otherwise it is `null`: no blocker was found, but something
-could not be checked, such as a non-NIfTI input or weights the run would download
+supplied as `weights_path` or already cached, and readable NIfTI or DICOM
+headers for every scan. It is `null` when no blocker was found but something
+could not be checked, such as weights the run would download
 first. `weights` reports where the weights come from (`argument`, `cache`,
-`download` or `manual`), and `image_checks` lists each NIfTI input's shape. No
+`download` or `manual`), and `image_checks` reports the scan geometry when available. No
 check runs the model or proves that weights and images are compatible.
 
 `run_model` checks the
@@ -456,7 +466,7 @@ A failed job's `error` has the exception's `type` and `message`. It adds
 | `list_checkpoints` | Optional `model_id` | List checkpoint sources and channel order without downloading weights. |
 | `describe_model` | `model_id` | Show the runner's parameters, instructions, all declared `input_requirements`, `labels`, `example_arguments` and peak memory. |
 | `model_readiness` | Optional `model_ids`, `limit`, `offset`, `only_unready`, `full` | Check that models are installed and Metal works; returns a compact summary plus a paginated page when `model_ids` is omitted. |
-| `check_run` | `model_id`, `arguments` | Check one run's argument binding, input and weight paths, weights and NIfTI headers without running it. |
+| `check_run` | `model_id`, `arguments` | Check a run's arguments, input and weight paths, required weights, and NIfTI or DICOM headers without running the model. |
 | `setup_model` | `model_id` | Download a model's pinned weights as a job; the result gives the `weights_path` folder. |
 | `run_model` | `model_id`, `arguments` | Start a supervised worker and return its job record. |
 | `run_cohort` | `model_id`, `cases`, optional `preparation`, `batch_size`, `checkpoint_dir`, `resume`, `retry_failed`, `csv_path` | Run ordered batches of 1 to 256 cases per model load and return the job record. |

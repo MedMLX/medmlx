@@ -325,41 +325,23 @@ def test_recursive_dicom_listing_and_model_matching(
     }
 
 
-def test_cohort_acquisitions_are_checked_before_initialization(
-    scans: Path, model_site: Path, tmp_path: Path,
-) -> None:
+def test_bad_acquisition_fails_only_its_case(scans: Path, tmp_path: Path) -> None:
     from medmlx.payloads import JsonValue
 
-    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
-        stream.write("""
-class Guarded:
-    def __init__(self):
-        raise AssertionError("loader invoked before validating all scans")
-    pair = staticmethod(pair)
-
-THRESHOLD.update(cohort="fakemlx:Guarded", example_arguments={
-    "image_paths": {"t1": "t1.nii", "t2": "t2.nii"}, "output_dir": "out",
-})
-THRESHOLD["input_requirements"] = [{"images": {
-    "t1": {"modality": "MRI", "sequence": "t1"},
-    "t2": {"modality": "MRI", "sequence": "t2"},
-}, "same_grid": True}]
-""")
     _pair(scans, 1)
     valid: dict[str, JsonValue] = {"t1": str(scans / "a1"), "t2": str(scans / "b1")}
     swapped: dict[str, JsonValue] = {"t1": valid["t2"], "t2": valid["t1"]}
     assert medmlx.discover_cohort("threshold", scans)["counts"] == {"ready": 1}
     output = tmp_path / "output"
     cases: list[dict[str, JsonValue]] = [
-        {"image_paths": files, "output_dir": str(output / str(index))}
-        for index, files in enumerate((valid, swapped))
+        {"case_id": name, "image_paths": files, "output_dir": str(output / name)}
+        for name, files in (("swapped", swapped), ("valid", valid))
     ]
-    with (
-        pytest.raises(medmlx.ModelRunError, match="t1 requires sequence t1"),
-        medmlx.start_cohort("threshold", cases=cases, batch_size=1) as job,
-    ):
-        job.wait()
-    assert not output.exists()
+    with medmlx.start_cohort("threshold", cases=cases, batch_size=1) as job:
+        bad, good = job.wait().cases
+    assert bad.case_id == "swapped" and not bad.ok and bad.error is not None
+    assert "t1 requires sequence t1" in bad.error["message"]
+    assert good.ok and good.case_id == "valid"
 
 
 def test_single_series_requires_complete_acquisition_and_explicit_selection(
@@ -386,6 +368,32 @@ def test_single_series_requires_complete_acquisition_and_explicit_selection(
         check = check_run_arguments("sleeper", args, series_uid=uid)
         assert check["run_ready"] is False and expected in (check["reason"] or "")
     assert run_with_dicom(predict, args, model_id="sleeper", series_uid="1.2.1.1")
+
+
+def test_selected_series_requires_only_declared_facts(
+    scans: Path, tmp_path: Path, model_site: Path,
+) -> None:
+    from medmlx.dicom_run import run_with_dicom
+    from medmlx.payloads import JsonValue
+
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+THRESHOLD.update(run="fakemlx:single", input_requirements=[{"images": {
+    "image_path": {"modality": "CT", "units": "HU"},
+}}])
+""")
+    folder = scans / "mixed"
+    _series(folder, 1, "CT", "Abdomen W/WO contrast", PixelSpacing=[1, 1])
+    args: dict[str, JsonValue] = {"image_path": str(folder), "output_dir": str(tmp_path / "out")}
+
+    def predict(**kwargs: JsonValue) -> bool:
+        return Path(str(kwargs["image_path"])).is_file()
+
+    row, = medmlx.list_dicom_series(folder)
+    assert row["image_input"] is None and "Mixed contrast description" in row["review"]
+    with pytest.raises(ValueError, match="requires phase arterial"):
+        run_with_dicom(predict, args, model_id="sleeper")
+    assert run_with_dicom(predict, args, model_id="threshold")
 
 
 @pytest.mark.parametrize("supervised", [False, True])

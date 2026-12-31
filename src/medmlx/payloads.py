@@ -400,7 +400,11 @@ class RoiIntensityStats(TypedDict):
 
 
 class LabelSummary(TypedDict):
-    """One label value in an output mask, its optional name and its size."""
+    """Describe a mask label on the canonical RAS grid used by the preview.
+
+    Bounding boxes use half-open voxel ranges. Both IJK fields index this
+    grid, which may differ from the axis order and directions on disk.
+    """
 
     value: int
     name: str | None

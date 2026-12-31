@@ -77,7 +77,6 @@ def save_fixture(
     Raises ``RuntimeError`` if the file reaches 1 MB, keeping fixtures small.
     """
     metadata = {
-        "schema_version": 2,
         "upstream": asdict(REFERENCE),
         "platform": RECORDING_PLATFORM,
         "reference_device": "torch CPU / NumPy host",

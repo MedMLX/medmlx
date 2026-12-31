@@ -69,6 +69,7 @@ def run(*, allowed, denied):
         "isolated": bool(sys.flags.isolated),
         "fault_handler": faulthandler.is_enabled(),
         "allowed": os.environ.get(allowed),
+        "itk_permissive": os.environ.get("ITK_NIFTI_SFORM_PERMISSIVE"),
         "denied_present": denied in os.environ,
         "control_configured": bool(os.environ.get("MEDMLX_WORKER_CONTROL_DIR")),
         "malloc_large_cache": os.environ.get("MallocLargeCache"),
@@ -216,6 +217,7 @@ def test_worker_receives_runtime_configuration_without_unrelated_secrets(
     set_mlx(model_site, BROKEN_MLX)
     (worker_site / "environment_runner.py").write_text(_ENVIRONMENT_RUNNER)
     monkeypatch.setenv("MEDMLX_TEST_SETTING", "enabled")
+    monkeypatch.setenv("ITK_NIFTI_SFORM_PERMISSIVE", "YES")
     monkeypatch.setenv("OPENAI_API_KEY", "must-not-reach-worker")
     jobs = Jobs(tmp_path)
     try:
@@ -237,6 +239,7 @@ def test_worker_receives_runtime_configuration_without_unrelated_secrets(
         assert result == {
             "isolated": True, "fault_handler": True,
             "allowed": "enabled", "denied_present": False, "control_configured": True,
+            "itk_permissive": "YES",
             "malloc_large_cache": "0" if cohort else None,
         }
         assert "measured_peak_memory_gb" not in payload
@@ -399,14 +402,31 @@ def test_restricted_directory_publishes_only_changed_files(tmp_path: Path) -> No
     target.mkdir()
     notes = target / "notes.txt"
     notes.write_text("original")
+    nested = target / "optional"
+    nested.mkdir()
+    stale = nested / "seg.dcm"
+    stale.write_text("old scan")
+    keep = nested / "keep.txt"
+    keep.write_text("unrelated")
+    replaced = target / "other.txt"
+    replaced.write_text("old")
+    (target / "linked").symlink_to(nested)
     jobs = Jobs(tmp_path, restrict_paths=True)
     try:
         with jobs.restricted_request({"output_dir": "results"}) as request:
             stage = request.arguments["output_dir"]
             assert isinstance(stage, str)
             (Path(stage) / "summary.txt").write_text("result")
+            (Path(stage) / "optional" / "seg.dcm").unlink()
+            (Path(stage) / "linked" / "keep.txt").unlink()
+            (Path(stage) / "other.txt").unlink()
+            replaced.write_text("new owner's file")
             notes.write_text("updated elsewhere")
             request.publish()
+        assert not stale.exists()
+        assert keep.read_text() == "unrelated"
+        assert (target / "linked").is_symlink()
+        assert replaced.read_text() == "new owner's file"
         assert notes.read_text() == "updated elsewhere"
         assert (target / "summary.txt").read_text() == "result"
     finally:
@@ -836,6 +856,58 @@ def test_restricted_output_symlink_ending_in_parent_traversal(tmp_path: Path) ->
             pass
     finally:
         jobs.close()
+
+
+def test_restricted_check_stages_weight_metadata_and_series(tmp_path: Path) -> None:
+    weights = tmp_path / "weights" / "fold"
+    weights.mkdir(parents=True)
+    (weights / "config.json").write_text('{"width": 8}')
+    (weights / "model.safetensors").write_bytes(b"weights")
+    (tmp_path / "scan").mkdir()
+    (tmp_path / "scan" / "slice").write_bytes(b"dicom")
+    volume = tmp_path / "test.nii.gz"
+    volume.write_bytes(b"x" * 70000)
+    with closing(Jobs(tmp_path, restrict_paths=True)) as jobs, jobs.restricted_request(
+        {"weights_path": "weights", "image_paths": ["scan", volume.name]}, stage_outputs=False,
+    ) as request:
+        staged = Path(str(request.arguments["weights_path"])) / "fold"
+        assert (staged / "config.json").read_text() == '{"width": 8}'
+        assert (staged / "model.safetensors").read_bytes() == b"weights"
+        paths = request.arguments["image_paths"]
+        assert isinstance(paths, list)
+        assert (Path(str(paths[0])) / "slice").read_bytes() == b"dicom"
+        assert Path(str(paths[1])).read_bytes() == volume.read_bytes()
+
+
+def test_restricted_job_rewrites_error_and_rejects_result_after_crash(
+    tmp_path: Path, worker_site: Path,
+) -> None:
+    (worker_site / "finish_runner.py").write_text("""
+import atexit
+import os
+from pathlib import Path
+
+def run(*, output_path, crash):
+    if not crash:
+        raise ValueError(f"Cannot write to {output_path}")
+    Path(output_path).touch()
+    atexit.register(os._exit, 17)
+    return {"path": output_path}
+""")
+    with closing(Jobs(tmp_path, restrict_paths=True)) as jobs:
+        for crash in (False, True):
+            job = jobs.start("finish", "finish_runner:run",
+                             {"output_path": "test.txt", "crash": crash}, holds_memory=False)
+            payload = jobs.get(job.job_id, wait_seconds=10).to_payload()
+            assert payload["state"] == "failed" and "result" not in payload
+            error = payload.get("error")
+            assert error is not None
+            if crash:
+                assert payload["exit_code"] == 17 and error["type"] == "WorkerExited"
+            else:
+                assert error["message"] == f"Cannot write to {tmp_path.resolve() / 'test.txt'}"
+                assert str(tmp_path.resolve() / "test.txt") in payload["log_tail"]
+            assert not (tmp_path / "test.txt").exists()
 
 
 def test_restricted_check_run_matches_output_path_resolution(tmp_path: Path) -> None:

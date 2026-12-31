@@ -179,6 +179,38 @@ def test_lesions_are_followed_on_their_original_grids(
     assert not list(tmp_path.glob(".compare-scans-*"))
 
 
+def test_size_filter_keeps_both_sides_of_a_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("unigradicon_mlx.tasks.unigradicon.run", _shifted((0, 0, 0)))
+    before, after = np.zeros((2, 32, 12, 12), dtype=np.uint8)
+    before[1:6, 1:6, 1:6] = after[1:5, 1:5, 1:6] = 2
+    before[12:16, 1:5, 1:6] = after[12:17, 1:6, 1:6] = 2
+    before[26, 2, 2] = after[26, 2, 2] = 2
+    scan = _save(tmp_path / "ct.nii", before.astype(np.float32), (1, 1, 1))
+    compare_scans.run(
+        baseline_path=scan, followup_path=scan,
+        baseline_mask_path=_save(tmp_path / "before.nii", before, (1, 1, 1)),
+        followup_mask_path=_save(tmp_path / "after.nii", after, (1, 1, 1)),
+        labels=_LABELS, lesions="tumor", modality="ct", min_lesion_ml=0.1,
+        output_dir=tmp_path / "out", preview=False,
+    )
+    report = json.loads((tmp_path / "out/comparison.json").read_text())
+    assert report["skipped_small_lesions"] == {"baseline": 1, "followup": 1}
+    assert sorted(
+        (row["status"], row["baseline_ml"], row["followup_ml"]) for row in report["lesions"]
+    ) == [("matched", 0.08, 0.125), ("matched", 0.125, 0.08)]
+
+
+def test_registration_id_limit_applies_before_size_filtering(tmp_path: Path) -> None:
+    mask = np.zeros((81, 81, 81), dtype=np.uint8)
+    mask[::2, ::2, ::2] = 2  # 41³ isolated specks do not fit in the registration label map.
+    path = tmp_path / "specks.nii"
+    _save(path, mask, (1, 1, 1))
+    with pytest.raises(ValueError, match="65535 lesions before size filtering"):
+        find_lesions(load_canonical_volumes(path), [2], min_ml=0.1)
+
+
 def test_nearby_lesions_pair_only_within_the_distance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

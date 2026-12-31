@@ -201,7 +201,7 @@ establish every custom branch.
 Runtime measurement checks every completed first, warm-up and timed call under
 the admitted precision profile and declared label requirements; Core AI's
 separate profiling call is also checked. Comparisons execute between inference
-timing intervals. Schema-4 run reports retain the build profile and each call's
+timing intervals. Run reports retain the build profile and each call's
 phase, one-based iteration, timing and verdict.
 Malformed/nonfinite outputs retain a failure message. The first failed call
 stops the run, so a later correct output cannot overwrite it. Performance
@@ -213,7 +213,7 @@ at the loaders that consume them. Ensemble recipes select their declared folds
 or members explicitly at the declared trained-model folder. Archive directory
 names are stable cache keys.
 
-The final schema-3 `*.verification.json` includes the recipe, Git revision and
+The final `*.verification.json` includes the recipe, Git revision and
 dirty state, consumed checkpoint path, declared origin/configuration and installed
 package versions. Benchmarks require passing numerical comparisons, an explicit
 precision profile and finite fixtures with the declared tensor names, shapes and
@@ -221,7 +221,7 @@ dtypes. Every completed runtime output is compared with the saved source oracle.
 Older build reports require a fresh recipe run.
 
 The TensorFlow reference recorder records its supplied checkpoint/source path,
-source declaration, Git revision, dirty state and package versions in schema-3
+source declaration, Git revision, dirty state and package versions in
 fixtures. Generation remains CPU TensorFlow/Keras; the subsequent Torch bridge
 and native exports retain independent numerical checks. Historical reference
 tensors remain unchanged when their metadata inventory is simplified.
@@ -300,7 +300,7 @@ Core ML receives an explicitly mixed graph with `compute_precision=FLOAT32`,
 which preserves its authored types and prevents the converter adding a second
 automatic downcast. This differs from supplying a FP32 graph with the converter's
 FP16 transform, another route requiring separate source/native qualification.
-Current schema-3 numerical reports record the profile; older build reports must be regenerated.
+Current numerical reports record the profile; older build reports must be regenerated.
 Each numerical report separates the profile verdict from its absolute-error
 diagnostic. Its scope identifies a fixed-shape network comparison; deployment
 qualification requires separate device/application evidence.

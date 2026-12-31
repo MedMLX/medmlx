@@ -1,7 +1,6 @@
 """Native NCDHW group normalization with an optional fused SiLU.
 
-Conditioned mode does not need the source-ordered Welford cascade in
-``_source_half``. In NCDHW each ``(batch, group)`` is one contiguous run of
+In NCDHW each ``(batch, group)`` is one contiguous run of
 ``C / G * D * H * W`` values, so statistics take three Metal dispatches:
 
 1. Every threadgroup reads a ``CHUNK``-value slice of one group twice: once for

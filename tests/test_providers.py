@@ -455,6 +455,7 @@ def test_provider_cases(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(("model", "invalid"), [
     ("biomedparse-v2", {"prompt_batch_size": 0}),
+    ("biomedparse-v2", {"slice_batch_size": 0}),
     ("fdg-pet-ct", {"count_level": -1}),
     ("flexible-unet", {"overwrite": "false"}),
     ("flexray", {"threshold": 2.0}),

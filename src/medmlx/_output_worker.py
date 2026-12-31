@@ -21,9 +21,6 @@ from medmlx.payloads import (
 )
 from medmlx.pet import PetUnits
 
-_PROTOCOL = 1
-
-
 
 def _limits() -> None:
     """Keep a parser failure or expansion inside this disposable process."""
@@ -32,7 +29,6 @@ def _limits() -> None:
     resource.setrlimit(resource.RLIMIT_CPU, (seconds, seconds))
     if (file_bytes := outputs.output_byte_limit()) is not None:
         resource.setrlimit(resource.RLIMIT_FSIZE, (file_bytes, file_bytes))
-
 
 
 def _string(request: dict[str, JsonValue], name: str) -> str:
@@ -67,45 +63,22 @@ def _labels(value: JsonValue) -> dict[int, str] | None:
 def _run(request: dict[str, JsonValue]) -> object:
     action = _string(request, "action")
     root = _optional_string(request, "root")
-    frame = request.get("frame", 0)
-    if type(frame) is not int:
-        raise ValueError("Medical output frame must be an integer")
     if action == "summarize":
         summary = outputs.summarize_output(
             _string(request, "path"), artifact_kind=_optional_string(request, "artifact_kind"),
-            labels=_labels(request.get("labels")), root=root, frame=frame,
+            labels=_labels(request.get("labels")), root=root, frame=cast(int, request["frame"]),
             image_path=_optional_string(request, "image_path"),
         )
         summary["names_from"] = cast(OutputNamesFrom, request.get("names_from"))
         return summary
     if action == "preview":
-        focus = request.get("focus_label")
-        boundary = request.get("boundary", False)
-        axis_raw = request.get("axis", "axial")
-        slice_index = request.get("slice_index")
-        montage = request.get("montage")
-        window = request.get("window")
-        grid_overlay = request.get("grid_overlay", False)
-        if (focus is not None and type(focus) is not int) or type(boundary) is not bool:
-            raise ValueError("Invalid QC preview selection")
-        if not isinstance(axis_raw, str):
-            raise ValueError("Preview axis must be a string")
-        if slice_index is not None and type(slice_index) is not int:
-            raise ValueError("slice_index must be an integer")
-        if montage is not None and type(montage) is not int:
-            raise ValueError("montage must be an integer")
-        if type(grid_overlay) is not bool:
-            raise ValueError("grid_overlay must be a boolean")
         png, summary = outputs.preview_with_summary(
             _string(request, "path"), image_path=_optional_string(request, "image_path"),
             artifact_kind=_optional_string(request, "artifact_kind"),
-            root=root, labels=_labels(request.get("labels")), frame=frame,
+            root=root, labels=_labels(request.get("labels")),
             names_from=cast(OutputNamesFrom, request.get("names_from")),
-            focus_label=focus, boundary=boundary,
-            axis=cast(outputs.PreviewAxis, axis_raw),
-            slice_index=slice_index, montage=montage,
-            window=cast(outputs.PreviewWindow | None, window),
-            grid_overlay=grid_overlay,
+            boundary=cast(bool, request["boundary"]),
+            **cast(outputs.PreviewOptions, request["options"]),
         )
         return {"png": base64.b64encode(png).decode("ascii"), "summary": summary}
     if action == "measure_mask":
@@ -167,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
         request = cast(dict[str, JsonValue], loaded)
         result = _run(request)
         text = json.dumps(
-            {"protocol": _PROTOCOL, "ok": True, "result": result}, allow_nan=False,
+            {"ok": True, "result": result}, allow_nan=False,
         )
         code = 0
     except Exception as error:
@@ -177,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
             "message": str(error) or type(error).__name__,
             "hint": getattr(error, "hint", None),
         }
-        text = json.dumps({"protocol": _PROTOCOL, "ok": False, "error": payload})
+        text = json.dumps({"ok": False, "error": payload})
         code = 1
     response_path.write_text(text, encoding="utf-8")
     return code

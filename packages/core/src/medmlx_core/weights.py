@@ -7,11 +7,13 @@ it offline and report the exact revision.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import stat
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+import traceback
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
 from importlib import import_module
 from pathlib import Path
@@ -39,12 +41,20 @@ class DownloadProgress(TypedDict):
     total_bytes: int | None
 
 
+class _RepoFile(Protocol):
+    rfilename: str
+    size: int | None
+
+
 class _ModelInfo(Protocol):
     sha: str | None
+    siblings: Sequence[_RepoFile] | None
 
 
 class _HubApi(Protocol):
-    def model_info(self, repo_id: str, *, revision: str | None = None) -> _ModelInfo: ...
+    def model_info(
+        self, repo_id: str, *, revision: str | None, files_metadata: bool,
+    ) -> _ModelInfo: ...
 
 
 class _Hub(Protocol):
@@ -622,7 +632,8 @@ def weights_dir(
 
     Without a matching completion marker the Hub must be reachable. Its client
     keeps existing files that already match the selected revision and downloads
-    the rest.
+    the rest. A file it could not check raises ``AssetNotReadyError``, so older
+    weights are never recorded as the selected revision.
 
     ``folders`` limits the download to those model folders of a bundle that holds
     several, such as ``["297"]`` for TotalSegmentator's fast mode. The returned
@@ -690,7 +701,7 @@ def weights_dir(
         os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
         0o600,
     )
-    with os.fdopen(lock_fd, "r+b") as lock:
+    with os.fdopen(lock_fd, "r+b") as lock, ExitStack() as locks:
         lock_meta = os.fstat(lock.fileno())
         if (
             lock_meta.st_uid != os.geteuid()
@@ -721,8 +732,11 @@ def weights_dir(
             ) from error
         repo = source.repo
         try:
-            revision = _hub_commit(hub, repo, source.revision)
-            _ensure_managed_target(cache, target)
+            revision, files = _hub_snapshot(hub, repo, source.revision)
+            _ensure_managed_target(cache, folder)
+            locks.enter_context(_download_lock(target))
+            if folder != target:
+                locks.enter_context(_download_lock(folder))
             if not managed_tree_is_private(cache, target):
                 raise _unsafe_cache(cache)
             notify(f"Downloading {repo}…")
@@ -733,15 +747,16 @@ def weights_dir(
                 with download_progress_bar(
                     model_id, f"Downloading {repo}…", byte_callback,
                 ) as tqdm_class:
-                    hub.snapshot_download(
-                        repo, revision=revision, local_dir=target, force_download=refresh,
+                    _download_files(
+                        hub, repo, revision, target, files, refresh=refresh,
                         allow_patterns=_allow_patterns(selected), tqdm_class=tqdm_class,
                     )
             finally:
                 if target.is_dir() and not target.is_symlink():
                     _strip_group_other_write(cache, target)
-            if missing := _missing_weights(selected, target, folder):
+            if missing := _missing_weights(selected, target, folder, files):
                 raise FileNotFoundError(f"Missing {missing} in the downloaded model bundle")
+            _reject_extra_weights(target, files, _allow_patterns(source))
         except AssetNotReadyError:
             raise
         except (httpx.HTTPError, OSError) as error:
@@ -751,16 +766,12 @@ def weights_dir(
             ) from error
         if not managed_tree_is_private(cache, target):
             raise _unsafe_cache(cache)
-        if folders is not None:
-            # The Hub client returns existing files unchanged if the connection drops.
-            if not _complete(selected, cache, target, folder, partial=True):
-                raise AssetNotReadyError(
-                    f"Could not download every {repo} file at {revision}",
-                    hint="Retry to resume the download, or pass your own weights_path folder.",
-                )
-            if not _complete(source, cache, target, folder, partial=True):
-                notify(f"Weights are available for {model_id}.")
-                return folder
+        if folders is not None and (
+            _missing_weights(source, target, folder, files)
+            or _outdated_file(target, files, revision, _allow_patterns(source))
+        ):
+            notify(f"Weights are available for {model_id}.")
+            return folder
         # The marker contains one commit, not a model manifest. Write it only
         # after downloading every selected file at that revision inside a cache
         # that lower-trust users cannot modify.
@@ -775,20 +786,101 @@ def weights_dir(
         return folder
 
 
-def _hub_commit(hub: _Hub, repo: str, revision: str | None) -> str:
-    """Return the commit the Hub serves for ``revision`` (``main`` when omitted).
+@contextmanager
+def _download_lock(folder: Path) -> Generator[None]:
+    """Serialize CLI and automatic writes to the same directory, including the marker."""
+    import fcntl
 
-    Call this before every ``snapshot_download``. When the Hub is unreachable that
-    function returns an existing local folder unchanged, so old files would be
-    recorded as the requested revision; this lookup raises instead.
+    descriptor = os.open(folder, _DIRECTORY_FLAGS | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _hub_snapshot(
+    hub: _Hub, repo: str, revision: str | None,
+) -> tuple[str, dict[str, int | None]]:
+    """Return the commit the Hub serves for ``revision`` (``main`` when omitted) and its files.
+
+    Call this before clearing a recorded revision: it raises when the Hub is unreachable.
     """
-    commit = hub.HfApi().model_info(repo, revision=revision).sha
-    if not isinstance(commit, str) or not _REVISION.fullmatch(commit):
+    info = hub.HfApi().model_info(repo, revision=revision, files_metadata=True)
+    if not isinstance(info.sha, str) or not _REVISION.fullmatch(info.sha) or not info.siblings:
         raise AssetNotReadyError(
-            f"The Hub did not return a commit for {repo}",
+            f"The Hub did not return a commit and its files for {repo}",
             hint="Retry the download, or pass your own weights_path folder.",
         )
-    return commit
+    if revision is not None and info.sha != revision:
+        raise AssetNotReadyError(f"The Hub returned {info.sha} instead of {revision} for {repo}")
+    return info.sha, {file.rfilename: file.size for file in info.siblings}
+
+
+def _download_files(
+    hub: _Hub, repo: str, revision: str, target: Path, files: Mapping[str, int | None], *,
+    refresh: bool = False, allow_patterns: list[str] | None = None,
+    tqdm_class: type[object] | None = None,
+) -> None:
+    """Download the selected ``files`` and confirm that each one comes from ``revision``.
+
+    When a request fails, the Hub client returns existing files unchanged without an error.
+
+    Raises:
+        OSError: The transfer failed, or a selected file is not at ``revision``.
+    """
+    try:
+        hub.snapshot_download(
+            repo, revision=revision, local_dir=target, force_download=refresh,
+            allow_patterns=allow_patterns, tqdm_class=tqdm_class,
+        )
+    except RuntimeError as error:
+        if not _raised_by_xet(error):
+            raise
+        raise OSError(str(error)) from error
+    if outdated := _outdated_file(target, files, revision, allow_patterns):
+        raise OSError(f"{outdated} was not downloaded at {revision}")
+
+
+def _reject_extra_weights(
+    target: Path, files: Mapping[str, int | None], allow_patterns: list[str] | None,
+) -> None:
+    """A local_dir update leaves renamed shards behind for glob-based loaders."""
+    from huggingface_hub.utils import filter_repo_objects
+
+    extras = (
+        path.relative_to(target).as_posix() for path in target.rglob("*.safetensors")
+        if ".cache" not in path.relative_to(target).parts
+    )
+    for name in filter_repo_objects(extras, allow_patterns=allow_patterns):
+        if name not in files:
+            raise AssetNotReadyError(
+                f"Unexpected weights {name} in {target} are absent from the Hub revision.",
+                hint="Move the extra weights aside or download into an empty folder.",
+            )
+
+
+def _raised_by_xet(error: RuntimeError) -> bool:
+    """Whether the Hub's compiled Xet client raised ``error``.
+
+    It reports a failed transfer, such as a dropped connection, as a plain RuntimeError.
+    Compiled code has no traceback frame, so the last one is the Hub function that called it.
+    """
+    *_, (frame, _) = traceback.walk_tb(error.__traceback__)
+    return frame.f_code.co_name == "xet_get"
+
+
+def _outdated_file(
+    target: Path, files: Mapping[str, int | None], revision: str, allow_patterns: list[str] | None,
+) -> str | None:
+    """Return the first selected file the Hub client did not record at ``revision``, or None."""
+    from huggingface_hub.utils import filter_repo_objects
+
+    selected = filter_repo_objects(files.keys(), allow_patterns=allow_patterns)
+    for name in selected:
+        if _downloaded_commit(target, name, size=files[name]) != revision:
+            return name
+    return None
 
 
 def _allow_patterns(source: _HubSource) -> list[str] | None:
@@ -1083,9 +1175,14 @@ def _owned_tree(path: Path, uid: int, *, lock_folder: Path, directory: bool = Fa
     return all(_owned_tree(child, uid, lock_folder=lock_folder) for child in path.iterdir())
 
 
-def _missing_weights(source: _HubSource, target: Path, folder: Path) -> str | None:
+def _missing_weights(
+    source: _HubSource, target: Path, folder: Path, files: Mapping[str, int | None] | None = None,
+) -> str | None:
     """Apply the same payload check before writing and when trusting a revision."""
     def present(path: Path) -> bool:
+        # A local_dir update leaves files deleted upstream in place.
+        if files is not None and path.relative_to(target).as_posix() not in files:
+            return False
         try:
             info = path.stat()
         except FileNotFoundError:
@@ -1132,10 +1229,26 @@ def _complete(
         )
     else:
         current = source.revision is None or cached_revision == source.revision
-    return current and _missing_weights(source, target, folder) is None
+    if not current or _missing_weights(source, target, folder) is not None:
+        return False
+    if source.filename or source.required_files:
+        return True
+    # Whole snapshots may have several shards. Keep supporting offline copies
+    # without Hub metadata, but do not ignore a recorded shard that disappeared.
+    records = target / ".cache/huggingface/download"
+    for record in records.rglob("*.safetensors.metadata"):
+        path = target / record.relative_to(records).with_suffix("")
+        if not path.is_file():
+            try:
+                with record.open(encoding="utf-8") as stream:
+                    if stream.readline().strip() == cached_revision:
+                        return False
+            except (OSError, UnicodeError):
+                return False
+    return True
 
 
-def _downloaded_commit(target: Path, name: str) -> str | None:
+def _downloaded_commit(target: Path, name: str, *, size: int | None = None) -> str | None:
     """Return the commit the Hub client recorded for one file, unless the file is newer.
 
     The client replaces a file before its record, so an interrupted update leaves an
@@ -1143,8 +1256,14 @@ def _downloaded_commit(target: Path, name: str) -> str | None:
     """
     record = target / ".cache/huggingface/download" / f"{name}.metadata"
     try:
-        commit, _, recorded = record.read_text(encoding="utf-8").splitlines()[:3]
-        return commit if (target / name).stat().st_mtime - 1 <= float(recorded) else None
+        commit, etag, recorded = record.read_text(encoding="utf-8").splitlines()[:3]
+        timestamp = float(recorded)
+        payload = (target / name).lstat()
+        if not stat.S_ISREG(payload.st_mode) or (size is not None and payload.st_size != size):
+            return None
+        if not etag or not math.isfinite(timestamp) or payload.st_mtime > timestamp + 1:
+            return None
+        return commit
     except (OSError, ValueError):
         return None
 
@@ -1162,15 +1281,18 @@ def download_weights(repo: str, revision: str, model_dir: Path) -> dict[str, str
     folder = model_dir.expanduser().absolute()
     marker = folder / _REVISION_FILE
     try:
-        _hub_commit(hub, repo, revision)
-        # A failed or interrupted update must not leave the old revision recorded.
-        marker.unlink(missing_ok=True)
-        hub.snapshot_download(repo, revision=revision, local_dir=folder)
+        _, files = _hub_snapshot(hub, repo, revision)
+        folder.mkdir(parents=True, exist_ok=True)
+        with _download_lock(folder):
+            # A failed or interrupted update must not leave the old revision recorded.
+            marker.unlink(missing_ok=True)
+            _download_files(hub, repo, revision, folder, files)
+            _reject_extra_weights(folder, files, None)
+            write_atomic(marker, lambda path: path.write_text(revision + "\n", encoding="utf-8"))
     except (httpx.HTTPError, OSError) as error:
         raise AssetNotReadyError(
             f"Could not download {repo}@{revision}: {error}", hint="Rerun to resume."
         ) from error
-    write_atomic(marker, lambda staged: staged.write_text(revision + "\n", encoding="utf-8"))
     return {"model_dir": folder.as_posix(), "repo": repo, "revision": revision}
 
 

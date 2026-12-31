@@ -7,7 +7,7 @@ import platform
 import re
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from functools import cache, lru_cache
+from functools import lru_cache
 from typing import TYPE_CHECKING, Protocol, cast
 
 from packaging.specifiers import SpecifierSet
@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
     from medmlx_core.typing import ArrayTree, MlxRuntime
 
+from medmlx_core import budget
 from medmlx_core.errors import InvalidInputError, MissingDependencyError
 
 # mlx is a base dependency (platform-conditional on Darwin arm64 in pyproject.toml),
@@ -31,7 +32,7 @@ _UNSUPPORTED_HINT = (
 )
 TF32_VARIABLE = "MLX_ENABLE_TF32"
 CACHE_LIMIT_VARIABLE = "MEDMLX_MLX_CACHE_LIMIT_MB"
-_MLX_VERSIONS = SpecifierSet(">=0.32.4,<0.34", prereleases=False)
+_MLX_VERSIONS = SpecifierSet(">=0.32.5,<0.34", prereleases=False)
 _GIB = 1 << 30
 _MIB = 1 << 20
 _default_cache_limit_key: tuple[int, str | None] | None = None
@@ -42,9 +43,8 @@ def default_full_float32() -> None:
 
     With ``MLX_ENABLE_TF32`` unset, MLX lets float32 matmul and some convolutions
     use reduced-precision products on M5, which can break numerical parity with
-    reference implementations. MLX reads the variable when the process first runs such an
-    operation and keeps that choice for the life of the process. This sets it to
-    ``"0"`` only when it is unset; an explicit value, including ``"1"``, is kept.
+    reference implementations. MLX caches the environment value on first lookup.
+    An explicit value or a live MLX configuration override takes precedence.
     Importing ``medmlx_core`` on macOS calls it, so it is process-wide like
     :func:`import_mlx`'s device selection.
     """
@@ -56,8 +56,8 @@ def require_full_float32() -> None:
     """Reject reduced float32 matmul unless the user explicitly opted in.
 
     An explicit ``MLX_ENABLE_TF32`` other than ``"0"`` is the user's choice of
-    reduced precision and is accepted. Otherwise a reduced product means MLX had
-    already fixed its setting before :func:`default_full_float32` ran.
+    reduced precision and is accepted. Otherwise even a live MLX configuration
+    override must preserve full precision.
 
     Raises:
         MissingDependencyError: Float32 matmul uses reduced precision without an
@@ -66,46 +66,42 @@ def require_full_float32() -> None:
 
     if os.environ.get(TF32_VARIABLE, "0") != "0":
         return
-    if _reduced_float32_matmul():
+    if tf32_active():
         raise MissingDependencyError(
             "MLX float32 matmul is using reduced precision; float32 results would not "
             "match the reference implementations",
             extra=MLX_EXTRA,
-            hint=f"Set {TF32_VARIABLE}=0 before the process runs any MLX operation, "
+            hint=f"Disable {TF32_VARIABLE} in MLX, "
             f"or set {TF32_VARIABLE}=1 to accept reduced precision.",
         )
 
 
 def request_tf32(enabled: bool = True) -> None:
-    """Opt into MLX TF32 float32 products before the process's first float32 matmul.
+    """Request TF32 through the environment without overriding a live MLX setting.
 
-    MLX reads ``MLX_ENABLE_TF32`` when the process runs its first float32 matrix
-    multiplication and fixes that choice for the process lifetime. Calling this
-    with ``enabled=True`` sets ``MLX_ENABLE_TF32=1``; ``enabled=False`` leaves
-    the environment unchanged.
+    Set ``MLX_ENABLE_TF32=1`` before MLX reads the variable. Pass ``False`` to
+    leave the environment unchanged. Use :func:`require_tf32` to check the result.
     """
     if enabled:
         os.environ[TF32_VARIABLE] = "1"
 
 
 def tf32_active() -> bool:
-    """Return the cached process-wide TF32 float32 matmul status."""
-    return _reduced_float32_matmul()
+    """Return whether Metal float32 matmuls use TF32 in the current MLX scope."""
+    mx = _load_mlx_core()
+    return supports_nax(cast("MlxRuntime", mx)) and mx.config.get(TF32_VARIABLE, 1) != 0
 
 
 def require_tf32() -> None:
-    """Require reduced-precision TF32 float32 products to be active in this process.
+    """Require reduced-precision TF32 products in the current MLX scope.
 
     Raises:
-        InvalidInputError: The host or process is running full-precision float32
-            products instead of TF32 (e.g. non-M5 hardware or an earlier float32
-            product fixed ``MLX_ENABLE_TF32=0``).
+        InvalidInputError: The GPU or current MLX settings prevent TF32 products.
     """
-    if not _reduced_float32_matmul():
+    if not tf32_active():
         raise InvalidInputError(
             "precision='tf32' is not active: it requires an Apple M5 or newer GPU on "
-            "macOS 26.2 or newer and MLX started with MLX_ENABLE_TF32=1 before the "
-            "process's first float32 product."
+            "macOS 26.2 or newer and MLX_ENABLE_TF32=1 in the current MLX configuration."
         )
 
 
@@ -154,8 +150,8 @@ def probe_mlx_runtime() -> MlxHostReport:
     """Probe the host for a usable MLX Metal runtime without selecting a fallback.
 
     Checks in order: the host is Darwin arm64; ``mlx`` imports and its version is
-    at least 0.32.4 and below 0.34 (three numeric components, so pre-release
-    strings are rejected); and ``mlx.core.metal.is_available()``. Does not raise
+    at least 0.32.5 and below 0.34 (excluding prereleases); and
+    ``mlx.core.metal.is_available()``. Does not raise
     for an unsupported host; the first failed check is recorded in the report.
     Importing ``mlx`` is the only side effect, and it does not change the default
     device.
@@ -169,7 +165,7 @@ def probe_mlx_runtime() -> MlxHostReport:
         mlx_version=version,
         macos_version=_macos_version(system),
         apple_chip=_apple_chip(system, machine),
-        memory_bytes=_memory_bytes(system),
+        memory_bytes=budget.physical_memory_bytes() if system == "Darwin" else None,
         python_version=platform.python_version(),
         platform_system=system,
         platform_machine=machine,
@@ -229,19 +225,6 @@ def _load_mlx_core():
     return mx
 
 
-@cache
-def _reduced_float32_matmul() -> bool:
-    # 1 + 2**-15 needs 16 mantissa bits and TF32 keeps 10, so a reduced product
-    # rounds it to 1. MLX takes the reduced path from 2x2 upward; the setting is
-    # fixed per process, so one probe answers for the process.
-    mx = _load_mlx_core()
-    if not mx.metal.is_available():
-        return False
-    value = mx.full((2, 2), 1.0 + 2.0**-15, dtype=mx.float32)
-    product = mx.matmul(value, mx.ones((2, 2), dtype=mx.float32), stream=mx.gpu)
-    return product[0, 0].item() != 2.0 + 2.0**-14
-
-
 def _inspect_backend(system: str, machine: str):
     """Check the execution requirements without collecting host-report metadata."""
     if (system, machine) != ("Darwin", "arm64"):
@@ -278,7 +261,7 @@ def _checked_mlx_version(version: str) -> tuple[str, str | None]:
         if version in _MLX_VERSIONS:
             return version, None
     return version, (
-        f"MLX >=0.32.4,<0.34 is required; found {version}. Install a supported MLX version."
+        f"MLX >=0.32.5,<0.34 is required; found {version}. Install a supported MLX version."
     )
 
 
@@ -307,26 +290,6 @@ def _apple_chip(system: str, machine: str) -> str | None:
     return brand or machine
 
 
-def _memory_bytes(system: str) -> int | None:
-    if system != "Darwin":
-        return None
-    try:
-        import subprocess
-
-        completed = subprocess.run(
-            ["/usr/sbin/sysctl", "-n", "hw.memsize"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-    except OSError:
-        return None
-    raw = completed.stdout.strip()
-    if not raw.isdigit():
-        return None
-    return int(raw)
-
-
 def recommended_cache_limit_bytes(total_memory_bytes: int | None = None) -> int:
     """Choose a bounded MLX free-buffer cache cap from host unified memory.
 
@@ -334,7 +297,7 @@ def recommended_cache_limit_bytes(total_memory_bytes: int | None = None) -> int:
     windows and cases, doubling or quadrupling process footprint on 16-32 GB Macs
     with negligible wall-time gain.
     """
-    total = _memory_bytes(platform.system()) if total_memory_bytes is None else total_memory_bytes
+    total = budget.physical_memory_bytes() if total_memory_bytes is None else total_memory_bytes
     if total is None:
         return _GIB
     if total <= 24 * _GIB:

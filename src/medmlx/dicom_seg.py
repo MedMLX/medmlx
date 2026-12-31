@@ -70,6 +70,73 @@ type _CodePair = tuple[str, str]
 type _LabelSemantics = tuple[_CodePair, _CodePair, _CodePair | None]
 
 
+# The first matching group wins. Findings take precedence over anatomy.
+_PATHOLOGY: tuple[tuple[set[str], _CodePair], ...] = (
+    ({"hemorrhage", "haemorrhage", "hematoma", "haematoma", "bleed", "bleeding",
+      "ich", "ivh", "sdh", "edh", "sah"}, ("50960005", "Hemorrhage")),
+    ({"edema", "oedema"}, ("79654002", "Edema")),
+    ({"cyst", "cysts"}, ("367643001", "Cyst")),
+    ({"nodule", "nodules"}, ("27925004", "Nodule")),
+    ({"tumor", "tumour", "tumors", "tumours", "cancer", "carcinoma", "adenocarcinoma",
+      "adenocarcinomas", "hcc", "pdac", "gbm", "glioma", "metastasis", "metastases",
+      "sarcoma", "melanoma", "lymphoma"}, ("108369006", "Tumor")),
+    ({"neoplasm", "neoplasms"}, ("108369006", "Neoplasm")),
+    ({"mass", "masses"}, ("4147007", "Mass")),
+    ({"lesion", "lesions"}, ("52988006", "Lesion")),
+    ({"abnormality", "abnormalities", "infiltrate", "infiltrates", "fracture", "fractures",
+      "consolidation", "consolidations"}, _CAT_ABNORMAL),
+)
+
+# Aliases, category, property type and whether to retain the laterality modifier.
+_ANATOMY: tuple[tuple[set[str], _CodePair, _CodePair, bool], ...] = (
+    ({"vein", "veins", "azygos", "vena"}, _CAT_STRUCTURE, ("29092000", "Vein"), True),
+    ({"artery", "arteries", "carotid", "coronary", "celiac", "subclavian", "brachiocephalic"},
+     _CAT_STRUCTURE, ("51114001", "Artery"), True),
+    ({"vessel", "vessels", "vascular"}, _CAT_STRUCTURE, ("59820001", "Blood Vessel"), True),
+    ({"liver", "hepatic", "couinaud"}, _CAT_ORGAN, ("10200004", "Liver"), True),
+    ({"spleen", "splenic"}, _CAT_ORGAN, ("78961009", "Spleen"), False),
+    ({"kidney", "kidneys", "renal"}, _CAT_ORGAN, ("64033007", "Kidney"), True),
+    ({"prostate", "prostatic", "pz", "tz"}, _CAT_ORGAN, ("41216001", "Prostate"), False),
+    ({"pancreas", "pancreatic"}, _CAT_ORGAN, ("15776009", "Pancreas"), False),
+    ({"stomach", "gastric"}, _CAT_ORGAN, ("69695003", "Stomach"), False),
+    ({"gallbladder"}, _CAT_ORGAN, ("28231008", "Gallbladder"), False),
+    ({"adrenal"}, _CAT_ORGAN, ("23451007", "Adrenal gland"), True),
+    ({"bladder"}, _CAT_ORGAN, ("89837001", "Bladder"), False),
+    ({"cartilage", "cartilages"}, _CAT_TISSUE, ("309312004", "Cartilage"), True),
+    ({"thyroid"}, _CAT_ORGAN, ("69748006", "Thyroid"), True),
+    ({"lung", "lungs", "pulmonary"}, _CAT_ORGAN, ("39607008", "Lung"), True),
+    ({"heart", "cardiac"}, _CAT_ORGAN, ("80891009", "Heart"), False),
+    ({"esophagus", "oesophagus"}, _CAT_ORGAN, ("32849002", "Esophagus"), False),
+    ({"trachea"}, _CAT_STRUCTURE, ("44567001", "Trachea"), False),
+    ({"rectum"}, _CAT_ORGAN, ("34402009", "Rectum"), False),
+    ({"colon"}, _CAT_ORGAN, ("71854001", "Colon"), False),
+    ({"largebowel"}, _CAT_ORGAN, ("14742008", "Large intestine"), False),
+    ({"duodenum"}, _CAT_ORGAN, ("38848004", "Duodenum"), False),
+    ({"smallbowel"}, _CAT_ORGAN, ("30315005", "Small intestine"), False),
+    ({"breast"}, _CAT_ORGAN, ("76752008", "Breast"), True),
+    ({"spinalcord"}, _CAT_STRUCTURE, ("2748008", "Spinal cord"), False),
+    ({"brain", "cerebrum", "cerebellum", "hippocampus", "cortex", "amygdala",
+      "thalamus", "caudate", "putamen", "pallidum", "brainstem"},
+     _CAT_ORGAN, ("12738006", "Brain"), True),
+    ({"skull", "cranium"}, _CAT_STRUCTURE, ("89546000", "Skull"), False),
+    ({"sacrum"}, _CAT_STRUCTURE, ("54735007", "Sacrum"), False),
+    ({"spine"}, _CAT_STRUCTURE, ("421060004", "Spine"), False),
+    ({"vertebra", "vertebrae"}, _CAT_STRUCTURE, ("51282000", "Vertebra"), False),
+    ({"rib", "ribs"}, _CAT_STRUCTURE, ("113197003", "Rib"), True),
+    ({"sternum"}, _CAT_STRUCTURE, ("56873002", "Sternum"), False),
+    ({"femur"}, _CAT_STRUCTURE, ("71341001", "Femur"), True),
+    ({"pelvis"}, _CAT_STRUCTURE, ("816092008", "Pelvis"), True),
+    ({"hip", "iliac"}, _CAT_STRUCTURE, ("29836001", "Hip"), True),
+    ({"humerus"}, _CAT_STRUCTURE, ("85050009", "Humerus"), True),
+    ({"scapula"}, _CAT_STRUCTURE, ("79601000", "Scapula"), True),
+    ({"clavicle"}, _CAT_STRUCTURE, ("51299004", "Clavicle"), True),
+    ({"muscle", "muscles", "gluteus", "iliopsoas", "autochthon", "psoas", "pectoralis"},
+     _CAT_TISSUE, ("71616004", "Muscle"), True),
+    ({"fat", "adipose", "sat", "vat"}, _CAT_TISSUE, ("55603005", "Fat"), True),
+    ({"bone", "bones", "skeleton", "costal"}, _CAT_TISSUE, ("272673000", "Bone"), True),
+)
+
+
 class EmptyMaskError(ValueError):
     """Raised when a segmentation mask has no foreground voxels to export."""
 
@@ -91,7 +158,7 @@ class _SourceStack:
     row_steps_lps: NDArray[np.float64]
     col_steps_lps: NDArray[np.float64]
     slice_step_lps: NDArray[np.float64] | None
-    slice_thickness_mm: float
+    slice_spacing_mm: float
     frame_order: NDArray[np.intp]
     series_number: int
 
@@ -164,34 +231,12 @@ def _classify_label(name: str | None) -> _LabelSemantics:
         return (_CAT_ABNORMAL, ("373945007", "Pericardial effusion"), None)
     if "pleural" in words and "effusion" in words:
         return (_CAT_ABNORMAL, ("60046008", "Pleural effusion"), laterality)
-    if words & {
-        "hemorrhage", "haemorrhage", "hematoma", "haematoma", "bleed", "bleeding",
-        "ich", "ivh", "sdh", "edh", "sah",
-    }:
-        return (_CAT_ABNORMAL, ("50960005", "Hemorrhage"), laterality)
-    if words & {"edema", "oedema"}:
-        return (_CAT_ABNORMAL, ("79654002", "Edema"), laterality)
-    if words & {"cyst", "cysts"}:
-        return (_CAT_ABNORMAL, ("367643001", "Cyst"), laterality)
-    if words & {"nodule", "nodules"}:
-        return (_CAT_ABNORMAL, ("27925004", "Nodule"), laterality)
-    if words & {
-        "tumor", "tumour", "tumors", "tumours", "cancer", "carcinoma", "adenocarcinoma",
-        "adenocarcinomas", "hcc", "pdac", "gbm", "glioma", "metastasis", "metastases",
-        "sarcoma", "melanoma", "lymphoma",
-    }:
-        return (_CAT_ABNORMAL, ("108369006", "Tumor"), laterality)
-    if words & {"neoplasm", "neoplasms"}:
-        return (_CAT_ABNORMAL, ("108369006", "Neoplasm"), laterality)
-    if words & {"mass", "masses"}:
-        return (_CAT_ABNORMAL, ("4147007", "Mass"), laterality)
-    if words & {"lesion", "lesions"}:
-        return (_CAT_ABNORMAL, ("52988006", "Lesion"), laterality)
-    if words & {
-        "abnormality", "abnormalities", "infiltrate", "infiltrates",
-        "consolidation", "consolidations",
-    }:
-        return (_CAT_ABNORMAL, ("49755003", "Morphologically Abnormal Structure"), laterality)
+    for aliases, code in _PATHOLOGY:
+        if not words.isdisjoint(aliases):
+            return _CAT_ABNORMAL, code, laterality
+
+    if "implant" in words or {"prostate", "uterus"} <= words:
+        return _CAT_STRUCTURE, _CAT_STRUCTURE, laterality
 
     # Compound labels joined with "and" (e.g. portal_vein_and_splenic_vein) fall back
     # to a broader valid parent concept rather than dropping one of the combined structures.
@@ -245,98 +290,24 @@ def _classify_label(name: str | None) -> _LabelSemantics:
         return (_CAT_STRUCTURE, ("48345005", "Superior vena cava"), None)
     if "pulmonary" in words and words & {"artery", "arteries"}:
         return (_CAT_STRUCTURE, ("81040000", "Pulmonary artery"), laterality)
-    if words & {"vein", "veins", "azygos", "vena"}:
-        return (_CAT_STRUCTURE, ("29092000", "Vein"), laterality)
-    if words & {
-        "artery", "arteries", "carotid", "coronary", "celiac", "subclavian", "brachiocephalic",
-    }:
-        return (_CAT_STRUCTURE, ("51114001", "Artery"), laterality)
-    if words & {"vessel", "vessels", "vascular"}:
-        return (_CAT_STRUCTURE, ("59820001", "Blood Vessel"), laterality)
-
-    # Organs and anatomical structures.
-    if words & {"liver", "hepatic", "couinaud"}:
-        return (_CAT_ORGAN, ("10200004", "Liver"), laterality)
-    if words & {"spleen", "splenic"}:
-        return (_CAT_ORGAN, ("78961009", "Spleen"), None)
-    if words & {"kidney", "kidneys", "renal"}:
-        return (_CAT_ORGAN, ("64033007", "Kidney"), laterality)
-    if words & {"prostate", "prostatic", "pz", "tz"}:
-        return (_CAT_ORGAN, ("41216001", "Prostate"), None)
-    if words & {"pancreas", "pancreatic"}:
-        return (_CAT_ORGAN, ("15776009", "Pancreas"), None)
-    if words & {"stomach", "gastric"}:
-        return (_CAT_ORGAN, ("69695003", "Stomach"), None)
-    if "gallbladder" in words:
-        return (_CAT_ORGAN, ("28231008", "Gallbladder"), None)
-    if "adrenal" in words:
-        return (_CAT_ORGAN, ("23451007", "Adrenal gland"), laterality)
-    if "bladder" in words:
-        return (_CAT_ORGAN, ("89837001", "Bladder"), None)
-    if "thyroid" in words:
-        return (_CAT_ORGAN, ("69748006", "Thyroid"), laterality)
-    if words & {"lung", "lungs", "pulmonary"}:
-        return (_CAT_ORGAN, ("39607008", "Lung"), laterality)
-    if words & {"heart", "cardiac"}:
-        return (_CAT_ORGAN, ("80891009", "Heart"), None)
-    if words & {"esophagus", "oesophagus"}:
-        return (_CAT_ORGAN, ("32849002", "Esophagus"), None)
-    if "trachea" in words:
-        return (_CAT_STRUCTURE, ("44567001", "Trachea"), None)
-    if "rectum" in words:
-        return (_CAT_ORGAN, ("34402009", "Rectum"), None)
-    if "colon" in words:
-        return (_CAT_ORGAN, ("71854001", "Colon"), None)
-    if "large" in words and words & {"bowel", "intestine"}:
-        return (_CAT_ORGAN, ("14742008", "Large intestine"), None)
-    if "duodenum" in words:
-        return (_CAT_ORGAN, ("38848004", "Duodenum"), None)
-    if "small" in words and words & {"bowel", "intestine"}:
-        return (_CAT_ORGAN, ("30315005", "Small intestine"), None)
-    if "breast" in words:
-        return (_CAT_ORGAN, ("76752008", "Breast"), laterality)
-    if "spinal" in words and "cord" in words:
-        return (_CAT_STRUCTURE, ("2748008", "Spinal cord"), None)
-    if words & {
-        "brain", "cerebrum", "cerebellum", "hippocampus", "cortex", "amygdala",
-        "thalamus", "caudate", "putamen", "pallidum", "brainstem",
-    }:
-        return (_CAT_ORGAN, ("12738006", "Brain"), laterality)
-    if words & {"skull", "cranium"}:
-        return (_CAT_STRUCTURE, ("89546000", "Skull"), None)
-    if "sacrum" in words:
-        return (_CAT_STRUCTURE, ("54735007", "Sacrum"), None)
-    if "spine" in words or ({"vertebral", "column"} <= words):
-        return (_CAT_STRUCTURE, ("421060004", "Spine"), None)
-    if words & {"vertebra", "vertebrae"} or any(_VERTEBRA_RE.fullmatch(token) for token in tokens):
-        return (_CAT_STRUCTURE, ("51282000", "Vertebra"), None)
-    if words & {"rib", "ribs"}:
-        return (_CAT_STRUCTURE, ("113197003", "Rib"), laterality)
-    if "sternum" in words:
-        return (_CAT_STRUCTURE, ("56873002", "Sternum"), None)
-    if "femur" in words:
-        return (_CAT_STRUCTURE, ("71341001", "Femur"), laterality)
-    if "pelvis" in words:
-        return (_CAT_STRUCTURE, ("816092008", "Pelvis"), laterality)
-    if words & {"hip", "iliac"}:
-        return (_CAT_STRUCTURE, ("29836001", "Hip"), laterality)
-    if "humerus" in words:
-        return (_CAT_STRUCTURE, ("85050009", "Humerus"), laterality)
-    if "scapula" in words:
-        return (_CAT_STRUCTURE, ("79601000", "Scapula"), laterality)
-    if "clavicle" in words:
-        return (_CAT_STRUCTURE, ("51299004", "Clavicle"), laterality)
-    if words & {
-        "muscle", "muscles", "gluteus", "iliopsoas", "autochthon", "psoas", "pectoralis",
-    }:
-        return (_CAT_TISSUE, ("71616004", "Muscle"), laterality)
-    if words & {"fat", "adipose", "sat", "vat"}:
-        return (_CAT_TISSUE, ("55603005", "Fat"), laterality)
-    if words & {"cartilage", "cartilages"}:
-        return (_CAT_TISSUE, ("309312004", "Cartilage"), laterality)
-    if words & {"bone", "bones", "skeleton", "costal"}:
-        return (_CAT_TISSUE, ("272673000", "Bone"), laterality)
-    return (_CAT_STRUCTURE, _CAT_STRUCTURE, laterality)
+    if {"sterno", "thyroid"} <= words:
+        words.remove("thyroid")
+        words.add("muscle")
+    if {"spinal", "cord"} <= words:
+        words.add("spinalcord")
+    if {"vertebral", "column"} <= words:
+        words.add("spine")
+    if any(_VERTEBRA_RE.fullmatch(token) for token in tokens):
+        words.add("vertebra")
+    if words & {"bowel", "intestine"}:
+        if "large" in words:
+            words.add("largebowel")
+        if "small" in words:
+            words.add("smallbowel")
+    for aliases, category, code, paired in _ANATOMY:
+        if not words.isdisjoint(aliases):
+            return category, code, laterality if paired else None
+    return _CAT_STRUCTURE, _CAT_STRUCTURE, laterality
 
 
 def _uid_tag(dataset: Dataset, key: str) -> str:
@@ -386,11 +357,6 @@ def _float_vector(dataset: Dataset, key: str, size: int) -> NDArray[np.float64]:
     if values.shape != (size,) or not np.isfinite(values).all():
         raise ValueError(f"Source DICOM has invalid {key}")
     return values
-
-
-def _sequence_first(dataset: Dataset, key: str) -> Dataset | None:
-    items = cast("Sequence[Dataset]", dataset.get(key, ()))
-    return items[0] if items else None
 
 
 def _check_spacing(spacing: NDArray[np.float64]) -> None:
@@ -502,7 +468,7 @@ def _check_enhanced_single_volume(per_frame: Sequence[Dataset]) -> None:
         "NominalCardiacTriggerDelayTime": set(),
     }
     for group in per_frame:
-        content = _sequence_first(group, "FrameContentSequence")
+        content = outputs.dicom_sequence_item(group, "FrameContentSequence")
         if content is not None:
             for key in ("TemporalPositionIndex", "StackID", "InConcatenationNumber"):
                 raw = content.get(key)
@@ -513,7 +479,7 @@ def _check_enhanced_single_volume(per_frame: Sequence[Dataset]) -> None:
             ("MRDiffusionSequence", "DiffusionBValue"),
             ("CardiacSynchronizationSequence", "NominalCardiacTriggerDelayTime"),
         ):
-            item = _sequence_first(group, seq_key)
+            item = outputs.dicom_sequence_item(group, seq_key)
             if item is not None:
                 raw = item.get(tag_key)
                 if raw is not None and str(raw).strip():
@@ -579,7 +545,7 @@ def _load_source_stack(folder: Path, series_uid: str | None) -> _SourceStack:
     orientations: list[NDArray[np.float64]] = []
     thickness_items: list[Dataset] = []
     if is_enhanced:
-        shared = _sequence_first(first, "SharedFunctionalGroupsSequence")
+        shared = outputs.dicom_sequence_item(first, "SharedFunctionalGroupsSequence")
         per_frame = cast("Sequence[Dataset]", first.get("PerFrameFunctionalGroupsSequence", ()))
         if len(per_frame) != num_slices:
             raise ValueError(
@@ -587,25 +553,23 @@ def _load_source_stack(folder: Path, series_uid: str | None) -> _SourceStack:
             )
         if num_slices > 1:
             _check_enhanced_single_volume(per_frame)
-        shared_pm = _sequence_first(shared, "PixelMeasuresSequence") if shared is not None else None
-        shared_po = (
-            _sequence_first(shared, "PlaneOrientationSequence") if shared is not None else None
-        )
+        shared_pm = outputs.dicom_sequence_item(shared, "PixelMeasuresSequence")
+        shared_po = outputs.dicom_sequence_item(shared, "PlaneOrientationSequence")
         if shared_pm is not None:
             thickness_items.append(shared_pm)
         for group in per_frame:
-            pp = _sequence_first(group, "PlanePositionSequence")
+            pp = outputs.dicom_sequence_item(group, "PlanePositionSequence")
             if pp is None:
                 raise ValueError("Enhanced DICOM frame is missing PlanePositionSequence")
             positions.append(_float_vector(pp, "ImagePositionPatient", 3))
-            pm = _sequence_first(group, "PixelMeasuresSequence") or shared_pm
+            pm = outputs.dicom_sequence_item(group, "PixelMeasuresSequence") or shared_pm
             if pm is None:
                 raise ValueError("Enhanced DICOM is missing PixelMeasuresSequence")
             if pm is not shared_pm:
                 thickness_items.append(pm)
             spacings.append(_float_vector(pm, "PixelSpacing", 2))
             _check_spacing(spacings[-1])
-            po = _sequence_first(group, "PlaneOrientationSequence") or shared_po
+            po = outputs.dicom_sequence_item(group, "PlaneOrientationSequence") or shared_po
             if po is None:
                 raise ValueError("Enhanced DICOM is missing PlaneOrientationSequence")
             orientations.append(_float_vector(po, "ImageOrientationPatient", 6))
@@ -656,6 +620,9 @@ def _load_source_stack(folder: Path, series_uid: str | None) -> _SourceStack:
         datasets = [datasets[int(index)] for index in order]
         thickness_items = list(datasets)
         order = np.arange(num_slices, dtype=np.intp)
+    if num_slices == 1:
+        distance = outputs.single_slice_mm(thickness_items[0])
+    thickness = _resolve_thickness(thickness_items, fallback_spacing_mm=distance)
     return _SourceStack(
         datasets=datasets,
         study_uid=study_uid,
@@ -669,7 +636,7 @@ def _load_source_stack(folder: Path, series_uid: str | None) -> _SourceStack:
         row_steps_lps=orientation[:, 3:] * spacing[:, :1],
         col_steps_lps=orientation[:, :3] * spacing[:, 1:],
         slice_step_lps=step,
-        slice_thickness_mm=_resolve_thickness(thickness_items, fallback_spacing_mm=distance),
+        slice_spacing_mm=distance if distance is not None else thickness,
         frame_order=order,
         series_number=_series_number(first),
     )
@@ -839,7 +806,7 @@ def _dicom_voxel_ml(stack: _SourceStack) -> float:
     else:
         row_mm = float(np.linalg.norm(stack.row_steps_lps[0]))
         col_mm = float(np.linalg.norm(stack.col_steps_lps[0]))
-        voxel_mm3 = row_mm * col_mm * stack.slice_thickness_mm
+        voxel_mm3 = row_mm * col_mm * stack.slice_spacing_mm
     voxel_ml = voxel_mm3 / 1000.0
     if not math.isfinite(voxel_ml) or voxel_ml <= 0:
         raise ValueError("Invalid source DICOM voxel volume")
@@ -897,10 +864,8 @@ def _check_packed_seg_budget(
         else:
             present = np.unique(plane)
             total_frames += int(np.count_nonzero(present))
-    outputs.check_output_bytes(
-        f"Exported DICOM SEG bit-packed pixel data across {total_frames} frames",
-        total_frames * frame_bytes,
-    )
+    check_budget("DICOM SEG", total_frames * frame_bytes,
+                 what=f"bit-packed pixel data across {total_frames} frames")
     return total_frames
 
 
@@ -934,36 +899,27 @@ def _clone_dataset_elements(ds: Dataset) -> Dataset:
 
 def _canonicalize_source_datasets(stack: _SourceStack) -> list[FileDataset]:
     """Return shallow-copied datasets with shared/consistent spatial metadata for highdicom."""
-    import numpy as np
     from pydicom.dataset import Dataset
     from pydicom.valuerep import format_number_as_ds
 
-    spacing_between = (
-        float(np.linalg.norm(stack.slice_step_lps))
-        if stack.slice_step_lps is not None
-        else stack.slice_thickness_mm
-    )
-    spacing_ds = format_number_as_ds(spacing_between)
-    thickness_ds = format_number_as_ds(stack.slice_thickness_mm)
+    spacing_ds = format_number_as_ds(stack.slice_spacing_mm)
     first = stack.datasets[0]
     if stack.is_enhanced:
         src = cast("FileDataset", _clone_dataset_elements(first))
         per_frame = list(cast("Sequence[Dataset]", src.get("PerFrameFunctionalGroupsSequence", ())))
-        shared = _sequence_first(src, "SharedFunctionalGroupsSequence")
+        shared = outputs.dicom_sequence_item(src, "SharedFunctionalGroupsSequence")
         shared_item = _clone_dataset_elements(shared) if shared is not None else Dataset()
 
-        po = _sequence_first(shared_item, "PlaneOrientationSequence")
+        po = outputs.dicom_sequence_item(shared_item, "PlaneOrientationSequence")
         if po is None and per_frame:
-            po = _sequence_first(per_frame[0], "PlaneOrientationSequence")
+            po = outputs.dicom_sequence_item(per_frame[0], "PlaneOrientationSequence")
         if po is not None:
             shared_item.PlaneOrientationSequence = [_clone_dataset_elements(po)]
 
-        pm = _sequence_first(shared_item, "PixelMeasuresSequence")
+        pm = outputs.dicom_sequence_item(shared_item, "PixelMeasuresSequence")
         if pm is None and per_frame:
-            pm = _sequence_first(per_frame[0], "PixelMeasuresSequence")
+            pm = outputs.dicom_sequence_item(per_frame[0], "PixelMeasuresSequence")
         pm_item = _clone_dataset_elements(pm) if pm is not None else Dataset()
-        if _positive_float_tag(pm_item, "SliceThickness") is None:
-            pm_item.SliceThickness = thickness_ds
         if (
             stack.slice_step_lps is not None
             or _positive_float_tag(pm_item, "SpacingBetweenSlices") is None
@@ -991,8 +947,6 @@ def _canonicalize_source_datasets(stack: _SourceStack) -> list[FileDataset]:
         ds_copy = cast("FileDataset", _clone_dataset_elements(ds))
         ds_copy.ImageOrientationPatient = ref_iop
         ds_copy.PixelSpacing = ref_ps
-        if _positive_float_tag(ds_copy, "SliceThickness") is None:
-            ds_copy.SliceThickness = thickness_ds
         if (
             stack.slice_step_lps is not None
             or _positive_float_tag(ds_copy, "SpacingBetweenSlices") is None
@@ -1179,13 +1133,15 @@ def export_dicom_seg(
         content_description=resolved_description,
         omit_empty_frames=True,
     )
+    # Segment labels can use characters outside the source patient's character set.
+    segmentation.SpecificCharacterSet = "ISO_IR 192"
     segmentation.SeriesDescription = resolved_description
 
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".medmlx-seg-", dir=target.parent) as staging:
         temporary = Path(staging) / target.name
         segmentation.save_as(temporary, enforce_file_format=True)
-        outputs.check_output_bytes("Exported DICOM SEG", temporary.stat().st_size)
+        check_budget("Exported DICOM SEG", temporary.stat().st_size, what="output")
         publish_new(temporary, target)
 
     return {

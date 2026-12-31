@@ -6,17 +6,20 @@ Only macOS arm64 with MLX on Metal is supported. `import_mlx()` admits the host
 and selects the Metal GPU. Unsupported hosts are rejected before importing MLX;
 unavailable Metal is an error. There are no backend extras or backend fallback.
 The existing `require_mlx_device("mlx")` API checks explicit MLX readiness.
-Python is `>=3.13,<3.15`; MLX is `>=0.32.4,<0.34`. Runtime admission rejects
+Python is `>=3.13,<3.15` and MLX is `>=0.32.5,<0.34`. Runtime admission rejects
 older or unsupported MLX versions before inference.
 
-With `MLX_ENABLE_TF32` unset, MLX on M5 lets float32 matmul and some
-convolutions use reduced-precision products. MLX reads the variable at the
-first such operation and keeps it for the process. Importing `medmlx_core` sets
-it to `0` when it is unset to avoid that reduced-product path by default; an
-explicit value, including `1`, is kept. `import_mlx()`
-checks one exact float32 product and raises `MissingDependencyError` when it was
-reduced without an explicit opt-in, which happens when the process ran MLX
-before importing `medmlx_core`.
+On macOS, importing `medmlx_core` sets `MLX_ENABLE_TF32=0` unless you already
+set it. This keeps full float32 products by default on GPUs that support TF32.
+MLX caches the environment value on first lookup. Its process-wide
+`mx.config.update` and thread-local `mx.config.scoped_update` overrides take
+precedence. Precision checks read the current setting and GPU capabilities.
+`import_mlx()` raises `MissingDependencyError` if TF32 is active without an
+environment opt-in.
+
+`prepare_runtime("tf32")` and `require_runtime("tf32")` request TF32 through
+the environment and verify that MLX can use it. If setup fails, they restore
+the previous environment value. A request leaves existing MLX overrides intact.
 
 ## Public API and references
 
@@ -107,7 +110,7 @@ They cover layout preparation, helper arithmetic, padding/cropping, and layer gr
 Sliding-window references use HCC-TACE CT and are recorded outside Git under
 `work/real-reference/core/` at the unified repository root. Their outputs include
 window logits, coordinates, importance maps, and argmax labels.
-Each archive has `schema_version=2`, upstream versions/revisions, seed, reference
+Each archive has upstream versions and revisions, seed, reference
 device, NumPy version, Torch build and recording platform. Generators use Torch
 CPU and NumPy, import neither MedMLX nor MLX, and are never imported by the
 numerical tests.
@@ -227,13 +230,10 @@ with VolumeWorkspace("/path/to/scratch") as workspace:
 The explicit blend buffer scales as `(classes + 1) * roi[0] * padded_plane_size`,
 independent of scan depth. The mapped logits still occupy disk space for the
 whole volume; OS page caching is not a process-memory cap. Files are cleaned up
-on normal exit and exceptions. Channel-block activation and per-class restoration
-helpers let providers avoid rebuilding full multi-class arrays during export.
-Softmax must precede interpolated probability restoration; argmax preserves the
-first class on ties. The caller supplies its existing spatial transforms.
+on normal exit and exceptions.
 
 `tests/test_volume_workspace.py` checks exact host blending, ring wrapping,
-mixed input/predictor dtypes, crop handling, restoration order and cleanup.
+mixed input/predictor dtypes, crop handling and cleanup.
 `tests/test_sliding_window.py` compares integrated streaming/dense inference with
 MONAI on Metal. The latter requires a working GPU; host tests alone do not qualify
 network execution or establish a throughput improvement.

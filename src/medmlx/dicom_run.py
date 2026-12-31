@@ -880,16 +880,6 @@ def _validate_time_points(
     return rows, modes[0]
 
 
-def validate_case_acquisitions(
-    model_id: str, case: Mapping[str, JsonValue], preparation: Mapping[str, JsonValue],
-    *, series_uid: SeriesUid,
-) -> None:
-    """Reject a known acquisition mismatch before loading a batch or reusing a receipt."""
-    selected = _select_dicom_slots(case, Path.cwd(), series_uid)
-    if selected:
-        _validate_acquisitions(model_id, case, preparation, selected)
-
-
 def run_with_dicom(
     runner: Callable[..., object],
     arguments: Mapping[str, JsonValue],
@@ -906,7 +896,7 @@ def run_with_dicom(
     if (spec := _dicom_provider(model_id, arguments, preparation)) is not None:
         check_suv_files(spec, _model_settings(model_id, arguments, preparation), root)
     if not selected:
-        return run_provider(model_id, runner, arguments)
+        return run_provider(runner, arguments)
 
     total_image_inputs = sum(1 for _ in _image_inputs(arguments))
     call_arguments = dict(arguments)
@@ -935,7 +925,7 @@ def run_with_dicom(
 
         token = _ACTIVE_DICOM_SOURCES.set(source_map)
         try:
-            raw_result = run_provider(model_id, runner, call_arguments)
+            raw_result = run_provider(runner, call_arguments)
         finally:
             _ACTIVE_DICOM_SOURCES.reset(token)
 
@@ -1007,7 +997,7 @@ def _inspect_inputs(
             uid, files, info, ordered = outputs.select_dicom_series(slot.folder, slot_uid)
             if spec and spec.input_requirements:
                 row = inspect_series(
-                    info, files, ordered.index(uid) + 1, patient_ids=patient_ids,
+                    info, files, ordered.index(uid) + 1, patient_ids=patient_ids, selected=True,
                 )
                 rows[slot] = row
                 if "grid_error" in row and len(files) != 1:

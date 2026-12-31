@@ -344,6 +344,23 @@ def test_meter_translation_on_active_and_unused_grids(tmp_path: Path, active: bo
         np.testing.assert_array_equal(volume.affine, np.diag([1000.0, 1000.0, 1000.0, 1.0]))
 
 
+def test_invalid_quaternion_matters_only_for_a_coded_qform(tmp_path: Path) -> None:
+    path = tmp_path / "scan.nii"
+    write_nifti(path, np.ones((2, 2, 2), dtype=np.int16), unit=1)
+    with path.open("r+b") as stream:
+        stream.seek(256)
+        stream.write(struct.pack("<3f", 1.0, 1.0, 1.0))
+    volume = read_volume(path)
+    assert volume.qform_code == 0
+    np.testing.assert_array_equal(volume.affine, np.diag([1000.0, 1000.0, 1000.0, 1.0]))
+    np.testing.assert_array_equal(volume.qform, volume.affine)
+    with path.open("r+b") as stream:
+        stream.seek(252)
+        stream.write(struct.pack("<h", 1))
+    with pytest.raises(InvalidInputError, match="invalid geometry"):
+        read_volume(path)
+
+
 def test_invertible_grid_can_have_unequal_axis_scales(tmp_path: Path) -> None:
     path = tmp_path / "thin.nii"
     affine = np.diag([1e-16, 1.0, 1.0, 1.0])

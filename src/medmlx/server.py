@@ -320,6 +320,16 @@ def build_server(
         """Show optional runtime families, installed versions and declared models."""
         return api.list_packages()
 
+    async def matching_series(
+        ctx: Context[Jobs, object], dicom_dir: str | None,
+        available_inputs: list[_AvailableImage] | None,
+    ) -> list[DicomSeries] | None:
+        if dicom_dir is None:
+            return None
+        if available_inputs is not None:
+            raise _failure("invalid_arguments", "Choose either dicom_dir or available_inputs")
+        return (await list_dicom_series(ctx, dicom_dir, recursive=True))["series"]
+
     async def list_models(
         ctx: Context[Jobs, object],
         task: str | None = None, family: str | None = None, query: str | None = None,
@@ -341,11 +351,7 @@ def build_server(
         Use output_label for a complete declared label name. Pass available_inputs or
         dicom_dir (inspected recursively by study) to match declared input requirements.
         """
-        series = None
-        if dicom_dir is not None:
-            if available_inputs is not None:
-                raise _failure("invalid_arguments", "Choose either dicom_dir or available_inputs")
-            series = (await list_dicom_series(ctx, dicom_dir, recursive=True))["series"]
+        series = await matching_series(ctx, dicom_dir, available_inputs)
         with _tool_errors():
             full = await to_thread.run_sync(lambda: api.list_models(
                 task, family, query=query, output_label=output_label, cohort=cohort,
@@ -390,11 +396,7 @@ def build_server(
 
         Pass available_inputs or dicom_dir (inspected recursively by study) to filter by scans.
         """
-        series = None
-        if dicom_dir is not None:
-            if available_inputs is not None:
-                raise _failure("invalid_arguments", "Choose either dicom_dir or available_inputs")
-            series = (await list_dicom_series(ctx, dicom_dir, recursive=True))["series"]
+        series = await matching_series(ctx, dicom_dir, available_inputs)
         with _tool_errors():
             return await to_thread.run_sync(lambda: api.recommend_models(
                 goal,
@@ -453,7 +455,7 @@ def build_server(
             with _jobs(ctx).restricted_request(arguments, stage_outputs=False) as request:
                 checked = api.check_run_arguments(
                     model_id, request.arguments, root=request.workspace_root,
-                    _inspect_dicom=False,
+                    _header_only=True,
                 )
                 return cast(
                     RunCheck, request.restore_canonical(cast(JsonValue, checked)),
@@ -718,32 +720,22 @@ def build_server(
         only. Use list_models(dicom_dir=...) to match model inputs by study.
         """
         check_paths({"input_dir": directory})
-        with _tool_errors():
+
+        def inspect() -> list[DicomSeries]:
+            jobs = _jobs(ctx)
             if recursive:
-                if restrict_paths:
-                    def _run_recursive() -> list[DicomSeries]:
-                        with _jobs(ctx).restricted_access() as restricted:
-                            return dicom_cohort.list_series(
-                                directory, root=root, restricted=restricted, supervised=True,
-                            )
-
-                    series = await to_thread.run_sync(_run_recursive)
-                else:
-                    series = await to_thread.run_sync(
-                        lambda: dicom_cohort.list_series(directory, root=root, supervised=True),
+                access = jobs.restricted_access() if restrict_paths else nullcontext(None)
+                with access as restricted:
+                    return dicom_cohort.list_series(
+                        directory, root=root, restricted=restricted, supervised=True,
                     )
-            elif restrict_paths:
-                def _run() -> list[DicomSeries]:
-                    with _jobs(ctx).restricted_request({"input_dir": directory}) as request:
-                        staged = cast(str, request.arguments["input_dir"])
-                        return output_runner.list_dicom_series(staged)
+            with output_request(jobs, {"input_dir": directory}) as request:
+                if request is None:
+                    return output_runner.list_dicom_series(directory, root=root)
+                return output_runner.list_dicom_series(cast(str, request.arguments["input_dir"]))
 
-                series = await to_thread.run_sync(_run)
-            else:
-                series = await to_thread.run_sync(
-                    lambda: output_runner.list_dicom_series(directory, root=root),
-                )
-        return {"series": series}
+        with _tool_errors():
+            return {"series": await to_thread.run_sync(inspect)}
 
     async def convert_dicom(
         ctx: Context[Jobs, object], directory: str, output_path: str,
@@ -855,8 +847,6 @@ def build_server(
                 last_sent = progress
                 await ctx.report_progress(progress=progress, total=total, message=message)
 
-            # Jobs.get can wait on the supervisor lock, which restricted staging and
-            # publication hold while copying files, so keep it off the event loop.
             deadline = anyio.current_time() + wait_seconds
             job = await to_thread.run_sync(jobs.get, job_id)
             if wait_seconds > 0:

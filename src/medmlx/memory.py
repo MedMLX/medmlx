@@ -7,9 +7,10 @@ is killed; a dead run never blocks the next one. Starting a run takes a short
 machine-wide admission lock, checks the registry, then hands the new run's lock
 to its worker. Separate MCP sessions, Python callers and the CLI share it.
 
-By default one model runs at a time per Mac. ``MEDMLX_MAX_RUNS`` raises the
-limit, and ``MEDMLX_RUN_REGISTRY`` moves the registry (default: ``.runs`` in the
-MedMLX cache). Memory never refuses a run: the larger of a model's declared
+By default one model runs at a time per Mac user account. ``MEDMLX_MAX_RUNS``
+raises the limit. ``MEDMLX_RUN_REGISTRY`` moves the registry from
+``~/.cache/medmlx/.runs`` independently of ``MEDMLX_ASSET_CACHE``.
+Memory estimates never block a run. The larger of a model's declared
 ``peak_memory_gb`` and its highest measured peak for the current package version is
 reported next to the estimated available memory (``fits``), and the caller decides.
 Measurements cover MLX allocations only, excluding NumPy and preprocessing memory.
@@ -129,7 +130,7 @@ def _write_record(path: Path, record: object) -> None:
 
 def registry() -> Path:
     """Return the machine-wide run registry folder, creating it when needed."""
-    default = Path(os.environ.get("MEDMLX_ASSET_CACHE", Path.home() / ".cache/medmlx")) / ".runs"
+    default = Path.home() / ".cache/medmlx/.runs"
     folder = Path(os.environ.get("MEDMLX_RUN_REGISTRY", default)).expanduser()
     folder.mkdir(parents=True, exist_ok=True)
     return folder

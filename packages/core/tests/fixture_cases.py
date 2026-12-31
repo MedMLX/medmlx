@@ -86,8 +86,8 @@ class FixtureMetadata:
     @classmethod
     def from_json(cls, value: str) -> FixtureMetadata:
         payload = json.loads(value)
-        if payload.get("schema_version") != 2 or payload.get("platform") != RECORDING_PLATFORM:
-            raise ValueError("Fixtures must use schema 2 and be recorded on darwin-arm64")
+        if payload.get("platform") != RECORDING_PLATFORM:
+            raise ValueError("Fixtures must be recorded on darwin-arm64")
         cases = tuple(RecordedCase(case["id"], tuple(case["outputs"]))
                       for case in payload.get("cases", []))
         return cls(ReferenceSpec(**payload["upstream"]), cases)

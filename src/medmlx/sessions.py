@@ -36,15 +36,12 @@ class ModelSession:
         on_close: Callable[[], None] | None = None,
     ) -> None:
         self._jobs = jobs
-        self._job_id = job_id
         self._channel = channel
         self._lock = Lock()
         self._default_method = default_method
         # The worker reports the methods its loaded model defines, the default included.
         self._allowed_methods = frozenset(methods)
-        self._idle_timeout = idle_timeout_seconds
         self._idle_timer: Timer | None = None
-        self._in_flight = False
         self._owns_jobs = owns_jobs
         self._on_close = on_close
         self._notified = False
@@ -71,9 +68,9 @@ class ModelSession:
 
     def _arm_idle_timer(self) -> None:
         self._cancel_idle_timer()
-        if self._idle_timeout is None or self._channel.closed or self._in_flight:
+        if self.idle_timeout_seconds is None or self._channel.closed:
             return
-        timer = Timer(self._idle_timeout, lambda: self._on_idle_timeout(timer))
+        timer = Timer(self.idle_timeout_seconds, lambda: self._on_idle_timeout(timer))
         timer.daemon = True
         self._idle_timer = timer
         timer.start()
@@ -88,7 +85,7 @@ class ModelSession:
         with self._lock:
             # A canceled callback may already be waiting for step() to release
             # the lock. Only the timer for the current idle period may unload.
-            if timer is not self._idle_timer or self._in_flight or self._channel.closed:
+            if timer is not self._idle_timer or self._channel.closed:
                 return
             self._idle_timer = None
             self.closed_reason = "idle timeout"
@@ -96,7 +93,7 @@ class ModelSession:
             # As in close(), a teardown failure leaves the session marked open and
             # reaches threading.excepthook from this timer thread.
             try:
-                self._jobs.get(self._job_id, wait_seconds=None)
+                self._jobs.get(self.job_id, wait_seconds=None)
             finally:
                 if self._owns_jobs:
                     self._jobs.close()
@@ -119,14 +116,13 @@ class ModelSession:
                 suffix = f" ({self.closed_reason})" if self.closed_reason else ""
                 raise RuntimeError(f"Model session is closed{suffix}")
             self._cancel_idle_timer()
-            self._in_flight = True
             try:
                 self._channel.send_bytes(packet)
                 entry = json.loads(self._channel.recv_bytes())
             except (EOFError, ConnectionError) as error:
                 self._channel.close()
                 try:
-                    job = self._jobs.get(self._job_id, wait_seconds=None)
+                    job = self._jobs.get(self.job_id, wait_seconds=None)
                     raise ModelRunError(job.to_payload()) from error
                 finally:
                     if self._owns_jobs:
@@ -139,12 +135,11 @@ class ModelSession:
                 if self._owns_jobs:
                     self._jobs.close()
                 else:
-                    self._jobs.cancel(self._job_id)
+                    self._jobs.cancel(self.job_id)
                 self._closed = True
                 self._notify_closed()
                 raise
             finally:
-                self._in_flight = False
                 if not self._channel.closed:
                     self._arm_idle_timer()
             return CaseResult.from_entry(entry, self._jobs.root, model_id=self.model_id or None)
@@ -162,7 +157,7 @@ class ModelSession:
                 return
             self._channel.close()
             try:
-                job = self._jobs.get(self._job_id, wait_seconds=None)
+                job = self._jobs.get(self.job_id, wait_seconds=None)
                 if job.state != "completed":
                     raise ModelRunError(job.to_payload())
             finally:
@@ -173,7 +168,7 @@ class ModelSession:
 
     def cancel(self) -> None:
         """Stop an active submission from another thread and release the worker."""
-        self._jobs.cancel(self._job_id)
+        self._jobs.cancel(self.job_id)
         with self._lock:
             self._cancel_idle_timer()
             if not self._channel.closed:

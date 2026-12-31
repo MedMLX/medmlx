@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, cast
@@ -11,8 +10,9 @@ import numpy as np
 from medmlx_core.declarations import ImageInput
 
 from medmlx.grids import SliceStack
+from medmlx.outputs import refuse_inverted, single_slice_mm
 from medmlx.payloads import DicomHeader, DicomSeries, ImageGrid
-from medmlx.pet import FDG_CODES, require_suv_pixels, stored_units, suv_scale
+from medmlx.pet import FDG_CODES, is_fdg_name, require_suv_pixels, stored_units, suv_scale
 
 if TYPE_CHECKING:
     from pydicom.dataset import Dataset
@@ -23,11 +23,11 @@ _TAGS = [
     "ContrastBolusAgentPhase", "ContrastBolusUsageSequence", "RescaleType",
     "MultienergyCTAcquisition", "Units", "SUVType", "RadiopharmaceuticalInformationSequence",
     "Rows", "Columns", "PixelSpacing", "ImagePositionPatient", "ImageOrientationPatient",
-    "FrameOfReferenceUID",
+    "FrameOfReferenceUID", "PhotometricInterpretation",
 ]
 _GRID_TAGS = [
     "NumberOfFrames", "Rows", "Columns", "PixelSpacing", "ImagePositionPatient",
-    "ImageOrientationPatient", "FrameOfReferenceUID", "SpacingBetweenSlices",
+    "ImageOrientationPatient", "FrameOfReferenceUID", "SpacingBetweenSlices", "SliceThickness",
 ]
 _PHASES = {
     "arterial": r"\barterial\b",
@@ -54,6 +54,10 @@ _EXCLUDED_IMAGE_TYPES = frozenset({
 })
 
 
+class _UnclearDescription(ValueError):
+    """An optional sequence or contrast fact cannot be inferred from the series name."""
+
+
 def _text(header: Dataset, key: str) -> str:
     return str(header.get(key, "") or "").strip().upper()
 
@@ -64,6 +68,8 @@ def _items(header: Dataset, key: str) -> Sequence[Dataset]:
 
 def _contrast(header: Dataset, text: str, image: ImageInput) -> None:
     phases = {name for name, pattern in _PHASES.items() if re.search(pattern, text)}
+    if len(phases) > 1:
+        raise _UnclearDescription("Multiple contrast phases")
     pre = bool(re.search(
         rf"\b(?:non ?contrast|unenhanced|(?:without|no|wo) (?:iv )?contrast|"
         rf"precontrast|pre(?! {_NON_CONTRAST_TIMING}\b)|ncct|t1pre)\b",
@@ -120,7 +126,9 @@ def _mr(header: Dataset, text: str, types: tuple[str, ...], image: ImageInput) -
     elif sequences == {"diffusion", "adc"}:
         sequences = {"adc"}
     if len(sequences) > 1:
-        raise ValueError("Multiple MRI sequences")
+        if acquisition or "ADC" in types[2:]:
+            raise ValueError("Multiple MRI sequences")
+        raise _UnclearDescription("Multiple MRI sequences")
     if sequences:
         sequence = sequences.pop()
         if sequence == "t1" and image.get("contrast") == "enhanced":
@@ -141,7 +149,7 @@ def _pet(header: Dataset, image: ImageInput) -> None:
     agent = agents[0]
     codes = _items(agent, "RadiopharmaceuticalCodeSequence")
     name = _text(agent, "Radiopharmaceutical")
-    fdg = bool(re.fullmatch(r"(?:F[ -]?18|18F)?[ -]?(?:FDG|FLUORODEOXYGLUCOSE)(?: F18)?", name))
+    fdg = is_fdg_name(name)
     if codes:
         if len(codes) != 1:
             raise ValueError("Multiple PET tracer codes")
@@ -154,7 +162,7 @@ def _pet(header: Dataset, image: ImageInput) -> None:
         image["tracer"] = "FDG"
 
 
-def _image(header: Dataset) -> ImageInput:
+def _image(header: Dataset, review: list[str] | None) -> ImageInput:
     from pydicom.uid import CTImageStorage, MRImageStorage, PositronEmissionTomographyImageStorage
 
     modality = _text(header, "Modality")
@@ -164,6 +172,7 @@ def _image(header: Dataset) -> ImageInput:
     if (modality not in classes or _text(header, "SOPClassUID") != classes[modality]
             or _text(header, "NumberOfFrames") not in {"", "1"}):
         raise ValueError("Automatic matching supports classic single-frame CT, MR and PT images")
+    refuse_inverted(header)
     types = _image_types(header)
     raw = _text(header, "SeriesDescription").lower()
     cleaned_raw = re.sub(r"(?<![a-z0-9])c[\s_-]+spine(?![a-z0-9])", "cervical spine", raw)
@@ -171,6 +180,9 @@ def _image(header: Dataset) -> ImageInput:
     cleaned_text = re.sub(r"\bw\s*/(?=\s|[a-z0-9]|$)", " with ", cleaned_text)
     text = re.sub(r"[^a-z0-9]+", " ", cleaned_text).strip()
     text = re.sub(r"\bnon enhanced\b", "unenhanced", text)
+    # Siemens uses t1_mpr for original MPRAGE acquisitions. An explicit MPR type still wins.
+    if modality == "MR" and types[:2] == ("ORIGINAL", "PRIMARY"):
+        text = re.sub(r"\bt1 mpr\b", "t1", text)
     excluded = r"\b(?:locali[sz]er|scout|topogram|survey|mip|mpr|subtraction)\b"
     if any(token in _EXCLUDED_IMAGE_TYPES for token in types) or re.search(excluded, text):
         raise ValueError("Localizer or derived image")
@@ -192,16 +204,23 @@ def _image(header: Dataset) -> ImageInput:
         r"\b(?:with|w) (?:iv )?(?:and )?(?:without|wo)\b|"
         r"\b(?:without|wo) (?:iv )?(?:and )?(?:with|w)\b|\bww ?o\b|\bmulti ?phase\b"
     )
-    if re.search(mixed, text):
-        raise ValueError("Mixed contrast description")
-    if re.search(r"\bt1\s*-\s*c\b|(?:^|[\s,(/])-\s*c\b|\b(?:t1\s*)?c\s*-(?:\s|$)", cleaned_raw):
-        raise ValueError("Ambiguous contrast description")
-    _contrast(header, text, image)
-    if modality == "MR":
-        if re.search(r"\bt2\s*\*|\bt2star\b", raw):
-            raise ValueError("T2* requires separate review")
-        _mr(header, text, types, image)
-    else:
+    try:
+        if re.search(mixed, text):
+            raise _UnclearDescription("Mixed contrast description")
+        if re.search(r"\bt1\s*-\s*c\b|(?:^|[\s,(/])-\s*c\b|\b(?:t1\s*)?c\s*-(?:\s|$)", cleaned_raw):
+            raise _UnclearDescription("Ambiguous contrast description")
+        _contrast(header, text, image)
+        if modality == "MR":
+            if re.search(r"\bt2\s*\*|\bt2star\b", raw):
+                raise _UnclearDescription("T2* requires separate review")
+            _mr(header, text, types, image)
+    except _UnclearDescription as error:
+        # Explicit selections can still satisfy requirements independent of the missing fact.
+        if review is None:
+            raise
+        if str(error) not in review:
+            review.append(str(error))
+    if modality == "CT":
         units = _text(header, "RescaleType")
         # PS3.3 C.8.2 specifies HU for original non-localizer, single-energy CT.
         if _text(header, "MultienergyCTAcquisition") not in {"", "NO"}:
@@ -220,6 +239,7 @@ def require_same_patient(patient_ids: set[str]) -> None:
 
 def inspect_series(
     info: DicomHeader, files: tuple[str, ...], ordinal: int, *, patient_ids: set[str] | None = None,
+    selected: bool = False,
 ) -> DicomSeries:
     """Compare acquisition facts across instances without returning patient tags."""
     from pydicom.errors import InvalidDicomError
@@ -253,7 +273,7 @@ def inspect_series(
             return row
         row["study_uid"] = study
         try:
-            image = _image(header)
+            image = _image(header, row["review"] if selected else None)
         except ValueError as error:
             row["review"].append(str(error))
             return row
@@ -311,8 +331,8 @@ def series_grid(files: Sequence[str]) -> ImageGrid | None:
 
     Reads only plane geometry, so series that discovery leaves for review are
     checked too. One instance gives a one-slice grid whose third axis is the
-    plane normal scaled by SpacingBetweenSlices, or by 1 mm without it, as
-    SimpleITK writes it. Returns None for multi-frame instances and for one
+    plane normal scaled by SpacingBetweenSlices, then SliceThickness, then
+    1 mm if both are absent. Returns None for multi-frame instances and for one
     instance without usable plane geometry; conversion reads those from other
     tags or defaults, so this pass cannot predict their grid.
 
@@ -340,15 +360,9 @@ def series_grid(files: Sequence[str]) -> ImageGrid | None:
             raise ValueError(str(error)) from error
     if len(files) != 1 or header is None:
         return stack.grid()
-    raw = header.get("SpacingBetweenSlices")
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        spacing = 1.0
-    else:
-        try:
-            spacing = float(raw)
-        except (TypeError, ValueError):
-            return None
-    if not math.isfinite(spacing) or spacing <= 0:
+    try:
+        spacing = single_slice_mm(header) or 1.0
+    except ValueError:
         return None
     normal = np.cross(stack.axes[:3, 0], stack.axes[:3, 1])
     stack.axes[:3, 2] = normal / np.linalg.norm(normal) * spacing

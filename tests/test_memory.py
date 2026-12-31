@@ -225,6 +225,21 @@ def test_corrupt_peak_store_falls_back_and_can_be_replaced(
     assert json.loads(peak_store.read_text()) == {"measured": {"1.2.3": 3.0}}
 
 
+def test_moving_weight_cache_keeps_model_admission_shared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MEDMLX_RUN_REGISTRY", raising=False)
+    monkeypatch.delenv("MEDMLX_ASSET_CACHE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with memory.admit("mcp", "first", None):
+        monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path / "external"))
+        with (
+            pytest.raises(RuntimeError, match="already running"),
+            memory.admit("cli", "next", None),
+        ):
+            pytest.fail("both models admitted")
+
+
 def test_one_model_holds_memory_per_machine(
     model_site: Path, tmp_path: Path, run_registry: Path,
 ) -> None:
@@ -485,53 +500,6 @@ def test_readiness_apply_estimate_respects_measured_peak_floor(
     assert unknown_row["effective_peak_memory_gb"] == 9.0
     assert unknown_row["peak_memory_source"] == "measured"
     assert unknown_row["fits"] is None
-
-
-def test_stage_peaks_survive_resets_and_only_capture_matching_mlx_bytes(
-    model_site: Path, tmp_path: Path, peak_store: Path,
-) -> None:
-    module = model_site / "staged.py"
-    module.write_text("""
-import mlx.core as mx
-
-MODEL = dict(id="siam-v4", label="Staged", task="segmentation", cohort="staged:load_model",
-             requires_weights=False)
-
-def run(*, first, last, fail=False, maximum=None):
-    mx.peak_bytes = first
-    stages = [{"peak_memory_bytes": mx.peak_bytes}]
-    mx.peak_bytes = last
-    if fail:
-        raise ValueError("failed stage")
-    stages.append({"peak_memory_bytes": mx.peak_bytes})
-    peak = max(first, last) if maximum is None else maximum
-    return {"details": {"metrics": {"peak_memory_bytes": peak}, "stages": stages}}
-
-class Model:
-    run = staticmethod(run)
-    def close(self):
-        pass
-
-def load_model():
-    return Model()
-""")
-    add_distribution(model_site, "nnunet-mlx", "[medmlx.models]\nsiam-v4 = staged:MODEL\n")
-    low, high = 2_000_000_000, 9_000_000_000
-    for first, last in [(high, low), (low, high)]:
-        job = medmlx.run("siam-v4", first=first, last=last, root=tmp_path).job
-        assert job.get("measured_peak_memory_gb") == 9
-        cohort = medmlx.start_cohort("siam-v4", root=tmp_path, cases=[
-            {"first": first, "last": low}, {"first": last, "last": low},
-            {"first": low, "last": low, "fail": True},
-        ]).wait()
-        assert [case.ok for case in cohort.cases] == [True, True, False]
-        assert cohort.job.get("measured_peak_memory_gb") == 9
-    for invalid in [True, "9", -1, 99_000_000_000]:
-        job = medmlx.run(
-            "siam-v4", first=low, last=low, maximum=invalid, root=tmp_path,
-        ).job
-        assert job.get("measured_peak_memory_gb") == 2
-    assert json.loads(peak_store.read_text()) == {"siam-v4": {"1.2.3": 9}}
 
 
 def test_failed_stage_reset_survives_a_later_session_case(

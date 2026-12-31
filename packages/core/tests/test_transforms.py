@@ -124,6 +124,8 @@ GRIDS = {
         _affine((1.0, 1.0, 2.0), angles=(0.1, 0.05, -0.2), shear=0.2),
         (1.5, 1.5, 1.5),
     ),
+    # More than 45 degrees off two scanner axes: two voxel axes point closest to one world axis.
+    "steep": ((8, 9, 10), _affine((0.9, 1.2, 2.0), angles=(0.6, 0.85, 0.05)), (1.1, 1.0, 1.5)),
     "odd": ((7, 5, 3), _affine((2.3, 0.6, 1.9), flips=(1, -1, 1)), (1.0, 2.0, 0.7)),
     "kept axis": ((16, 12, 8), _affine((1.5, 1.5, 4.0)), (1.5, 1.0, -1.0)),
 }
@@ -260,9 +262,13 @@ def test_large_orientation_preserves_reversed_planes_and_channel_order() -> None
     np.testing.assert_allclose(world @ [9, 7, 5, 1], affine @ [123, 115, 125, 1])
 
 
+@pytest.mark.parametrize("affine", [
+    _affine((0.7, 0.8, 2.5), angles=(0.1, 0.4, -0.3), flips=(-1, 1, -1)), GRIDS["steep"][1],
+], ids=["oblique", "steep"])
 @pytest.mark.parametrize("axcodes", ["RAS", "LPS", "PIR", "SAL"])
-def test_orientation_and_inverse_match_monai(monai: _Monai, axcodes: str) -> None:
-    affine = _affine((0.7, 0.8, 2.5), angles=(0.1, 0.4, -0.3), flips=(-1, 1, -1))
+def test_orientation_and_inverse_match_monai(
+    monai: _Monai, axcodes: str, affine: Float64Array,
+) -> None:
     data = _image((5, 6, 7))
     expected = monai.transform(
         "Orientation", axcodes=axcodes, labels=(("L", "R"), ("P", "A"), ("I", "S"))

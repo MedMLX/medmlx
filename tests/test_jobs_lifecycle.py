@@ -135,3 +135,52 @@ def test_cancel_unwinds_worker_staging_directory(
         assert list(output_dir.iterdir()) == []
     finally:
         jobs.close()
+
+
+def test_restricted_job_polling_does_not_wait_for_file_copies(
+    tmp_path: Path, worker_site: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from medmlx import restricted
+
+    (worker_site / "copy_runner.py").write_text("""
+from pathlib import Path
+
+def run(*, input_path, output_path):
+    Path(output_path).write_bytes(Path(input_path).read_bytes())
+    return {}
+""")
+    (tmp_path / "input.bin").write_bytes(b"payload")
+    copying, publishing, resume_copy, resume_publish = (threading.Event() for _ in range(4))
+
+    def pause_copy(src: int, dst: int, name: str) -> bool:
+        entered, release = (
+            (publishing, resume_publish) if copying.is_set() else (copying, resume_copy)
+        )
+        entered.set()
+        assert release.wait(10)
+        return False  # Stream the bytes as on a different volume.
+
+    monkeypatch.setattr(restricted, "_clone_fd_to_dir", pause_copy)
+    jobs = Jobs(tmp_path, restrict_paths=True)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            start = pool.submit(
+                jobs.start, "copy", "copy_runner:run",
+                {"input_path": "input.bin", "output_path": "output.bin"},
+                holds_memory=False,
+            )
+            try:
+                assert copying.wait(5)
+                assert pool.submit(jobs.all).result(timeout=2) == []
+                resume_copy.set()
+                job = start.result(timeout=5)
+                assert publishing.wait(5)
+                assert pool.submit(jobs.get, job.job_id).result(timeout=2).state == "running"
+                assert not (tmp_path / "output.bin").exists()
+            finally:
+                resume_copy.set()
+                resume_publish.set()
+            assert jobs.get(job.job_id, wait_seconds=5).state == "completed"
+            assert (tmp_path / "output.bin").read_bytes() == b"payload"
+    finally:
+        jobs.close()

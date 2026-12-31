@@ -161,7 +161,11 @@ def test_clinical_derived_axial_and_adc_admission_rules(tmp_path: Path) -> None:
     _series(tmp_path, 9, "MR", "Coronal MPR", ImageType=["DERIVED", "PRIMARY", "AXIAL"])
     _series(tmp_path, 10, "MR", "T1 Subtraction", ImageType=["DERIVED", "PRIMARY", "AXIAL"])
 
+    _series(tmp_path, 11, "MR", "t1_mpr_ns_sag_p2_iso", ImageType=["ORIGINAL", "PRIMARY", "M"])
+    _series(tmp_path, 12, "MR", "t1_mpr_sag", ImageType=["ORIGINAL", "PRIMARY", "MPR"])
     rows = {row["series_uid"]: row for row in medmlx.list_dicom_series(tmp_path)}
+    assert rows["1.2.1.11"]["image_input"] == {"modality": "MRI", "sequence": "t1"}
+    assert rows["1.2.1.12"]["image_input"] is None
     assert rows["1.2.1.1"]["image_input"] == {"modality": "CT", "units": "HU"}
     assert "CT units unconfirmed" not in rows["1.2.1.1"]["review"]
     assert rows["1.2.1.2"]["image_input"] == {"modality": "CT"}
@@ -233,3 +237,21 @@ def test_series_grid_returns_none_for_unusable_single_instance_spacing(
     assert series_grid([str(tmp_path / "1-0.dcm")]) is not None
     _series(tmp_path, 2, "CT", "Axial", PixelSpacing=[1, 1], SpacingBetweenSlices=spacing)
     assert series_grid([str(tmp_path / "2-0.dcm")]) is None
+
+
+def test_fdg_names_and_conflicting_tracers(tmp_path: Path) -> None:
+    code = Dataset()
+    code.CodingSchemeDesignator, code.CodeValue = "SCT", "35321007"
+    names = ("Fluorodeoxyglucose F^18^", "FDG-F18", "[18F]FDG", "Fludeoxyglucose F18")
+    for number, name in enumerate((*names, "68Ga-PSMA", "non-FDG"), 1):
+        agent = Dataset()
+        agent.Radiopharmaceutical = name
+        if number != 3:
+            agent.RadiopharmaceuticalCodeSequence = [code]
+        _series(tmp_path, number, "PT", "PET", Units="GML",
+                RadiopharmaceuticalInformationSequence=[agent])
+    rows = medmlx.list_dicom_series(tmp_path)
+    for row in rows[:len(names)]:
+        assert row["image_input"] == {"modality": "PET", "units": "SUV", "tracer": "FDG"}
+    for row in rows[len(names):]:
+        assert row["image_input"] is None and "Inconsistent PET tracer" in row["review"][0]

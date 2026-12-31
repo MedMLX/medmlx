@@ -7,8 +7,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-import pytest
-
 _CORE_DIR = str(Path(__file__).resolve().parents[1])
 if _CORE_DIR not in sys.path:
     sys.path.insert(0, _CORE_DIR)
@@ -89,22 +87,29 @@ def test_pinned_medmlx_repos_deduplicates_and_skips_external() -> None:
         "ext": _FakeSource("mlx-community/sam3-image", SHA_A),
     }
     assert tag_hf_pins.pinned_medmlx_repos(sources) == {
-        "MedMLX/radimagenet-mlx": SHA_A,
-        "MedMLX/totalsegmentator-mlx": SHA_B,
+        "MedMLX/radimagenet-mlx": {SHA_A},
+        "MedMLX/totalsegmentator-mlx": {SHA_B},
     }
 
 
-def test_pinned_medmlx_repos_rejects_conflicting_revisions() -> None:
+def test_shared_repository_checks_and_tags_each_distinct_pin() -> None:
     sources = {
         "m1": _FakeSource("MedMLX/radimagenet-mlx", SHA_A),
         "m2": _FakeSource("MedMLX/radimagenet-mlx", SHA_B),
     }
-    with pytest.raises(ValueError, match="conflicting revisions"):
-        tag_hf_pins.pinned_medmlx_repos(sources)
+    repo = "MedMLX/radimagenet-mlx"
+    pins = tag_hf_pins.pinned_medmlx_repos(sources)
+    api = _FakeApi({(repo, SHA_A): ["config.json"], (repo, SHA_B): []})
+    assert tag_hf_pins.verify_config_json(api, pins) == [
+        f"{repo}@{SHA_B[:10]}: missing root config.json",
+    ]
+    tag = "medmlx-core-0.3.4"
+    assert tag_hf_pins.tag_and_verify(api, pins, tag, apply=True) == ([repo], [])
+    assert api.tags[repo] == {f"{tag}-{sha}": sha for sha in (SHA_A, SHA_B)}
 
 
 def test_verify_config_json_flags_missing_config() -> None:
-    pins = {"MedMLX/ok-mlx": SHA_A, "MedMLX/missing-mlx": SHA_B}
+    pins = {"MedMLX/ok-mlx": {SHA_A}, "MedMLX/missing-mlx": {SHA_B}}
     api = _FakeApi(
         {
             ("MedMLX/ok-mlx", SHA_A): ["config.json", "model.safetensors"],
@@ -116,7 +121,7 @@ def test_verify_config_json_flags_missing_config() -> None:
 
 
 def test_tag_and_verify_dry_run_vs_apply() -> None:
-    pins = {"MedMLX/a-mlx": SHA_A, "MedMLX/b-mlx": SHA_B}
+    pins = {"MedMLX/a-mlx": {SHA_A}, "MedMLX/b-mlx": {SHA_B}}
     api = _FakeApi(
         {
             ("MedMLX/a-mlx", SHA_A): ["config.json"],

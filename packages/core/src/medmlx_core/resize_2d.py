@@ -125,7 +125,6 @@ def _kernels(mx: MlxRuntime) -> dict[tuple[str, str], MetalKernel]:
             input_names=["inp", "dims"],
             output_names=["out"],
             header="#pragma clang fp contract(off)\n",
-            compile_options={"math_mode": "safe"},
             source=_BILINEAR_SOURCE,
         ),
         **{
@@ -134,7 +133,6 @@ def _kernels(mx: MlxRuntime) -> dict[tuple[str, str], MetalKernel]:
                 input_names=["inp", "dims"],
                 output_names=["out"],
                 header=_RESIZE_HEADER,
-                compile_options={"math_mode": "safe"},
                 source=_separable_1d_source(mode, axis),
             )
             for mode in ("bicubic", "bilinear_aa")

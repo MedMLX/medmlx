@@ -18,7 +18,7 @@ from medmlx_core.typing import MetalKernel, MlxRuntime
 
 @lru_cache(maxsize=4)
 def _precision_kernels(mx: MlxRuntime) -> dict[str, MetalKernel]:
-    kernels = {
+    return {
         name: mx.fast.metal_kernel(
             name=f"medmlx_float32_packed_{name}",
             input_names=inputs,
@@ -28,16 +28,6 @@ def _precision_kernels(mx: MlxRuntime) -> dict[str, MetalKernel]:
         )
         for name, (inputs, outputs, source) in _SOURCES.items()
     }
-    kernels["conv"] = mx.fast.metal_kernel(
-        name="medmlx_float32_packed_conv",
-        input_names=["X", "W", "BIAS"],
-        output_names=["Y"],
-        source=_CONV_SOURCE,
-        header="#include <metal_simdgroup_matrix>\n#pragma clang fp contract(off)\n",
-        # Safe math keeps bias + 0 from dropping to bias for a negative-zero bias.
-        compile_options={"math_mode": "safe"},
-    )
-    return kernels
 
 # Ordered FP32 convolution, derived from the Apache-2.0 register-blocked kernel in
 # MedMLX/nnunet-mlx (src/nnunet_mlx/kernels/metal_fused_ordered_conv.py, 816e8e2).
@@ -250,6 +240,7 @@ for (int i = 0; i < TM; ++i) {
 
 
 _SOURCES = {
+    "conv": (["X", "W", "BIAS"], ["Y"], _CONV_SOURCE),
     "tile": (
         ["X", "P"],
         ["M", "V"],

@@ -31,12 +31,7 @@ from medmlx.cohort_files import (
     restore_measurement,
     validate_destinations,
 )
-from medmlx.dicom_run import (
-    DicomConversions,
-    extract_series_uid,
-    run_with_dicom,
-    validate_case_acquisitions,
-)
+from medmlx.dicom_run import DicomConversions, extract_series_uid, run_with_dicom
 from medmlx.payloads import MAX_COHORT_BATCH_SIZE, CohortProgress, JsonValue
 from medmlx.registry import case_arguments, operation_signature, resolve
 from medmlx.restricted import relative_values
@@ -116,13 +111,10 @@ def run(
     directory = _destination(output_checkpoint_dir, restricted)
     table = _destination(output_csv_path, restricted)
     ids = [str(case.get("case_id", i)) for i, case in enumerate(cases)]
-    # The launcher has bound every case. DICOM acquisitions are checked only here.
+    # Validate destinations together. Each case checks its own acquisition in run_with_dicom.
     inferred_sig = operation_signature(prepare, operation)
     inferred_params = None if inferred_sig is None else inferred_sig.parameters
     inputs = [case_arguments(case, inferred_params) for case in cases]
-    for case in inputs:
-        runner_case, case_uid = extract_series_uid(case, declared_params=inferred_params)
-        validate_case_acquisitions(model_id, runner_case, preparation, series_uid=case_uid)
     validate_destinations(inputs, preparation, directory, table)
     replace = check_table(table, directory, resume) if table else False
     store = None

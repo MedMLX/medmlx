@@ -24,6 +24,11 @@ class _NiftiHeader(Protocol):
     def get_xyzt_units(self) -> tuple[str | None, str | None]: ...
 
 _GRID_ATOL_MM = 1e-5
+# Two files of one grid can store it with different rounding. Voxels are compared one to one,
+# so accept corners that differ by less than this fraction of the smallest voxel size.
+_GRID_TOLERANCE = 0.05
+# Voxel volumes may differ by header rounding. More would change a reported volume.
+_VOLUME_TOLERANCE = 1e-3
 
 
 def _vector(header: Dataset, name: str, size: int) -> Float64Array:
@@ -82,6 +87,30 @@ class SliceStack:
         if self.frame:
             grid["frame_uid"] = self.frame
         return grid
+
+
+def require_matching_affines(
+    shape: tuple[int, ...], a: Float64Array, b: Float64Array,
+) -> None:
+    """Check equally shaped volumes for header rounding without tolerating misregistration."""
+    if not np.isfinite(a).all() or not np.isfinite(b).all() or np.linalg.det(b[:3, :3]) == 0:
+        raise ValueError("Invalid voxel-to-world transform")
+    # Use the outer voxel edges, so that a single slice still has a thickness to compare.
+    corners = np.array(np.meshgrid(*((-0.5, size - 0.5) for size in shape))).reshape(3, -1)
+    shift = (a - b)[:3, :3] @ corners + (a - b)[:3, 3:]
+    distance = float(np.linalg.norm(shift, axis=0).max())
+    limit = _GRID_TOLERANCE * float(np.linalg.norm(b[:3, :3], axis=0).min())
+    if distance > limit:
+        raise ValueError(
+            f"Mask and reference grids differ by up to {distance:.3g} mm. Resample one of them "
+            "to the other's grid with nearest-neighbor interpolation"
+        )
+    # A thin mask can fit that limit with a different slice thickness.
+    ratio = abs(float(np.linalg.det(a[:3, :3]) / np.linalg.det(b[:3, :3])))
+    if abs(ratio - 1.0) > _VOLUME_TOLERANCE:
+        raise ValueError(
+            f"Mask and reference voxel volumes differ by {100.0 * abs(ratio - 1.0):.2g}%"
+        )
 
 
 def header_grid(header: _NiftiHeader) -> ImageGrid:

@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping
 from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal
 
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
@@ -24,6 +24,7 @@ from medmlx.cohort_files import csv_cell
 from medmlx.families import installed_version
 from medmlx.grids import check_paths
 from medmlx.provenance import radiomics
+from medmlx.workflows import structure_names
 
 if TYPE_CHECKING:
     from mlxradiomics.contracts.types import RegionReport
@@ -61,21 +62,6 @@ def readiness() -> dict[str, object]:
     }
 
 
-def _names(structure: object) -> list[str]:
-    if isinstance(structure, str):
-        structure = [structure]
-    if not isinstance(structure, list) or not structure:
-        raise ValueError("structure must be a name or a non-empty list of names")
-    names: list[str] = []
-    for name in cast(list[object], structure):
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError("structure names must be non-empty strings")
-        names.append(name)
-    if len(set(names)) != len(names):
-        raise ValueError("structure names must be unique")
-    return names
-
-
 def _validate_case_id(identifier: object) -> str:
     """Reject missing, non-string or blank case identifiers."""
     if not isinstance(identifier, str) or not identifier.strip():
@@ -97,7 +83,7 @@ def validate_arguments(
     **_: object,
 ) -> None:
     """Validate workflow arguments without touching the filesystem."""
-    _names(structure)
+    structure_names(structure, "structure")
     if case_id is not None:
         _validate_case_id(case_id)
     elif image_path is not None:
@@ -277,7 +263,7 @@ def _run_case(
     """Run one CT through ``segment``, which already holds its weights when ``loaded``."""
     from totalsegmentator_mlx.medmlx import run as declared_segment
 
-    names = _names(structure)
+    names = structure_names(structure, "structure")
     identifier = _case_id(image_path, case_id)
     destination = Path(output_dir).expanduser().absolute()
     if destination.exists() or destination.is_symlink():

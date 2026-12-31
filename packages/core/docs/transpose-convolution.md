@@ -2,8 +2,7 @@
 
 `conv_transpose3d_ncdhw` handles float32 kernel-2/stride-2 transpose
 convolutions with an ordered FP32 projection instead of MLX's native operation.
-This keeps full FP32 products on M5 and avoids a lazy-evaluation error on
-MLX 0.32.3 to 0.32.4.
+This keeps full FP32 products on M5 even when MLX enables TF32.
 
 ## Dispatch
 
@@ -40,7 +39,7 @@ python scripts/reproduce_transpose_consumer.py
 | MLX version | Native path in the lazy consumer |
 | --- | --- |
 | 0.32.3 (M1 Max) | Relative L2 error 0.77-0.80 in the final lazy call; the isolated call matched exactly |
-| 0.32.4 (pinned floor, M5 Max) | Relative L2 error 0.68 in the final lazy call |
+| 0.32.4 (M5 Max) | Relative L2 error 0.68 in the final lazy call |
 | 0.32.5 | Exact: 9.9e-7 maximum absolute error against a float64 Torch reference over five repeated 48-cubed calls, the same as the ordered path |
 
 With `MLX_ENABLE_TF32=1` on 0.32.5, the native path rises to 3.2e-3 while the

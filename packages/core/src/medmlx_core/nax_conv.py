@@ -14,7 +14,7 @@ bias, optional per-batch bias, optional output scaling and an optional residual
 are added in FP32 before the single store.
 
 Float16 inputs use native FP16 matrix tiles with FP32 accumulation and round
-to FP16 once on pack and once on store. Float32 inputs use exact split-FP16
+to FP16 once on pack and once on store. Float32 inputs use split-FP16
 mode: each value ``v`` splits into ``hi = half(v)`` and ``lo = half((v - hi) * 2^11)``,
 accumulating ``hi x hi`` and ``(hi x lo + lo x hi) * 2^-11`` in FP32 (~2^-22
 relative error, near FP32 without TF32 drift). Split-FP16 mode requires
@@ -472,7 +472,7 @@ def pack_weight(weight: Array, mx: MlxRuntime, *, layout: ConvLayout = "ncdhw") 
 
     Accepts Torch ``(O, C, 3, 3, 3)`` (``layout="ncdhw"``) or MLX
     ``(O, 3, 3, 3, C)`` (``layout="ndhwc"``) weights. An FP16 weight packs to
-    FP16; an FP32 weight packs for exact split-FP16 mode to ``(2 * 27 * C', O')``.
+    FP16; an FP32 weight packs for split-FP16 mode to ``(2 * 27 * C', O')``.
     """
     torch_weight = _to_torch_weight(weight, layout, mx)
     exact = torch_weight.dtype == mx.float32

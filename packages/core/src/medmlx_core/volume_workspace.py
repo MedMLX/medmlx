@@ -24,9 +24,8 @@ class VolumeWorkspace:
 
     Use as a context manager, optionally choosing a scratch directory with enough
     disk space. Arrays are valid inside that context. Files are removed on success
-    or failure; no output file is overwritten. This bounds explicit resident
-    intermediates, not OS page caching. Keep returned final labels outside the
-    workspace. The original in-memory API remains available without this object.
+    or failure. The workspace bounds explicit resident intermediates. The OS
+    controls page caching.
     """
 
     def __init__(self, directory: str | Path | None = None) -> None:
@@ -70,6 +69,15 @@ class VolumeWorkspace:
         return output
 
 
+def ring_spans(start: int, stop: int, depth: int) -> Iterator[tuple[slice, slice]]:
+    """Pair global depth intervals with contiguous physical spans in a slab ring."""
+    while start < stop:
+        offset = start % depth
+        end = min(stop, start + depth - offset)
+        yield slice(start, end), slice(offset, offset + end - start)
+        start = end
+
+
 class SlabAccumulator:
     """Blend lexicographically ordered windows into a first-axis ring buffer.
 
@@ -101,21 +109,13 @@ class SlabAccumulator:
         self.start = 0
         self._finished = False
 
-    def _pieces(self, origin: int, length: int) -> Iterator[tuple[slice, slice]]:
-        offset = 0
-        while offset < length:
-            first = (origin + offset) % self.depth
-            count = min(length - offset, self.depth - first)
-            yield slice(offset, offset + count), slice(first, first + count)
-            offset += count
-
     def _drain(self, stop: int) -> None:
-        for source, target in self._pieces(self.start, stop - self.start):
-            first = self.start + source.start
-            end = self.start + source.stop
-            lower, upper = max(first, self.crop[0].start), min(end, self.crop[0].stop)
+        for source, target in ring_spans(self.start, stop, self.depth):
+            lower = max(source.start, self.crop[0].start)
+            upper = min(source.stop, self.crop[0].stop)
             if lower < upper:
-                section = slice(target.start + lower - first, target.start + upper - first)
+                offset = target.start - source.start
+                section = slice(offset + lower, offset + upper)
                 selected = (section, *self.crop[1:])
                 values = self.scores[(slice(None), *selected)] / self.counts[selected]
                 self.sink(self.image, lower - self.crop[0].start, values)
@@ -142,7 +142,8 @@ class SlabAccumulator:
         if origin < self.start:
             raise ValueError("Window starts must be nondecreasing on the streaming axis")
         self._drain(origin)
-        for source, target in self._pieces(origin, self.depth):
+        for logical, target in ring_spans(origin, origin + self.depth, self.depth):
+            source = slice(logical.start - origin, logical.stop - origin)
             selected = (target, *window[1:])
             self.scores[(slice(None), *selected)] += weighted[:, source]
             self.counts[selected] += self.importance[source]

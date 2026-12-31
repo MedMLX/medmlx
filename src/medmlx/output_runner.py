@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Never, cast
+from typing import Never, Unpack, cast
 
 import psutil
 from medmlx_core.errors import (
@@ -41,7 +41,6 @@ from medmlx.payloads import (
 )
 from medmlx.pet import PetUnits
 
-_PROTOCOL = 1
 _LOG_TAIL_BYTES = 4000
 _MAX_RESPONSE_BYTES = 24 * 1024 * 1024
 _SLOT_WAIT_SECONDS = 30.0
@@ -180,7 +179,7 @@ def _invoke_one(request: dict[str, JsonValue]) -> object:
             packet = _object(json.loads(response_path.read_text(encoding="utf-8")), "response")
         except (OSError, ValueError) as error:
             raise RuntimeError("Malformed medical output worker response") from error
-        if packet.get("protocol") != _PROTOCOL or type(packet.get("ok")) is not bool:
+        if type(packet.get("ok")) is not bool:
             raise RuntimeError("Malformed medical output worker response")
         if packet["ok"] is not True:
             _raise_error(packet.get("error"))
@@ -210,29 +209,17 @@ def summarize_output(
     return cast(OutputSummary, _object(result, "summary"))
 
 
-def _window_json(window: outputs.PreviewWindow | None) -> JsonValue:
-    if window is None or isinstance(window, str):
-        return window
-    # Forward every value; the worker rejects lists that are not [low, high].
-    return [float(value) for value in window]
-
-
 def preview_with_summary(
     path: str | Path, *, image_path: str | Path | None, labels: Mapping[int, str] | None,
     names_from: OutputNamesFrom, root: str | Path | None, artifact_kind: str | None = None,
-    frame: int = 0, focus_label: int | None = None, boundary: bool = False,
-    axis: outputs.PreviewAxis = "axial", slice_index: int | None = None,
-    montage: int | None = None, window: outputs.PreviewWindow | None = None,
-    grid_overlay: bool = False,
+    boundary: bool = False, **options: Unpack[outputs.PreviewOptions],
 ) -> tuple[bytes, OutputSummary]:
     """Render a NIfTI or pixel-mask preview in the supervised parser process."""
     result = _object(_invoke({
         "action": "preview", "path": str(path),
         "image_path": None if image_path is None else str(image_path),
         "labels": _labels(labels), "names_from": names_from, "artifact_kind": artifact_kind,
-        "frame": frame, "focus_label": focus_label, "boundary": boundary,
-        "axis": axis, "slice_index": slice_index, "montage": montage,
-        "window": _window_json(window), "grid_overlay": grid_overlay,
+        "options": cast(JsonValue, options), "boundary": boundary,
         "root": None if root is None else str(root),
     }), "preview")
     encoded = result.get("png")

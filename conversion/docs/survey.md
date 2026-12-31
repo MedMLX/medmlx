@@ -13,13 +13,10 @@ maintained recipe. Final `*.verification.json` reports retain the declared
 FP32/FP16 precision and actual comparisons; device/application qualification is
 separate. See [the check scope](toolchains.md#apple-guidance-checks).
 Recipes declare checkpoint, configuration and source revisions at their loaders,
-and select ensemble members explicitly. Historical exploratory passes do not
-qualify a changed implementation; the LesionDiffusion VQ probe presently skips
-its historically passing encoder.
-The current gate (`make qualify`) passes all 17 recipes, covering 35
-checkpoint/component builds in both native formats. It also covers input
-admission, graph-stage rejection, rewrite/native round trips and every-call
-runtime qualification. FP16 network checks run separately and remain pending
+and select ensemble members explicitly. Run `make qualify` to check all maintained
+recipes in both native formats. Each recipe exports its own set of checkpoints
+or components. The gate checks input admission, graph rewrites, native round
+trips and each runtime call. FP16 network checks run separately and remain pending
 until their current receipts are complete.
 
 The mixed FP16 profile is implemented in every maintained recipe as
@@ -46,7 +43,7 @@ Montgomery radiographs. Their model/pipeline checks remain pending.
 
 The nnunet conversion found two gaps that the op lists don't show. Core AI
 rejects 3D transposed convolution, and the Core ML runtime rejects 3D
-InstanceNorm. Both have exact rewrites in `recipes/totalsegmentator`, and the
+InstanceNorm. Both have exact rewrites in `src/medmlx_convert/rewrites.py`, and the
 verdicts below account for them.
 
 - **Verified:** a recipe here exports it and matches PyTorch.
@@ -259,7 +256,7 @@ medmlx.org (website), mlxradiomics (radiomics features).
   This probe is additional to the maintained recipe suite; it does not qualify
   the complete 4.35B model.
 
-### nv-generate-mlx: initial CT denoiser numerical gate failed
+### mlx-generate-ctmr: initial CT denoiser numerical gate failed
 - MAISI (NV-Generate-CTMR): five networks, 476M params, 3D attention,
   30-step rflow and 1000-step DDPM loops, trilinear upsampling.
 - Original pinned NV-Generate CT/MR/MR-Brain checkpoints were downloaded.
@@ -323,4 +320,4 @@ here is in Git history (`git show 83f779f:conversion/scripts/reproduce_coreai_ov
   nnunet's torch-order mode) exist to follow PyTorch's accumulation order as
   closely as possible. Exported models are compared within a tolerance instead.
 - Core ML `ALL` permits multiple compute units; device profiling identifies
-  which units execute. Current comparisons use fixed synthetic inputs.
+  which units execute. Image comparisons use a fixed CT or chest radiograph.

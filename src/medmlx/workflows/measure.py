@@ -21,6 +21,7 @@ from medmlx._worker_memory import run_provider
 from medmlx.cohort import prepared_runner
 from medmlx.composition import capture_volumes
 from medmlx.payloads import JsonValue
+from medmlx.workflows import structure_names
 from medmlx.workflows.measure_presets import PRESETS, measurement_model
 from medmlx.workflows.measure_presets import MeasurePreset as MeasurePreset
 from medmlx.workflows.measure_reports import MaskOutput, publish_measurements
@@ -72,27 +73,6 @@ def _parse_preset(preset: object) -> MeasurePreset | None:
         choices = ", ".join(sorted(PRESETS))
         raise ValueError(f"Unknown preset {preset!r}; choose one of: {choices}")
     return cast(MeasurePreset, preset)
-
-
-def _parse_classes(classes: object) -> list[str] | None:
-    if classes is None:
-        return None
-    if isinstance(classes, str):
-        items: list[object] = [classes]
-    elif isinstance(classes, list):
-        items = cast(list[object], classes)
-    else:
-        raise ValueError("classes must be a structure name or a non-empty list of names")
-    if not items:
-        raise ValueError("classes must not be empty")
-    names: list[str] = []
-    for item in items:
-        if not isinstance(item, str) or not item.strip():
-            raise ValueError("classes entries must be non-empty strings")
-        names.append(item)
-    if len(set(names)) != len(names):
-        raise ValueError("classes entries must be unique")
-    return names
 
 
 def _parse_optional_float(
@@ -334,7 +314,7 @@ def _validate_arguments(
     if mode is not None and (not isinstance(cast(object, mode), str) or mode not in _MODES):
         raise ValueError(f"mode must be one of: {', '.join(sorted(_MODES))}")
 
-    parsed_classes = _parse_classes(args.classes)
+    parsed_classes = structure_names(args.classes, "classes") if args.classes is not None else None
     overrides = registry.label_map(args.labels)
     parsed_psa = _parse_optional_float("psa", args.psa, minimum=0.0, hint="ng/mL")
     parsed_height = _parse_optional_float(
@@ -348,15 +328,6 @@ def _validate_arguments(
     parsed_model_args = _parse_model_arguments(args.model_arguments, reserved=_RESERVED_MODEL_ARGS)
 
     options = _MeasurementOptions(parsed_preset, overrides, parsed_psa, parsed_height)
-
-    if (
-        model_id == "nnunet-kits2021" and parsed_preset == "kidneys" and 3 not in overrides
-        and registry.get_model(model_id).label_names().get(3) == "cyst"
-    ):
-        raise InvalidInputError(
-            "KiTS21 does not identify the organ for label 3. Upgrade nnunet-mlx or "
-            "supply labels for the exported values."
-        )
 
     if mask_path is not None:
         _require_nonempty_path("mask_path", mask_path)
@@ -574,7 +545,7 @@ def _execute(
             bound_args = {**call.arguments, "output_dir": str(stage / "_seg")}
             runner = load() if load else registry.resolve(spec.run)
             with capture_volumes(spec) as volumes:
-                seg_result = run_provider(spec.id, runner, bound_args)
+                seg_result = run_provider(runner, bound_args)
 
             mask = _extract_mask_output(
                 seg_result, spec, image_path, image_paths, overrides=options.labels,
@@ -634,11 +605,15 @@ def run(
       intensity statistics and overlay previews, plus ``model_id`` or ``labels`` for names).
 
     Clinical presets: ``prostate`` (``nnunet-promise12``, optional ``psa`` for PSA density),
-    ``kidneys`` (``totalsegmentator`` kidneys + cysts, optional ``height_cm`` for htTKV),
+    ``kidneys`` (``totalsegmentator`` by default, optional ``height_cm`` for htTKV),
     ``hemorrhage`` (``totalsegmentator-cerebral-bleed``, Kothari ABC/2 comparison),
     ``effusion`` (``totalsegmentator-pleural-effusion``, right/left hemithorax split and
     pericardial volume), ``spleen`` (``totalsegmentator``, craniocaudal length and splenic
     index) and ``liver`` (``totalsegmentator``, craniocaudal length and lesion burden).
+
+    Total kidney volume includes labeled renal cysts and tumors, including the tumor
+    labels from KiTS models. Side totals require side-specific labels. Measurements
+    require a coded NIfTI sform or qform on both the mask and any matching scan.
 
     Args:
         output_dir: New directory for ``measurements.json``, ``measurements.csv``,

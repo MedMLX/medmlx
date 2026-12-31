@@ -76,7 +76,6 @@ def _axial_rope_kernel(mx: MlxRuntime) -> MetalKernel:
         input_names=["inp", "cosb", "sinb", "dims"],
         output_names=["out"],
         header="#pragma clang fp contract(off)\n",
-        compile_options={"math_mode": "safe"},
         source=_AXIAL_ROPE_SOURCE,
     )
 

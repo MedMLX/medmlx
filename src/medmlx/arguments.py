@@ -146,7 +146,10 @@ def validate_options(
             raise ValueError(f"{name} must be a finite number")
         elif members == [str] and not isinstance(value, str):
             raise ValueError(f"{name} must be text")
-        if name in {"batch_size", "sw_batch_size"} and type(value) is int and value < 1:
+        if (
+            name in {"batch_size", "sw_batch_size", "slice_batch_size", "prompt_batch_size"}
+            and type(value) is int and value < 1
+        ):
             raise ValueError(f"{name} must be a positive integer")
         if name == "output_dir" and (not isinstance(value, str | Path) or not str(value).strip()):
             raise ValueError("output_dir must be a nonempty path")

@@ -68,6 +68,8 @@ provider_dists = {
 }
 unexpected = sorted(provider_dists - {"medmlx"} - allowed_providers)
 assert not unexpected, f"Unexpected model providers installed: {unexpected}"
+missing = sorted(allowed_providers - provider_dists)
+assert not missing, f"Candidate wheels without medmlx.models entry points: {missing}"
 
 if "nnunet-mlx" in allowed_providers:
     source = Path(payload["provider_dirs"]["nnunet-mlx"])
@@ -184,7 +186,7 @@ def _run_published_or_local_core(work: Path, python: Path, *, local_core: bool) 
     subprocess.run(["uv", "pip", "check", "--python", python], cwd=work, check=True)
     # Use an isolated interpreter and the wheel's distribution metadata even in workers.
     subprocess.run(
-        [python, "-I", "-m", "pytest", "-q", *_WHEEL_TESTS],
+        [python, "-I", "-m", "pytest", "-q", "-rs", *_WHEEL_TESTS],
         cwd=work,
         check=True,
     )
@@ -243,7 +245,7 @@ def _run_local_candidates(work: Path, python: Path, provider_dirs: Sequence[Path
     )
     # Run declaration, contract and DICOM checks offline inside the isolated candidate venv.
     subprocess.run(
-        [python, "-I", "-m", "pytest", "-q", *_WHEEL_TESTS],
+        [python, "-I", "-m", "pytest", "-q", "-rs", *_WHEEL_TESTS],
         cwd=work,
         env={**offline_env, "MEDMLX_CHECK_DECLARATIONS": "1"},
         check=True,
@@ -257,11 +259,12 @@ def main() -> None:
     mode.add_argument("--local-core", action="store_true", help="Build the core wheel too")
     mode.add_argument(
         "--local-providers",
-        nargs="+",
+        nargs="*",
         metavar="SIBLING",
         help=(
             "Build hub, core, and sibling provider wheels into a minimal clean venv "
-            "with CPU test and DICOM extras, then verify offline"
+            "with CPU test and DICOM extras, then verify offline. "
+            "Defaults to every indexed provider."
         ),
     )
     options = parser.parse_args()
@@ -272,6 +275,12 @@ def main() -> None:
         if isinstance(raw_providers, list)
         else []
     )
+    if raw_providers == []:
+        index = ROOT / "src/medmlx/_providers.json"
+        names = cast(dict[str, list[str]], json.loads(index.read_text(encoding="utf-8")))
+        if not names:
+            parser.error("The provider index is empty")
+        local_providers = ["mlx-radiomics" if name == "mlxradiomics" else name for name in names]
     provider_dirs: list[Path] = []
     if local_providers:
         seen = {"medmlx", "medmlx-core"}

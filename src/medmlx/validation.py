@@ -30,7 +30,7 @@ from medmlx.payloads import (
     WeightsCheck,
 )
 from medmlx.probe import runtime_info
-from medmlx.restricted import is_path_key
+from medmlx.restricted import is_path_key, path_arguments
 
 _NIFTI_SUFFIXES = (".nii", ".nii.gz")
 
@@ -169,7 +169,7 @@ def check_run_arguments(
     *,
     root: str | Path | None = None,
     series_uid: dicom_run.SeriesUidInput = None,
-    _inspect_dicom: bool = True,
+    _header_only: bool = False,
 ) -> RunCheck:
     """Check one run given its runner arguments as a mapping, as the CLI and MCP do.
 
@@ -242,48 +242,47 @@ def check_run_arguments(
         unjudged: list[str] = []
         if all(image["valid"] for image in check["image_checks"]):
             try:
-                # A restricted check sees copies of the headers without the voxels.
+                # Keep PET voxel reads out of restricted server preflight.
                 unjudged = dicom_run.check_suv_files(
-                    spec, {**values, **time_points}, directory, header_only=not _inspect_dicom,
+                    spec, {**values, **time_points}, directory, header_only=_header_only,
                 )
             except ValueError as error:
                 reasons.append(str(error))
                 check["run_ready"] = False
-        if _inspect_dicom:
-            # A comparison runs the same single-image segmentation on each scan.
-            folders = {
-                key: folder for key, path in time_points.items()
-                if isinstance(path, str)
-                and (folder := directory / Path(path).expanduser()).is_dir()
-            }
-            if len(folders) > 1 and isinstance(resolved_series_uid, str):
-                raise ValueError(f"Pass series_uid as a mapping keyed by {' and '.join(folders)}")
-            points = list(folders) if plan is not outer else []
-            for key in points or [None]:
-                chosen = resolved_series_uid
-                if key is not None:
-                    values = {**values, "image_path": outer.arguments[key]}
-                    chosen = chosen.get(key) if isinstance(chosen, dict) else chosen
-                dicom_checks, dicom_reasons = dicom_run.check_dicom_inputs(
-                    values, directory, series_uid=chosen,
-                    model_id=spec.id, supplied=runner_args,
-                )
-                for item in dicom_checks:
-                    item["parameter"] = key or item["parameter"]
-                check["image_checks"].extend(dicom_checks)
-                if dicom_reasons:
-                    reasons.extend(f"{key}: {reason}" if key else reason
-                                   for reason in dicom_reasons)
-                    check["run_ready"] = False
-            if len(folders) > 1 and all(image["valid"] for image in check["image_checks"]):
-                chosen = resolved_series_uid if isinstance(resolved_series_uid, dict) else {}
-                try:
-                    dicom_run.require_one_patient([
-                        (folder, chosen.get(key)) for key, folder in folders.items()
-                    ])
-                except ValueError as error:
-                    reasons.append(str(error))
-                    check["run_ready"] = False
+        # A comparison runs the same single-image segmentation on each scan.
+        folders = {
+            key: folder for key, path in time_points.items()
+            if isinstance(path, str)
+            and (folder := directory / Path(path).expanduser()).is_dir()
+        }
+        if len(folders) > 1 and isinstance(resolved_series_uid, str):
+            raise ValueError(f"Pass series_uid as a mapping keyed by {' and '.join(folders)}")
+        points = list(folders) if plan is not outer else []
+        for key in points or [None]:
+            chosen = resolved_series_uid
+            if key is not None:
+                values = {**values, "image_path": outer.arguments[key]}
+                chosen = chosen.get(key) if isinstance(chosen, dict) else chosen
+            dicom_checks, dicom_reasons = dicom_run.check_dicom_inputs(
+                values, directory, series_uid=chosen,
+                model_id=spec.id, supplied=runner_args,
+            )
+            for item in dicom_checks:
+                item["parameter"] = key or item["parameter"]
+            check["image_checks"].extend(dicom_checks)
+            if dicom_reasons:
+                reasons.extend(f"{key}: {reason}" if key else reason
+                               for reason in dicom_reasons)
+                check["run_ready"] = False
+        if len(folders) > 1 and all(image["valid"] for image in check["image_checks"]):
+            chosen = resolved_series_uid if isinstance(resolved_series_uid, dict) else {}
+            try:
+                dicom_run.require_one_patient([
+                    (folder, chosen.get(key)) for key, folder in folders.items()
+                ])
+            except ValueError as error:
+                reasons.append(str(error))
+                check["run_ready"] = False
         if plan.same_grid:
             from medmlx.grids import check_paths
 
@@ -619,44 +618,6 @@ def _path_values(value: object) -> list[object]:
     return [value]
 
 
-def _iter_nested_paths(value: object) -> list[str]:
-    """Collect non-empty string path candidates recursively through mappings and sequences."""
-    found: list[str] = []
-    if isinstance(value, str):
-        stripped = value.strip()
-        if stripped:
-            found.append(stripped)
-    elif isinstance(value, Mapping):
-        for item in cast(Mapping[object, object], value).values():
-            found.extend(_iter_nested_paths(item))
-    elif isinstance(value, list | tuple):
-        for item in cast(Sequence[object], value):
-            found.extend(_iter_nested_paths(item))
-    return found
-
-
-def _collect_outside(value: object, root: Path, outside: list[str]) -> None:
-    if isinstance(value, Mapping):
-        for key, item in cast(Mapping[object, object], value).items():
-            key_str = str(key)
-            if is_path_key(key_str):
-                for text in _iter_nested_paths(item):
-                    candidate = Path(text).expanduser()
-                    resolved = (
-                        candidate.resolve()
-                        if candidate.is_absolute()
-                        else (root / candidate).resolve()
-                    )
-                    if not resolved.is_relative_to(root):
-                        outside.append(resolved.as_posix())
-            elif isinstance(item, Mapping | list | tuple):
-                _collect_outside(cast(object, item), root, outside)
-    elif isinstance(value, list | tuple):
-        for item in cast(Sequence[object], value):
-            if isinstance(item, Mapping | list | tuple):
-                _collect_outside(cast(object, item), root, outside)
-
-
 def paths_outside(arguments: dict[str, JsonValue], root: Path) -> list[str]:
     """Return argument paths, outputs included, that resolve outside ``root``.
 
@@ -666,6 +627,7 @@ def paths_outside(arguments: dict[str, JsonValue], root: Path) -> list[str]:
     symlinks and stripping whitespace before comparing against ``root``.
     """
     root = root.resolve()
-    outside: list[str] = []
-    _collect_outside(arguments, root, outside)
-    return outside
+    return [
+        path.as_posix() for path in path_arguments(arguments, outputs=None, root=root)
+        if not path.is_relative_to(root)
+    ]

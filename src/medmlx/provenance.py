@@ -12,6 +12,7 @@ from medmlx_core.weights import weights_revision
 
 from medmlx import families, registry
 from medmlx.payloads import JsonValue
+from medmlx.restricted import is_path_key
 
 
 def segmentation_producer(model_id: str | None, details: JsonValue) -> str | None:
@@ -57,7 +58,7 @@ def parameters(
         arguments = bound.arguments
     return {
         str(k): _setting(v) for k, v in arguments.items()
-        if not str(k).endswith(("_path", "_paths", "_dir", "_file"))
+        if not is_path_key(str(k))
         and str(k) not in {"prompt", "case_id", "messages", "text", "tool_history"}
         and not isinstance(v, Path)
     }

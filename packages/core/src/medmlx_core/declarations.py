@@ -66,6 +66,8 @@ class ModelDeclaration(TypedDict):
     run: NotRequired[str | None]
     readiness: NotRequired[str | None]
     summary: NotRequired[str | None]
+    superseded_by: NotRequired[str | None]
+    species: NotRequired[str | None]
     cohort: NotRequired[str | None]
     train: NotRequired[str | None]
     # Pure keyword validator on bound runner arguments, including defaults.

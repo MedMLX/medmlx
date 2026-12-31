@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from time import time
 from types import SimpleNamespace
 from typing import cast
 
@@ -158,15 +159,22 @@ def test_setup_cli_emits_only_progress_json_on_stderr(
     monkeypatch.setattr(registry, "discover", lambda: registry.Discovery({model.id: model}, []))
 
     class Hub:
-        def model_info(self, repo: str, *, revision: str | None = None) -> SimpleNamespace:
+        def model_info(self, repo: str, *, revision: str | None = None,
+                       files_metadata: bool = False) -> SimpleNamespace:
             assert (repo, revision) == ("MedMLX/threshold", None)
-            return SimpleNamespace(sha="a" * 40)
+            return SimpleNamespace(sha="a" * 40, siblings=[
+                SimpleNamespace(rfilename="network.safetensors", size=None),
+            ])
 
     def download(
         repo: str, *, local_dir: Path, tqdm_class: type[tqdm[object]], **_kwargs: object,
     ) -> str:
         bar = tqdm_class((), total=total, unit="B", desc="Reconstructing (incomplete total...)")
         bar.update(100)
+        (local_dir / "network.safetensors").write_bytes(b"weights")
+        record = local_dir / ".cache/huggingface/download/network.safetensors.metadata"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(f"{'a' * 40}\netag\n{time()}\n")
         return str(local_dir)
 
     monkeypatch.setattr(huggingface_hub, "HfApi", Hub)

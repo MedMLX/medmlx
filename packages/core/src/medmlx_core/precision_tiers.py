@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import cache
 from importlib import import_module
@@ -19,10 +20,8 @@ if TYPE_CHECKING:
 type Precision = Literal["source-fp32", "tf32", "fast-bf16"]
 PRECISIONS: tuple[Precision, ...] = ("source-fp32", "tf32", "fast-bf16")
 
-_DEFAULT_FP32_ERROR = (
-    "Full FP32 requires launching Python with MLX_ENABLE_TF32=0; "
-    "set it before starting the process (make test sets it automatically)"
-)
+_DEFAULT_FP32_ERROR = "Full FP32 requires MLX_ENABLE_TF32=0 in the current MLX configuration"
+_DEFAULT_METAL_ERROR = "Execution requires MLX on Metal; no CPU fallback is supported"
 _TF32_LOCK = threading.Lock()
 
 
@@ -56,16 +55,15 @@ def request_precision(precision: Precision) -> None:
 
 
 def check_matmul_precision(precision: Precision, mx: MlxRuntime | None = None) -> None:
-    """Require the process-wide float32 product mode to match ``precision``."""
+    """Require the current MLX float32 product mode to match ``precision``."""
     parse_precision(precision)
     if precision == "tf32":
         require_tf32()
         return
     if reduced_float32_matmul(mx):
         raise InvalidInputError(
-            f"precision={precision!r} requires full float32 products, but this process "
-            "runs them in TF32 (MLX_ENABLE_TF32=1). Pass precision='tf32', or "
-            "start a new process without MLX_ENABLE_TF32=1."
+            f"precision={precision!r} requires full float32 products. "
+            "Disable MLX_ENABLE_TF32 in MLX or pass precision='tf32'."
         )
 
 
@@ -77,44 +75,42 @@ def prepare_runtime(precision: Precision = "source-fp32") -> MlxRuntime:
             runs float32 products in the other mode.
         MissingDependencyError: MLX or its Metal GPU is unavailable.
     """
-    request_precision(precision)
-    mx = import_mlx()
-    check_matmul_precision(precision, mx)
-    return mx
+    return _prepare_runtime(parse_precision(precision), None, _DEFAULT_METAL_ERROR, None)
 
 
 def require_runtime(
     precision: Precision = "source-fp32",
     *,
     mx: MlxRuntime | None = None,
-    metal_error: str = "Execution requires MLX on Metal; no CPU fallback is supported",
+    metal_error: str = _DEFAULT_METAL_ERROR,
     fp32_error: str = _DEFAULT_FP32_ERROR,
 ) -> None:
-    """Verify Metal availability and process-wide float32/TF32 precision state."""
-    parsed = parse_precision(precision)
-    with _TF32_LOCK:
-        if parsed == "tf32":
-            previous_tf32 = os.environ.get(TF32_VARIABLE)
-            # Opt into TF32 before import_mlx() runs any Metal float32 probe.
-            request_tf32(True)
-            try:
-                runtime = import_mlx() if mx is None else mx
-                if not runtime.metal.is_available():
-                    raise RuntimeError(metal_error)
-                require_tf32()
-                return
-            except Exception:
-                if previous_tf32 is None:
-                    os.environ.pop(TF32_VARIABLE, None)
-                else:
-                    os.environ[TF32_VARIABLE] = previous_tf32
-                raise
+    """Verify Metal availability and the current MLX float32 product mode."""
+    _prepare_runtime(parse_precision(precision), mx, metal_error, fp32_error)
+
+
+def _prepare_runtime(
+    precision: Precision, mx: MlxRuntime | None, metal_error: str, fp32_error: str | None,
+) -> MlxRuntime:
+    # No other tier check may see a temporary opt-in that fails admission.
+    with _TF32_LOCK, ExitStack() as rollback:
+        if precision == "tf32":
+            previous = os.environ.get(TF32_VARIABLE)
+            if previous is None:
+                rollback.callback(os.environ.pop, TF32_VARIABLE, None)
+            else:
+                rollback.callback(os.environ.__setitem__, TF32_VARIABLE, previous)
+            request_tf32()
         runtime = import_mlx() if mx is None else mx
         if not runtime.metal.is_available():
             raise RuntimeError(metal_error)
-        if parsed == "source-fp32" and os.environ.get(TF32_VARIABLE) != "0":
-            raise RuntimeError(fp32_error)
-        check_matmul_precision(parsed, runtime)
+        if precision == "source-fp32" and fp32_error is not None:
+            if reduced_float32_matmul(runtime):
+                raise RuntimeError(fp32_error)
+        else:
+            check_matmul_precision(precision, runtime)
+        rollback.pop_all()
+        return runtime
 
 
 def cast_visual_input(

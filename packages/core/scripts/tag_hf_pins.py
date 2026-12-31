@@ -3,7 +3,8 @@
 
 Default mode verifies that every pinned ``MedMLX/*`` revision resolves with a root
 ``config.json`` (required for Hugging Face download counts) and reports whether
-``medmlx-core-<version>`` already points to that commit. Pass ``--apply`` after
+``medmlx-core-<version>`` already points to that commit. For a repository
+with several pins each tag ends in the full commit ID. Pass ``--apply`` after
 cutting a ``medmlx-core`` release to create and verify those tags.
 """
 
@@ -63,15 +64,15 @@ class _HubApi(Protocol):
 
 def pinned_medmlx_repos(
     sources: Mapping[str, _PinnedSource] | None = None,
-) -> dict[str, str]:
-    """Collect the unique pinned commit SHA for every ``MedMLX/*`` weight repository."""
+) -> dict[str, set[str]]:
+    """Collect all distinct pinned commits for each ``MedMLX/*`` weight repository."""
     if sources is None:
         raw = vars(weights_module).get("_SOURCES")
         if not isinstance(raw, Mapping):
             raise RuntimeError("medmlx_core.weights._SOURCES is unavailable")
         sources = cast(Mapping[str, _PinnedSource], raw)
 
-    revisions_by_repo: dict[str, str] = {}
+    revisions_by_repo: dict[str, set[str]] = {}
     for model_id, source in sorted(sources.items()):
         if not source.repo.startswith(_ORG_PREFIX):
             continue
@@ -80,54 +81,49 @@ def pinned_medmlx_repos(
                 f"{model_id} ({source.repo}) must pin a 40-hex commit revision; "
                 f"got {source.revision!r}"
             )
-        existing = revisions_by_repo.get(source.repo)
-        if existing is not None and existing != source.revision:
-            raise ValueError(
-                f"{source.repo} pins conflicting revisions: {existing} vs {source.revision}"
-            )
-        revisions_by_repo[source.repo] = source.revision
-    return dict(sorted(revisions_by_repo.items()))
+        revisions_by_repo.setdefault(source.repo, set()).add(source.revision)
+    return revisions_by_repo
 
 
-def verify_config_json(api: _HubApi, pins: Mapping[str, str]) -> list[str]:
+def verify_config_json(api: _HubApi, pins: Mapping[str, set[str]]) -> list[str]:
     """Return errors for any pinned commit missing root ``config.json``."""
     errors: list[str] = []
-    for repo, sha in sorted(pins.items()):
-        info = api.model_info(repo, revision=sha)
-        siblings = info.siblings or ()
-        names = {entry.rfilename for entry in siblings}
-        if "config.json" not in names:
-            errors.append(f"{repo}@{sha[:10]}: missing root config.json")
+    for repo, revisions in sorted(pins.items()):
+        for sha in sorted(revisions):
+            info = api.model_info(repo, revision=sha)
+            if not any(entry.rfilename == "config.json" for entry in info.siblings or ()):
+                errors.append(f"{repo}@{sha[:10]}: missing root config.json")
     return errors
 
 
 def tag_and_verify(
     api: _HubApi,
-    pins: Mapping[str, str],
+    pins: Mapping[str, set[str]],
     tag: str,
     *,
     apply: bool,
 ) -> tuple[list[str], list[str]]:
-    """Create tags when ``apply`` is true, then verify every repo tag matches its pin.
-
-    Returns ``(ok_repos, problems)``.
-    """
-    if apply:
-        for repo, sha in sorted(pins.items()):
-            api.create_tag(repo_id=repo, tag=tag, revision=sha, exist_ok=True)
-
+    """Check each repo once, creating its tags first only when requested."""
     ok_repos: list[str] = []
     problems: list[str] = []
-    for repo, sha in sorted(pins.items()):
+    for repo, revisions in sorted(pins.items()):
+        expected = {
+            tag if len(revisions) == 1 else f"{tag}-{sha}": sha for sha in sorted(revisions)
+        }
+        if apply:
+            for name, sha in expected.items():
+                api.create_tag(repo_id=repo, tag=name, revision=sha, exist_ok=True)
         refs = api.list_repo_refs(repo_id=repo)
         by_name = {ref.name: ref.target_commit for ref in refs.tags}
-        actual = by_name.get(tag)
-        if actual == sha:
+        if expected.items() <= by_name.items():
             ok_repos.append(repo)
-        elif actual is None:
-            problems.append(f"{repo}: missing tag {tag} (expected {sha[:10]})")
-        else:
-            problems.append(f"{repo}: tag {tag} points to {actual[:10]}, expected {sha[:10]}")
+            continue
+        for name, sha in expected.items():
+            actual = by_name.get(name)
+            if actual is None:
+                problems.append(f"{repo}: missing tag {name} (expected {sha[:10]})")
+            elif actual != sha:
+                problems.append(f"{repo}: tag {name} points to {actual[:10]}, expected {sha[:10]}")
     return ok_repos, problems
 
 
@@ -167,7 +163,7 @@ def main(argv: Sequence[str] | None = None, api: _HubApi | None = None) -> int:
         for message in config_errors:
             print(f"ERROR: {message}", file=sys.stderr)
         print(
-            f"Aborted: {len(config_errors)} pinned repo(s) lack root config.json.",
+            f"Aborted: {len(config_errors)} pinned revision(s) lack root config.json.",
             file=sys.stderr,
         )
         return 1

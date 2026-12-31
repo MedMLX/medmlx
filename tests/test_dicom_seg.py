@@ -22,7 +22,7 @@ from pydicom.uid import (
 )
 
 import medmlx
-from medmlx import api, cli, output_runner, outputs
+from medmlx import api, cli, output_runner
 from medmlx.payloads import ExportedDicomSeg, JobPayload
 from medmlx.server import build_server
 from tests.conftest import add_distribution, tool_json
@@ -231,7 +231,7 @@ def test_export_enhanced_multiframe_single_slice_and_missing_thickness(tmp_path:
     rt = loaded.get_pixels_by_source_frame(sop_uid, [1, 2, 3, 4], segment_numbers=[1])[:, :, :, 0]
     np.testing.assert_array_equal(rt, expected_zyx)
 
-    # 2. Single-slice DICOM (SimpleITK convert_dicom sets z-spacing=1.0 even when thickness=2.5)
+    # 2. A single slice retains its thickness in NIfTI and SEG.
     single_dir = tmp_path / "single"
     _, _, _, single_sops = write_ct_stack(
         single_dir, num_slices=1, rows=6, cols=8, slice_spacing=2.5,
@@ -240,6 +240,7 @@ def test_export_enhanced_multiframe_single_slice_and_missing_thickness(tmp_path:
     medmlx.convert_dicom(single_dir, single_nii)
     single_img = nib.load(single_nii)
     assert isinstance(single_img, nib.Nifti1Image) and single_img.affine is not None
+    assert single_img.header.get_zooms()[2] == 2.5
     single_zyx = np.zeros((1, 6, 8), dtype=np.uint8)
     single_zyx[0, 2:5, 3:7] = 1
     single_mask = tmp_path / "single_mask.nii.gz"
@@ -572,18 +573,18 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
     """Verify edge cases covering geometry, enhanced DICOMs, coding, provenance, and symlinks."""
     del labelled_site
 
-    # 1. Single-slice volume uses DICOM SliceThickness, not arbitrary NIfTI through-plane spacing.
+    # 1. Single-slice volume follows the DICOM grid even with an arbitrary NIfTI z spacing.
     s1_dir = tmp_path / "single_slab"
     write_ct_stack(
         s1_dir, num_slices=1, rows=10, cols=10,
-        row_spacing=1.0, col_spacing=1.0, slice_spacing=2.0,
+        row_spacing=1.0, col_spacing=1.0, slice_spacing=2.0, SpacingBetweenSlices=3.0,
     )
     s1_aff = np.diag([-1.0, -1.0, 100.0, 1.0])
     s1_aff[:3, 3] = [15.0, -22.0, -40.0]
     s1_mask = tmp_path / "single_slab.nii.gz"
     nib.save(nib.Nifti1Image(np.ones((10, 10, 1), dtype=np.uint8), s1_aff), s1_mask)
     s1_report = medmlx.export_dicom_seg(s1_mask, s1_dir, tmp_path / "single_slab.dcm")
-    assert s1_report["segments"][0]["volume_ml"] == 0.2
+    assert s1_report["segments"][0]["volume_ml"] == 0.3
 
     # 2. Enhanced DICOM mixing TemporalPositionIndex is rejected.
     multi_phase = tmp_path / "multi_phase"
@@ -631,9 +632,13 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
     small_mask = tmp_path / "budget_mask.nii.gz"
     nib.save(nib.Nifti1Image(small_data, small_img.affine), small_mask)
     with monkeypatch.context() as patch:
-        patch.setattr(outputs, "output_byte_limit", lambda: 8)
+        # The source grid fits in 480 bytes, but 20 labels on all three planes need 600.
+        dense = np.arange(240, dtype=np.uint8).reshape(10, 8, 3) % 20 + 1
+        dense_mask = tmp_path / "dense.nii"
+        nib.save(nib.Nifti1Image(dense, small_img.affine), dense_mask)
+        patch.setenv("MEDMLX_MAX_VOLUME_BYTES", "500")
         with pytest.raises(ValueError, match="bit-packed"):
-            medmlx.export_dicom_seg(small_mask, small_dir, tmp_path / "too_big.dcm")
+            medmlx.export_dicom_seg(dense_mask, small_dir, tmp_path / "too_big.dcm")
 
     # 5. Table-driven SNOMED CT anatomical coding checks through real DICOM SEG export.
     expected_codes = [
@@ -815,7 +820,8 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
 
 def test_snomed_coding_brain_ventricles_pathology_and_cartilage(tmp_path: Path) -> None:
     ct_dir = tmp_path / "snomed_ct"
-    write_ct_stack(ct_dir, num_slices=2, rows=6, cols=6, slice_spacing=2.0)
+    write_ct_stack(ct_dir, num_slices=2, rows=6, cols=6, slice_spacing=2.0,
+                   SpecificCharacterSet="ISO_IR 100", PatientName="Test^Zoë")
     ct_nii = tmp_path / "snomed_ct.nii.gz"
     medmlx.convert_dicom(ct_dir, ct_nii)
     ct_img = nib.load(ct_nii)
@@ -833,6 +839,12 @@ def test_snomed_coding_brain_ventricles_pathology_and_cartilage(tmp_path: Path) 
         9: "infiltrate",
         10: "consolidation",
         11: "costal_cartilages",
+        12: "prostate/uterus",
+        13: "hip_implant",
+        14: "thyroid_cartilage",
+        15: "sterno_thyroid_left",
+        16: "rib fracture",
+        17: "肝臓",
     }
     mask = np.zeros((6, 6, 2), dtype=np.uint8)
     for idx, val in enumerate(label_names):
@@ -856,6 +868,14 @@ def test_snomed_coding_brain_ventricles_pathology_and_cartilage(tmp_path: Path) 
     for name in ("lung_abnormality", "infiltrate", "consolidation"):
         assert by_name[name]["type_code"] == "49755003"
     assert by_name["costal_cartilages"]["type_code"] == "309312004"
+    assert by_name["prostate/uterus"]["type_code"] == "91723000"
+    assert by_name["hip_implant"]["type_code"] == "91723000"
+    assert by_name["thyroid_cartilage"]["type_code"] == "309312004"
+    assert by_name["sterno_thyroid_left"]["type_code"] == "71616004"
+    assert by_name["rib fracture"]["category_code"] == "49755003"
+    saved = dcmread(tmp_path / "snomed.dcm")
+    assert str(saved.PatientName) == "Test^Zoë"
+    assert saved.SegmentSequence[-1].SegmentLabel == "肝臓"
 
 
 def test_export_tolerates_malformed_unrelated_source_elements(tmp_path: Path) -> None:

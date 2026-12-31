@@ -1,7 +1,7 @@
 """Float32 2x transposed convolution for NCDHW decoders on MLX Metal.
 
 ``deconv2x_ncdhw`` computes a kernel=stride=2 transposed convolution with an
-ordered FP32 projection. It covers the pinned SegResNet decoder configuration only.
+ordered FP32 projection.
 """
 
 from __future__ import annotations
@@ -30,8 +30,7 @@ def _deconv_projection(mx: MlxRuntime) -> _Float32Operators:
 def deconv2x_ncdhw(values: Array, weight: Array, bias: Array | None, *, mx: MlxRuntime) -> Array:
     """2x NCDHW transposed convolution with all eight phases projected in full FP32.
 
-    This covers the pinned SegResNet decoder configuration only: groups=1,
-    kernel=stride=2, padding=output_padding=0.  Keeping the checkpoint's
+    Requires groups=1, kernel=stride=2 and padding=output_padding=0. Keeping the checkpoint's
     Torch layout avoids the generic MLX ConvTranspose3d fast path here. A single
     ordered 1x1x1 convolution computes all phase/channel outputs; bias is added
     after the reduction, matching the original transposed convolution.
@@ -54,22 +53,22 @@ def deconv2x_ncdhw(values: Array, weight: Array, bias: Array | None, *, mx: MlxR
 
     require_ncdhw(values, name="decoder deconvolution input")
     if values.dtype != mx.float32 or weight.dtype != mx.float32:
-        raise TypeError("SegResNet decoder deconvolution requires float32 inputs")
+        raise TypeError("deconv2x_ncdhw requires float32 inputs")
     if len(weight.shape) != 5:
-        raise ValueError("SegResNet decoder deconvolution weight must be rank 5")
+        raise ValueError("deconv2x_ncdhw weight must be rank 5")
     channels = int(values.shape[1])
     out_channels = int(weight.shape[1])
     expected_weight_shape = (channels, out_channels, 2, 2, 2)
     if tuple(int(size) for size in weight.shape) != expected_weight_shape:
         raise ValueError(
-            "SegResNet decoder deconvolution weight has shape "
+            "deconv2x_ncdhw weight has shape "
             f"{tuple(weight.shape)}; expected {expected_weight_shape}"
         )
     if bias is not None and (
         bias.dtype != mx.float32 or tuple(int(size) for size in bias.shape) != (out_channels,)
     ):
         raise ValueError(
-            "SegResNet decoder deconvolution bias must have shape "
+            "deconv2x_ncdhw bias must have shape "
             f"({out_channels},) and dtype float32"
         )
 
@@ -131,7 +130,6 @@ def _upsample2d_kernel(mx: MlxRuntime) -> MetalKernel:
         input_names=["inp", "skip", "scale", "dims"],
         output_names=["out"],
         source=_UPSAMPLE_CONCAT_2D,
-        compile_options={"math_mode": "safe"},
     )
 
 

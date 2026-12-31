@@ -510,6 +510,48 @@ def test_dicom_conversion_rejects_displaced_slice(tmp_path: Path) -> None:
     assert not target.exists()
 
 
+def test_dicom_conversion_preserves_mixed_integer_ranges(tmp_path: Path) -> None:
+    from pydicom.filereader import dcmread
+
+    from tests.dicom import write_ct_stack
+
+    folder = tmp_path / "ct"
+    write_ct_stack(folder, num_slices=3, stored_value=-1000)
+    for index, bits, value in ((0, 12, 40), (1, 16, 38976)):
+        path = folder / f"slice-{index:03}.dcm"
+        header = dcmread(path)
+        header.BitsStored, header.HighBit, header.PixelRepresentation = bits, bits - 1, 0
+        header.PixelData = np.full((10, 12), value, dtype=np.uint16).tobytes()
+        header.save_as(path)
+    medmlx.convert_dicom(folder, tmp_path / "ct.nii")
+    image = nib.load(tmp_path / "ct.nii")
+    assert isinstance(image, nib.Nifti1Image)
+    assert np.asarray(image.dataobj)[0, 0, :].tolist() == [40, 38976, -1000]
+
+
+@pytest.mark.parametrize(("tag", "value"), [
+    ("PixelSpacing", [2, 2]), ("ImageOrientationPatient", [0, 1, 0, -1, 0, 0]),
+    ("PhotometricInterpretation", "MONOCHROME1"),
+])
+def test_dicom_conversion_checks_every_plane(tmp_path: Path, tag: str, value: object) -> None:
+    from pydicom.filereader import dcmread
+
+    from tests.dicom import write_ct_stack
+
+    folder = tmp_path / "ct"
+    write_ct_stack(folder)
+    path = folder / "slice-002.dcm"
+    header = dcmread(path)
+    setattr(header, tag, value)
+    header.save_as(path)
+    if tag == "PhotometricInterpretation":
+        row, = medmlx.list_dicom_series(folder)
+        assert row["image_input"] is None and "MONOCHROME1" in row["review"][0]
+    with pytest.raises(ValueError, match=r"MONOCHROME1|PixelSpacing|ImageOrientationPatient"):
+        medmlx.convert_dicom(folder, tmp_path / "ct.nii")
+    assert not (tmp_path / "ct.nii").exists()
+
+
 def test_enhanced_ct_checks_each_frame_position(tmp_path: Path) -> None:
     from pydicom.dataset import Dataset
     from pydicom.filereader import dcmread
@@ -527,6 +569,13 @@ def test_enhanced_ct_checks_each_frame_position(tmp_path: Path) -> None:
     assert cast(nib.Nifti1Image, nib.load(tmp_path / "regular.nii")).shape == (5, 4, 3)
     header = dcmread(file)
     groups = cast(list[Dataset], header.PerFrameFunctionalGroupsSequence)
+    measures = Dataset()
+    measures.PixelSpacing = [2, 2]
+    groups[1].PixelMeasuresSequence = [measures]
+    header.save_as(file)
+    with pytest.raises(ValueError, match="PixelSpacing"):
+        medmlx.convert_dicom(folder, tmp_path / "bad-plane.nii")
+    del groups[1].PixelMeasuresSequence
     planes = cast(list[Dataset], groups[1].PlanePositionSequence)
     planes[0].ImagePositionPatient = [0., 0., 1.]
     with file.open("wb") as stream:

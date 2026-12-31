@@ -8,6 +8,7 @@ import shutil
 import stat
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from fnmatch import fnmatch
 from importlib import import_module
 from pathlib import Path
@@ -69,7 +70,7 @@ def test_failed_explicit_download_clears_previous_revision(
 ) -> None:
     (tmp_path / ".medmlx-revision").write_text("b" * 40 + "\n", encoding="utf-8")
 
-    def interrupted(repo_id: str, *, revision: str, local_dir: Path) -> str:
+    def interrupted(repo_id: str, *, revision: str, local_dir: Path, **_kwargs: object) -> str:
         assert weights_revision(local_dir) is None
         raise httpx.TimeoutException("connection lost")
 
@@ -87,18 +88,36 @@ def cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+@dataclass
+class Snapshot:
+    names: tuple[str, ...]
+    download: Download
+
+
+def record_file(folder: Path, name: str, revision: str) -> None:
+    record = folder / ".cache/huggingface/download" / f"{name}.metadata"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(f"{revision}\netag\n{time()}\n")
+
+
 def hub(
-    monkeypatch: pytest.MonkeyPatch, download: Download, repo: str = "MedMLX/test-model",
-    *, revision: str = REVISION,
+    monkeypatch: pytest.MonkeyPatch, download: Download | Snapshot, repo: str = "MedMLX/test-model",
+    *, revision: str = REVISION, names: tuple[str, ...] = ("model.safetensors",),
+    size: int | None = None,
 ) -> None:
     """Serve one commit and route snapshot downloads to ``download``."""
     resolved = revision
+    if isinstance(download, Snapshot):
+        names = download.names
+        download = download.download
+    siblings = [SimpleNamespace(rfilename=name, size=size) for name in names]
 
     class Hub:
-        def model_info(self, requested: str, *, revision: str | None = None) -> SimpleNamespace:
+        def model_info(self, requested: str, *, revision: str | None = None,
+                       files_metadata: bool = False) -> SimpleNamespace:
             assert requested == repo
             assert revision in (None, resolved)
-            return SimpleNamespace(sha=resolved)
+            return SimpleNamespace(sha=resolved, siblings=siblings)
 
     monkeypatch.setattr(huggingface_hub, "HfApi", Hub)
     monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
@@ -123,6 +142,96 @@ def test_unreachable_hub_never_records_old_files_as_the_pinned_revision(
     assert weights_revision(folder) == REVISION
 
 
+def test_failed_file_request_cannot_relabel_an_old_bundle(
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = "swin-unetr"
+    repo = "MedMLX/swin-unetr-mlx"
+    pin = pinned_revision(model)
+    assert pin is not None
+    folder = cache / model / repo.replace("/", "--")
+    files("model.safetensors").download(repo, revision=REVISION, local_dir=folder)
+    (folder / ".medmlx-revision").write_text(REVISION)
+    # A file request can time out after the listing succeeds. The client
+    # returns the cached file and reports success for the rest of the snapshot.
+    def incomplete(repo: str, *, revision: str, local_dir: Path, **_kwargs: object) -> str:
+        return files("config.json", expected_revision=pin).download(
+            repo, revision=revision, local_dir=local_dir,
+        )
+
+    hub(monkeypatch, incomplete, repo, revision=pin, names=("config.json", "model.safetensors"))
+    with pytest.raises(AssetNotReadyError, match=r"model\.safetensors"):
+        weights_dir(model)
+    assert cached_weights(model) is None
+    with pytest.raises(AssetNotReadyError, match=r"model\.safetensors"):
+        download_weights(repo, pin, folder)
+    assert weights_revision(folder) is None
+
+    hub(monkeypatch, files("config.json", expected_revision=pin), repo, revision=pin)
+    with pytest.raises(AssetNotReadyError, match="Missing safetensors"):
+        weights_dir(model)
+    assert cached_weights(model) is None
+
+
+def test_renamed_shards_are_preserved_without_certifying_mixed_weights(
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = "MedMLX/swin-unetr-mlx"
+    folder = cache / "swin-unetr" / repo.replace("/", "--")
+    pin = pinned_revision("swin-unetr")
+    assert pin is not None
+    files("old.safetensors").download(repo, revision=REVISION, local_dir=folder)
+    hub(monkeypatch, files("new.safetensors", expected_revision=pin), repo, revision=pin)
+    with pytest.raises(AssetNotReadyError, match=r"old\.safetensors"):
+        weights_dir("swin-unetr")
+    with pytest.raises(AssetNotReadyError, match=r"old\.safetensors"):
+        download_weights(repo, pin, folder)
+    assert (folder / "old.safetensors").read_text() == "old.safetensors"
+    assert weights_revision(folder) is None
+    (folder / "old.safetensors").rename(cache / "backup.safetensors")
+    assert weights_dir("swin-unetr") == folder
+    assert cached_weights("swin-unetr") == folder
+
+
+def test_missing_recorded_shard_invalidates_offline_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub(monkeypatch, files("first.safetensors", "second.safetensors"))
+    folder = weights_dir("test-model")
+    assert cached_weights("test-model") == folder
+    (folder / "first.safetensors").unlink()
+    assert cached_weights("test-model") is None
+
+
+def test_current_commit_does_not_certify_truncated_weights(
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub(monkeypatch, files("model.safetensors"), size=8192)
+    with pytest.raises(AssetNotReadyError, match=r"model\.safetensors"):
+        weights_dir("test-model")
+    assert weights_revision(cache / "test-model") is None
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_both_downloaders_hold_the_destination_lock(
+    cache: Path, monkeypatch: pytest.MonkeyPatch, managed: bool,
+) -> None:
+    def check_lock(repo: str, *, revision: str, local_dir: Path, **kwargs: object) -> str:
+        descriptor = os.open(local_dir, os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(descriptor)
+        return files("model.safetensors").download(repo, revision=revision, local_dir=local_dir)
+
+    hub(monkeypatch, check_lock)
+    if managed:
+        weights_dir("test-model")
+    else:
+        download_weights("MedMLX/test-model", REVISION, cache / "test-model")
+
+
 def test_cache_from_another_commit_is_updated_to_the_pin(
     cache: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -137,9 +246,10 @@ def test_cache_from_another_commit_is_updated_to_the_pin(
         assert (repo_id, revision) == (repo, pinned)
         assert weights_revision(local_dir) is None
         (local_dir / "network.safetensors").write_bytes(b"new weights")
+        record_file(local_dir, "network.safetensors", revision)
         return str(local_dir)
 
-    hub(monkeypatch, download, repo, revision=pinned)
+    hub(monkeypatch, download, repo, revision=pinned, names=("network.safetensors",))
     assert cached_weights(model_id) is None
     assert weights_dir(model_id) == folder
     assert (folder / "network.safetensors").read_bytes() == b"new weights"
@@ -149,7 +259,7 @@ def test_cache_from_another_commit_is_updated_to_the_pin(
 
 def files(
     *names: str, calls: list[bool] | None = None, expected_revision: str = REVISION,
-) -> Download:
+) -> Snapshot:
     """Write each named file that the requested allow patterns select."""
 
     def download(repo: str, *, revision: str, local_dir: Path, force_download: bool = False,
@@ -163,13 +273,10 @@ def files(
             if allow_patterns is None or any(fnmatch(name, pattern) for pattern in allow_patterns):
                 (local_dir / name).parent.mkdir(parents=True, exist_ok=True)
                 (local_dir / name).write_text(name)
-                # The Hub client records each file's commit beside the download.
-                record = local_dir / ".cache/huggingface/download" / f"{name}.metadata"
-                record.parent.mkdir(parents=True, exist_ok=True)
-                record.write_text(f"{revision}\netag\n{time()}\n")
+                record_file(local_dir, name, revision)
         return str(local_dir)
 
-    return download
+    return Snapshot(names, download)
 
 
 def test_download_uses_the_published_repository_and_keeps_other_revisions(
@@ -712,7 +819,7 @@ def test_updating_one_bundle_folder_does_not_certify_the_older_ones(
     model_id = "totalsegmentator-liver-segments"
     everything = ts_files("570", "298")
     folder = cache / model_id / _TS_REPO.replace("/", "--")
-    files(*everything)(_TS_REPO, revision=REVISION, local_dir=folder)
+    files(*everything).download(_TS_REPO, revision=REVISION, local_dir=folder)
     (folder / ".medmlx-revision").write_text(REVISION)
     assert cached_weights(model_id, folders=["298"]) is None
 
@@ -742,13 +849,13 @@ def test_bundle_folder_left_unchanged_by_the_hub_is_not_the_new_commit(
     """The Hub client returns existing files without an error when a connection drops."""
     model_id = "totalsegmentator-liver-segments"
     folder = cache / model_id / _TS_REPO.replace("/", "--")
-    files(*ts_files("298"))(_TS_REPO, revision=REVISION, local_dir=folder)
+    files(*ts_files("298")).download(_TS_REPO, revision=REVISION, local_dir=folder)
 
     def unchanged(*_args: object, **_options: object) -> str:
         return str(folder)
 
-    hub(monkeypatch, unchanged, _TS_REPO, revision=_TS_PIN)
-    with pytest.raises(AssetNotReadyError, match="every"):
+    hub(monkeypatch, unchanged, _TS_REPO, revision=_TS_PIN, names=tuple(ts_files("298")))
+    with pytest.raises(AssetNotReadyError, match="not downloaded"):
         weights_dir(model_id, folders=["298"])
     assert cached_weights(model_id, folders=["298"]) is None
 
@@ -777,7 +884,7 @@ def test_unknown_bundle_folders_are_refused(model_id: str, folders: list[str]) -
 def test_missing_selected_variant_is_not_marked_complete(
     cache: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    hub(monkeypatch, files(expected_revision=CTMR_REVISION),
+    hub(monkeypatch, files("README.md", expected_revision=CTMR_REVISION),
         "MedMLX/mlx-generate-ctmr", revision=CTMR_REVISION)
     with pytest.raises(AssetNotReadyError, match=r"Missing model\.safetensors"):
         weights_dir("mlx-generate-ctmr-mr")
@@ -884,13 +991,15 @@ def test_interruption_resumes_partial_download_without_marking_it_complete(
         calls.append(repo)
         local_dir.mkdir(exist_ok=True)
         (local_dir / "first.safetensors").write_bytes(b"downloaded")
+        record_file(local_dir, "first.safetensors", revision)
         if len(calls) == 1:
             raise KeyboardInterrupt
         assert (local_dir / "first.safetensors").read_bytes() == b"downloaded"
         (local_dir / "second.safetensors").write_bytes(b"resumed")
+        record_file(local_dir, "second.safetensors", revision)
         return str(local_dir)
 
-    hub(monkeypatch, download)
+    hub(monkeypatch, download, names=("first.safetensors", "second.safetensors"))
     with pytest.raises(KeyboardInterrupt):
         weights_dir("test-model")
     assert weights_revision(cache / "test-model") is None
@@ -957,6 +1066,7 @@ def test_refresh_repairs_cache_and_failed_refresh_is_resumed(
         if len(calls) == 3:
             raise OSError("interrupted refresh")
         (local_dir / "model.safetensors").write_bytes(b"repaired")
+        record_file(local_dir, "model.safetensors", revision)
         return str(local_dir)
 
     hub(monkeypatch, download)
@@ -1127,9 +1237,11 @@ def test_deleted_primary_weights_are_downloaded_again(
     def download(repo: str, *, local_dir: Path, **_kwargs: object) -> str:
         downloads.append(repo)
         (local_dir / "mr/model.safetensors").write_bytes(b"weights")
+        record_file(local_dir, "mr/model.safetensors", CTMR_REVISION)
         return str(local_dir)
 
-    hub(monkeypatch, download, "MedMLX/mlx-generate-ctmr", revision=CTMR_REVISION)
+    hub(monkeypatch, download, "MedMLX/mlx-generate-ctmr", revision=CTMR_REVISION,
+        names=("mr/model.safetensors",))
     assert weights_dir("mlx-generate-ctmr-mr") == folder
     assert downloads == ["MedMLX/mlx-generate-ctmr"]
     assert cached_weights("mlx-generate-ctmr-mr") == folder
@@ -1175,7 +1287,7 @@ def test_progress_throttles_byte_updates_and_always_flushes_the_final_count(
         reconstructed.update(80)
         reconstructed.close()
         transfer.close()
-        return str(local_dir)
+        return files("model.safetensors").download(repo, revision=REVISION, local_dir=local_dir)
 
     hub(monkeypatch, download)
     if byte_reporting:
@@ -1216,7 +1328,7 @@ def test_progress_keeps_unknown_totals_and_resumed_bytes_even_on_interruption(
         bar.update(20)
         if interrupted:
             raise KeyboardInterrupt("cancelled")
-        return str(local_dir)
+        return files("model.safetensors").download(repo, revision=REVISION, local_dir=local_dir)
 
     hub(monkeypatch, download)
     if interrupted:
@@ -1241,7 +1353,9 @@ def test_real_hub_snapshot_hook_aggregates_concurrent_files_without_rendering_ba
     monkeypatch.setattr(_download_progress, "monotonic", lambda: 0.0)
 
     def info(*_args: object, **_kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(sha=REVISION)
+        return SimpleNamespace(sha=REVISION, siblings=[
+            SimpleNamespace(rfilename=name, size=None) for name in ("first", "second")
+        ])
 
     def tree(*_args: object, **_kwargs: object) -> list[RepoFile]:
         return [RepoFile(path="first", size=40, oid="b" * 40),
@@ -1264,6 +1378,7 @@ def test_real_hub_snapshot_hook_aggregates_concurrent_files_without_rendering_ba
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / filename
         path.write_bytes(b"x" * size)
+        record_file(directory, filename, REVISION)
         return str(path)
 
     monkeypatch.setattr(huggingface_hub.HfApi, "model_info", info)
@@ -1400,10 +1515,12 @@ def test_weights_dir_strips_group_write_umask_from_locks_and_downloads(
         nested.mkdir(mode=0o777, exist_ok=True)
         (nested / "model.safetensors").write_bytes(b"weights")
         (local_dir / "network.safetensors").write_bytes(b"weights")
+        record_file(local_dir, "network.safetensors", revision)
+        record_file(local_dir, "nested/model.safetensors", revision)
         (local_dir / "README.md").write_bytes(b"hello\n")
         return str(local_dir)
 
-    hub(monkeypatch, download)
+    hub(monkeypatch, download, names=("network.safetensors", "nested/model.safetensors"))
     previous_umask = os.umask(0o002)
     try:
         folder = weights_dir("test-model")
@@ -1501,6 +1618,7 @@ def test_unwritable_ambient_progress_sink_does_not_abort_or_skip_callback(
     ) -> str:
         assert repo == "MedMLX/test-model" and revision == REVISION
         (local_dir / "network.safetensors").write_bytes(b"weights")
+        record_file(local_dir, "network.safetensors", revision)
         (local_dir / "README.md").write_bytes(b"hello\n")
         bar = tqdm_class(total=7, unit="B")
         update = getattr(bar, "update", None)
@@ -1511,7 +1629,7 @@ def test_unwritable_ambient_progress_sink_does_not_abort_or_skip_callback(
             close()
         return str(local_dir)
 
-    hub(monkeypatch, download)
+    hub(monkeypatch, download, names=("network.safetensors",))
     seen: list[str] = []
     dl_events: list[DownloadProgress] = []
     folder = weights_dir("test-model", progress=seen.append, download_progress=dl_events.append)

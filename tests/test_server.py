@@ -432,6 +432,7 @@ def test_check_run_checks_supplied_paths_without_running(
         missing = await check("threshold", {"image_path": "absent.json", **paths})
         assert (missing["runtime_ready"], missing["run_ready"], missing["arguments_valid"]) == (
             True, False, True)
+        assert str(tmp_path.resolve() / "absent.json") in str(missing["reason"])
         present = await check("threshold", {"image_path": "image.json", **paths})
         assert present["run_ready"] is None
         # root is MedMLX's own keyword; from a client it is just an unknown argument.

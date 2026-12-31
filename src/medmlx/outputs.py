@@ -28,12 +28,12 @@ import zlib
 from collections import Counter
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast, runtime_checkable
 
 from medmlx_core.budget import (
-    VOLUME_BUDGET_VARIABLE,
     check_budget,
     physical_memory_bytes,
     volume_budget_bytes,
@@ -49,7 +49,6 @@ from medmlx.payloads import (
     OutputSummary,
     QCGeometry,
     QCMetrics,
-    RoiIntensityStats,
 )
 from medmlx.pet import (
     PetUnits,
@@ -76,6 +75,18 @@ if TYPE_CHECKING:
     type _Plane = tuple[NDArray[np.float64], NDArray[np.generic] | None]
 
 
+class PreviewOptions(TypedDict, total=False):
+    """Display controls forwarded unchanged to the preview renderer."""
+
+    frame: int
+    focus_label: int | None
+    axis: PreviewAxis
+    slice_index: int | None
+    montage: int | None
+    window: PreviewWindow | None
+    grid_overlay: bool
+
+
 class _SitkArrayImage(Protocol):
     def GetDimension(self) -> int: ...
     def GetNumberOfComponentsPerPixel(self) -> int: ...
@@ -89,9 +100,12 @@ class _SitkArrayModule(Protocol):
     def GetArrayViewFromImage(self, image: SimpleITK.Image) -> NDArray[np.generic]: ...
 
 
+@runtime_checkable
 class _ScaledProxy(Protocol):
     slope: float
     inter: float
+
+    def get_unscaled(self) -> NDArray[np.generic]: ...
 
 
 class _Nifti4DHeader(Protocol):
@@ -110,11 +124,15 @@ class SpatialModule(Protocol):
 
 
 _UNCONFIRMED_SUV = "unconfirmed SUV"
+# Largest difference in pixel spacing (mm) or direction cosines between slices of one stack.
+_PLANE_ATOL = 1e-5
 _DECODE_TAGS = [
+    "Modality", "SeriesInstanceUID", "PhotometricInterpretation",
     "Rows", "Columns", "NumberOfFrames", "SamplesPerPixel", "BitsAllocated", "BitsStored",
-    "PixelRepresentation",
-    "ImagePositionPatient", "PerFrameFunctionalGroupsSequence", "RescaleSlope",
-    "RescaleIntercept",
+    "PixelRepresentation", "PixelSpacing", "ImageOrientationPatient",
+    "ImagePositionPatient", "PerFrameFunctionalGroupsSequence", "SharedFunctionalGroupsSequence",
+    "RescaleSlope",
+    "RescaleIntercept", "SpacingBetweenSlices", "SliceThickness",
 ]
 
 # Integer masks with more distinct values than this are treated as images.
@@ -195,16 +213,6 @@ def output_memory_limit() -> int | None:
 def output_byte_limit() -> int | None:
     """Largest converted file or DICOM SEG: the memory budget, None when unlimited."""
     return volume_budget_bytes()
-
-
-def check_output_bytes(label: str, size: int) -> None:
-    """Raise ``ValueError`` when an output of ``size`` bytes exceeds ``output_byte_limit()``."""
-    limit = output_byte_limit()
-    if limit is not None and size > limit:
-        raise ValueError(
-            f"{label} requires {size} bytes; outputs are limited to the memory budget of "
-            f"{limit} bytes. Set {VOLUME_BUDGET_VARIABLE} to change it."
-        )
 
 
 def resolve_path(path: str | Path, root: str | Path | None) -> Path:
@@ -293,6 +301,8 @@ def _frame_indices(frame: int, axes: tuple[int, ...]) -> tuple[int, ...]:
     """Index nonspatial axes in NIfTI storage order (fourth axis varies fastest)."""
     import numpy as np
 
+    if type(frame) is not int:
+        raise ValueError("Frame must be an integer")
     count = math.prod(axes)
     if not 0 <= frame < count:
         raise ValueError(f"Requested frame {frame} outside the available {count} frame(s)")
@@ -548,10 +558,9 @@ def _enrich_roi_stats(
     scan_data: NDArray[np.generic],
 ) -> None:
     """Attach per-label intensity distributions and 3D/axial geometry to ``summary``."""
-    from importlib import import_module
-
     import numpy as np
-    from medmlx_core.postprocess import binary_mask_slices
+
+    from medmlx._roi import finite_samples, intensity_stats, label_boxes
 
     rows = summary["labels"]
     if not rows:
@@ -565,49 +574,20 @@ def _enrich_roi_stats(
     dx, dy, dz = summary["spacing_mm"][:3]
     voxel_mm3 = abs(float(np.linalg.det(affine_mm[:3, :3])))
 
-    boxes: list[tuple[slice, ...] | None] | None = None
-    highest = max(row["value"] for row in rows)
-    lowest = min(row["value"] for row in rows)
-    if lowest > 0 and highest < MAX_LABELS:
-        try:
-            ndimage = import_module("scipy.ndimage")
-            ids = data if data.dtype.kind in "iu" else data.astype(np.uint16)
-            boxes = cast(
-                list[tuple[slice, ...] | None],
-                ndimage.find_objects(ids, max_label=highest),
-            )
-        except ImportError:
-            boxes = None
-
+    boxes = label_boxes(data, [row["value"] for row in rows])
     for row in rows:
         value = row["value"]
         count = row["voxels"]
         if count is None or count <= 0:
             continue
-        box = (
-            boxes[value - 1]
-            if boxes is not None and 0 < value <= len(boxes)
-            else binary_mask_slices(data == value)
-        )
-        if box is None or len(box) != 3:
+        box = boxes.get(value)
+        if box is None:
             continue
         sx, sy, sz = box
         roi = data[box] == value
-        samples = scan_data[box][roi]
-        finite = samples[np.isfinite(samples)].astype(np.float64, copy=False)
+        finite = finite_samples(scan_data[box][roi])
         if finite.size:
-            p5, p25, median, p75, p95 = (
-                float(v) for v in np.percentile(finite, (5, 25, 50, 75, 95))
-            )
-            stats: RoiIntensityStats = {
-                "mean": float(finite.mean()),
-                "median": median,
-                "std": float(finite.std()),
-                "iqr": p75 - p25,
-                "p5": p5,
-                "p95": p95,
-            }
-            row["intensity"] = stats
+            row["intensity"] = intensity_stats(finite)
         ci, cj, ck = roi_centroid_ijk(roi, (sx, sy, sz), count)
         world = affine_mm @ np.array([ci, cj, ck, 1.0], dtype=np.float64)
         volume_mm3 = count * voxel_mm3
@@ -734,10 +714,11 @@ def _open_matching_scan(
     path: Path, output: nibabel.Nifti1Image, output_shape: tuple[int, ...],
     *, scan: nibabel.Nifti1Image | None = None,
 ) -> tuple[nibabel.Nifti1Image, NDArray[np.float64], NDArray[np.intp]]:
-    """Open ``path`` and verify that its canonical grid matches ``output`` within 1e-5 mm."""
+    """Verify the canonical overlay grid, allowing header rounding at the volume corners."""
     import numpy as np
-    from medmlx_core.geometry import same_grid
     from nibabel.orientations import inv_ornt_aff, io_orientation
+
+    from medmlx.grids import require_matching_affines
 
     if scan is None:
         scan = open_nifti(path)
@@ -753,8 +734,10 @@ def _open_matching_scan(
     output_mm = output.affine.copy()
     output_mm[:3] *= millimetres_per_unit(output)
     canonical_affine[:3] *= millimetres_per_unit(scan)
-    if not same_grid(output_shape, output_mm, shape, canonical_affine, atol_mm=1e-5):
-        raise ValueError("Output affine differs from scan affine; overlay grids must match")
+    try:
+        require_matching_affines(shape, output_mm, canonical_affine)
+    except ValueError as error:
+        raise ValueError(f"Output affine differs from scan affine. {error}") from error
     return scan, orientation, axis_order
 
 
@@ -763,12 +746,31 @@ def canonical_scan_volume(
     *, scan: nibabel.Nifti1Image | None = None,
 ) -> NDArray[np.generic]:
     """Read a grid-verified scan frame in canonical RAS orientation."""
+    import numpy as np
     from nibabel.orientations import apply_orientation
 
     scan, orientation, _ = _open_matching_scan(path, output, output_shape, scan=scan)
     indices = _frame_indices(frame, scan.shape[3:]) if len(scan.shape) > 3 else ()
     selection: tuple[slice | int, ...] = (slice(None), slice(None), slice(None), *indices)
     with readable_nifti(f"Unreadable NIfTI scan {path}"):
+        # Integer CT rescaling usually produces exact HU, which fit in float32. Keep
+        # fractional or wider ranges at the precision used by the NIfTI reader.
+        dtype = scan.get_data_dtype()
+        proxy = scan.dataobj
+        if (
+            not indices and dtype.kind in "iu" and dtype.itemsize <= 2
+            and isinstance(proxy, _ScaledProxy)
+        ):
+            slope, offset = proxy.slope, proxy.inter
+            if (
+                (slope, offset) != (1.0, 0.0) and slope.is_integer() and offset.is_integer()
+                and abs(slope) * 65535 + abs(offset) <= 2**24
+            ):
+                # Asking the proxy for float32 still creates a scaled float64 temporary.
+                values = np.array(proxy.get_unscaled(), dtype=np.float32, copy=True)
+                values *= slope
+                values += offset
+                return apply_orientation(values, orientation)
         return apply_orientation(scan.dataobj[selection], orientation)
 
 
@@ -1167,6 +1169,8 @@ def preview_with_summary(
         raise ValueError("slice_index and montage are not supported with axis='orthoview'")
     if slice_index is not None and montage is not None:
         raise ValueError("Choose either slice_index or montage")
+    if (focus_label is not None and type(focus_label) is not int) or type(boundary) is not bool:
+        raise ValueError("Invalid QC preview selection")
     if type(grid_overlay) is not bool:
         raise ValueError("grid_overlay must be a boolean")
 
@@ -1474,16 +1478,23 @@ def _rescale(header: Dataset) -> tuple[float, float]:
     return float(slope or 1), float(intercept or 0)
 
 
-def _shared_voxel_type(ranges: Sequence[tuple[float, float]], whole: bool) -> tuple[str, int]:
-    """Return the smallest SimpleITK type, with its size, that holds every rescaled slice."""
-    if whole:
-        low, high = min(item[0] for item in ranges), max(item[1] for item in ranges)
+def _shared_voxel_type(
+    ranges: set[tuple[float, float]], scales: set[tuple[float, float]], bits: int,
+) -> tuple[str, int]:
+    """Choose a SimpleITK type that preserves all slices and budget its decoded bytes."""
+    low, high = min(item[0] for item in ranges), max(item[1] for item in ranges)
+    if all(value.is_integer() for scale in scales for value in scale):
         for name, size, first, last in (
             ("sitkInt16", 2, -(2**15), 2**15 - 1), ("sitkUInt16", 2, 0, 2**16 - 1),
             ("sitkInt32", 4, -(2**31), 2**31 - 1), ("sitkUInt32", 4, 0, 2**32 - 1),
         ):
             if first <= low and high <= last:
                 return name, size
+    elif bits <= 16:
+        # A large intercept can hide a one-step change even in 16-bit source data.
+        step = min(abs(slope) for slope, _ in scales)
+        if step > 2**-149 and max(abs(low), abs(high)) < min(step * 2**23, 2**127):
+            return "sitkFloat32", 4
     return "sitkFloat64", 8
 
 
@@ -1496,41 +1507,100 @@ def _rescaled_range(header: Dataset, slope: float, intercept: float) -> tuple[fl
     return min(ends), max(ends)
 
 
-def _require_one_frame_scale(header: Dataset) -> None:
-    """Refuse frames with different scales, because ITK applies the first to all of them."""
-    groups = cast("Sequence[Dataset]", header.get("PerFrameFunctionalGroupsSequence", ()))
-    scales = {
-        _rescale(item) for group in groups
-        for item in cast("Sequence[Dataset]", group.get("PixelValueTransformationSequence", ()))
-    }
-    if len(scales) > 1:
+def refuse_inverted(header: Dataset) -> None:
+    """Refuse a CT, MR or PET image stored as MONOCHROME1, whose values ITK inverts for display."""
+    photometric = str(header.get("PhotometricInterpretation", "") or "").strip().upper()
+    if photometric == "MONOCHROME1" and header.get("Modality") in ("CT", "MR", "PT"):
         raise ValueError(
-            "The frames of this multiframe DICOM file have different rescale slopes or "
-            "intercepts, which is not supported"
+            f"Series {header.get('SeriesInstanceUID')} stores {header.get('Modality')} values as "
+            "MONOCHROME1 (inverted grayscale), which is not supported. Export the series as "
+            "MONOCHROME2"
         )
 
 
-def _admit_dicom_decode(
-    files: tuple[str, ...], *, voxel_bytes: int | None = None,
-) -> tuple[list[tuple[float, float, float]], str | None]:
-    """Bound decoded pixels and read slice positions in a single pass per DICOM file.
+def dicom_sequence_item(dataset: Dataset | None, key: str) -> Dataset | None:
+    if dataset is None:
+        return None
+    items = cast("Sequence[Dataset]", dataset.get(key, ()))
+    return items[0] if items else None
 
-    ``voxel_bytes`` is the size of a decoded voxel when it is not the stored one. The second
-    value names the SimpleITK type for files with different rescale slopes or intercepts.
+
+def _frame_headers(header: Dataset) -> Generator[tuple[Dataset, Dataset, Dataset]]:
+    """Resolve spacing, orientation and rescale for classic images and enhanced frames."""
+    groups = cast("Sequence[Dataset]", header.get("PerFrameFunctionalGroupsSequence", ()))
+    if not groups:
+        yield header, header, header
+        return
+    shared = dicom_sequence_item(header, "SharedFunctionalGroupsSequence") or header
+    measures = dicom_sequence_item(shared, "PixelMeasuresSequence") or header
+    orientation = dicom_sequence_item(shared, "PlaneOrientationSequence") or header
+    values = dicom_sequence_item(shared, "PixelValueTransformationSequence") or header
+    for group in groups:
+        yield (
+            dicom_sequence_item(group, "PixelMeasuresSequence") or measures,
+            dicom_sequence_item(group, "PlaneOrientationSequence") or orientation,
+            dicom_sequence_item(group, "PixelValueTransformationSequence") or values,
+        )
+
+
+def _plane(measures: Dataset, orientation: Dataset) -> list[float]:
+    """Return the pixel spacing and orientation, which every slice of one stack must share."""
+    return [
+        float(value)
+        for source, key in ((measures, "PixelSpacing"), (orientation, "ImageOrientationPatient"))
+        for value in cast(Sequence[str | float], source.get(key) or ())
+    ]
+
+
+def single_slice_mm(header: Dataset) -> float | None:
+    """Return the thickness of a one-slice volume, or None when its header states none.
+
+    ITK reads only SpacingBetweenSlices, which describes a stack, and otherwise assumes 1 mm.
+    """
+    for key in ("SpacingBetweenSlices", "SliceThickness"):
+        raw = header.get(key)
+        if raw is None or not str(raw).strip():
+            continue
+        size = float(str(raw))
+        if not math.isfinite(size) or size <= 0:
+            raise ValueError(f"Invalid DICOM {key}")
+        return size
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _DecodePlan:
+    """What the headers of a series say about its decoded volume."""
+
+    positions: list[tuple[float, float, float]]
+    # SimpleITK type to request, or None to keep the type that ITK takes from the first file.
+    voxel_type: str | None
+    # Thickness of a volume that has only one slice.
+    single_slice_mm: float | None
+
+
+def _admit_dicom_decode(files: tuple[str, ...], *, to_suv: bool) -> _DecodePlan:
+    """Bound decoded pixels and check slice geometry in a single pass per DICOM file.
+
+    ITK takes the voxel type from the first file. It must also hold the values of files with
+    another scale, sign or number of stored bits.
     """
     from pydicom.errors import InvalidDicomError
     from pydicom.filereader import dcmread
 
-    decoded_bytes = voxels = 0
+    decoded_bytes = voxels = allocated_bits = 0
     budget = volume_budget_bytes()
     positions: list[tuple[float, float, float]] = []
+    thickness: float | None = None
+    plane: list[float] | None = None
     scales: set[tuple[float, float]] = set()
-    ranges: list[tuple[float, float]] = []
+    ranges: set[tuple[float, float]] = set()
     for name in files:
         try:
             header = dcmread(name, specific_tags=_DECODE_TAGS, stop_before_pixels=True)
         except InvalidDicomError as error:
             raise ValueError(f"Cannot read DICOM header: {name}") from error
+        refuse_inverted(header)
         rows = _dicom_integer(header, "Rows", "rows")
         columns = _dicom_integer(header, "Columns", "columns")
         frames = _dicom_integer(header, "NumberOfFrames", "number of frames", default=1)
@@ -1546,18 +1616,35 @@ def _admit_dicom_decode(
             check_budget("DICOM series", decoded_bytes)
         if len(files) > 1 or frames > 1:
             positions.extend(_dicom_positions(header, frames))
-        if frames > 1:
-            _require_one_frame_scale(header)
-        slope, intercept = _rescale(header)
+        frame_scales: set[tuple[float, float]] = set()
+        for measures, orientation, values in _frame_headers(header):
+            current = _plane(measures, orientation)
+            if plane is None:
+                plane = current
+            if len(current) != len(plane) or any(
+                not math.isclose(a, b, abs_tol=_PLANE_ATOL, rel_tol=0)
+                for a, b in zip(current, plane, strict=True)
+            ):
+                raise ValueError(
+                    "PixelSpacing or ImageOrientationPatient varies between DICOM slices"
+                )
+            if len(files) == frames == 1:
+                thickness = single_slice_mm(measures)
+            frame_scales.add(_rescale(values))
+        if len(frame_scales) != 1:
+            raise ValueError("DICOM frames have different rescale slopes or intercepts")
+        slope, intercept = frame_scales.pop()
         scales.add((slope, intercept))
-        ranges.append(_rescaled_range(header, slope, intercept))
-    if len(scales) == 1:
-        check_budget("DICOM series", voxels * (voxel_bytes or 0))
-        return positions, None
-    whole = all(value.is_integer() for scale in scales for value in scale)
-    voxel_type, size = _shared_voxel_type(ranges, whole)
-    check_budget("DICOM series", voxels * (voxel_bytes or size))
-    return positions, voxel_type
+        ranges.add(_rescaled_range(header, slope, intercept))
+        allocated_bits = max(allocated_bits, bits)
+    if to_suv:
+        voxel_type, size = "sitkFloat32", 4
+    elif scales == {(1.0, 0.0)} and len(ranges) == 1:
+        return _DecodePlan(positions, None, thickness)
+    else:
+        voxel_type, size = _shared_voxel_type(ranges, scales, allocated_bits)
+    check_budget("DICOM series", voxels * size)
+    return _DecodePlan(positions, voxel_type, thickness)
 
 
 def _write_dicom_nifti(
@@ -1786,7 +1873,10 @@ def convert_dicom(
     if expected_series is not None:
         from medmlx.dicom_inputs import inspect_series
 
-        current = inspect_series(info, files, ordered_series.index(series_uid) + 1)
+        current = inspect_series(
+            info, files, ordered_series.index(series_uid) + 1,
+            selected=expected_series["image_input"] is not None,
+        )
         # A row's folder and proposed file name depend on how it was listed, not on the scan.
         listing_keys = ("folder", "suggested_path")
         if (
@@ -1796,21 +1886,18 @@ def convert_dicom(
             raise ValueError(f"Series {series_uid} changed after discovery")
     modality = info["modality"]
     units, scale = _pet_scale(files, pet_units) if modality == "PT" else (None, None)
-    positions, voxel_type = _admit_dicom_decode(
-        files, voxel_bytes=None if scale is None else 4,
-    )
+    plan = _admit_dicom_decode(files, to_suv=scale is not None)
     reader = _series_reader()
     reader.SetFileNames(files)
-    if voxel_type is not None or scale is not None:
+    if plan.voxel_type is not None:
         import SimpleITK as sitk
 
-        # ITK takes the voxel type from the first file. A whole-number slope there would
-        # truncate later slices that have a fractional one.
-        reader.SetOutputPixelType(
-            cast(int, getattr(sitk, "sitkFloat32" if scale is not None else voxel_type or ""))
-        )
+        reader.SetOutputPixelType(cast(int, getattr(sitk, plan.voxel_type)))
     image = reader.Execute()
-    _check_slice_positions(image, positions)
+    _check_slice_positions(image, plan.positions)
+    if plan.single_slice_mm is not None:
+        columns_mm, rows_mm, _, *rest = image.GetSpacing()
+        image.SetSpacing((columns_mm, rows_mm, plan.single_slice_mm, *rest))
     volume = cast(_SitkArrayImage, image)
     if volume.GetDimension() == 4 and image.GetSize()[3] == 1:
         # ITK reads one multiframe instance as (x, y, z, 1); publish it as 3D.
@@ -1834,7 +1921,7 @@ def convert_dicom(
     with TemporaryDirectory(prefix=".medmlx-dicom-", dir=target.parent) as staging:
         temporary = Path(staging) / target.name
         _write_dicom_nifti(image, temporary, None if units is None else nifti_label(units))
-        check_output_bytes("Converted NIfTI", temporary.stat().st_size)
+        check_budget("Converted", temporary.stat().st_size, what="NIfTI")
         publish_new(temporary, target)
     result: ConvertedSeries = {
         "output_path": target.as_posix(), "series_uid": series_uid,

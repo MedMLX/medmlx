@@ -39,6 +39,7 @@ Run `medmlx models` to see which models are installed.
 | `totalsegmentator-vertebrae-body` | Vertebral bodies and intervertebral discs | Spine CT | segment |
 | `totalsegmentator-teeth` | 77 maxillofacial, individual FDI tooth and dental pulp structures | Head CT or CBCT | segment |
 | `mlx-segment-ct`, `mlx-segment-ctmr` | Automatic and point-prompted segmentation (VISTA-3D) | CT, MRI | segment |
+| `nnunet` | Segment with a local nnU-Net model folder | Single- or multichannel volume | segment |
 | `nnunet-liver`, `nnunet-pancreas`, `nnunet-autopet`, `nnunet-brats2021` | Organ and tumor segmentation (nnU-Net v2) | CT, PET/CT, brain MRI | segment |
 | `nnunet-hepaticvessel` | Hepatic vessels and liver tumors | Portal venous CT | segment |
 | `nnunet-veela` | Liver, hepatic veins and portal veins | Portal venous CT | segment |
@@ -114,7 +115,7 @@ Run `medmlx models` to see which models are installed.
 | `nnunet-toothfairy3` | 77 jaw, sinus, canal, tooth and pulp structures | Dental CBCT | segment |
 | `nnunet-upenn-gbm` | Glioblastoma subregions (unstripped) | Four-sequence brain MRI | segment |
 | `nnunet-verse2019` | 25 individual vertebrae (VerSe 2019) | Spine CT | segment |
-| `nnunet-verse2020` | 28 vertebrae, sacrum and coccyx (VerSe 2020) | Spine CT | segment |
+| `nnunet-verse2020` | 26 vertebrae, sacrum and coccyx (VerSe 2020) | Spine CT | segment |
 | `nnunet-word` | 16 abdominal and pelvic organs | Abdominal CT | segment |
 | `mrsegmentator` | Multi-organ MRI segmentation | MRI | segment |
 | `siam` | Whole-head segmentation from any MRI contrast or CT | Head MRI, CT | segment |
@@ -297,7 +298,7 @@ Update the installed tool with `uv tool upgrade medmlx`. For a smaller installat
 | `vision` | Merlin CT features and reports, uniGradICON registration, lung nodule detection, RadImageNet features and radiomics |
 | `vlm` | MedGemma 1, 1.5 and 2 through [`med-vlm-mlx`](medvlm-bridge.md), with local weights |
 | `reason-tools` | Reason-CT with lung nodule detection and MedSAM2 segmentation |
-| `dicom` | SimpleITK, pydicom and NiBabel for DICOM discovery, NIfTI conversion and grid checks |
+| `dicom` | SimpleITK, pydicom, highdicom and NiBabel for DICOM discovery, NIfTI conversion, grid checks and SEG export |
 | `mcp` | The MCP server |
 
 ## Related guides

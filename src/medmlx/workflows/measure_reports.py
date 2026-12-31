@@ -101,10 +101,13 @@ def _format_report(
             )
         lines.append(line)
         if "peripheral_zone_ml" in summary:
-            lines.append(
-                f"Zones: peripheral {summary['peripheral_zone_ml']} mL, "
-                f"transition {summary['transition_zone_ml']} mL"
+            zones = (
+                f"Zones: peripheral {_ml(summary['peripheral_zone_ml'])}, "
+                f"transition {_ml(summary['transition_zone_ml'])}"
             )
+            if "central_gland_ml" in summary:
+                zones += f", central gland {_ml(summary['central_gland_ml'])}"
+            lines.append(zones)
         if "psa_ng_ml" in summary:
             psad = summary.get("psa_density_ng_ml2")
             psad_text = "n/a" if psad is None else f"{psad} ng/mL^2"
@@ -121,6 +124,8 @@ def _format_report(
         lines.append(_kidney_line("Total kidney volume", "total_kidney_volume_ml", ""))
         if "total_cyst_volume_ml" in summary:
             lines.append(_kidney_line("Kidney cysts", "total_cyst_volume_ml", "_cyst"))
+        if "total_tumor_volume_ml" in summary:
+            lines.append(_kidney_line("Kidney tumors", "total_tumor_volume_ml", "_tumor"))
         if "height_adjusted_tkv_ml_per_m" in summary:
             lines.append(
                 f"Height-adjusted TKV: {summary['height_adjusted_tkv_ml_per_m']} mL/m "

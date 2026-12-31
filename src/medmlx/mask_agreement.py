@@ -3,36 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from importlib import import_module
 from pathlib import Path
-from typing import Protocol, cast
+from typing import cast
 
 import numpy as np
 from medmlx_core.postprocess import binary_mask_slices
 from numpy.typing import NDArray
 
-from medmlx.grids import header_grid
+from medmlx._roi import ndimage_module, spatial_tree
+from medmlx.grids import header_grid, require_matching_affines
 from medmlx.outputs import MAX_LABELS, label_counts, open_nifti, readable_nifti
 from medmlx.payloads import EvaluationLabel, LabelScore
 
 type Points = NDArray[np.float64]
 
-# Two files of one grid can store it with different rounding. Voxels are compared one to one,
-# so accept corners that differ by less than this fraction of the smallest voxel size.
-_GRID_TOLERANCE = 0.05
-# Voxel volumes may differ by header rounding. More would change a reported volume.
-_VOLUME_TOLERANCE = 1e-3
 # NIfTI stores voxel sizes as float32, so a distance equal to the tolerance can exceed it by
 # this fraction.
 _DISTANCE_ROUNDING = 1e-6
-
-
-class _Ndimage(Protocol):
-    def binary_erosion(self, input: NDArray[np.bool_]) -> NDArray[np.bool_]: ...
-
-
-class _Tree(Protocol):
-    def query(self, x: Points, *, workers: int) -> tuple[Points, NDArray[np.int64]]: ...
 
 
 def _load(path: Path, role: str) -> tuple[NDArray[np.generic], Points, set[int]]:
@@ -63,39 +50,15 @@ def _load(path: Path, role: str) -> tuple[NDArray[np.generic], Points, set[int]]
     return data, affine, labels
 
 
-def _require_same_grid(
-    first: tuple[int, ...], a: Points, second: tuple[int, ...], b: Points,
-) -> None:
-    if first != second:
-        raise ValueError(f"Mask and reference dimensions differ: {first} and {second}")
-    # Use the outer voxel edges, so that a single slice still has a thickness to compare.
-    corners = np.array(np.meshgrid(*((-0.5, size - 0.5) for size in first))).reshape(3, -1)
-    shift = (a - b)[:3, :3] @ corners + (a - b)[:3, 3:]
-    distance = float(np.linalg.norm(shift, axis=0).max())
-    limit = _GRID_TOLERANCE * float(np.linalg.norm(b[:3, :3], axis=0).min())
-    if distance > limit:
-        raise ValueError(
-            f"Mask and reference grids differ by up to {distance:.3g} mm. Resample one of them "
-            "to the other's grid with nearest-neighbor interpolation"
-        )
-    # A thin mask can fit that limit with a different slice thickness.
-    ratio = abs(float(np.linalg.det(a[:3, :3]) / np.linalg.det(b[:3, :3])))
-    if abs(ratio - 1.0) > _VOLUME_TOLERANCE:
-        raise ValueError(
-            f"Mask and reference voxel volumes differ by {100.0 * abs(ratio - 1.0):.2g}%"
-        )
-
-
 def _surface(mask: NDArray[np.bool_], affine: Points) -> Points:
     """Return the centers of mask voxels that have a face neighbor outside the mask."""
-    ndimage = cast(_Ndimage, import_module("scipy.ndimage"))
+    ndimage = ndimage_module()
     border = np.argwhere(mask & ~ndimage.binary_erosion(mask))
     return border.astype(np.float64) @ affine[:3, :3].T
 
 
 def _distances(first: Points, second: Points) -> Points:
-    tree = cast(_Tree, import_module("scipy.spatial").cKDTree(second))
-    return tree.query(first, workers=-1)[0]
+    return spatial_tree(second).query(first, workers=-1)[0]
 
 
 def _score(
@@ -167,7 +130,11 @@ def score_masks(
     """
     predicted, a, present = _load(mask_path, "mask")
     reference, b, expected = _load(reference_path, "reference")
-    _require_same_grid(predicted.shape, a, reference.shape, b)
+    if predicted.shape != reference.shape:
+        raise ValueError(
+            f"Mask and reference dimensions differ: {predicted.shape} and {reference.shape}"
+        )
+    require_matching_affines(predicted.shape, a, b)
     if not labels:
         _require_unique_names(names or {}, present | expected)
     chosen = labels or [

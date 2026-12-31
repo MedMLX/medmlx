@@ -12,31 +12,27 @@ from unittest.mock import patch
 
 import pytest
 
-from medmlx_core import errors, runtime
+from medmlx_core import budget, errors, precision_tiers, runtime
 from medmlx_core.precision_tiers import Precision
 
 
 @contextmanager
 def _darwin_arm64(backend: SimpleNamespace) -> Generator[None]:
-    """Simulate only platform, sysctl and backend boundaries, never readiness gates."""
+    """Simulate an Apple M3 host with 16 GiB of memory."""
 
-    def sysctl(command: list[str], **_kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(
-            stdout="Apple M3\n" if "brand_string" in command[-1] else "17179869184\n"
-        )
-
+    backend.device_info = {"gpu": {"architecture": "applegpu_g15g"}}.__getitem__
     with (
         patch.object(runtime.platform, "system", return_value="Darwin"),
         patch.object(runtime.platform, "machine", return_value="arm64"),
         patch.object(runtime.platform, "mac_ver", return_value=("15.0", ("", "", ""), "")),
-        patch("subprocess.run", side_effect=sysctl),
+        patch("subprocess.run", return_value=SimpleNamespace(stdout="Apple M3\n")),
+        patch.object(budget, "physical_memory_bytes", return_value=16 << 30),
         patch.object(runtime, "_load_mlx_core", return_value=backend),
-        patch.object(runtime, "_reduced_float32_matmul", return_value=False),
     ):
         yield
 
 
-@pytest.mark.parametrize("version", ["0.32.4", "0.32.5.post1", "0.32.5+metal", "0.32.5.0"])
+@pytest.mark.parametrize("version", ["0.32.5", "0.32.5.post1", "0.32.5+metal", "0.32.5.0"])
 def test_simulated_darwin_arm64_selects_metal_and_refuses_cpu_fallback(version: str) -> None:
     selected: list[str] = []
     backend = SimpleNamespace(
@@ -79,13 +75,32 @@ def test_missing_mlx_reports_unavailable() -> None:
 
 def test_report_serializes_without_backend_objects() -> None:
     metal = SimpleNamespace(is_available=lambda: True)
-    backend = SimpleNamespace(__version__="0.32.4", metal=metal)
+    backend = SimpleNamespace(__version__="0.32.5", metal=metal)
     with patch.object(runtime, "_load_mlx_core", return_value=backend):
         payload = runtime.probe_mlx_runtime().to_payload()
     assert json.loads(json.dumps(payload)) == payload
 
 
-@pytest.mark.parametrize("version", ["0.32.3", "0.33.0rc1", "0.34.0", "unknown"])
+@pytest.mark.parametrize(("pages", "expected"), [(1 << 20, 16 << 30), (-1, None)])
+def test_host_report_and_cache_use_available_physical_memory(
+    pages: int, expected: int | None,
+) -> None:
+    values = {"SC_PHYS_PAGES": pages, "SC_PAGE_SIZE": 16384}
+    budget.physical_memory_bytes.cache_clear()
+    try:
+        with (
+            patch.object(runtime.platform, "system", return_value="Darwin"),
+            patch.object(runtime.platform, "machine", return_value="x86_64"),
+            patch.object(os, "sysconf", side_effect=values.__getitem__),
+        ):
+            assert runtime.probe_mlx_runtime().memory_bytes == expected
+            expected_mib = 1024 if expected is None else 512
+            assert runtime.recommended_cache_limit_bytes() == expected_mib << 20
+    finally:
+        budget.physical_memory_bytes.cache_clear()
+
+
+@pytest.mark.parametrize("version", ["0.32.3", "0.32.4", "0.33.0rc1", "0.34.0", "unknown"])
 def test_unsupported_mlx_versions_fail_before_backend_execution(version: str) -> None:
     with (
         patch.object(runtime.platform, "system", return_value="Darwin"),
@@ -116,7 +131,7 @@ def test_reduced_float32_is_refused_without_opt_in(
     monkeypatch: pytest.MonkeyPatch, value: str, refused: bool
 ) -> None:
     monkeypatch.setenv(runtime.TF32_VARIABLE, value)
-    with patch.object(runtime, "_reduced_float32_matmul", return_value=True):
+    with patch.object(runtime, "tf32_active", return_value=True):
         if refused:
             with pytest.raises(errors.MissingDependencyError):
                 runtime.require_full_float32()
@@ -153,7 +168,7 @@ assert "mlx" not in sys.modules and "mlx.core" not in sys.modules
     reason="Requires MLX on Apple silicon",
 )
 def test_import_selects_full_float32_before_mlx_reads_it() -> None:
-    # MLX fixes the setting at its first matmul, so each case needs a fresh process.
+    # A fresh process has no cached MLX environment value or configuration override.
     code = """
 import os
 import medmlx_core
@@ -174,11 +189,11 @@ def test_request_and_require_tf32(monkeypatch: pytest.MonkeyPatch) -> None:
     runtime.request_tf32(True)
     assert os.environ[runtime.TF32_VARIABLE] == "1"
     with (
-        patch.object(runtime, "_reduced_float32_matmul", return_value=False),
+        patch.object(runtime, "tf32_active", return_value=False),
         pytest.raises(errors.InvalidInputError, match="precision='tf32'"),
     ):
         runtime.require_tf32()
-    with patch.object(runtime, "_reduced_float32_matmul", return_value=True):
+    with patch.object(runtime, "tf32_active", return_value=True):
         runtime.require_tf32()
 
 
@@ -254,7 +269,7 @@ def test_recommended_cache_limit_bytes_scales_with_host_memory(
     total_gib: int | None, expected_mib: int
 ) -> None:
     if total_gib is None:
-        with patch.object(runtime, "_memory_bytes", return_value=None):
+        with patch.object(budget, "physical_memory_bytes", return_value=None):
             assert runtime.recommended_cache_limit_bytes() == expected_mib << 20
     else:
         assert runtime.recommended_cache_limit_bytes(total_gib << 30) == expected_mib << 20
@@ -271,7 +286,7 @@ def test_apply_default_cache_limit_honors_env_overrides_and_rejects_invalid_valu
     backend = cast(MlxRuntime, SimpleNamespace(set_cache_limit=limits.append))
 
     monkeypatch.delenv(runtime.CACHE_LIMIT_VARIABLE, raising=False)
-    with patch.object(runtime, "_memory_bytes", return_value=16 << 30):
+    with patch.object(budget, "physical_memory_bytes", return_value=16 << 30):
         assert runtime.apply_default_cache_limit(backend) == 512 << 20
     assert limits == [512 << 20]
 
@@ -409,59 +424,81 @@ def test_require_runtime_restores_tf32_env_on_failure(
     assert runtime.TF32_VARIABLE not in os.environ
 
 
-def test_reduced_float32_matmul_skips_probe_without_metal_and_uses_gpu_stream() -> None:
-    no_metal_code = (
-        "import sys\n"
-        "from types import SimpleNamespace\n"
-        "def fail(*_a, **_kw):\n"
-        "    raise AssertionError('matmul probe must not run without Metal')\n"
-        "sys.modules['mlx.core'] = SimpleNamespace(\n"
-        "    metal=SimpleNamespace(is_available=lambda: False), matmul=fail,\n"
-        ")\n"
-        "from medmlx_core.runtime import tf32_active\n"
-        "assert tf32_active() is False\n"
-    )
-    subprocess.run([sys.executable, "-c", no_metal_code], check=True)
+@pytest.mark.parametrize("initial", [None, "0"])
+def test_prepare_runtime_restores_tf32_on_import_failure(
+    monkeypatch: pytest.MonkeyPatch, initial: str | None,
+) -> None:
+    if initial is None:
+        monkeypatch.delenv(runtime.TF32_VARIABLE, raising=False)
+    else:
+        monkeypatch.setenv(runtime.TF32_VARIABLE, initial)
+    with (
+        patch.object(runtime, "_load_mlx_core", side_effect=ImportError("not installed")),
+        pytest.raises(errors.MissingDependencyError),
+    ):
+        precision_tiers.prepare_runtime("tf32")
+    assert os.environ.get(runtime.TF32_VARIABLE) == initial
 
-    # MLX 0.32 reduces float32 products only on NAX GPUs. There, a probe run on
-    # the CPU default device would report full precision and disagree.
-    env = os.environ.copy()
-    env[runtime.TF32_VARIABLE] = "1"
-    real_mlx_code = (
-        "import mlx.core as mx\n"
-        "mx.set_default_device(mx.cpu)\n"
-        "from medmlx_core.runtime import supports_nax, tf32_active\n"
-        "active = tf32_active()\n"
-        "if mx.metal.is_available():\n"
-        "    eps = 2.0**-12\n"
-        "    a = mx.array([[1.0 + eps, 1.0], [1.0, 1.0]], dtype=mx.float32)\n"
-        "    b = mx.array([[2.0, 0.0], [eps, 0.0]], dtype=mx.float32)\n"
-        "    cell = mx.matmul(a, b, stream=mx.gpu)[0, 0].item()\n"
-        "    expected_fp32 = 2.0 + 3.0 * eps\n"
-        "    rounded = abs(cell - expected_fp32) > eps * 0.5\n"
-        "    assert active == rounded\n"
-        "    assert active is supports_nax(mx)\n"
-        "    assert mx.default_device() == mx.cpu\n"
-        "    mx.set_default_device(mx.gpu)\n"
-        "    assert active is supports_nax(mx)\n"
-    )
-    subprocess.run([sys.executable, "-c", real_mlx_code], check=True, env=env)
 
-    fp32_env = os.environ.copy()
-    fp32_env[runtime.TF32_VARIABLE] = "0"
-    fp32_code = (
-        "import mlx.core as mx\n"
-        "mx.set_default_device(mx.cpu)\n"
-        "from medmlx_core.runtime import tf32_active\n"
-        "assert tf32_active() is False\n"
-        "if mx.metal.is_available():\n"
-        "    eps = 2.0**-12\n"
-        "    a = mx.array([[1.0 + eps, 1.0], [1.0, 1.0]], dtype=mx.float32)\n"
-        "    b = mx.array([[2.0, 0.0], [eps, 0.0]], dtype=mx.float32)\n"
-        "    cell = mx.matmul(a, b, stream=mx.gpu)[0, 0].item()\n"
-        "    assert cell == 2.0 + 3.0 * eps\n"
+def test_full_precision_uses_effective_mode_on_pre_nax_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(runtime.TF32_VARIABLE, "1")
+    selected: list[str] = []
+    backend = SimpleNamespace(
+        __version__="0.32.5", metal=SimpleNamespace(is_available=lambda: True), gpu="gpu",
+        default_device=lambda: "Device(gpu, 0)", set_default_device=selected.append,
     )
-    subprocess.run([sys.executable, "-c", fp32_code], check=True, env=fp32_env)
+    with _darwin_arm64(backend):
+        assert precision_tiers.prepare_runtime("source-fp32") is backend
+        precision_tiers.require_runtime("source-fp32")
+        backend.metal.is_available = lambda: False
+        assert not runtime.tf32_active()
+
+
+def test_tf32_checks_follow_live_metal_products_and_scoped_overrides() -> None:
+    # Isolate the process-wide config and default device from other tests.
+    code = """
+import os
+import mlx.core as mx
+from medmlx_core import errors, precision_tiers, runtime
+
+mx.set_default_device(mx.cpu)
+key = runtime.TF32_VARIABLE
+
+def check():
+    # The low bit survives an FP32 product but rounds away in TF32.
+    a = mx.full((2, 2), 1.0 + 2.0**-15, dtype=mx.float32)
+    cell = mx.matmul(a, mx.ones((2, 2)), stream=mx.gpu)[0, 0].item()
+    rounded = cell != 2.0 + 2.0**-14
+    assert runtime.tf32_active() is rounded
+    assert precision_tiers.reduced_float32_matmul() is rounded
+    assert mx.default_device() == mx.cpu
+    precision_tiers.check_matmul_precision("tf32" if rounded else "source-fp32")
+    try:
+        precision_tiers.check_matmul_precision("source-fp32" if rounded else "tf32")
+    except errors.InvalidInputError:
+        pass
+    else:
+        raise AssertionError("accepted the wrong precision tier")
+
+check()
+mx.config.update(key, 1)
+check()
+with mx.config.scoped_update(MLX_ENABLE_TF32=0):
+    check()
+check()
+mx.config.update(key, 0)
+check()
+try:
+    precision_tiers.prepare_runtime("tf32")
+except errors.InvalidInputError:
+    assert os.environ[key] == "0"
+else:
+    raise AssertionError("overrode explicit FP32 config")
+"""
+    env = {**os.environ, runtime.TF32_VARIABLE: "0"}
+    subprocess.run([sys.executable, "-c", code], check=True, env=env)
 
 
 @pytest.mark.parametrize(("profile", "variable"), [("tf32", "1"), ("source-fp32", "0")])
@@ -472,7 +509,6 @@ def test_require_runtime_serializes_concurrent_tf32_updates(
     import threading
     from typing import Protocol, cast
 
-    from medmlx_core import precision_tiers
     from medmlx_core.typing import MlxRuntime
 
     class _LockProto(Protocol):
@@ -518,14 +554,11 @@ def test_require_runtime_serializes_concurrent_tf32_updates(
         second_entered.set()
         return True
 
-    def noop_check(*_args: object) -> None:
-        return None
-
     no_metal = cast(MlxRuntime, SimpleNamespace(metal=SimpleNamespace(is_available=slow_fail)))
     yes_metal = cast(MlxRuntime, SimpleNamespace(metal=SimpleNamespace(is_available=fast_ok)))
     monkeypatch.setattr(precision_tiers, lock_name, tracked_lock)
-    monkeypatch.setattr(precision_tiers, "require_tf32", lambda: None)
-    monkeypatch.setattr(precision_tiers, "check_matmul_precision", noop_check)
+    monkeypatch.setattr(runtime, "tf32_active", lambda: profile == "tf32")
+    monkeypatch.setattr(precision_tiers, "tf32_active", lambda: profile == "tf32")
     monkeypatch.setenv(runtime.TF32_VARIABLE, "0")
 
     def run_failing() -> None:

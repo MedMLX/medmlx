@@ -80,8 +80,7 @@ if TYPE_CHECKING:
 
 from medmlx_core.runtime import default_full_float32
 
-# Set the default before this package runs MLX operations. An earlier MLX
-# operation elsewhere in the process may already have fixed its setting.
+# Set the environment default before MLX first reads it. A live MLX override takes precedence.
 if _sys.platform == "darwin":
     default_full_float32()
 

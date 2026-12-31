@@ -16,7 +16,7 @@ import shutil
 import stat
 import sys
 import threading
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import cache
@@ -106,6 +106,34 @@ class _OutputTarget:
     missing: tuple[str, ...] = ()
     original_dirs: set[Path] = field(default_factory=set[Path])
 
+    # Only ordinary files reached without traversing a link can be removed.
+    source_dirs: dict[Path, tuple[int, int]] = field(default_factory=dict[Path, tuple[int, int]])
+    sources: dict[Path, tuple[int, int, int, int, int]] = field(
+        default_factory=dict[Path, tuple[int, int, int, int, int]],
+    )
+
+    def remove_stale(self, staged: Path) -> None:
+        """Propagate a worker deletion only if the original file is still in place."""
+        relative = staged.relative_to(self.stage.parent)
+        parent = os.dup(self.parent)
+        try:
+            current = self.stage.parent
+            for part in relative.parent.parts:
+                current /= part
+                child = os.open(part, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=parent)
+                os.close(parent)
+                parent = child
+                folder = os.fstat(parent)
+                if self.source_dirs.get(current) != (folder.st_dev, folder.st_ino):
+                    return
+            info = os.stat(relative.name, dir_fd=parent, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and _stage_identity(info) == self.sources[staged]:
+                os.unlink(relative.name, dir_fd=parent)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(parent)
+
     def validate_destination(self, stage_fd: int, stage_info: os.stat_result) -> None:
         """Check destination compatibility without creating missing parent folders."""
         parent = self.parent
@@ -169,18 +197,19 @@ def is_path_key(key: str) -> bool:
 
 
 def _map_paths(
-    value: JsonValue, replace: Callable[[str, bool], str], *,
+    value: JsonValue | Mapping[str, JsonValue] | tuple[JsonValue, ...],
+    replace: Callable[[str, bool], str], *,
     check_all: bool = False, output: bool = False,
 ) -> JsonValue:
     """Map non-empty strings held by path-named keys, preserving the JSON shape."""
     if isinstance(value, str):
         return replace(value, output) if check_all and value.strip() else value
-    if isinstance(value, list):
+    if isinstance(value, list | tuple):
         return [
             _map_paths(item, replace, check_all=check_all, output=output)
             for item in value
         ]
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         mapped: dict[str, JsonValue] = {}
         for key, item in value.items():
             is_path = is_path_key(key)
@@ -194,13 +223,16 @@ def _map_paths(
     return value
 
 
-def path_arguments(arguments: dict[str, JsonValue], *, outputs: bool) -> list[Path]:
-    """Collect the same nested input or output paths used for staging."""
+def path_arguments(
+    arguments: dict[str, JsonValue], *, outputs: bool | None, root: Path | None = None,
+) -> list[Path]:
+    """Collect paths recognized by staging, including both roles when outputs is None."""
     paths: list[Path] = []
 
     def collect(text: str, output: bool) -> str:
-        if output == outputs:
-            paths.append(Path(text).expanduser().resolve())
+        if outputs is None or output == outputs:
+            candidate = Path(text.strip() if root is not None else text).expanduser()
+            paths.append((root / candidate if root is not None else candidate).resolve())
         return text
 
     _map_paths(arguments, collect)
@@ -321,6 +353,11 @@ class _CopyBudget:
 
     def _clone(self, descriptor: int, parent_fd: int, name: str) -> bool:
         """Clone a pinned input fd into ``parent_fd/name``; a clone copies no blocks."""
+        # APFS inherits Finder's Locked flag, which prevents renaming or removing the clone.
+        if sys.platform == "darwin" and os.fstat(descriptor).st_flags & (
+            stat.UF_IMMUTABLE | stat.SF_IMMUTABLE | stat.UF_APPEND | stat.SF_APPEND
+        ):
+            return False
         temp_name = f".clone-{uuid4().hex}"
         if not _clone_fd_to_dir(descriptor, parent_fd, temp_name):
             return False
@@ -508,12 +545,13 @@ def _snapshot_staged_files(
             os.close(child)
 
 
-def _validate_output_tree_fd(src_fd: int, stage_path: Path) -> None:
+def _validate_output_tree_fd(src_fd: int, stage_path: Path, removed: set[Path]) -> None:
     """Reject symlinks, special files, and multiply linked regular files before publishing a dir."""
     with os.scandir(src_fd) as entries:
         names = sorted(entry.name for entry in entries)
     for name in names:
         child_stage = stage_path / name
+        removed.discard(child_stage)
         try:
             child_fd = os.open(name, _OPEN_FLAGS, dir_fd=src_fd)
         except OSError as error:
@@ -531,7 +569,7 @@ def _validate_output_tree_fd(src_fd: int, stage_path: Path) -> None:
                     )
                 continue
             if stat.S_ISDIR(info.st_mode):
-                _validate_output_tree_fd(child_fd, child_stage)
+                _validate_output_tree_fd(child_fd, child_stage, removed)
                 continue
             raise RestrictedPathError(f"Worker produced an unsupported output: {child_stage}")
         finally:
@@ -949,9 +987,7 @@ class RestrictedRoot:
                     else:
                         stage = mirror / resolved
                         try:
-                            if not stage_outputs:
-                                self._stage_header(mirror, descriptor, resolved)
-                            elif step is None:
+                            if step is None:
                                 self._copy_to_mirror(
                                     descriptor, mirror, resolved, budget, flat=flat_inputs,
                                 )
@@ -1023,39 +1059,6 @@ class RestrictedRoot:
         self._copy_to_mirror(descriptor, step.mirror, resolved, budget, flat=flat)
         if regular:
             step.record_input(resolved, source)
-
-    @staticmethod
-    def _stage_header(mirror: Path, descriptor: int, resolved: Path) -> None:
-        """Readiness uses file existence, directory type and at most the NIfTI header."""
-        mode = os.fstat(descriptor).st_mode
-        if stat.S_ISDIR(mode):
-            dir_fd = _open_mirror_dir(mirror, resolved, create=True)
-            if dir_fd is not None:
-                os.close(dir_fd)
-            return
-        if not stat.S_ISREG(mode) or not resolved.parts:
-            raise RestrictedPathError("Readiness requires a regular file or directory")
-        parent_fd = _open_mirror_dir(mirror, resolved.parent, create=True)
-        assert parent_fd is not None
-        try:
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NOFOLLOW
-            out_fd = os.open(resolved.name, flags, 0o600, dir_fd=parent_fd)
-            try:
-                writer = os.fdopen(out_fd, "wb")
-            except BaseException:
-                os.close(out_fd)
-                raise
-            with os.fdopen(os.dup(descriptor), "rb") as source, writer:
-                lower = resolved.name.lower()
-                if lower.endswith(".nii.gz"):
-                    # Preserve malformed headers for the normal readiness diagnostic.
-                    writer.write(source.read(64 * 1024))
-                elif lower.endswith(".nii"):
-                    writer.write(source.read(540))
-                    # Keep the length, which readers compare with the header.
-                    writer.truncate(os.fstat(descriptor).st_size)
-        finally:
-            os.close(parent_fd)
 
     def _relative(self, text: str, *, base: Path = Path()) -> Path:
         """Spell ``text`` beneath the root, keeping ``..`` for the descriptor walk.
@@ -1264,7 +1267,7 @@ class RestrictedRoot:
             stage = mirror / resolved
             if step is not None:
                 step.set_aside(resolved)
-            existed = False
+            target = _OutputTarget(resolved, parent, name, stage, False, {}, missing)
             source: int | None = None
             if not missing:
                 with suppress(FileNotFoundError):
@@ -1273,27 +1276,25 @@ class RestrictedRoot:
                 if exclusive:
                     os.close(source)
                     raise FileExistsError(self.root / resolved)
-                existed = True
+                target.existed = True
                 try:
-                    self._copy_to_mirror(source, mirror, resolved, budget)
+                    self._copy_to_mirror(source, mirror, resolved, budget, output=target)
                 finally:
                     os.close(source)
             parent_dir_fd = _open_mirror_dir(mirror, resolved.parent, create=True)
             if parent_dir_fd is not None:
                 os.close(parent_dir_fd)
-            original_files: dict[Path, tuple[int, int, int]] = {}
-            original_dirs: set[Path] = set()
-            if existed:
+            if target.existed:
                 opened = _open_mirror_entry(mirror, resolved)
                 if opened is not None:
                     stage_fd, _stage_info = opened
                     try:
-                        _snapshot_staged_files(stage_fd, stage, original_files, original_dirs)
+                        _snapshot_staged_files(
+                            stage_fd, stage, target.original_files, target.original_dirs,
+                        )
                     finally:
                         os.close(stage_fd)
-            return _OutputTarget(
-                resolved, parent, name, stage, existed, original_files, missing, original_dirs,
-            )
+            return target
         except BaseException:
             os.close(parent)
             raise
@@ -1306,6 +1307,7 @@ class RestrictedRoot:
         budget: _CopyBudget,
         *,
         flat: bool = False,
+        output: _OutputTarget | None = None,
     ) -> None:
         if not resolved.parts:
             if budget.remaining_entries <= 0:
@@ -1330,6 +1332,7 @@ class RestrictedRoot:
         try:
             self._copy_entry(
                 descriptor, parent_fd, resolved.name, resolved, set(), budget, flat=flat,
+                output=output,
             )
         finally:
             os.close(parent_fd)
@@ -1344,6 +1347,7 @@ class RestrictedRoot:
         budget: _CopyBudget,
         *,
         flat: bool = False,
+        output: _OutputTarget | None = None,
     ) -> None:
         if len(ancestors) > 128:
             raise RestrictedPathError(f"Restricted directory exceeds the nesting limit: {logical}")
@@ -1352,6 +1356,9 @@ class RestrictedRoot:
         budget.remaining_entries -= 1
         info = os.fstat(descriptor)
         if stat.S_ISREG(info.st_mode):
+            if output is not None:
+                path = output.stage / logical.relative_to(output.relative)
+                output.sources[path] = _stage_identity(info)
             budget.copy(descriptor, dst_parent_fd, name, info.st_size)
             # Resumed cohorts compare size and mtime across private worker mirrors.
             os.utime(
@@ -1368,10 +1375,13 @@ class RestrictedRoot:
             raise RestrictedPathError(
                 f"Directory symlink cycle beneath the restricted root: {logical}"
             )
+        if output is not None:
+            output.source_dirs[output.stage / logical.relative_to(output.relative)] = identity
         dst_dir_fd = _mkdir_no_follow(dst_parent_fd, name, logical=logical)
         try:
             self._copy_dir_contents(
                 descriptor, dst_dir_fd, logical, {*ancestors, identity}, budget, flat=flat,
+                output=output,
             )
         finally:
             os.close(dst_dir_fd)
@@ -1385,6 +1395,7 @@ class RestrictedRoot:
         budget: _CopyBudget,
         *,
         flat: bool = False,
+        output: _OutputTarget | None = None,
     ) -> None:
         with os.scandir(descriptor) as entries:
             for entry in entries:
@@ -1395,18 +1406,22 @@ class RestrictedRoot:
                     continue
                 name = entry.name
                 child_logical = logical / name
+                child_output = output
                 try:
                     child = os.open(name, _OPEN_FLAGS, dir_fd=descriptor)
                 except OSError as error:
                     if error.errno != errno.ELOOP:
                         raise
+                    child_output = None
                     target = os.readlink(name, dir_fd=descriptor)
                     child_relative = self._link_relative(target, logical, ())
                     child, child_logical = self._open_relative(child_relative)
                 try:
                     if flat and stat.S_ISDIR(os.fstat(child).st_mode):
                         continue
-                    self._copy_entry(child, dst_dir_fd, name, child_logical, nested, budget)
+                    self._copy_entry(
+                        child, dst_dir_fd, name, child_logical, nested, budget, output=child_output,
+                    )
                 finally:
                     os.close(child)
 
@@ -1460,6 +1475,7 @@ class RestrictedRequest:
 
     def _publish_unlocked(self, *, only: set[Path] | None = None) -> None:
         published_directories: list[Path] = []
+        removals: list[tuple[_OutputTarget, Path]] = []
         validated: list[tuple[_OutputTarget, int, os.stat_result]] = []
         try:
             for target in sorted(self.targets, key=lambda item: len(item.relative.parts)):
@@ -1469,6 +1485,8 @@ class RestrictedRequest:
                     continue
                 opened = _open_mirror_entry(self.workspace_root, target.relative)
                 if opened is None:
+                    if target.stage in target.sources:
+                        removals.append((target, target.stage))
                     continue
                 stage_fd, info = opened
                 try:
@@ -1482,7 +1500,9 @@ class RestrictedRequest:
                         ):
                             target.validate_destination(stage_fd, info)
                     elif stat.S_ISDIR(info.st_mode):
-                        _validate_output_tree_fd(stage_fd, target.stage)
+                        removed = set(target.sources)
+                        _validate_output_tree_fd(stage_fd, target.stage, removed)
+                        removals.extend((target, path) for path in removed)
                         target.validate_destination(stage_fd, info)
                         published_directories.append(target.stage)
                     else:
@@ -1506,6 +1526,8 @@ class RestrictedRequest:
                 else:
                     target.create_parents()
                     self._publish_directory_fd(stage_fd, info, target)
+            for target, path in removals:
+                target.remove_stale(path)
             self._published = True
         finally:
             for _target, stage_fd, _info in validated:
@@ -1524,8 +1546,7 @@ class RestrictedRequest:
                     staged = str(parent)
                     if staged in self.exact:
                         return str(Path(self.exact[staged]) / text[len(staged) + 1:])
-                return root + text[len(mirror):]
-            return text
+            return text.replace(mirror, root)
 
         return _copy_json(value, restore)
 
@@ -1533,11 +1554,7 @@ class RestrictedRequest:
         """Replace private mirror paths with their canonical restricted-root spelling."""
         mirror = self.workspace_root.as_posix()
         root = self.root.as_posix()
-        return _copy_json(
-            value,
-            lambda text: root + text[len(mirror):]
-            if text == mirror or text.startswith(mirror + os.sep) else text,
-        )
+        return _copy_json(value, lambda text: text.replace(mirror, root))
 
     def close(self) -> None:
         if self._closed:

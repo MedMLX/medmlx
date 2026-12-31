@@ -135,14 +135,12 @@ def _kernels(mx: MlxRuntime) -> tuple[MetalKernel, MetalKernel]:
             input_names=["values", "weights", "bias", "dims"],
             output_names=["result"],
             source=_SOURCE_1CH,
-            compile_options={"math_mode": "safe"},
         ),
         mx.fast.metal_kernel(
             name="medmlx_small_channel_conv3d_multi",
             input_names=["values", "weights", "bias", "dims"],
             output_names=["result"],
             source=_SOURCE_MULTI,
-            compile_options={"math_mode": "safe"},
         ),
     )
 

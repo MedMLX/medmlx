@@ -2,7 +2,7 @@
 # Portions derived from MONAI, licensed under the Apache License, Version 2.0.
 # See the project-root THIRD_PARTY_NOTICES.md for attribution and full license terms.
 
-"""MONAI 1.6.0 window placement with host or FP32 Metal slab stitching.
+"""MONAI 1.6.1 window placement with host or FP32 Metal slab stitching.
 
 Only NumPy and MLX are required. Inputs and outputs are channel first with a
 batch dimension. Stitching uses the input dtype and MONAI's sequential patch

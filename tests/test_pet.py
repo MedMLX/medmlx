@@ -319,12 +319,29 @@ def test_ct_keeps_its_voxel_type_and_memory_limit(
         slices = np.asarray(image.dataobj, dtype=np.int64)
         assert np.array_equal(slices[..., 1], slices[..., 0] + int(intercept))
 
-    # Eight voxels fit as 16-bit integers but not at the 64 bits that fractions need.
-    second.RescaleSlope = "0.5"
-    second.save_as(path)
-    monkeypatch.setenv("MEDMLX_MAX_VOLUME_BYTES", "32")
-    with pytest.raises(ValueError, match="requires 64 bytes"):
-        medmlx.convert_dicom(tmp_path / "ct", tmp_path / "half.nii")
+    # Every fractional slice needs float32, even if the whole series uses one scale.
+    for name in ("1-0.dcm", "1-1.dcm"):
+        header = dcmread(tmp_path / "ct" / name)
+        header.PixelRepresentation, header.RescaleIntercept, header.RescaleSlope = 1, "0", "0.5"
+        header.save_as(tmp_path / "ct" / name)
+    medmlx.convert_dicom(tmp_path / "ct", tmp_path / "half.nii")
+    image = cast(nib.Nifti1Image, nib.load(tmp_path / "half.nii"))
+    assert image.get_data_dtype() == np.float32
+    assert np.unique(np.asarray(image.dataobj)).tolist() == [-500, 0, 20, 150]
+    # Float32 cannot distinguish adjacent stored values above a very large intercept.
+    path = tmp_path / "ct/1-1.dcm"
+    header = dcmread(path)
+    header.RescaleIntercept = "3000000000"
+    header.save_as(path)
+    medmlx.convert_dicom(tmp_path / "ct", tmp_path / "wide.nii")
+    wide = cast(nib.Nifti1Image, nib.load(tmp_path / "wide.nii"))
+    values = np.asarray(wide.dataobj, dtype=np.float64)
+    np.testing.assert_array_equal(values[..., 1] - values[..., 0], 3e9)
+    header.RescaleIntercept = "0"
+    header.save_as(path)
+    monkeypatch.setenv("MEDMLX_MAX_VOLUME_BYTES", "24")
+    with pytest.raises(ValueError, match="requires 32 bytes"):
+        medmlx.convert_dicom(tmp_path / "ct", tmp_path / "too-big.nii")
 
 
 def test_frames_with_their_own_scale_are_refused(tmp_path: Path) -> None:

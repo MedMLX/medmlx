@@ -75,8 +75,8 @@ Full-volume pipelines and device placement need separate comparisons.
 | synthseg-mlx: 1.0 logits at 64³ | Verified | Verified | `recipes/synthseg` |
 | synthseg-mlx: 2.0, robust, parcellation, QC | Not exported | Not exported | 2.0, parcellation and QC weights local; exports pending |
 | MLX-Reason-CT | Vision probe passed | Vision probe passed | Language/cache/generation pending |
-| mlx-generate | Numerical gate failed | Numerical gate failed | CT denoiser probe; see survey |
-| lesiondiffusion-mlx | Four historical component probes passed | Four historical component probes passed | Current probe skips VQ encoder; text/DDIM/full-size checks pending |
+| mlx-generate-ctmr | Numerical gate failed | Numerical gate failed | CT denoiser probe; see survey |
+| lesiondiffusion-mlx | Four historical component probes passed | Four historical component probes passed | Text, DDIM and full-size checks pending |
 | biomedparse-mlx | Not exported | Not exported | Data-dependent decoder export blocked |
 | med-vlm-mlx: MedGemma vision + projector | Numerical gate failed | Component probe passed | Language/cache/generation pending |
 

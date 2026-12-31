@@ -146,11 +146,7 @@ def conv_transpose3d_ncdhw(
         and array.dtype == weight.dtype == mx.float32
         and (bias is None or bias.dtype == mx.float32)
     ):
-        # MLX 0.32.4, the pinned floor, marks phase views of the public output
-        # as temporaries, which loses cross-encoder synchronization when a lazy
-        # decoder consumes it (see test_transpose_convolution.py). MLX 0.32.5
-        # fixes that, but its stock path still uses reduced-precision products
-        # under MLX_ENABLE_TF32=1; this ordered path keeps full FP32 either way.
+        # The ordered projection keeps full FP32 even when MLX enables TF32.
         return deconv2x_ncdhw(array, weight, bias, mx=mx)
     output = mx.conv_transpose3d(
         to_ndhwc(array, mx),

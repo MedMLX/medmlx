@@ -50,7 +50,8 @@ _HALF_LIVES_S = {
     ("terbium", "tb", 152): 63000.0, ("yttrium", "y", 90): 230600.0,
     ("zirconium", "zr", 89): 282280.0, ("iodine", "i", 124): 360800.0,
 }
-_FDG = re.compile(r"fdg|deoxyglucose", re.IGNORECASE)
+_F18 = r"(?:F18|18F|FLUORINE18|18FLUORINE)"
+_FDG = re.compile(rf"{_F18}?(?:FDG|FLUORODEOXYGLUCOSE|FLUDEOXYGLUCOSE){{1,2}}{_F18}?")
 FDG_CODES = frozenset({("SCT", "35321007"), ("SRT", "C-B1031")})
 # Scanners round this factor and place the images of one bed position slightly differently.
 _DECAY_FACTOR_TOLERANCE = 1.02
@@ -137,6 +138,12 @@ def _injection(agent: Dataset, header: Dataset, reference: datetime) -> datetime
     return full
 
 
+def is_fdg_name(name: str) -> bool:
+    """Recognize FDG with an optional fluorine-18 prefix or suffix, including DICOM notation."""
+    normalized = unicodedata.normalize("NFKC", name).upper()
+    return _FDG.fullmatch(re.sub(r"[\W_]+", "", normalized)) is not None
+
+
 def _nuclides(text: str) -> set[float]:
     """Return the half-lives of the nuclides that a tracer name states.
 
@@ -154,7 +161,7 @@ def _nuclides(text: str) -> set[float]:
             rf"|(?<!\d){mass}(?:(?i:{symbol})|-{exact}|[\W_]*{name}(?![A-Za-z0-9]))", text,
         ):
             found.add(value)
-    return found or ({_HALF_LIVES_S["fluorine", "f", 18]} if _FDG.search(text) else set())
+    return found or ({_HALF_LIVES_S["fluorine", "f", 18]} if is_fdg_name(text) else set())
 
 
 def _named_half_lives(agent: Dataset) -> list[set[float]]:
@@ -339,6 +346,6 @@ def require_suv(image: nibabel.Nifti1Image, *, header_only: bool = False) -> boo
 
 
 __all__ = [
-    "FDG_CODES", "PetUnits", "SuvScale", "nifti_label", "require_plausible_suv", "require_suv",
-    "require_suv_pixels", "stored_units", "suv_scale",
+    "FDG_CODES", "PetUnits", "SuvScale", "is_fdg_name", "nifti_label", "require_plausible_suv",
+    "require_suv", "require_suv_pixels", "stored_units", "suv_scale",
 ]

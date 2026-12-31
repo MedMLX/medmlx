@@ -119,7 +119,9 @@ Each case folder also contains `volumes.csv` and `qc.csv`.
 perpendicular short diameters, 3D maximum diameter, volume-equivalent sphere
 diameter, connected components and optional intensity statistics. Each run writes
 `measurements.json`, `measurements.csv`, `report.txt` and an orthoview `preview.png`
-into a new output directory.
+into a new output directory. The mask and any accompanying scan need a coded
+NIfTI sform or qform. Axial and 3D diameters span foreground voxel centers.
+Extents include the full width of the outer voxels.
 
 Run a clinical preset on a scan to segment and measure in one command:
 
@@ -133,12 +135,16 @@ medmlx run measure image_path=abdomen_ct.nii.gz preset=liver output_dir=liver-me
 ```
 
 - `prostate` runs `nnunet-promise12` and reports PSA density (`ng/mL^2`) when `psa` is given.
+  With a zonal mask, the central gland and transition zone are separate measurements.
+  A zone without a label is unavailable.
 - `kidneys` segments both kidneys and renal cysts with `totalsegmentator`, reports total kidney
   volume (TKV), and computes height-adjusted TKV (`mL/m`) when `height_cm` is given.
+  TKV includes labeled renal cysts and tumors. Side totals require side-specific labels.
 - `hemorrhage` runs `totalsegmentator-cerebral-bleed` and reports exact volume, focus count and
   a per-focus ABC/2 reference.
 - `effusion` runs `totalsegmentator-pleural-effusion` and splits pleural effusion into right and
-  left hemithorax volumes plus pericardial volume.
+  left hemithorax volumes plus pericardial volume. The midline uses the combined span of
+  lung and pleural fluid when it crosses the image center, otherwise the image center.
 - `spleen` and `liver` run `totalsegmentator` and report exact volume, craniocaudal length and
   reference indices (splenic index from craniocaudal length and the two perpendicular axial diameters, or lesion burden when a tumor label is present). A mask whose labels match no preset target raises an error asking for `labels` or `model_id`.
 
@@ -190,7 +196,9 @@ Every volume and diameter comes from the original scan. The two scans can have d
 spacing and coverage. To pair lesions, uniGradICON aligns the baseline to the follow-up.
 Lesions that overlap are paired, then the nearest ones within `max_distance_mm` (10 by
 default), even if one of them lies just past the edge of the other scan. Each lesion gets one
-status in `lesions.csv`.
+status in `lesions.csv`. Set `min_lesion_ml` to filter the report after pairing. A row stays
+in the report when any component on either scan reaches that volume. Matching supports
+up to 65,535 components per scan across the selected labels, before size filtering.
 
 | Status | Meaning |
 | --- | --- |
@@ -245,6 +253,19 @@ result.export_dicom_seg("mask", "dicom-dir", "out/seg.dcm")  # DICOM SEG for PAC
 ```
 
 `result.job` holds the full job record, including `log_tail`.
+
+From the run directory, overlay the mask on six coronal CT slices with a
+soft-tissue window and a millimeter grid.
+
+```bash
+medmlx preview segment-ct/mask.nii.gz --image ct.nii.gz --output review.png \
+  --axis coronal --montage 6 --window soft_tissue --grid-overlay
+```
+
+Use `--slice-index` in place of `--montage` for one slice. Both the slice
+index and the optional `--frame` for a multiframe scan start at zero.
+`--focus-label` isolates one integer label. Add `--overwrite` to replace
+an existing PNG.
 
 ## Run directly on a DICOM folder
 

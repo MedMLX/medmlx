@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Self, Unpack, cast
 
 from medmlx_core.outputs import Artifact, validate_outputs
 
@@ -127,10 +127,8 @@ def summarize_job_output(
 def preview_job_output_with_summary(
     jobs: Jobs, path: str | Path, *, job_id: str | None, model_id: str | None,
     image_path: str | Path | None, _read_path: str | Path | None = None,
-    _read_image_path: str | Path | None = None, frame: int = 0,
-    axis: outputs.PreviewAxis = "axial", slice_index: int | None = None,
-    montage: int | None = None, window: outputs.PreviewWindow | None = None,
-    focus_label: int | None = None, grid_overlay: bool = False,
+    _read_image_path: str | Path | None = None,
+    **options: Unpack[outputs.PreviewOptions],
 ) -> tuple[bytes, OutputSummary]:
     """Render the job preview and its structured report from the same volume and label map."""
     names, source, kind, _ = _job_metadata(jobs, path, job_id=job_id, model_id=model_id)
@@ -138,10 +136,8 @@ def preview_job_output_with_summary(
         path if _read_path is None else _read_path,
         image_path=image_path if _read_path is None else _read_image_path,
         labels=names,
-        names_from=source, artifact_kind=kind, frame=frame,
-        axis=axis, slice_index=slice_index, montage=montage,
-        window=window, focus_label=focus_label, grid_overlay=grid_overlay,
-        root=jobs.root if _read_path is None else None,
+        names_from=source, artifact_kind=kind, root=jobs.root if _read_path is None else None,
+        **options,
     )
 
 
@@ -212,17 +208,13 @@ def preview_output(
 
 def preview_with_summary(
     path: str | Path, *, model_id: str | None = None, image_path: str | Path | None = None,
-    root: str | Path | None = None, labels: Mapping[int, str] | None = None, frame: int = 0,
-    axis: outputs.PreviewAxis = "axial", slice_index: int | None = None,
-    montage: int | None = None, window: outputs.PreviewWindow | None = None,
-    focus_label: int | None = None, grid_overlay: bool = False,
+    root: str | Path | None = None, labels: Mapping[int, str] | None = None,
+    **options: Unpack[outputs.PreviewOptions],
 ) -> tuple[bytes, OutputSummary]:
     """Return the rendered PNG and measurements from the same selected frame."""
     names, source = _declared_names(model_id, labels)
     return outputs.preview_with_summary(
-        path, image_path=image_path, labels=names, names_from=source, root=root, frame=frame,
-        axis=axis, slice_index=slice_index, montage=montage, window=window,
-        focus_label=focus_label, grid_overlay=grid_overlay,
+        path, image_path=image_path, labels=names, names_from=source, root=root, **options,
     )
 
 

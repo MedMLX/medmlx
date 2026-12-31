@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# Canonical macOS/Linux setup entrypoint. Target folders contain environment.yml
+# Canonical macOS setup entrypoint. Target folders contain environment.yml
 # specs only; Python project dependencies come from pyproject.toml + uv.lock.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-TARGET_OVERRIDE=""
 HOST_CHECK=0
 PRINT_TARGET=0
 RUN_COMMAND=()
@@ -16,7 +15,6 @@ usage() {
 Usage: bash environment/setup.sh [OPTIONS]
 
 Options:
-  --target macos|linux|linux-dgx  Override target selection.
   --host-check                    Print host/target details without mutation.
   --print-target                  Print the effective target without mutation.
   --run COMMAND [ARG ...]         Run a command in the existing environment.
@@ -29,90 +27,14 @@ die() {
   exit 1
 }
 
-detect_target() {
-  case "$(uname -s)" in
-    Darwin) printf 'macos\n' ;;
-    Linux)
-      if [[ "$(uname -m)" == "aarch64" && -f /etc/dgx-release ]]; then
-        printf 'linux-dgx\n'
-      else
-        printf 'linux\n'
-      fi
-      ;;
-    *) printf 'unsupported\n' ;;
-  esac
-}
-
-require_target_host_match() {
-  case "$1:$(uname -s)" in
-    macos:Darwin | linux:Linux | linux-dgx:Linux) ;;
-    *) die "Target '$1' is incompatible with host $(uname -s) $(uname -m)." ;;
-  esac
-  if [[ "$1" == "linux-dgx" ]]; then
-    [[ "$(uname -m)" == "aarch64" ]] || die "linux-dgx requires aarch64."
-    command -v nvidia-smi >/dev/null 2>&1 || die "linux-dgx requires nvidia-smi."
-  fi
-}
-
 validate_repo_contract() {
-  local pyproject="${REPO_ROOT}/pyproject.toml"
-  local lockfile="${REPO_ROOT}/uv.lock"
-  local lock_count=0
-  local lock target_requirements
-
-  if [[ -f "$pyproject" && ! -f "$lockfile" ]] || \
-    [[ ! -f "$pyproject" && -f "$lockfile" ]]; then
-    die "pyproject.toml and uv.lock must either both exist or both be absent."
-  fi
-  if [[ -f "$pyproject" ]]; then
-    command -v uv >/dev/null 2>&1 ||
-      die "Install uv before syncing this Python project."
-    (
-      cd -- "$REPO_ROOT"
-      uv lock --check
-    )
-  fi
-  for target_requirements in "${SCRIPT_DIR}"/*/requirements.txt; do
-    [[ ! -f "$target_requirements" ]] ||
-      die "Target requirements.txt is unsupported: ${target_requirements}. Declare Python dependencies in pyproject.toml and uv.lock."
-  done
-
-  for lock in pnpm-lock.yaml package-lock.json yarn.lock; do
-    [[ -f "${REPO_ROOT}/${lock}" ]] && ((lock_count += 1))
-  done
-  if [[ ! -f "${REPO_ROOT}/package.json" && "$lock_count" -gt 0 ]]; then
-    die "A Node lockfile exists without package.json."
-  fi
-
-  if [[ -f "${REPO_ROOT}/package.json" ]]; then
-    [[ "$lock_count" -eq 1 ]] ||
-      die "package.json requires exactly one lockfile (pnpm-lock.yaml, package-lock.json, or yarn.lock); found ${lock_count}."
-    [[ -f "${REPO_ROOT}/devtools/node-package.mjs" ]] ||
-      die "package.json requires devtools/node-package.mjs."
-    command -v node >/dev/null 2>&1 ||
-      die "Node is required on the host to validate package.json before setup."
-    (
-      cd -- "$REPO_ROOT"
-      node devtools/node-package.mjs validate
-    )
-  fi
+  command -v uv >/dev/null 2>&1 || die "Install uv before syncing this Python project."
+  (cd -- "$REPO_ROOT" && uv lock --check)
 }
 
 parse_args() {
   while [[ "$#" -gt 0 ]]; do
     case "$1" in
-      --target)
-        [[ "$#" -ge 2 && "$2" != -* ]] || die "--target requires a value."
-        [[ -z "$TARGET_OVERRIDE" ]] || die "--target may be provided only once."
-        TARGET_OVERRIDE="$2"
-        shift 2
-        ;;
-      --target=*)
-        [[ -z "$TARGET_OVERRIDE" ]] || die "--target may be provided only once."
-        TARGET_OVERRIDE="${1#--target=}"
-        [[ -n "$TARGET_OVERRIDE" ]] || die "--target requires a value."
-        shift
-        ;;
       --host-check) HOST_CHECK=1; shift ;;
       --print-target) PRINT_TARGET=1; shift ;;
       --run)
@@ -181,17 +103,7 @@ run_env_capture() {
   fi
 }
 
-run_env_live() {
-  if [[ "$MAMBA_BIN" == "conda" ]]; then
-    "$MAMBA_BIN" run -n "$ENV_NAME" --no-capture-output -- "$@"
-  else
-    "$MAMBA_BIN" run -n "$ENV_NAME" "$@"
-  fi
-}
-
 sync_python_project() {
-  [[ -f "${REPO_ROOT}/pyproject.toml" ]] || return 0
-
   local env_prefix
   env_prefix="$(run_env_capture python -c 'import sys; print(sys.prefix)')"
   [[ -n "$env_prefix" && -d "$env_prefix" ]] || die "Could not resolve environment prefix for '$ENV_NAME'."
@@ -201,36 +113,20 @@ sync_python_project() {
   )
 }
 
-install_node_project() {
-  [[ -f "${REPO_ROOT}/package.json" ]] || return 0
-  (
-    cd -- "$REPO_ROOT"
-    run_env_live node devtools/node-package.mjs install
-  )
-}
-
 parse_args "$@"
 if [[ "$HOST_CHECK" -eq 1 && "$PRINT_TARGET" -eq 1 ]] || \
   [[ "${#RUN_COMMAND[@]}" -gt 0 && "$((HOST_CHECK + PRINT_TARGET))" -gt 0 ]]; then
   die "Choose only one of --host-check, --print-target, or --run."
 fi
-DETECTED_TARGET="$(detect_target)"
-TARGET_OS="${TARGET_OVERRIDE:-$DETECTED_TARGET}"
-case "$TARGET_OS" in
-  macos | linux | linux-dgx) ;;
-  *) die "Unsupported target '$TARGET_OS'. Expected macos, linux, or linux-dgx." ;;
-esac
-
-require_target_host_match "$TARGET_OS"
+[[ "$(uname -s)" == Darwin ]] || die "Conversion requires macOS."
+TARGET_OS=macos
 
 if [[ "$PRINT_TARGET" -eq 1 ]]; then
   printf '%s\n' "$TARGET_OS"
   exit 0
 fi
 if [[ "$HOST_CHECK" -eq 1 ]]; then
-  printf 'host_os=%s\nhost_arch=%s\ndetected_target=%s\neffective_target=%s\nnvidia_smi=%s\n' \
-    "$(uname -s)" "$(uname -m)" "$DETECTED_TARGET" "$TARGET_OS" \
-    "$(command -v nvidia-smi >/dev/null 2>&1 && printf present || printf absent)"
+  printf 'host_os=%s\nhost_arch=%s\neffective_target=%s\n' "$(uname -s)" "$(uname -m)" "$TARGET_OS"
   exit 0
 fi
 
@@ -247,5 +143,4 @@ fi
 printf '[setup] target=%s env=%s\n' "$TARGET_OS" "$ENV_NAME"
 create_or_update_env
 sync_python_project
-install_node_project
 printf '[setup] ready: target=%s env=%s\n' "$TARGET_OS" "$ENV_NAME"

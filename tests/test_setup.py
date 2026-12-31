@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from importlib.metadata import EntryPoint
 from pathlib import Path
+from time import time
 from types import SimpleNamespace
 
 import huggingface_hub
@@ -278,19 +279,27 @@ def test_batch_refresh_shares_downloads_and_retries_failures(
     flexray, lung = "MedMLX/flexray-mlx", "MedMLX/retinanet-lung-nodule-mlx"
     requested: list[str] = []
 
-    def download(repo: str, *, local_dir: Path, force_download: bool, **_kwargs: object) -> str:
+    def download(
+        repo: str, *, local_dir: Path, force_download: bool, revision: str, **_kwargs: object,
+    ) -> str:
         assert force_download
         requested.append(repo)
         if repo == lung and requested.count(lung) == 1:
             raise OSError("download interrupted")
         local_dir.mkdir(parents=True, exist_ok=True)
         (local_dir / "network.safetensors").write_bytes(b"model")
+        record = local_dir / ".cache/huggingface/download/network.safetensors.metadata"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(f"{revision}\netag\n{time()}\n")
         return str(local_dir)
 
     class Hub:
-        def model_info(self, repo: str, *, revision: str | None = None) -> SimpleNamespace:
+        def model_info(self, repo: str, *, revision: str | None = None,
+                       files_metadata: bool = False) -> SimpleNamespace:
             assert repo in (flexray, lung)
-            return SimpleNamespace(sha=revision)
+            return SimpleNamespace(sha=revision, siblings=[
+                SimpleNamespace(rfilename="network.safetensors", size=None),
+            ])
 
     monkeypatch.setattr(huggingface_hub, "HfApi", Hub)
     monkeypatch.setattr(huggingface_hub, "snapshot_download", download)

@@ -2,24 +2,11 @@
 
 from __future__ import annotations
 
-from importlib import import_module
-from typing import Protocol, cast
-
 import numpy as np
-from medmlx_core.postprocess import binary_mask_slices
 from numpy.typing import NDArray
 
+from medmlx._roi import label_boxes, ndimage_module
 from medmlx.payloads import QCLabel
-
-
-class _Ndimage(Protocol):
-    def find_objects(
-        self, input: NDArray[np.generic], max_label: int,
-    ) -> list[tuple[slice, ...] | None]: ...
-
-    def label(
-        self, input: NDArray[np.bool_], structure: NDArray[np.bool_],
-    ) -> tuple[NDArray[np.int32], int]: ...
 
 
 def measure_labels(
@@ -30,24 +17,13 @@ def measure_labels(
     The box is half-open. A component touching a face is a coverage warning,
     since a saved mask cannot show what lies outside its field of view.
     """
-    try:
-        ndimage = cast(_Ndimage, import_module("scipy.ndimage"))
-    except ImportError as error:
-        raise ImportError("Mask QC requires SciPy. Install medmlx[all]") from error
+    ndimage = ndimage_module()
     foreground = [(value, count) for value, count in counts if value]
-    if not foreground:
-        return []
-    # find_objects allocates one entry per possible ID. Sparse external labels
-    # can be far larger than the number of voxels or the number of structures.
-    highest = foreground[-1][0]
-    boxes = None
-    if foreground[0][0] > 0 and highest <= np.iinfo(np.uint16).max:
-        ids = data if data.dtype.kind in "iu" else data.astype(np.uint16)
-        boxes = ndimage.find_objects(ids, max_label=highest)
+    boxes = label_boxes(data, [value for value, _ in foreground])
     structure = np.ones((3, 3, 3), dtype=np.bool_)
     labels: list[QCLabel] = []
     for value, count in foreground:
-        box = boxes[value - 1] if boxes is not None else binary_mask_slices(data == value)
+        box = boxes.get(value)
         if box is None:
             raise ValueError(f"Label {value} changed during measurement")
         regions, number = ndimage.label(data[box] == value, structure=structure)

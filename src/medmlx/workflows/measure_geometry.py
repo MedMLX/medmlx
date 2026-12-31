@@ -15,7 +15,7 @@ Geometric conventions:
   ``voxel_mm3 / pixel_area_mm2``, so oblique gantry tilt does not inflate ``C``).
 - ``axial_longest_diameter_mm``, ``axial_short_diameter_mm`` and
   ``max_3d_diameter_mm``: center-to-center Euclidean distances between foreground
-  voxel centers, matching ``medmlx.outputs.summarize_output`` and IBSI conventions.
+  voxel centers, matching ``medmlx.outputs.summarize_output`` conventions.
   ``axial_short_diameter_mm`` is the maximum width perpendicular to the longest
   in-plane diameter on that same axial slice.
 """
@@ -26,15 +26,16 @@ import math
 from collections.abc import Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
 import numpy as np
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.postprocess import binary_mask_slices
 from numpy.typing import NDArray
 
+from medmlx._roi import Ndimage, finite_samples, intensity_stats, label_boxes, ndimage_module
+from medmlx.grids import header_grid
 from medmlx.outputs import (
     MAX_LABELS,
     SpatialModule,
@@ -53,16 +54,6 @@ if TYPE_CHECKING:
     import nibabel
 
 _PAIRWISE_BLOCK = 512
-
-
-class _Ndimage(Protocol):
-    def find_objects(
-        self, input: NDArray[np.generic], max_label: int = 0,
-    ) -> list[tuple[slice, ...] | None]: ...
-
-    def label(
-        self, input: NDArray[np.bool_], structure: NDArray[np.bool_],
-    ) -> tuple[NDArray[np.int32], int]: ...
 
 
 class IntensityMetrics(RoiIntensityStats):
@@ -152,13 +143,6 @@ class LoadedVolumes:
     counts: list[tuple[int, int]]
 
 
-def _ndimage() -> _Ndimage:
-    try:
-        return cast(_Ndimage, import_module("scipy.ndimage"))
-    except ImportError as error:
-        raise ImportError("scipy is required for 3D measurement; install medmlx[all]") from error
-
-
 def load_canonical_volumes(
     mask_path: Path, *, image_path: Path | None = None,
     volumes: Mapping[Path, nibabel.Nifti1Image] | None = None,
@@ -178,6 +162,8 @@ def load_canonical_volumes(
             mask_path, measurement=True,
             loaded=volumes.get(mask_path.resolve()) if volumes else None,
         )
+        # Reorientation can encode a fallback transform as if the file supplied it.
+        header_grid(raw_mask.header)
     except ValueError as error:
         raise InvalidInputError(str(error)) from error
 
@@ -226,6 +212,7 @@ def load_canonical_volumes(
                 image_path, measurement=True,
                 loaded=volumes.get(image_path.resolve()) if volumes else None,
             )
+            header_grid(raw_scan.header)
             scan_data = canonical_scan_volume(image_path, canonical, data.shape, 0, scan=raw_scan)
         except ValueError as error:
             raise InvalidInputError(str(error)) from error
@@ -319,20 +306,17 @@ def _intensity_stats(
 ) -> IntensityMetrics | None:
     if scan_crop is None:
         return None
-    samples = scan_crop[roi]
-    finite = samples[np.isfinite(samples)].astype(np.float64, copy=False)
+    finite = finite_samples(scan_crop[roi])
     if not finite.size:
         return None
-    p5, p25, median, p75, p95 = (
-        float(v) for v in np.percentile(finite, (5, 25, 50, 75, 95))
-    )
+    stats = intensity_stats(finite)
     return {
-        "mean": round(float(finite.mean()), 4),
-        "median": round(median, 4),
-        "std": round(float(finite.std()), 4),
-        "iqr": round(p75 - p25, 4),
-        "p5": round(p5, 4),
-        "p95": round(p95, 4),
+        "mean": round(stats["mean"], 4),
+        "median": round(stats["median"], 4),
+        "std": round(stats["std"], 4),
+        "iqr": round(stats["iqr"], 4),
+        "p5": round(stats["p5"], 4),
+        "p95": round(stats["p95"], 4),
         "min": round(float(finite.min()), 4),
         "max": round(float(finite.max()), 4),
     }
@@ -448,7 +432,6 @@ def measure_label_union(
     values: set[int],
     *,
     per_component: bool = False,
-    max_components: int | None = None,
 ) -> tuple[ComponentMeasurement, int, float, list[ComponentMeasurement] | None] | None:
     """Measure the union of one or more integer mask labels, plus 26-connected components."""
     if not values:
@@ -464,7 +447,7 @@ def measure_label_union(
     box = (raw_box[0], raw_box[1], raw_box[2])
     roi = mask_bool[box]
     return _measure_roi_with_components(
-        roi, box, loaded, per_component=per_component, max_components=max_components,
+        roi, box, loaded, per_component=per_component,
     )
 
 
@@ -475,11 +458,10 @@ def _measure_roi_with_components(
     *,
     voxels: int | None = None,
     per_component: bool = False,
-    max_components: int | None = None,
-    ndimage: _Ndimage | None = None,
+    ndimage: Ndimage | None = None,
     spatial: SpatialModule | None = None,
 ) -> tuple[ComponentMeasurement, int, float, list[ComponentMeasurement] | None]:
-    nd = _ndimage() if ndimage is None else ndimage
+    nd = ndimage_module() if ndimage is None else ndimage
     sp = spatial_module() if spatial is None else spatial
     whole = measure_binary_roi(roi, box, loaded, voxels=voxels, spatial=sp)
     structure = np.ones((3, 3, 3), dtype=np.bool_)
@@ -494,8 +476,7 @@ def _measure_roi_with_components(
     largest_ml = round(int(comp_counts.max()) * voxel_ml, 3)
     comp_details: list[ComponentMeasurement] | None = None
     if per_component:
-        ranked = np.argsort(-comp_counts)
-        order = ranked if max_components is None else ranked[:max_components]
+        order = np.argsort(-comp_counts)
         comp_boxes = nd.find_objects(labeled, max_label=int(num_components))
         comp_details = []
         sx, sy, sz = box
@@ -528,30 +509,16 @@ def measure_structures(
     foreground = [(value, count) for value, count in loaded.counts if value != 0]
     if not foreground:
         return []
-    nd = _ndimage()
+    nd = ndimage_module()
     sp = spatial_module()
     names = label_names or {}
 
-    boxes: list[tuple[slice, ...] | None] | None = None
-    highest = foreground[-1][0]
-    if foreground[0][0] > 0 and highest < MAX_LABELS:
-        ids = (
-            loaded.mask_data
-            if loaded.mask_data.dtype.kind in "iu"
-            else loaded.mask_data.astype(np.uint16)
-        )
-        boxes = nd.find_objects(ids, max_label=highest)
-
+    boxes = label_boxes(loaded.mask_data, [value for value, _ in foreground])
     results: list[StructureMeasurement] = []
     for value, count in foreground:
-        raw_box = (
-            boxes[value - 1]
-            if boxes is not None and 0 < value <= len(boxes)
-            else binary_mask_slices(loaded.mask_data == value)
-        )
-        if raw_box is None or len(raw_box) != 3:
+        box = boxes.get(value)
+        if box is None:
             continue
-        box = (raw_box[0], raw_box[1], raw_box[2])
         roi = loaded.mask_data[box] == value
         whole, n_comp, largest_ml, comp_details = _measure_roi_with_components(
             roi, box, loaded, voxels=count, per_component=per_component, ndimage=nd, spatial=sp,
@@ -575,13 +542,18 @@ def split_right_left_ml(
     loaded: LoadedVolumes,
     target_labels: set[int],
     reference_labels: set[int],
+    *,
+    reference_name: str,
+    whole_components: bool = False,
 ) -> tuple[float, float, str]:
     """Split ``target_labels`` volume into patient right/left (mL) in RAS world X.
 
-    When ``reference_labels`` (such as lungs) are present in the mask, the
-    midline is the midpoint of their physical RAS X span so off-center patient
-    positioning does not bias the split. Otherwise the image volume's physical
-    center in RAS X is used.
+    By default, each voxel is split against the midpoint of the ``reference_labels``
+    X span when that span straddles the image center (reported as ``reference_name``),
+    or the image center otherwise (``image_center``). With ``whole_components=True``,
+    the midline is the center of the X gap between the two largest 26-connected
+    reference components when their X ranges do not overlap (or ``image_center``
+    otherwise), and each 26-connected target component goes to the side of its centroid.
     """
     voxel_ml = loaded.voxel_mm3 / 1000.0
     row_x = loaded.affine_mm[0, :3]
@@ -604,6 +576,26 @@ def split_right_left_ml(
                     + offset_x
                 )
 
+    def _component_x(mask_bool: NDArray[np.bool_]) -> NDArray[np.float64]:
+        """Return voxel count and RAS X sum, minimum and maximum per 26-connected component."""
+        box = binary_mask_slices(mask_bool)
+        if box is None or len(box) != 3:
+            return np.empty((4, 0), dtype=np.float64)
+        labeled, count = ndimage_module().label(
+            mask_bool[box], structure=np.ones((3, 3, 3), dtype=np.bool_),
+        )
+        rows = np.zeros((4, count + 1), dtype=np.float64)
+        rows[2], rows[3] = math.inf, -math.inf
+        planes = (labeled[:, :, k] for k in range(labeled.shape[2]))
+        # Both iterate the occupied slices in order and each slice's voxels in C order.
+        occupied = (plane[plane > 0] for plane in planes if plane.any())
+        for xs, ids in zip(_ras_x(mask_bool), occupied, strict=True):
+            rows[0] += np.bincount(ids, minlength=count + 1)
+            rows[1] += np.bincount(ids, weights=xs, minlength=count + 1)
+            np.minimum.at(rows[2], ids, xs)
+            np.maximum.at(rows[3], ids, xs)
+        return rows[:, 1:]
+
     midline_source = "image_center"
     image_center_x = float(
         row_x @ ((np.asarray(loaded.mask_data.shape, dtype=np.float64) - 1.0) / 2.0) + offset_x
@@ -611,17 +603,32 @@ def split_right_left_ml(
     midline_x = image_center_x
     if reference_labels:
         ref_mask = np.isin(loaded.mask_data, list(reference_labels))
-        low, high = math.inf, -math.inf
-        for xs in _ras_x(ref_mask):
-            low, high = min(low, float(xs.min())), max(high, float(xs.max()))
-        # Require bilateral lung coverage straddling the scan center so a unilateral lung
-        # (post-pneumonectomy or complete collapse) does not place the midline inside one lung.
-        if low < image_center_x < high:
-            midline_x = 0.5 * (low + high)
-            midline_source = "lungs"
+        if whole_components:
+            components = _component_x(ref_mask)
+            largest = np.argsort(-components[0], kind="stable")[:2]
+            if largest.size == 2:
+                _, _, starts, ends = components[:, largest]
+                # Positive only when the two X ranges are disjoint.
+                if starts.max() > ends.min():
+                    midline_x = 0.5 * float(starts.max() + ends.min())
+                    midline_source = reference_name
+        else:
+            low, high = math.inf, -math.inf
+            for xs in _ras_x(ref_mask):
+                low, high = min(low, float(xs.min())), max(high, float(xs.max()))
+            # Require bilateral coverage straddling the scan center so a single lung
+            # (pneumonectomy, collapse) does not place the midline inside that organ.
+            if low < image_center_x < high:
+                midline_x = 0.5 * (low + high)
+                midline_source = reference_name
 
     right_voxels = total_voxels = 0
-    if target_labels:
+    if target_labels and whole_components:
+        voxels, x_sum, _, _ = _component_x(np.isin(loaded.mask_data, list(target_labels)))
+        total_voxels = int(voxels.sum())
+        # A component is right when its centroid X, sum(x) / n, lies at or past the midline.
+        right_voxels = int(voxels[x_sum >= midline_x * voxels].sum())
+    elif target_labels:
         for xs in _ras_x(np.isin(loaded.mask_data, list(target_labels))):
             total_voxels += int(xs.size)
             right_voxels += int(np.count_nonzero(xs >= midline_x))

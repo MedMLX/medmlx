@@ -42,6 +42,7 @@ is returned as `instructions`.
 | `train` | Trainer entry point for `medmlx train`. The supervisor supplies `progress(**fields)` and `stop_requested()`. The trainer owns checkpointing and resume behavior. |
 | `requires_weights` | Defaults to `True`; set to `False` for weight-free runtimes. |
 | `setup_supported` | Defaults to `True`; set to `False` when assets must be supplied manually. |
+| `missing_cached_files` | Function called with the bound runner arguments as `arguments=`. Return a tuple of missing weight filenames for this request, or an empty tuple when all required files are present. Check the supplied `weights_path` or the cache without downloading. |
 | `labels` | Integer label names, such as `{"1": "spleen"}`, for output summaries. |
 | `input_requirements` | [Image combinations](#image-combinations) accepted by the runner. |
 | `example_arguments` | One runnable argument object. |
@@ -152,12 +153,12 @@ keywords, so no runner may name a parameter `root`.
 
 | Argument | Meaning |
 | --- | --- |
-| `image_path` | The case's one input image. |
-| `image_paths` | Several co-registered images of one case, as a map from the model's channel names to paths: `{"ct": "ct.nii.gz", "pet": "suv.nii.gz"}`. Keys must match exactly; order never matters. |
+| `image_path` | The case's one input image. Merlin uses `input_path`. |
+| `image_paths` | Named models take a map of channel names to registered images, such as `{"ct": "ct.nii.gz", "pet": "suv.nii.gz"}`. The generic `nnunet` runner takes a list in checkpoint channel order. |
 | `lesion_mask_path` | Binary lesion mask. |
 | `organ_mask_path` | Binary organ mask. |
 | `label_map_path` | Integer label map input, such as MAISI labels. |
-| `prompt_mask_path` | A mask used as a prompt. |
+| `prompt_mask_path` | A mask used as a prompt. nnInteractive uses `initial_mask_path`. |
 | `<role>_path` | Other inputs, named by role, such as `video_path`. `mlxradiomics` keeps PyRadiomics' `mask_path` for its ROI mask. |
 | `output_dir` | Required. Directory for the output files, created if missing. |
 | `weights_path=None` | The model's weights folder, as published. `None` downloads the pinned folder on first use. |
@@ -167,7 +168,7 @@ keywords, so no runner may name a parameter `root`.
 | `seed` | Integer seed for stochastic models. |
 | `prompt` | Text the model reads, such as a question or a target description. |
 | `classes` | Names or numeric IDs of the classes to keep in the output. |
-| `batch_size` | Slices per forward pass; it changes memory use and speed, not the result. |
+| `batch_size` | Slices or frames per forward pass. BiomedParse uses `slice_batch_size` for volume slices and `prompt_batch_size` for decoder prompts. |
 | `sw_batch_size` | Sliding windows per network call, under MONAI's name; it changes memory use and speed, not the result. |
 | `frame_index` | 0-based slice or frame for 2D prompts. |
 

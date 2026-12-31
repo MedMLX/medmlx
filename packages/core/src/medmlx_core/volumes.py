@@ -29,7 +29,6 @@ from collections.abc import Buffer, Generator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from functools import lru_cache
 from importlib import import_module
 from math import prod
 from pathlib import Path
@@ -38,6 +37,7 @@ from typing import BinaryIO, Protocol, cast, overload, runtime_checkable
 import numpy as np
 from numpy.typing import NDArray
 
+from medmlx_core._workers import WORKERS, thread_pool
 from medmlx_core.budget import check_budget, volume_budget_bytes
 from medmlx_core.errors import InvalidInputError, MissingDependencyError
 from medmlx_core.files import PathLike, input_file
@@ -52,9 +52,6 @@ type StoredScalar = np.integer | np.floating
 _UNIT_TO_MM = {0: 1.0, 1: 1000.0, 2: 1.0, 3: 0.001}
 _DEFLATE_CHUNK = 1 << 20
 _DEFLATE_WINDOW = 1 << 15
-# Every CPU: deflate chunks and strip copies are independent of the worker count, and
-# 18 workers wrote a float32 CT 1.75x faster than 8 on an 18-core M5 Max (perfkit).
-_VOLUME_WORKERS = os.cpu_count() or 1
 _WRITE_SLAB_BYTES = 16 << 20
 _READ_SLAB_BYTES = 4 << 20
 _READ_CHUNK_BYTES = 512 << 10
@@ -205,7 +202,8 @@ class Volume[S: np.generic]:
         zooms: Voxel sizes ``(i, j, k)`` in millimeters, finite and positive.
         sform: The header's sform, 4x4, in millimeters, whatever its code.
         sform_code: NIfTI ``sform_code``; 0 means the sform is unset.
-        qform: The header's qform, 4x4, in millimeters, whatever its code.
+        qform: The header's qform in millimeters, or the selected affine if
+            the uncoded quaternion cannot be decoded.
         qform_code: NIfTI ``qform_code``; 0 means the qform is unset.
         header: The source header in its own units, for ``write_like`` and for
             fields not listed here. Do not modify it.
@@ -455,7 +453,13 @@ def _open_admitted(
                 with np.errstate(over="raise", invalid="raise"):
                     affine = np.array(header.get_best_affine(), dtype=np.float64)
                     sform = header.get_sform(coded=False).astype(np.float64)
-                    qform = header.get_qform(coded=False).astype(np.float64)
+                    try:
+                        qform = header.get_qform(coded=False).astype(np.float64)
+                    except (FloatingPointError, HeaderDataError, ValueError):
+                        if int(header["qform_code"]):
+                            raise
+                        # An unset quaternion need not encode a rotation.
+                        qform = affine.copy()
                     affine[:3] *= scale
                     zooms = np.asarray(header.get_zooms()[:3], dtype=np.float64) * scale
             except (FloatingPointError, HeaderDataError, ValueError) as error:
@@ -915,7 +919,7 @@ class _ParallelGzip(io.RawIOBase):
         self._pending.append(self._pool.submit(_deflate_chunk, chunk, self._window, final=final))
         self._window = bytes(memoryview(chunk)[-_DEFLATE_WINDOW:])
         self._checksum = zlib.crc32(chunk, self._checksum)
-        if len(self._pending) == _VOLUME_WORKERS:
+        if len(self._pending) == WORKERS:
             self._stream.write(self._pending.popleft().result())
 
     def finish(self) -> None:
@@ -926,18 +930,12 @@ class _ParallelGzip(io.RawIOBase):
         self._stream.write(struct.pack("<II", self._checksum, self._size & 0xFFFFFFFF))
 
 
-@lru_cache(maxsize=1)
-def _volume_pool(_pid: int) -> ThreadPoolExecutor:
-    """Reuse workers within a process. Forked children need their own threads."""
-    return ThreadPoolExecutor(max_workers=_VOLUME_WORKERS)
-
-
 def _copy_strips(source: HostArray, target: HostArray) -> None:
     """Convert between file and C order in disjoint strips of 32 adjacent X voxels."""
     def copy_strip(start: int) -> None:
         target[start : start + 32] = source[start : start + 32]
 
-    list(_volume_pool(os.getpid()).map(copy_strip, range(0, source.shape[0], 32)))
+    list(thread_pool(os.getpid()).map(copy_strip, range(0, source.shape[0], 32)))
 
 
 def _native_byteorder(dtype: np.dtype[np.generic]) -> bool:
@@ -995,7 +993,7 @@ def save_nifti(image: _NiftiImageWriter, path: PathLike) -> None:
         if _can_stream_slabs(image, array):
             with target.open("wb") as stream:
                 if is_gzip:
-                    compressor = _ParallelGzip(stream, _volume_pool(os.getpid()))
+                    compressor = _ParallelGzip(stream, thread_pool(os.getpid()))
                     _write_slabbed(image, array, compressor)
                     compressor.finish()
                 else:
@@ -1007,7 +1005,7 @@ def save_nifti(image: _NiftiImageWriter, path: PathLike) -> None:
         image.to_filename(target)
         return
     with target.open("wb") as stream:
-        compressor = _ParallelGzip(stream, _volume_pool(os.getpid()))
+        compressor = _ParallelGzip(stream, thread_pool(os.getpid()))
         image.to_stream(compressor)
         compressor.finish()
     image.set_filename(str(target))

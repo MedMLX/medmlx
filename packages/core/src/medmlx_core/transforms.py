@@ -31,16 +31,16 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
-from functools import lru_cache, partial
+from functools import partial
 from itertools import product
 from typing import Literal, cast
 
 import numpy as np
 import numpy.typing as npt
 
+from medmlx_core._workers import thread_pool
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.geometry import (
     AFFINE_TOL,
@@ -88,9 +88,6 @@ __all__ = [
 ]
 
 _LABELS = (("L", "R"), ("P", "A"), ("I", "S"))
-# Every CPU: row blocks are independent of the thread count, and 18 threads resampled
-# a CT 1.24x faster than 8 on an 18-core M5 Max (perfkit).
-_THREADS = os.cpu_count() or 1
 # Values (voxels times channels) per resampling block. Argmax blocks are larger:
 # they keep one output channel and amortize the reductions over more voxels.
 _BLOCK_VALUES = 1 << 18
@@ -261,7 +258,8 @@ def _io_orientation(affine: Float64Array) -> Float64Array:
     keep = singular > tolerance
     rotation = np.dot(left[:, keep], right[keep])
     ornt = np.full((columns, 2), np.nan)
-    for in_axis in range(columns):
+    # Match nibabel: assign the best-aligned axis first and break ties in input order.
+    for in_axis in np.argsort(np.min(-(rotation**2), axis=0), kind="stable"):
         column = rotation[:, in_axis]
         if not np.allclose(column, 0):
             out_axis = int(np.argmax(np.abs(column)))
@@ -372,7 +370,7 @@ def _contiguous_orientation[S: np.generic](view: npt.NDArray[S]) -> npt.NDArray[
             rows = slice(first, first + 8)
             output[:, :, rows, columns] = view[:, :, rows, columns]
 
-    list(_thread_pool(os.getpid()).map(copy_columns, range(0, view.shape[3], 32)))
+    list(thread_pool(os.getpid()).map(copy_columns, range(0, view.shape[3], 32)))
     return output
 
 
@@ -680,7 +678,7 @@ def _axis(index: Float64Array, size: int) -> _Axis:
 def _grid_sample(data: Float32Array, plan: ResamplePlan, mode: Mode, argmax: bool) -> Float32Array:
     """``grid_sample(input.double(), affine_grid(theta))`` rounded to float32.
 
-    The output is split into blocks of whole rows that run on ``_THREADS`` threads;
+    The output is split into blocks of whole rows that run in a shared thread pool;
     NumPy releases the GIL and every voxel's arithmetic is independent of the split,
     so the result does not depend on the block size or the thread count.
     """
@@ -733,17 +731,11 @@ def _grid_sample(data: Float32Array, plan: ResamplePlan, mode: Mode, argmax: boo
     if len(block_coords) == 1:
         fill(*block_coords[0])
         return result
-    pool = _thread_pool(os.getpid())
+    pool = thread_pool(os.getpid())
     blocks = [pool.submit(fill, start, top) for start, top in block_coords]
     for block in blocks:
         block.result()
     return result
-
-
-@lru_cache(maxsize=1)
-def _thread_pool(_pid: int) -> ThreadPoolExecutor:
-    """Reuse workers within a process. Forked children need their own threads."""
-    return ThreadPoolExecutor(max_workers=_THREADS)
 
 
 def _sample_separable_bilinear(
@@ -1127,7 +1119,7 @@ def scale_intensity_range(
     if values.dtype == np.float32 and values.flags.c_contiguous and values.size >= 1 << 21:
         # Finish each block while it is hot. Both flattened arrays must be views.
         src, dst = values.reshape(-1), result.reshape(-1)
-        pool = _thread_pool(os.getpid())
+        pool = thread_pool(os.getpid())
         blocks = (slice(i, i + _BLOCK_VALUES) for i in range(0, src.size, _BLOCK_VALUES))
         # NumPy's floating-point error policy belongs to the caller's context.
         jobs = [pool.submit(copy_context().run, scale, src[b], dst[b]) for b in blocks]

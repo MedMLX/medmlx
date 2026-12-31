@@ -179,6 +179,26 @@ def test_geometry_exact_on_anisotropic_oblique_coplanar_and_meter_grids(tmp_path
         load_canonical_volumes(mask_path, image_path=shifted)
 
 
+def test_measure_requires_orientation_and_accepts_header_rounding(tmp_path: Path) -> None:
+    data = np.ones((12, 10, 8), dtype=np.uint8)
+    uncoded = tmp_path / "uncoded.nii"
+    nib.save(nib.Nifti1Image(data, None), uncoded)
+    with pytest.raises(InvalidInputError, match="No coded NIfTI"):
+        run(mask_path=uncoded, output_dir=tmp_path / "out", preview=False)
+
+    mask = _save_nifti(tmp_path / "mask.nii", data, np.eye(4))
+    rounded = np.eye(4)
+    rounded[1, 0] = 0.00004
+    stored = np.arange(data.size, dtype=np.int16).reshape(data.shape)
+    scan = nib.Nifti1Image(stored, rounded)
+    scan.header["scl_inter"] = -1024.0
+    scan.header["scl_slope"] = 2.0
+    nib.save(scan, tmp_path / "ct.nii")
+    loaded = load_canonical_volumes(mask, image_path=tmp_path / "ct.nii")
+    assert loaded.scan_data is not None and loaded.scan_data.dtype == np.float32
+    np.testing.assert_array_equal(loaded.scan_data, 2 * stored - 1024)
+
+
 def test_clinical_presets_and_derived_indices(tmp_path: Path) -> None:
     affine = np.diag([2.0, 2.0, 2.0, 1.0])  # 8 mm^3 = 0.008 mL per voxel
 
@@ -225,6 +245,15 @@ def test_clinical_presets_and_derived_indices(tmp_path: Path) -> None:
     pz_summary = cast(dict[str, JsonValue], cast(dict[str, object], pz_res["details"])["summary"])
     assert pz_summary["prostate_volume_ml"] == pytest.approx(2.0, abs=1e-3)
     assert pz_summary["psa_density_ng_ml2"] == pytest.approx(2.5, abs=1e-4)
+
+    run(
+        mask_path=p_path, preset="prostate", labels={"1": "PZ", "2": "central gland"},
+        preview=False, output_dir=tmp_path / "central",
+    )
+    central = json.loads((tmp_path / "central/measurements.json").read_text())["summary"]
+    assert central["central_gland_ml"] == central["peripheral_zone_ml"] == 1.0
+    assert central["transition_zone_ml"] is None
+    assert "transition n/a" in (tmp_path / "central/report.txt").read_text()
 
     tiny_mask = np.zeros((4, 4, 4), dtype=np.uint8)
     tiny_mask[1, 1, 1] = 1  # 0.5 mm^3 = 0.000125 mL (rounds to 0.0 at 3 decimals)
@@ -364,6 +393,19 @@ def test_clinical_presets_and_derived_indices(tmp_path: Path) -> None:
     assert uni_summary["midline_source"] == "image_center"
     assert uni_summary["right_pleural_effusion_ml"] == pytest.approx(48 * 0.008, abs=1e-3)
     assert uni_summary["left_pleural_effusion_ml"] == 0.0
+
+    # Fluid fills most of the right chest. The remaining lung span is left of center.
+    eff = np.zeros((40, 20, 10), dtype=np.uint8)
+    eff[2:18, 2:16, 2:8] = eff[22:26, 2:16, 2:8] = 1
+    eff[26:38, 2:16, 2:8] = eff[14:18, 2:5, 2:8] = 2
+    run(
+        mask_path=_save_nifti(tmp_path / "collapsed.nii", eff, affine), preset="effusion",
+        labels={"1": "lung", "2": "pleural_effusion"}, preview=False,
+        output_dir=tmp_path / "collapsed",
+    )
+    fluid = json.loads((tmp_path / "collapsed/measurements.json").read_text())["summary"]
+    assert fluid["right_pleural_effusion_ml"] == pytest.approx(12 * 14 * 6 * 0.008)
+    assert fluid["left_pleural_effusion_ml"] == pytest.approx(4 * 3 * 6 * 0.008)
 
     # 5. Spleen (including multi-label union) and 6. Liver (excludes unrelated organ tumors).
     spleen_res = run(
@@ -1037,6 +1079,30 @@ def test_solitary_unsided_kidney_laterality_unavailable_and_padding_invariant(
     assert empty_sum["total_kidney_volume_ml"] == 0.0
     assert empty_sum["right_kidney_ml"] is None
     assert empty_sum["left_kidney_ml"] is None
+
+
+@pytest.mark.parametrize("tumor", ["tumor", "right renal tumor", "kidney tumor"])
+def test_kidney_volume_includes_tumor_but_not_other_organs(tmp_path: Path, tumor: str) -> None:
+    mask = np.zeros((10, 10, 24), dtype=np.uint8)
+    mask[:, :, :10] = 1
+    mask[:, :, 10:12] = 3
+    mask[:, :, 12:20] = 2
+    mask[:, :, 20:] = 4
+    run(
+        mask_path=_save_nifti(tmp_path / "kidney.nii", mask, np.eye(4)), preset="kidneys",
+        labels={"1": "right kidney", "2": tumor, "3": "right kidney cyst", "4": "liver tumor"},
+        height_cm=175, preview=False, output_dir=tmp_path / "out",
+    )
+    summary = json.loads((tmp_path / "out/measurements.json").read_text())["summary"]
+    assert summary["total_kidney_volume_ml"] == 2
+    assert summary["total_tumor_volume_ml"] == 0.8
+    assert summary["height_adjusted_tkv_ml_per_m"] == 1.14
+    if tumor == "right renal tumor":
+        assert summary["right_kidney_ml"] == 2
+        assert summary["right_kidney_tumor_ml"] == 0.8
+        assert summary["right_kidney_cc_length_mm"] == 20
+    else:
+        assert summary["right_kidney_ml"] is None
 
 
 def test_unsided_kidney_cysts_alone_do_not_lateralize(tmp_path: Path) -> None:

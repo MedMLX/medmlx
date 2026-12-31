@@ -15,9 +15,7 @@ hostile files and do not scale with memory.
 from __future__ import annotations
 
 import os
-import platform
 import re
-import subprocess
 from functools import cache
 
 from medmlx_core.errors import InvalidInputError
@@ -32,17 +30,6 @@ _SIZE = re.compile(r"(\d+)\s*([kmgt]?)(?:i?b)?", re.IGNORECASE)
 @cache
 def physical_memory_bytes() -> int | None:
     """Return installed physical memory in bytes, or None when the host hides it."""
-    if platform.system() == "Darwin":
-        try:
-            completed = subprocess.run(
-                ["/usr/sbin/sysctl", "-n", "hw.memsize"],
-                check=False, capture_output=True, text=True,
-            )
-        except OSError:
-            completed = None
-        raw = "" if completed is None else completed.stdout.strip()
-        if raw.isdigit():
-            return int(raw)
     try:
         pages = os.sysconf("SC_PHYS_PAGES")
         page_size = os.sysconf("SC_PAGE_SIZE")

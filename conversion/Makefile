@@ -3,7 +3,7 @@
 TESTS ?= tests
 PYTEST_ARGS ?=
 
-.PHONY: env setup bootstrap host-check env-macos \
+.PHONY: env setup bootstrap host-check \
 	lint typecheck test qa qualify loc clean
 
 ENV_ARGS ?=
@@ -19,9 +19,6 @@ setup bootstrap: env
 host-check:
 	@test -f environment/setup.sh || { echo "Missing environment/setup.sh"; exit 1; }
 	bash environment/setup.sh --host-check
-
-env-macos:
-	bash environment/setup.sh $(ENV_ARGS) --target macos
 
 lint:
 	$(ENV_RUN) python -m ruff check .
@@ -42,5 +39,6 @@ loc:
 	@find $(wildcard $(SOURCE_DIRS)) -type f \( -name '*.py' -o -name '*.pyi' -o -name '*.sh' -o -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.jsx' -o -name '*.rs' \) -print0 | xargs -0 wc -l
 
 clean:
-	rm -rf .pytest_cache .ruff_cache .mypy_cache htmlcov .coverage build
+	rm -rf .pytest_cache .ruff_cache .mypy_cache htmlcov .coverage
+	@if test -d build; then find build -mindepth 1 -maxdepth 1 ! -name real-reference -exec rm -rf {} +; fi
 	find . -name .venv -prune -o -type d -name __pycache__ -prune -exec rm -rf {} +

@@ -15,8 +15,8 @@ Most models download their weights on first use to
 `~/.cache/medmlx/<model_id>`. To use a local copy, pass its folder as
 `weights_path`. Multi-model workflows may need a separate path per model.
 
-Automatic assets are not currently configured for `medgemma`, `medgemma-2` or
-`mrsegmentator`; those runners require a compatible local `weights_path` folder.
+For `medgemma`, `medgemma-2`, `mrsegmentator` and the generic `nnunet`
+runner, supply a compatible local folder as `weights_path`.
 
 Downloads resume after interruptions and are cached for offline use. Concurrent
 requests share the download. Set `MEDMLX_ASSET_CACHE` to move the cache.

@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,6 +29,7 @@ from medmlx.payloads import (
     JobState,
     JobSummaryPayload,
     JsonValue,
+    WorkerError,
     WorkerResponse,
 )
 from medmlx.restricted import RestrictedRequest, RestrictedRoot, RestrictedSessionWorkspace
@@ -49,6 +50,7 @@ _WORKER_ENVIRONMENT_NAMES = frozenset({
     "HOME",
     "HTTPS_PROXY",
     "HTTP_PROXY",
+    "ITK_NIFTI_SFORM_PERMISSIVE",
     "LANG",
     "LOGNAME",
     "LOG_LEVEL",
@@ -167,6 +169,10 @@ class Job:
             "exit_code": self.exit_code if state != "running" else None,
             "log_tail": _tail(self.control_dir / "worker.log"),
         }
+        if self.restricted_request is not None:
+            payload["log_tail"] = cast(
+                str, self.restricted_request.restore_canonical(payload["log_tail"]),
+            )
         # Cohort events are bounded numeric records. Ignore incomplete or corrupted lines.
         if self.is_cohort:
             progress = _latest_cohort_progress(self.control_dir)
@@ -311,53 +317,60 @@ class Jobs:
         ``version`` identifies the declaring package version for peak measurements.
         """
 
-        # Shutdown must see every launched worker before removing its files.
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("Cannot start a worker in a closed session")
-            if holds_memory:
-                active = [
-                    job for job in self._jobs.values()
-                    if job.state == "running" and job.holds_memory
-                ]
-                if len(active) >= memory.max_runs():
-                    ids = ", ".join(job.job_id for job in active)
-                    raise RuntimeError(
-                        f"MedMLX already has an active model run ({ids}); "
-                        "wait for it to finish or cancel it before starting another."
-                    )
-            job_id = uuid4().hex[:12]
-            claim = (
-                memory.admit(job_id, model_id, peak_memory_gb, version=version)
-                if holds_memory else nullcontext()
-            )
-            with claim as lock:
-                job = self._launch(
-                    job_id, model_id, run, arguments, lock, version, channel_fd,
-                    series_uid=series_uid, dicom_wrap=dicom_wrap,
-                )
+        # A copy can outlive a poll. Keep the root pinned until launch or cleanup.
+        with self._staging_slot, ExitStack() as pending:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("Cannot start a worker in a closed session")
                 if holds_memory:
-                    memory.record_pid(job_id, job.process.pid)
-            threading.Thread(target=self._wait, args=(job,), daemon=True).start()
-            return job
+                    active = [
+                        job for job in self._jobs.values()
+                        if job.state == "running" and job.holds_memory
+                    ]
+                    if len(active) >= memory.max_runs():
+                        ids = ", ".join(job.job_id for job in active)
+                        raise RuntimeError(
+                            f"MedMLX already has an active model run ({ids}); "
+                            "wait for it to finish or cancel it before starting another."
+                        )
+            job_id = uuid4().hex[:12]
+            control_dir = Path(self._control.name) / job_id
+            control_dir.mkdir()
+            request = None
+            if self._restricted is not None:
+                request = self._restricted.prepare(arguments, control_dir.resolve() / "paths")
+                pending.callback(request.close)
+            # Shutdown must see every launched worker before removing its files.
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("Cannot start a worker in a closed session")
+                claim = (
+                    memory.admit(job_id, model_id, peak_memory_gb, version=version)
+                    if holds_memory else nullcontext()
+                )
+                with claim as lock:
+                    job = self._launch(
+                        job_id, model_id, run, arguments, lock, version, channel_fd, request,
+                        series_uid=series_uid, dicom_wrap=dicom_wrap,
+                    )
+                    pending.pop_all()
+                    if holds_memory:
+                        memory.record_pid(job_id, job.process.pid)
+                threading.Thread(target=self._wait, args=(job,), daemon=True).start()
+                return job
 
     def _launch(
         self, job_id: str, model_id: str, run: str, arguments: dict[str, JsonValue],
         lock: int | None, version: str | None, channel_fd: int | None,
-        *, series_uid: SeriesUid, dicom_wrap: bool,
+        restricted_request: RestrictedRequest | None, *, series_uid: SeriesUid, dicom_wrap: bool,
     ) -> Job:
         """Register a worker that inherits ``lock``, so any memory claim ends with it."""
 
         control_dir = Path(self._control.name) / job_id
-        control_dir.mkdir()
-        restricted_request: RestrictedRequest | None = None
         launch_arguments = arguments
         cwd = self.root
         is_cohort = run == "medmlx.cohort:run"
-        if self._restricted is not None:
-            restricted_request = self._restricted.prepare(
-                arguments, control_dir.resolve() / "paths",
-            )
+        if restricted_request is not None:
             launch_arguments = restricted_request.arguments
             cwd = restricted_request.workspace_root
             if is_cohort:
@@ -400,8 +413,6 @@ class Jobs:
                 )
         except BaseException:
             os.close(lifeline_write)
-            if restricted_request is not None:
-                restricted_request.close()
             raise
         finally:
             os.close(lifeline_read)
@@ -437,8 +448,9 @@ class Jobs:
         if wait_seconds != 0 and job.state == "running":
             timeout = None if wait_seconds is None else min(threading.TIMEOUT_MAX, wait_seconds)
             job.watcher_done.wait(timeout)
-        if job.state == "running" and (code := job.process.poll()) is not None:
-            self._finalize(job, code)
+        # Only the watcher publishes. Polling a restricted job must never wait on a copy.
+        elif job.restricted_request is None and job.process.poll() is not None:
+            job.watcher_done.wait()
         return job
 
     def all(self) -> list[Job]:
@@ -457,16 +469,16 @@ class Jobs:
         with self._lock:
             if job.state != "running":
                 return job
-            job.cancel_requested = True
-            stop_worker_group(job.process, kill=False)
+            if job.process.poll() is None:
+                job.cancel_requested = True
+                stop_worker_group(job.process, kill=False)
         try:
-            code = job.process.wait(timeout=_TERMINATE_GRACE_SECONDS)
+            job.process.wait(timeout=_TERMINATE_GRACE_SECONDS)
         except subprocess.TimeoutExpired:
             with self._lock:
-                if job.state == "running":
+                if job.process.poll() is None:
                     stop_worker_group(job.process, kill=True)
-            code = job.process.wait()
-        self._finalize(job, code)
+        job.watcher_done.wait()
         return job
 
     def close(self) -> None:
@@ -476,14 +488,13 @@ class Jobs:
             self._closed = True
         for job in self.all():
             self.cancel(job.job_id)
-        if self._restricted is not None:
-            self._restricted.close()
-        self._control.cleanup()
+        with self._staging_slot:
+            if self._restricted is not None:
+                self._restricted.close()
+            self._control.cleanup()
 
     def _finalize(self, job: Job, code: int) -> None:
         with self._lock:
-            if job.state != "running":
-                return
             # The leader can exit while its descendants still own resources or
             # output files. No subprocess may outlive this session's job, even
             # when it ignored SIGTERM or the worker crashed before reporting.
@@ -492,73 +503,81 @@ class Jobs:
                 os.close(lifeline)
             if job.holds_memory:
                 memory.release(job.job_id)
-            response_path = job.control_dir / "response.json"
-            if response_path.is_file():
-                # The worker owns this packet's serialization and schema; a corrupt
-                # packet must fail the job rather than stranding it in running state.
-                try:
-                    loaded: object = json.loads(response_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    loaded = None
-                if isinstance(loaded, dict):
-                    job.response = cast(WorkerResponse, loaded)
-            job.exit_code = code
-            job.finished_at = _now()
-            if job.is_cohort and job.restricted_request is not None and (
-                job.cancel_requested or code != 0 or not (job.response and job.response.get("ok"))
-            ):
-                try:
+        response_path = job.control_dir / "response.json"
+        if response_path.is_file():
+            # The worker owns this packet's serialization and schema; a corrupt
+            # packet must fail the job rather than stranding it in running state.
+            try:
+                loaded: object = json.loads(response_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                loaded = None
+            if isinstance(loaded, dict):
+                job.response = cast(WorkerResponse, loaded)
+        job.exit_code = code
+        if job.is_cohort and job.restricted_request is not None and (
+            job.cancel_requested or code != 0 or not (job.response and job.response.get("ok"))
+        ):
+            try:
+                with self._staging_slot:
                     job.restricted_request.publish_completed(job.control_dir / "cohort.jsonl")
-                except (OSError, ValueError) as error:
-                    job.response = {
-                        "ok": False,
-                        "error": {"type": type(error).__name__, "message": str(error)},
-                    }
-            if job.cancel_requested:
-                job.state = "cancelled"
-            elif code == 0 and job.response is not None and job.response.get("ok"):
-                result = job.response.get("result")
-                publication_error: OSError | None = None
-                if job.restricted_request is not None:
-                    try:
-                        job.restricted_request.publish()
-                        job.response["result"] = job.restricted_request.restore_result(result)
-                        result = job.response["result"]
-                    except OSError as error:
-                        publication_error = error
-                if publication_error is not None:
-                    job.response = {
-                        "ok": False,
-                        "error": {
-                            "type": type(publication_error).__name__,
-                            "message": str(publication_error) or type(publication_error).__name__,
-                        },
-                    }
-                    job.state = "failed"
-                elif isinstance(result, dict):
-                    try:
-                        validate_outputs(result)
-                    except ValueError as error:
-                        job.outputs_error = str(error)
-                if publication_error is None:
-                    measured = job.response.get("measured_peak_memory_gb")
-                    if measured is not None:
-                        # An unwritable measurement cache must not strand a successful job.
-                        with suppress(OSError):
-                            memory.record_peak(job.model_id, job.version, measured)
-                    job.state = "completed"
-            else:
-                if job.response is None:
-                    job.response = {
-                        "ok": False,
-                        "error": {
-                            "type": "WorkerExited",
-                            "message": f"Worker exited with code {code} before reporting",
-                        },
-                    }
-                job.state = "failed"
+            except (OSError, ValueError) as error:
+                job.response = {
+                    "ok": False,
+                    "error": {"type": type(error).__name__, "message": str(error)},
+                }
+        state: JobState = "failed"
+        if job.cancel_requested:
+            state = "cancelled"
+        elif code == 0 and job.response is not None and job.response.get("ok"):
+            result = job.response.get("result")
+            publication_error: OSError | None = None
             if job.restricted_request is not None:
-                job.restricted_request.close()
+                try:
+                    with self._staging_slot:
+                        job.restricted_request.publish()
+                    result = job.restricted_request.restore_result(result)
+                    job.response["result"] = result
+                except OSError as error:
+                    publication_error = error
+            if publication_error is not None:
+                job.response = {
+                    "ok": False,
+                    "error": {
+                        "type": type(publication_error).__name__,
+                        "message": str(publication_error) or type(publication_error).__name__,
+                    },
+                }
+            elif isinstance(result, dict):
+                try:
+                    validate_outputs(result)
+                except ValueError as error:
+                    job.outputs_error = str(error)
+            if publication_error is None:
+                measured = job.response.get("measured_peak_memory_gb")
+                if measured is not None:
+                    # An unwritable measurement cache must not strand a successful job.
+                    with suppress(OSError):
+                        memory.record_peak(job.model_id, job.version, measured)
+                state = "completed"
+        elif job.response is None or job.response.get("ok"):
+            suffix = "after reporting success" if job.response else "before reporting"
+            job.response = {
+                "ok": False,
+                "error": {
+                    "type": "WorkerExited",
+                    "message": f"Worker exited with code {code} {suffix}",
+                },
+            }
+        if job.restricted_request is not None:
+            if job.response and "error" in job.response:
+                job.response["error"] = cast(
+                    WorkerError, job.restricted_request.restore_canonical(
+                        cast(JsonValue, job.response["error"]),
+                    ),
+                )
+            job.restricted_request.close()
+        job.finished_at = _now()
+        job.state = state
 
 
 def stop_worker_group(process: subprocess.Popen[bytes], *, kill: bool) -> None:

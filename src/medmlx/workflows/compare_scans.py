@@ -6,10 +6,9 @@ import csv
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 import numpy as np
 from medmlx_core.declarations import ModelDeclaration
@@ -19,11 +18,12 @@ from medmlx_core.transforms import axis_codes, orient
 from numpy.typing import NDArray
 
 from medmlx import provenance, registry
+from medmlx._roi import ndimage_module
 from medmlx._worker_memory import run_provider
 from medmlx.cohort_files import csv_cell
 from medmlx.grids import nifti_grid
 from medmlx.payloads import JsonValue
-from medmlx.workflows import measure
+from medmlx.workflows import measure, structure_names
 from medmlx.workflows.lesion_pairs import (
     Lesion,
     LesionRow,
@@ -81,13 +81,6 @@ MODEL: ModelDeclaration = {
 }
 
 
-class _Interpolation(Protocol):
-    def map_coordinates(
-        self, input: NDArray[np.float32], coordinates: Points, *, order: int, mode: str,
-        output: type[np.float64],
-    ) -> Points: ...
-
-
 class StructureChange(TypedDict):
     """One mask label measured on both original scans."""
 
@@ -107,18 +100,6 @@ class Alignment(TypedDict):
     mean_displacement_mm: float
     max_displacement_mm: float
     image_correlation: float | None
-
-
-def _names(value: object, field: str) -> list[str]:
-    items = [value] if isinstance(value, str) else value
-    if not isinstance(items, list) or not items or not all(
-        isinstance(item, str) and item.strip() for item in cast(list[object], items)
-    ):
-        raise ValueError(f"{field} must be a structure name or a non-empty list of names")
-    names = cast(list[str], items)
-    if len(set(names)) != len(names):
-        raise ValueError(f"{field} must not repeat a name")
-    return names
 
 
 def validate_arguments(
@@ -159,7 +140,7 @@ def validate_arguments(
         if modality is not None or registration_weights_path is not None:
             raise ValueError("modality and registration_weights_path apply only with lesions")
     else:
-        _names(lesions, "lesions")
+        structure_names(lesions, "lesions")
         if baseline_path is None or modality is None:
             raise ValueError(
                 "Matching lesions aligns the scans. Supply baseline_path, followup_path and "
@@ -271,7 +252,7 @@ def _align(
     if weights_path is not None:
         arguments["weights_path"] = str(weights_path)
     runner = registry.resolve(spec.run)
-    result = run_provider(spec.id, runner, arguments)
+    result = run_provider(runner, arguments)
     if not isinstance(result, Mapping):
         raise ModelExecutionError(f"{spec.id} did not return a result mapping")
     aligned = cast(Mapping[str, object], result)
@@ -296,10 +277,23 @@ def _align(
 
 def _correlation(warped: Path, fixed: Path, modality: Modality) -> float | None:
     """Correlate the aligned scans where the baseline covers the follow-up."""
-    first, second = (
-        np.asarray(_canonical(path).dataobj, dtype=np.float32)[::2, ::2, ::2]
-        for path in (warped, fixed)
-    )
+    from nibabel.orientations import apply_orientation, io_orientation
+
+    from medmlx.outputs import open_nifti
+
+    def sample(path: Path) -> NDArray[np.float32]:
+        scan = open_nifti(path, measurement=True)
+        if scan.affine is None:
+            raise ModelExecutionError(f"Missing scan transform: {path.name}")
+        orientation = io_orientation(scan.affine)
+        # Sample from canonical index zero, which is the last index on a flipped axis.
+        selection = tuple(
+            slice((size - 1) % 2 if sign < 0 else 0, None, 2)
+            for size, sign in zip(scan.shape, orientation[:, 1], strict=True)
+        )
+        return apply_orientation(np.asarray(scan.dataobj[selection], dtype=np.float32), orientation)
+
+    first, second = sample(warped), sample(fixed)
     # Voxels outside the baseline scan are exactly zero after alignment.
     covered = (first != 0) & np.isfinite(first) & np.isfinite(second)
     a, b = first[covered].astype(np.float64), second[covered].astype(np.float64)
@@ -332,7 +326,7 @@ class ScanMapping:
 
     def _shift(self, points: Points) -> Points:
         """Interpolate the displacement. Outside the scan, use the one at its border."""
-        ndimage = cast(_Interpolation, import_module("scipy.ndimage"))
+        ndimage = ndimage_module()
         index = physical(self._to_voxels, points).T
         for axis, samples in enumerate(self._samples):
             index[axis] = np.interp(index[axis], samples, np.arange(len(samples)))
@@ -368,7 +362,7 @@ def _match(
     loaded: tuple[LoadedVolumes, LoadedVolumes],
     found: tuple[list[Lesion], list[Lesion]], followup_ids: NDArray[np.uint16],
     aligned: _Aligned, names: dict[int, str], max_distance_mm: float,
-) -> list[LesionRow]:
+) -> tuple[list[LesionRow], list[int]]:
     """Pair lesions on the follow-up grid and separate missing lesions from unseen ones."""
     before, after = found
     baseline, followup = loaded
@@ -516,7 +510,7 @@ def _report(
         if row["distance_mm"] is not None:
             parts.append(f"| paired at {row['distance_mm']} mm without overlap")
         lines.append(" ".join(parts))
-    if not lesions:
+    if not lesions and not any(skipped):
         lines.append("No lesions in either scan.")
     if any(skipped):
         lines.append(
@@ -582,7 +576,7 @@ def run(
         lesions: Structure names whose separate components are followed one by one.
         modality: ``ct`` or ``mri``, the type of both scans. Required with ``lesions``.
         max_distance_mm: Largest gap between two aligned lesions that still pairs them.
-        min_lesion_ml: Skip components smaller than this. The default keeps all of them.
+        min_lesion_ml: Keep a matched group if any component on either scan reaches this volume.
         registration_weights_path: Optional local uniGradICON weights folder.
         case_id: Identifier for table rows. Defaults to the follow-up filename stem.
         preview: Write an overlay preview of each scan when Pillow is installed.
@@ -656,7 +650,7 @@ def run(
         skipped = [0, 0]
         if lesions is not None:
             assert modality is not None
-            wanted = _names(lesions, "lesions")
+            wanted = structure_names(lesions, "lesions")
             known = set(names.values())
             if missing := [name for name in wanted if name not in known]:
                 raise InvalidInputError(
@@ -670,12 +664,12 @@ def run(
             )
             after, after_ids, skipped[1] = find_lesions(loaded[1], selected, min_ml=min_lesion_ml)
             rows = []
-            if before or after:
+            if len(before) > skipped[0] or len(after) > skipped[1]:
                 aligned = _align(
                     baseline, followup, before_ids, loaded[0], work,
                     modality=modality, weights_path=registration_weights_path,
                 )
-                rows = _match(
+                rows, skipped = _match(
                     loaded, (before, after), after_ids, aligned, names, max_distance_mm,
                 )
         return _publish(

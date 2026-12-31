@@ -9,13 +9,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from importlib import import_module
-from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
+from functools import cached_property
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 import numpy as np
 from medmlx_core.postprocess import binary_mask_slices
 from numpy.typing import NDArray
 
+from medmlx._roi import ndimage_module, spatial_tree
 from medmlx.outputs import spatial_module
 from medmlx.workflows.measure_geometry import ComponentMeasurement, measure_binary_roi
 
@@ -36,24 +37,6 @@ MAX_LESIONS = 65535
 _MIN_OVERLAP = 0.1
 # Accept a distance equal to the limit when the coordinates carry rounding error.
 _DISTANCE_ROUNDING_MM = 1e-4
-
-
-class _Ndimage(Protocol):
-    def label(
-        self, input: NDArray[np.bool_], structure: NDArray[np.bool_],
-    ) -> tuple[NDArray[np.int32], int]: ...
-
-    def find_objects(
-        self, input: NDArray[np.generic], max_label: int,
-    ) -> list[tuple[slice, slice, slice] | None]: ...
-
-
-class Tree(Protocol):
-    """The nearest-neighbor query of ``scipy.spatial.cKDTree``."""
-
-    def query(
-        self, x: Points, *, distance_upper_bound: float = ...,
-    ) -> tuple[Points, Indices]: ...
 
 
 class LesionRow(TypedDict):
@@ -81,14 +64,27 @@ class Lesion:
 
     id: int
     label: int
-    metrics: ComponentMeasurement
-    voxels: Indices
+    count: int
+    reportable: bool
+    box: tuple[slice, slice, slice]
+    ids: NDArray[np.uint16]
+    loaded: LoadedVolumes
 
+    @cached_property
+    def voxels(self) -> Indices:
+        """Find original coordinates only when alignment leaves a lesion unpaired."""
+        start = np.array([axis.start for axis in self.box], dtype=np.int64)
+        return np.argwhere(self.ids[self.box] == self.id) + start
 
-def tree(points: Points) -> Tree:
-    """Index points in millimeters for nearest-neighbor queries."""
-    spatial = import_module("scipy.spatial")
-    return cast(Tree, spatial.cKDTree(points))
+    @cached_property
+    def metrics(self) -> ComponentMeasurement:
+        """Measure only members of groups retained in the report."""
+        metrics = measure_binary_roi(
+            self.ids[self.box] == self.id, self.box, self.loaded,
+            voxels=self.count, spatial=spatial_module(),
+        )
+        metrics["component_id"] = self.id
+        return metrics
 
 
 def physical(affine_mm: Points, voxels: NDArray[np.generic]) -> Points:
@@ -99,12 +95,12 @@ def physical(affine_mm: Points, voxels: NDArray[np.generic]) -> Points:
 def find_lesions(
     loaded: LoadedVolumes, labels: Sequence[int], *, min_ml: float,
 ) -> tuple[list[Lesion], NDArray[np.uint16], int]:
-    """Measure the components of each label and map their IDs on the canonical grid.
+    """Assign each connected component a unique ID on the canonical grid.
 
-    Returns the lesions, the ID map and how many components were smaller than ``min_ml``.
+    Keep small components for pairing. Count them here so registration can be skipped
+    when no component in either scan meets the reporting threshold.
     """
-    ndimage = cast(_Ndimage, import_module("scipy.ndimage"))
-    spatial = spatial_module()
+    ndimage = ndimage_module()
     ids = np.zeros(loaded.mask_data.shape, dtype=np.uint16)
     lesions: list[Lesion] = []
     skipped = 0
@@ -119,35 +115,34 @@ def find_lesions(
         if crop is None:
             continue
         regions, count = ndimage.label(mask[crop], structure=np.ones((3, 3, 3), dtype=np.bool_))
+        if len(lesions) + count > MAX_LESIONS:
+            raise ValueError(
+                f"More than {MAX_LESIONS} lesions before size filtering. "
+                "Select fewer labels or clean the mask"
+            )
         sizes = np.bincount(regions.ravel(), minlength=count + 1)
         for region, local in enumerate(ndimage.find_objects(regions, max_label=count), start=1):
             if local is None:
                 continue
             voxels = int(sizes[region])
-            if voxels * loaded.voxel_mm3 / 1000.0 < min_ml:
+            reportable = voxels * loaded.voxel_mm3 / 1000.0 >= min_ml
+            if not reportable:
                 skipped += 1
-                continue
-            if len(lesions) == MAX_LESIONS:
-                raise ValueError(
-                    f"More than {MAX_LESIONS} separate lesions. Set min_lesion_ml to skip specks"
-                )
             roi = regions[local] == region
             i, j, k = (
                 slice(outer.start + inner.start, outer.start + inner.stop)
                 for outer, inner in zip(crop, local, strict=True)
             )
             box = (i, j, k)
-            metrics = measure_binary_roi(roi, box, loaded, voxels=voxels, spatial=spatial)
-            identifier = metrics["component_id"] = len(lesions) + 1
+            identifier = len(lesions) + 1
             ids[box][roi] = identifier
-            start = np.array([axis.start for axis in box], dtype=np.int64)
-            lesions.append(Lesion(identifier, value, metrics, np.argwhere(roi) + start))
+            lesions.append(Lesion(identifier, value, voxels, reportable, box, ids, loaded))
     return lesions, ids, skipped
 
 
 def carried_voxels(warped_ids: NDArray[np.generic], count: int) -> dict[int, Indices]:
     """List the follow-up voxels that each baseline lesion covers after alignment."""
-    ndimage = cast(_Ndimage, import_module("scipy.ndimage"))
+    ndimage = ndimage_module()
     found: dict[int, Indices] = {}
     for region, box in enumerate(ndimage.find_objects(warped_ids, max_label=count), start=1):
         if box is not None:
@@ -175,7 +170,7 @@ def overlap_links(
     lesion and ``sizes`` its aligned voxel count.
     """
     labels = {lesion.id: lesion.label for lesion in followup}
-    voxels = {lesion.id: lesion.metrics["voxels"] for lesion in followup}
+    voxels = {lesion.id: lesion.count for lesion in followup}
     return [
         Link(lesion.id, other)
         for lesion in baseline
@@ -197,7 +192,7 @@ def distance_links(
     limit = max_distance_mm + _DISTANCE_ROUNDING_MM
     near: list[tuple[float, int, int]] = []
     for item in followup if baseline else ():
-        index = tree(physical(followup_affine_mm, item.voxels))
+        index = spatial_tree(physical(followup_affine_mm, item.voxels))
         for other in baseline:
             if other.label != item.label:
                 continue
@@ -223,18 +218,32 @@ def change(before: float, after: float) -> tuple[float, float | None]:
 
 def _groups(links: Sequence[Link]) -> list[tuple[set[int], set[int], list[Link]]]:
     """Join links that share a lesion, as when several lesions merge into one."""
-    groups: list[tuple[set[int], set[int], list[Link]]] = []
+    by_baseline: dict[int, list[Link]] = {}
+    by_followup: dict[int, list[Link]] = {}
     for link in links:
-        first, second, members = {link.baseline}, {link.followup}, [link]
-        rest: list[tuple[set[int], set[int], list[Link]]] = []
-        for group in groups:
-            if group[0] & first or group[1] & second:
-                first |= group[0]
-                second |= group[1]
-                members = [*group[2], *members]
-            else:
-                rest.append(group)
-        groups = [*rest, (first, second, members)]
+        by_baseline.setdefault(link.baseline, []).append(link)
+        by_followup.setdefault(link.followup, []).append(link)
+
+    groups: list[tuple[set[int], set[int], list[Link]]] = []
+    # Visit every component once. The last link in each group sets its tie-break order.
+    for link in reversed(links):
+        if link.baseline not in by_baseline:
+            continue
+        first: set[int] = set()
+        second: set[int] = set()
+        members: list[Link] = []
+        pending = [link.baseline]
+        while pending:
+            index = pending.pop()
+            if index in first:
+                continue
+            first.add(index)
+            for member in by_baseline.pop(index):
+                members.append(member)
+                second.add(member.followup)
+                pending.extend(other.baseline for other in by_followup.pop(member.followup, ()))
+        groups.append((first, second, members))
+    groups.reverse()
     return groups
 
 
@@ -249,8 +258,8 @@ def _status(before: int, after: int) -> LesionStatus:
 def lesion_rows(
     baseline: Sequence[Lesion], followup: Sequence[Lesion], links: Sequence[Link],
     names: dict[int, str], *, unseen_before: set[int], unseen_after: set[int],
-) -> list[LesionRow]:
-    """Describe every lesion once, largest first within each structure.
+) -> tuple[list[LesionRow], list[int]]:
+    """Describe reportable groups once and count skipped components on each scan.
 
     ``unseen_before`` holds follow-up lesions outside the baseline scan and
     ``unseen_after`` baseline lesions outside the follow-up scan.
@@ -275,7 +284,13 @@ def lesion_rows(
             ))
 
     rows: list[LesionRow] = []
+    skipped = [0, 0]
     for status, before, after, members in groups:
+        # A lesion that crosses the threshold still has a measured volume on both scans.
+        if not any(item.reportable for side in (before, after) for item in side):
+            skipped[0] += len(before)
+            skipped[1] += len(after)
+            continue
         label = (before or after)[0].label
         old, new = (
             sum(item.metrics["volume_mm3"] for item in side) / 1000.0 for side in (before, after)
@@ -303,4 +318,4 @@ def lesion_rows(
     ))
     for number, row in enumerate(rows, start=1):
         row["lesion"] = number
-    return rows
+    return rows, skipped

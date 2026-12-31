@@ -791,7 +791,9 @@ def test_mcp_run_and_check_with_dicom_folder(
                 RunCheck,
             )
             assert checked["arguments_valid"] is True
-            assert checked["run_ready"] is (None if restricted else True)
+            assert checked["run_ready"] is True
+            assert checked["image_checks"][0]["path"] == str(dicom_dir.resolve())
+            assert checked["image_checks"][0]["valid"]
 
             started = tool_json(
                 await client.call_tool(

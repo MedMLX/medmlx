@@ -1,4 +1,4 @@
-"""Independent dense blending and restoration contracts for bounded host storage."""
+"""Check slab blending against dense sums and verify workspace cleanup."""
 
 from itertools import product
 from pathlib import Path
