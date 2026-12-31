@@ -26,55 +26,72 @@ Run medical imaging models on Apple Silicon with Python, the command line or an 
 
 ## Install
 
-Use [uv](https://docs.astral.sh/uv/) to install MedMLX with Python 3.13 or 3.14. Inference runs on Metal.
+Use an Apple Silicon Mac with Metal and Python 3.13 or 3.14.
+[Install uv](https://docs.astral.sh/uv/getting-started/installation/) and choose how you want to run MedMLX.
+
+### Try the CLI
 
 ```sh
 uv tool install --python 3.13 "medmlx[all,mcp]"
-```
-
-Try it on a sample CT:
-
-```sh
+medmlx doctor totalsegmentator
 medmlx demo
 ```
 
-The first run downloads a small public CT and 66 MB of TotalSegmentator weights.
-It lists the organ volumes and saves a preview image to `medmlx-demo/preview.png`.
+`doctor` checks your installation without downloading weights. On a new Mac,
+the model weights may still be missing. The demo downloads a small public CT and 66 MB of
+TotalSegmentator weights on first use. It lists organ volumes and saves a preview to
+`medmlx-demo/preview.png`. To repeat it, choose a fresh folder with
+`medmlx demo --output second-demo`.
 
-<details>
-<summary><a name="segment-a-sample-ct"></a>Segment a sample abdominal CT</summary>
+For a smaller install, use `medmlx[segment,mcp]` in the command above.
+See [package options](https://github.com/MedMLX/medmlx/blob/main/docs/models.md#package-options) for the other model groups.
 
-Download the sample CT, check the inputs and segment it with VISTA-3D:
+### Segment a sample CT
+
+To run the same fast model on a file, use a 3D CT in Hounsfield units or
+download this [TotalSegmentator sample](https://github.com/wasserth/TotalSegmentator/tree/d89e47f73d24f5fba732a715aeb6fdc0ae34526b/tests/reference_files)
+in a fresh working folder.
 
 ```sh
-work=$(mktemp -d "$HOME/medmlx-work.XXXXXX") && cd "$work" && pwd &&
-curl -fL -o ct.nii.gz https://raw.githubusercontent.com/wasserth/TotalSegmentator/d89e47f73d24f5fba732a715aeb6fdc0ae34526b/tests/reference_files/example_ct_sm.nii.gz &&
-medmlx describe mlx-segment-ct
-medmlx check mlx-segment-ct image_path=ct.nii.gz output_dir=segment-ct
-medmlx run mlx-segment-ct image_path=ct.nii.gz output_dir=segment-ct
+curl -fL -o ct.nii.gz https://raw.githubusercontent.com/wasserth/TotalSegmentator/d89e47f73d24f5fba732a715aeb6fdc0ae34526b/tests/reference_files/example_ct_sm.nii.gz
+medmlx check totalsegmentator image_path=ct.nii.gz mode=fast output_dir=segmentation
+medmlx run totalsegmentator image_path=ct.nii.gz mode=fast output_dir=segmentation
 ```
 
-The first run downloads the `MedMLX/vista3d-ct-mlx` weights and writes the mask to
-`segment-ct/mask.nii.gz`. Later runs reuse the cached weights.
+Open `segmentation/mask.nii.gz` over the CT to inspect the labels.
+If `check` reports a blocker, resolve it before running the model.
+[Check weights and inputs](https://github.com/MedMLX/medmlx/blob/main/docs/setup.md#check-an-installation) for details.
 
-</details>
+### Python
 
-<details>
-<summary><a name="python"></a>Run the sample CT in Python</summary>
-
-Run `uv add "medmlx[all,mcp]"` in your project. Set `root` to the folder printed by the sample CT command.
+`uv tool install` isolates the CLI from your project's Python interpreter.
+In a Python project, run `uv add "medmlx[segment]"`. Save this example as
+`segment.py` beside `ct.nii.gz` and run `uv run python segment.py` from that folder.
 
 ```python
 import medmlx
 
 result = medmlx.run(
-    "mlx-segment-ct",
+    "totalsegmentator",
     image_path="ct.nii.gz",
-    output_dir="segment-ct-python",
-    root="/path/to/medmlx-work",
+    output_dir="segmentation-python",
+    mode="fast",
 )
 print(result.outputs["mask"])
 ```
+
+<details>
+<summary>Run VISTA-3D on the same CT</summary>
+
+```sh
+medmlx describe mlx-segment-ct
+medmlx check mlx-segment-ct image_path=ct.nii.gz output_dir=segment-ct
+medmlx run mlx-segment-ct image_path=ct.nii.gz output_dir=segment-ct
+```
+
+VISTA-3D downloads its own weights on first use and writes
+`segment-ct/mask.nii.gz`. See the [VISTA-3D guide](https://github.com/MedMLX/mlx-segment-ct#run)
+for class selection and point prompts.
 
 </details>
 
@@ -106,7 +123,7 @@ npx skills add MedMLX/medmlx --skill medmlx
 
 ## Guides
 
-- [Weights and setup](https://github.com/MedMLX/medmlx/blob/main/docs/setup.md) · Download weights in advance with `medmlx setup --all --progress`.
+- [Weights and setup](https://github.com/MedMLX/medmlx/blob/main/docs/setup.md) · Plan downloads with `medmlx setup --all --plan` or stage one model with `medmlx setup synthseg --progress`.
 - [Workflows](https://github.com/MedMLX/medmlx/blob/main/docs/workflows.md) · Extract radiomics, train nnU-Net, prepare DICOM studies or review masks.
 
 To export liver volumes from 3D NIfTI CT scans in Hounsfield units, prepare a [case list](https://github.com/MedMLX/medmlx/blob/main/docs/workflows.md#run-a-cohort-with-medmlx-cohort) with a new output directory for each scan. Save `{"preset":"liver"}` in `liver.json`.

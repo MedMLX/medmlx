@@ -2,9 +2,8 @@
 
 ## Model weights
 
-This page describes the published release. See the
-[PyPI documentation](https://pypi.org/project/medmlx/) for the published package
-and the [release notes](release-notes.md) for source-only features.
+These commands apply to the [published Python package](https://pypi.org/project/medmlx/).
+See the [release notes](release-notes.md) for changes on the development branch.
 
 Install the [CLI and MCP server](../README.md#install) or add MedMLX to a
 [Python project](../README.md#python). You can choose a smaller
@@ -48,6 +47,20 @@ failures. Exit code 1 means a check failed. Warnings alone return 0.
 Doctor runs no inference and downloads no weights. Use `medmlx check` with
 your actual arguments to check inputs and `medmlx setup MODEL_ID` to cache
 an automatic download before going offline.
+
+### Troubleshooting a first run
+
+| Symptom | What to check |
+| --- | --- |
+| The shell cannot find `medmlx` after a tool install | Run `"$(uv tool dir --bin)/medmlx" doctor`. If it works, run `uv tool update-shell` and open a new terminal. |
+| Python cannot import `medmlx` but the CLI works | Install the package in the project as well, for example with `uv add "medmlx[segment]"`. Use `uv run python` in that project. |
+| A model ID is missing | Run `medmlx packages` and check its [model group](models.md#package-options). Install the provider in the environment that runs the command or MCP server. |
+| `check` reports `PARTIAL` or `run_ready: null` in JSON | Review the weight source and image checks. For an automatic download, run `medmlx setup MODEL_ID --progress` and repeat the check. Manual weights require a local path. |
+| An output already exists | Choose a new `output_dir` or a new `--output` for the demo to keep the previous results. |
+
+Replace `MODEL_ID` with a name from `medmlx models`. For a reproducible
+[bug report](https://github.com/MedMLX/.github/blob/main/SUPPORT.md#report-a-bug),
+use public or synthetic inputs and remove private paths from any logs.
 
 ## Optional offline pre-download
 

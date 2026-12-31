@@ -113,9 +113,13 @@ def require_matching_affines(
         )
 
 
-def header_grid(header: _NiftiHeader) -> ImageGrid:
-    """Validate and extract the coded 3D voxel-to-world transform from a NIfTI header."""
+def header_grid(header: _NiftiHeader, *, displacement: bool = False) -> ImageGrid:
+    """Extract a coded spatial grid for a 3D volume or an ITK displacement field."""
     shape = header.get_data_shape()
+    if displacement:
+        if shape[3:] != (1, 3):
+            raise ValueError("Expected a displacement field with shape (X, Y, Z, 1, 3)")
+        shape = shape[:3]
     if len(shape) != 3 or min(shape) < 1:
         raise ValueError("Expected a 3D volume")
     affine, _ = header.get_sform(coded=True)
@@ -133,7 +137,7 @@ def header_grid(header: _NiftiHeader) -> ImageGrid:
     return {"shape": [int(d) for d in shape], "affine_mm": affine.tolist()}
 
 
-def nifti_grid(path: Path) -> ImageGrid:
+def nifti_grid(path: Path, *, displacement: bool = False) -> ImageGrid:
     """Use the coded sform or qform without loading voxels, extensions or sidecar files."""
     import nibabel as nib
 
@@ -146,7 +150,7 @@ def nifti_grid(path: Path) -> ImageGrid:
         header = nib.Nifti2Header(block, check=False)
     else:
         raise ValueError("Expected a single-file NIfTI header")
-    return header_grid(header)
+    return header_grid(header, displacement=displacement)
 
 
 def require_same(grids: Mapping[str, ImageGrid]) -> None:

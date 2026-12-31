@@ -41,7 +41,8 @@ can give exit code 0 with `run_ready` set to `null`.
 uv run medmlx check mlx-segment-ct image_path=ct.nii.gz output_dir=app-mask
 ```
 
-**DICOM apps** can call `medmlx.list_dicom_series("scans", recursive=True)`
+**DICOM apps** need the `dicom` extra. Run `uv add "medmlx[segment,dicom]"`
+in the project. Call `medmlx.list_dicom_series("scans", recursive=True)`
 and let the user select an acquisition, including series in nested export
 folders. Pass the selected row to this function to recheck the series before
 conversion. Use the returned path as `image_path`.
@@ -55,9 +56,10 @@ def convert_selected(row):
     return result["output_path"]
 ```
 
-PET in Bq/mL is written as body-weight SUV, and refused when the dose, injection
-time, half-life or patient weight is missing. Pass `pet_units="source"` to keep the
-stored values.
+MedMLX converts PET in Bq/mL to body-weight SUV. Both `ADMIN` and `START` decay
+correction require the injected dose and patient weight. For `START`, MedMLX
+also uses the tracer half-life, injection time and scan timing to calculate
+the decayed dose. Pass `pet_units="source"` to keep the source values.
 
 ## Segment organs and extract radiomics
 
@@ -167,7 +169,8 @@ loaded across a study and cohort CSV export captures each case's clinical summar
 Use `medmlx run compare-scans` to measure change between a baseline CT
 (`baseline_path`) and a follow-up CT (`followup_path`). Choose a new
 `output_dir` for each comparison. The liver preset segments both scans with
-TotalSegmentator.
+TotalSegmentator. Install the `segment` group for this preset. For lesion
+matching, add `vision` for uniGradICON. Both are included in `medmlx[all]`.
 
 ```sh
 medmlx run compare-scans baseline_path=january.nii.gz followup_path=june.nii.gz \
@@ -199,16 +202,24 @@ Try the [paired masks from Longitudinal-CT case `006f52e910`](longitudinal-ct.ip
 The labeled volume drops from 22.815 to 1.458 mL. Run the example with masks
 alone, then add both scans to check the match and compare mean CT values.
 
-MedMLX measures each mask on its own grid. `comparison.json` records the dimensions
-and voxel-to-world transform for each mask in `mask_grids`. To match lesions,
-each mask must share its scan’s grid. The two scans can have different spacing
-and coverage.
+MedMLX measures each mask on its own grid. To match lesions, each mask must
+share its scan's grid. The two scans can have different spacing and coverage.
+
+**Version differences.** The development version saves each mask's dimensions
+and voxel-to-world transform in `comparison.json` under `mask_grids`. It applies
+`min_lesion_ml` after pairing. Version 0.17.0 omits `mask_grids` and filters
+small components before pairing. Use the same version for all cases in a study.
 
 To pair lesions, uniGradICON aligns the baseline to the follow-up.
+The warped scan, warped labels and displacement field must all match the follow-up
+grid. If a grid check fails, inspect the voxel spacing, orientation and origin in
+the source files before retrying. Copying a new affine onto the same voxel array
+can move a lesion without moving its mask.
+
 Lesions that overlap are paired, then the nearest ones within `max_distance_mm` (10 by
 default), even if one of them lies just past the edge of the other scan. Each lesion gets one
-status in `lesions.csv`. Set `min_lesion_ml` to filter the report after pairing. A row stays
-in the report when any component on either scan reaches that volume. Matching supports
+status in `lesions.csv`. On the development branch, a row stays
+in the report when any component on either scan reaches `min_lesion_ml`. Matching supports
 up to 65,535 components per scan across the selected labels, before size filtering.
 
 | Status | Meaning |

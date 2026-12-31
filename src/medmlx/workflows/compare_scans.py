@@ -21,7 +21,7 @@ from medmlx import provenance, registry
 from medmlx._roi import ndimage_module
 from medmlx._worker_memory import run_provider
 from medmlx.cohort_files import csv_cell
-from medmlx.grids import check_paths, nifti_grid
+from medmlx.grids import check_paths, nifti_grid, require_matching_affines
 from medmlx.payloads import ImageGrid, JsonValue
 from medmlx.workflows import measure, structure_names
 from medmlx.workflows.lesion_pairs import (
@@ -222,6 +222,23 @@ class _Aligned:
     provider: dict[str, JsonValue]
 
 
+def _check_registration_grids(paths: Mapping[str, str], fixed: Path) -> None:
+    """Verify the fixed grid before correlating images or pairing lesions by index."""
+    reference = nifti_grid(fixed)
+    shape = tuple(reference["shape"])
+    affine = np.asarray(reference["affine_mm"], dtype=np.float64)
+    for role in ("warped_moving", "warped_segmentation", "displacement_field"):
+        try:
+            grid = nifti_grid(Path(paths[role]), displacement=role == "displacement_field")
+            if grid["shape"] != reference["shape"]:
+                raise ValueError(f"Expected dimensions {reference['shape']}, got {grid['shape']}")
+            require_matching_affines(shape, np.asarray(grid["affine_mm"], dtype=np.float64), affine)
+        except (KeyError, OSError, ValueError) as error:
+            raise ModelExecutionError(
+                f"Registration output {role} must share the follow-up scan's grid. {error}"
+            ) from error
+
+
 def _align(
     baseline: _Scan, followup: _Scan, lesion_ids: NDArray[np.uint16], loaded: LoadedVolumes,
     stage: Path, *, modality: Modality, weights_path: str | Path | None,
@@ -268,6 +285,7 @@ def _align(
         raise ModelExecutionError(f"{spec.id} did not return a result mapping")
     aligned = cast(Mapping[str, object], result)
     paths, _ = validate_outputs(aligned)
+    _check_registration_grids(paths, followup.image)
     details = cast(Mapping[str, float], aligned["details"])
     warped = Path(paths["warped_moving"])
     summary: Alignment = {

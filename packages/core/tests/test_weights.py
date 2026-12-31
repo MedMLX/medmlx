@@ -208,13 +208,18 @@ def test_renamed_shards_are_preserved_without_certifying_mixed_weights(
     assert cached_weights("swin-unetr") == folder
 
 
-def test_missing_recorded_shard_invalidates_offline_cache(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("remove", [True, False], ids=["missing", "empty"])
+def test_incomplete_recorded_shard_invalidates_offline_cache(
+    monkeypatch: pytest.MonkeyPatch, remove: bool,
 ) -> None:
     hub(monkeypatch, files("first.safetensors", "second.safetensors"))
     folder = weights_dir("test-model")
     assert cached_weights("test-model") == folder
-    (folder / "first.safetensors").unlink()
+    shard = folder / "first.safetensors"
+    if remove:
+        shard.unlink()
+    else:
+        shard.write_bytes(b"")
     assert cached_weights("test-model") is None
 
 
@@ -757,6 +762,30 @@ def test_nnunet_hub_selects_only_the_named_full_training_checkpoint(
     assert cached_weights(model_id) == folder
     (folder / checkpoint).unlink()
     assert cached_weights(model_id) is None
+
+
+@pytest.mark.parametrize("name", ["plans.json", "dataset.json"])
+def test_nnunet_checkpoint_needs_its_metadata(
+    monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
+    model = "nnunet-acdc"
+    pin = pinned_revision(model)
+    assert pin is not None
+    repo = "MIC-DKFZ/nnUNet_acdc"
+    prefix = "Dataset027_ACDC/nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres"
+    names = [f"{prefix}/{item}" for item in (
+        "dataset.json", "plans.json", "fold_all/checkpoint_final.safetensors",
+    )]
+    hub(monkeypatch, files(*names, expected_revision=pin), repo, revision=pin)
+    folder = weights_dir(model)
+    (folder / name).unlink()
+    assert cached_weights(model) is None
+
+    names.remove(f"{prefix}/{name}")
+    hub(monkeypatch, files(*names, expected_revision=pin), repo, revision=pin)
+    with pytest.raises(AssetNotReadyError, match=name):
+        weights_dir(model)
+    assert weights_revision(folder) is None
 
 
 def test_merlin_and_siam_use_exact_pinned_revisions() -> None:

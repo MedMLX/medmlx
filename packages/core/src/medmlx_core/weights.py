@@ -88,9 +88,10 @@ def _nnunet_hub(
     """Select the full-training-set checkpoint without downloading the CV folds."""
     folder = f"{dataset}/{variant}"
     checkpoint = "fold_all/checkpoint_final.safetensors"
+    metadata = (f"{folder}/dataset.json", f"{folder}/plans.json")
     return _HubSource(
         f"MIC-DKFZ/nnUNet_{task}", subfolder=folder, filename=checkpoint, revision=revision,
-        allow_patterns=(f"{folder}/dataset.json", f"{folder}/plans.json", f"{folder}/{checkpoint}"),
+        allow_patterns=(*metadata, f"{folder}/{checkpoint}"), required_files=metadata,
     )
 
 
@@ -1252,10 +1253,16 @@ def _complete(
                 commit = stream.readline().strip()
         except (OSError, UnicodeError):
             commit = None
-        if (target / name).is_file():
+        try:
+            payload = (target / name).stat()
+        except FileNotFoundError:
+            payload = None
+        except OSError:
+            return False
+        if payload is not None and stat.S_ISREG(payload.st_mode):
             # Compare commits, not file dates: copying a cache can reset the dates,
             # and the marker is removed before any download changes a file.
-            if commit != cached_revision:
+            if commit != cached_revision or (name.suffix == ".safetensors" and not payload.st_size):
                 return False
         elif name.suffix == ".safetensors" and commit in (None, cached_revision):
             # Deleted shards from older revisions can leave orphan records.
@@ -1275,6 +1282,8 @@ def _downloaded_commit(target: Path, name: str, *, size: int | None = None) -> s
         timestamp = float(recorded)
         payload = (target / name).lstat()
         if not stat.S_ISREG(payload.st_mode) or (size is not None and payload.st_size != size):
+            return None
+        if name.endswith(".safetensors") and not payload.st_size:
             return None
         if not etag or not math.isfinite(timestamp) or payload.st_mtime > timestamp + 1:
             return None

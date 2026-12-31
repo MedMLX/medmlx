@@ -5,13 +5,16 @@ starts `medmlx serve` and communicates over standard input/output (stdio).
 
 This is the inference server in the `medmlx` Python package. See the
 [release notes](release-notes.md) for what changed in each version.
+The development server combines memory and package inspection in `runtime_info`.
+On 0.17.0, use `memory_status` and `list_packages` for those tasks. Check the
+tool list in your connected client before reusing a saved prompt.
 
 ## Install and connect
 
 You need macOS on Apple Silicon, Python 3.13 or 3.14, Metal, and
 [uv](https://docs.astral.sh/uv/getting-started/installation/). If uv is missing,
 install it with `brew install uv`. [Install MedMLX with MCP](../README.md#install)
-or run it directly on demand with `uvx`:
+for a persistent executable, or start a temporary server with `uvx`:
 
 ```sh
 mkdir -p "$HOME/medmlx-work"
@@ -23,7 +26,9 @@ client's startup timeout.
 
 For a smaller install, choose a [model group](models.md#package-options) and keep `mcp`.
 
-Find the executable and check its environment before connecting a client.
+After `uv tool install`, find the executable and check its environment before
+connecting a client. If you only used `uvx`, skip this check and configure
+your client with the [on-demand command](#cursor).
 
 ```sh
 MEDMLX="$(uv tool dir --bin)/medmlx"

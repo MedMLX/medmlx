@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixes
+
+- **Lesion matching checks the registration grid.** A shifted registration output could have the expected array dimensions and still pair lesions in the wrong locations. The comparison now stops if the warped scan, warped labels or displacement field differs from the follow-up grid.
+- **Incomplete caches trigger a retry.** The shared runtime checks for empty SafeTensors shards and missing dataset or plan files in downloaded DKFZ nnU-Net bundles. To refresh a managed download manually, run `medmlx setup MODEL_ID --refresh`.
+
 ### Upgrade notes
 - **The MCP server has 25 tools instead of 28.** `runtime_info` now reports memory and active runs in place of `memory_status`. It also lists runtime packages in place of `list_packages` when you set `include_packages`. `list_checkpoints` is no longer an MCP tool. Update saved prompts and scripts that call the old MCP tools. The Python functions and CLI commands are unchanged.
 

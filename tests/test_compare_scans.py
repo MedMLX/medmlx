@@ -180,6 +180,31 @@ def test_lesions_are_followed_on_their_original_grids(
     assert not list(tmp_path.glob(".compare-scans-*"))
 
 
+@pytest.mark.parametrize("role", ["warped_moving", "warped_segmentation", "displacement_field"])
+def test_registration_outputs_must_share_the_followup_grid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str,
+) -> None:
+    register = _shifted((4, 0, 40))
+
+    def misplaced(**arguments: str) -> dict[str, object]:
+        result = register(**arguments)
+        path = cast(dict[str, str], result["outputs"])[role]
+        image = nib.load(path)
+        assert isinstance(image, nib.Nifti1Image) and image.affine is not None
+        affine = image.affine.copy()
+        affine[0, 3] += 12.0  # The shape still matches, but the voxel centers do not.
+        nib.save(nib.Nifti1Image(np.asarray(image.dataobj), affine), path)
+        return result
+
+    monkeypatch.setattr("unigradicon_mlx.tasks.unigradicon.run", misplaced)
+    with pytest.raises(ModelExecutionError, match=role):
+        compare_scans.run(
+            **_scans(tmp_path), labels=_LABELS, lesions="tumor", modality="ct",
+            output_dir=tmp_path / "out", preview=False,
+        )
+    assert not (tmp_path / "out").exists()
+
+
 def test_size_filter_keeps_both_sides_of_a_match(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
