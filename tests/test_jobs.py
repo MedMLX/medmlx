@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -14,6 +16,7 @@ import time
 from collections.abc import Callable, Generator
 from contextlib import closing
 from pathlib import Path
+from typing import IO
 
 import pytest
 
@@ -716,6 +719,108 @@ def test_restricted_publish_new_file_hard_link_and_fallback(
                 req.publish()
         assert (tmp_path / "exfat.txt").read_bytes() == b"fallback-content"
     finally:
+        jobs.close()
+
+
+def test_restricted_publish_keeps_earlier_outputs_when_a_later_copy_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Results on another volume are copied, which can fill that volume partway."""
+    (tmp_path / "report.json").write_text("old report")
+    results = tmp_path / "results"
+    (results / "sub").mkdir(parents=True)
+    (results / "a.txt").write_text("old a")
+    (results / "sub" / "b.txt").write_text("old b")
+    (results / "stale.txt").write_text("stale")
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    folders = {path for path in tmp_path.rglob("*") if path.is_dir()}
+    real_copy = shutil.copyfileobj
+    copies = allowed = 0
+
+    def copy(source: IO[bytes], target: IO[bytes]) -> None:
+        nonlocal copies
+        copies += 1
+        if copies > allowed:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_copy(source, target)
+
+    def no_clone(*_args: object) -> bool:
+        return False
+
+    jobs = Jobs(tmp_path, restrict_paths=True)
+    try:
+        with jobs.restricted_request({
+            "output_path": "report.json", "output_file": "new/deep/case.json",
+            "output_dir": "results",
+        }) as request:
+            stage = Path(str(request.arguments["output_dir"]))
+            Path(str(request.arguments["output_path"])).write_text("new report")
+            Path(str(request.arguments["output_file"])).write_text("new case")
+            (stage / "a.txt").write_text("new a")
+            (stage / "sub" / "b.txt").write_text("new b")
+            (stage / "fresh").mkdir()
+            (stage / "fresh" / "c.txt").write_text("new c")
+            (stage / "stale.txt").unlink()
+            monkeypatch.setattr(restricted, "_clone_fd_to_dir", no_clone)
+            monkeypatch.setattr(restricted.shutil, "copyfileobj", copy)
+            for count in range(5):
+                copies, allowed = 0, count
+                with pytest.raises(OSError, match="No space left"):
+                    request.publish()
+                assert {
+                    path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()
+                } == before
+                assert {path for path in tmp_path.rglob("*") if path.is_dir()} == folders
+            copies, allowed = 0, 5
+            request.publish()
+        assert {
+            path.relative_to(tmp_path).as_posix(): path.read_text()
+            for path in tmp_path.rglob("*") if path.is_file()
+        } == {
+            "report.json": "new report", "new/deep/case.json": "new case",
+            "results/a.txt": "new a", "results/sub/b.txt": "new b",
+            "results/fresh/c.txt": "new c",
+        }
+    finally:
+        jobs.close()
+
+
+def test_restricted_publish_copies_beside_each_file_and_cleans_up_a_failed_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A nested folder can be another volume, or writable inside a read-only one."""
+    results = tmp_path / "results"
+    (results / "sub").mkdir(parents=True)
+    (results / "sub" / "a.txt").write_text("old")
+    real_replace = os.replace
+
+    def fail_replace(*_args: object, **_options: object) -> None:
+        raise OSError(errno.EIO, "move failed")
+
+    jobs = Jobs(tmp_path, restrict_paths=True)
+    try:
+        with jobs.restricted_request({"output_dir": "results"}) as request:
+            stage = Path(str(request.arguments["output_dir"])) / "sub"
+            (stage / "a.txt").write_text("new")
+            (stage / "Fresh").mkdir()
+            (stage / "Fresh" / "b.txt").write_text("b")
+            (stage / "z.txt").write_text("z")
+            results.chmod(0o555)
+            monkeypatch.setattr(restricted.os, "replace", fail_replace)
+            with pytest.raises(OSError, match="move failed"):
+                request.publish()
+            assert not list(tmp_path.rglob(".medmlx-*"))
+            assert (results / "sub" / "a.txt").read_text() == "old"
+        monkeypatch.setattr(restricted.os, "replace", real_replace)
+        shutil.rmtree(results / "sub" / "Fresh")
+        with jobs.restricted_request({"output_dir": "results"}) as request:
+            stage = Path(str(request.arguments["output_dir"])) / "sub"
+            (stage / "a.txt").write_text("new")
+            request.publish()
+        assert (results / "sub" / "a.txt").read_text() == "new"
+        assert not list(tmp_path.rglob(".medmlx-*"))
+    finally:
+        results.chmod(0o755)
         jobs.close()
 
 

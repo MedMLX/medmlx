@@ -232,6 +232,55 @@ def test_shard_recorded_at_another_commit_invalidates_the_cache(
     assert cached_weights("test-model") == folder
 
 
+def test_copied_cache_with_new_file_dates_still_works_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``cp -R`` dates every file after the time in its download record."""
+    hub(monkeypatch, files("model.safetensors", "config.json"))
+    folder = weights_dir("test-model")
+    later = time() + 60
+    for name in ("model.safetensors", "config.json"):
+        os.utime(folder / name, (later, later))
+    assert cached_weights("test-model") == folder
+    record_file(folder, "config.json", "b" * 40)
+    assert cached_weights("test-model") is None
+
+
+def test_unreadable_record_of_a_deleted_config_does_not_invalidate_the_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub(monkeypatch, files("model.safetensors", "config.json"))
+    folder = weights_dir("test-model")
+    records = folder / ".cache/huggingface/download"
+    (folder / "config.json").unlink()
+    (records / "config.json.metadata").write_bytes(b"\xff")
+    assert cached_weights("test-model") == folder
+    (records / "model.safetensors.metadata").write_bytes(b"\xff")
+    assert cached_weights("test-model") is None
+
+
+def test_interrupted_explicit_download_clears_the_markers_of_nested_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A file replaced before its record still names the older commit."""
+    for name in ("ct", "mr", "other"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / ".medmlx-revision").write_text("b" * 40)
+    (tmp_path / "mr" / ".medmlx-revision").write_text(REVISION)
+
+    def interrupted(*_args: object, **_options: object) -> str:
+        (tmp_path / "ct" / "model.safetensors").write_text("new")
+        raise httpx.TimeoutException("connection lost")
+
+    hub(monkeypatch, interrupted, names=("ct/model.safetensors", "mr/model.safetensors"))
+    with pytest.raises(AssetNotReadyError, match="connection lost"):
+        download_weights("MedMLX/test-model", REVISION, tmp_path)
+    assert weights_revision(tmp_path / "ct") is None
+    # Folders already at this commit, or outside the download, keep their markers.
+    assert weights_revision(tmp_path / "mr") == REVISION
+    assert weights_revision(tmp_path / "other") == "b" * 40
+
+
 def test_named_weights_recorded_at_another_commit_invalidate_the_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

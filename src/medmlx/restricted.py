@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import cast
+from typing import Literal, cast
 from uuid import uuid4
 
 from medmlx.payloads import JsonValue
@@ -1495,37 +1495,46 @@ class RestrictedRequest:
                             raise RestrictedPathError(
                                 f"Worker produced a hard-linked output: {target.stage}"
                             )
-                        if target.original_files.get(target.stage) != (
+                        changed = target.original_files.get(target.stage) != (
                             info.st_ino, info.st_ctime_ns, info.st_size,
-                        ):
-                            target.validate_destination(stage_fd, info)
+                        )
                     elif stat.S_ISDIR(info.st_mode):
                         removed = set(target.sources)
                         _validate_output_tree_fd(stage_fd, target.stage, removed)
                         removals.extend((target, path) for path in removed)
-                        target.validate_destination(stage_fd, info)
                         published_directories.append(target.stage)
+                        changed = not target.existed or _staged_tree_changed(
+                            stage_fd, target.stage, target.original_files, target.original_dirs,
+                        )
                     else:
                         raise RestrictedPathError(
                             f"Worker produced an unsupported output: {target.stage}"
                         )
+                    if changed or stat.S_ISDIR(info.st_mode):
+                        target.validate_destination(stage_fd, info)
                 except BaseException:
                     os.close(stage_fd)
                     raise
-                validated.append((target, stage_fd, info))
-            for target, stage_fd, info in validated:
-                if stat.S_ISREG(info.st_mode):
-                    if target.original_files.get(target.stage) != (
-                        info.st_ino, info.st_ctime_ns, info.st_size,
-                    ):
-                        target.create_parents()
-                        self._publish_file_fd(
-                            stage_fd, info, target.stage, target.parent, target.name,
-                            target.existed,
-                        )
+                if changed:
+                    validated.append((target, stage_fd, info))
                 else:
-                    target.create_parents()
-                    self._publish_directory_fd(stage_fd, info, target)
+                    os.close(stage_fd)
+            # Copy everything beside its destination first, so a full or failing volume
+            # leaves every existing output as it was.
+            transfer = _Transfer(f".medmlx-{uuid4().hex}")
+            try:
+                for target, stage_fd, info in validated:
+                    transfer.run("copy", stage_fd, info, target)
+                # Copying can take minutes; look again for outputs created meanwhile.
+                for target, stage_fd, info in validated:
+                    target.validate_destination(stage_fd, info)
+                for target, stage_fd, info in validated:
+                    transfer.run("move", stage_fd, info, target)
+            except BaseException:
+                for target, stage_fd, info in validated:
+                    with suppress(OSError):
+                        transfer.run("discard", stage_fd, info, target)
+                raise
             for target, path in removals:
                 target.remove_stale(path)
             self._published = True
@@ -1567,167 +1576,183 @@ class RestrictedRequest:
         else:
             self._step.finish(published=self._published)
 
-    @staticmethod
-    def _publish_file_fd(
-        src_fd: int,
-        info: os.stat_result,
-        source: Path,
-        parent: int,
-        name: str,
-        existed: bool,
-    ) -> None:
-        temporary = f".medmlx-{uuid4().hex}.tmp"
-        try:
-            if not stat.S_ISREG(info.st_mode):
-                raise RestrictedPathError(f"Worker produced an unsupported output: {source}")
-            if info.st_nlink != 1:
-                raise RestrictedPathError(f"Worker produced a hard-linked output: {source}")
-            mode = stat.S_IMODE(info.st_mode) & 0o777
-            if _clone_fd_to_dir(src_fd, parent, temporary):
-                tmp_fd = os.open(
-                    temporary, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=parent,
-                )
-                try:
-                    os.fchmod(tmp_fd, mode)
-                    os.utime(tmp_fd, ns=(info.st_atime_ns, info.st_mtime_ns))
-                finally:
-                    os.close(tmp_fd)
-            else:
-                descriptor = os.open(
-                    temporary,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
-                    mode,
-                    dir_fd=parent,
-                )
-                try:
-                    with (
-                        os.fdopen(os.dup(src_fd), "rb") as reader,
-                        os.fdopen(os.dup(descriptor), "wb") as writer,
-                    ):
-                        shutil.copyfileobj(reader, writer)
-                    os.utime(descriptor, ns=(info.st_atime_ns, info.st_mtime_ns))
-                finally:
-                    os.close(descriptor)
-            claimed: os.stat_result | None = None
-            if not existed:
-                try:
-                    os.link(
-                        temporary,
-                        name,
-                        src_dir_fd=parent,
-                        dst_dir_fd=parent,
-                        follow_symlinks=False,
-                    )
-                    return
-                except OSError as error:
-                    if error.errno not in _NO_HARD_LINKS:
-                        raise
-                # Fallback for volumes without hard links, such as exFAT: claim the new
-                # name with O_EXCL before replacing the placeholder with the staged file.
-                claim = os.open(
-                    name,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
-                    0o600,
-                    dir_fd=parent,
-                )
-                claimed = os.fstat(claim)
-                os.close(claim)
-            try:
-                os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
-            except BaseException:
-                if claimed is not None:
-                    # Remove the empty placeholder, unless another file has replaced it.
-                    with suppress(OSError):
-                        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                        if (current.st_dev, current.st_ino) == (claimed.st_dev, claimed.st_ino):
-                            os.unlink(name, dir_fd=parent)
-                raise
-        finally:
-            with suppress(FileNotFoundError):
-                os.unlink(temporary, dir_fd=parent)
 
-    def _publish_directory_fd(
-        self, src_fd: int, info: os.stat_result, target: _OutputTarget,
+type _Action = Literal["copy", "move", "discard"]
+
+
+@dataclass(slots=True)
+class _Transfer:
+    """Copy changed outputs beside their destinations, then move them into place."""
+
+    prefix: str
+    # Staged folders whose destination existed when copying, and so holds its own copies.
+    existing: set[Path] = field(default_factory=set[Path])
+
+    def run(
+        self, action: _Action, stage_fd: int, info: os.stat_result, target: _OutputTarget,
     ) -> None:
-        if target.existed:
-            destination = os.open(
-                target.name, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=target.parent,
+        """Apply one step to an output. A failed move discards that output's other copies."""
+        # Creating missing parents replaces target.parent, but the copies stay in this folder.
+        beside = os.dup(target.parent)
+        try:
+            if action == "move":
+                try:
+                    target.create_parents()
+                    self._apply(action, stage_fd, info, target, target.parent, beside)
+                except BaseException:
+                    with suppress(OSError):
+                        self._apply("discard", stage_fd, info, target, target.parent, beside)
+                    raise
+            else:
+                self._apply(action, stage_fd, info, target, target.parent, beside)
+        finally:
+            os.close(beside)
+
+    def _apply(
+        self, action: _Action, stage_fd: int, info: os.stat_result, target: _OutputTarget,
+        parent: int, beside: int,
+    ) -> None:
+        if stat.S_ISREG(info.st_mode):
+            self._file(
+                action, stage_fd, info, None if target.missing else parent, beside,
+                target.name, target.existed,
             )
         else:
-            os.mkdir(
-                target.name, stat.S_IMODE(info.st_mode) & 0o777,
-                dir_fd=target.parent,
+            self._folder(
+                action, stage_fd, info, None if target.missing else parent, beside,
+                target.name, target.stage, target,
             )
-            destination = os.open(
-                target.name, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=target.parent,
-            )
-        try:
-            self._copy_output_directory_fd(
-                src_fd, destination, target.stage, target.original_files, target.original_dirs,
-            )
-        finally:
-            os.close(destination)
 
-    def _copy_output_directory_fd(
-        self,
-        src_fd: int,
-        destination: int,
-        stage_path: Path,
-        original_files: dict[Path, tuple[int, int, int]],
-        original_dirs: set[Path],
+    def _folder(
+        self, action: _Action, src_fd: int, info: os.stat_result, parent: int | None,
+        beside: int, name: str, stage_path: Path, target: _OutputTarget,
     ) -> None:
-        with os.scandir(src_fd) as entries:
-            names = sorted(entry.name for entry in entries)
-        for name in names:
-            child_stage = stage_path / name
+        """Apply one step to a staged folder. ``parent`` is None until its parent exists."""
+        folder: int | None = None
+        if parent is not None:
             try:
-                child_fd = os.open(name, _OPEN_FLAGS, dir_fd=src_fd)
-            except OSError as error:
-                if error.errno == errno.ELOOP:
-                    raise RestrictedPathError(
-                        f"Worker produced a symlink output: {child_stage}"
-                    ) from error
+                folder = os.open(name, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=parent)
+            except FileNotFoundError:
+                if action == "move":
+                    os.mkdir(name, stat.S_IMODE(info.st_mode) & 0o777, dir_fd=parent)
+                    folder = os.open(name, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=parent)
+        try:
+            if folder is not None:
+                if action == "copy":
+                    self.existing.add(stage_path)
+                if stage_path in self.existing:
+                    beside = folder
+            with os.scandir(src_fd) as entries:
+                names = sorted(entry.name for entry in entries)
+            for child in names:
+                self._entry(action, src_fd, folder, beside, child, stage_path / child, target)
+        finally:
+            if folder is not None:
+                os.close(folder)
+
+    def _entry(
+        self, action: _Action, src_fd: int, folder: int | None, beside: int, name: str,
+        stage_path: Path, target: _OutputTarget,
+    ) -> None:
+        try:
+            child_fd = os.open(name, _OPEN_FLAGS, dir_fd=src_fd)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise RestrictedPathError(
+                    f"Worker produced a symlink output: {stage_path}"
+                ) from error
+            raise
+        try:
+            info = os.fstat(child_fd)
+            if stat.S_ISREG(info.st_mode):
+                if info.st_nlink != 1:
+                    raise RestrictedPathError(f"Worker produced a hard-linked output: {stage_path}")
+                before = target.original_files.get(stage_path)
+                if before != (info.st_ino, info.st_ctime_ns, info.st_size):
+                    self._file(action, child_fd, info, folder, beside, name, before is not None)
+            elif not stat.S_ISDIR(info.st_mode):
+                raise RestrictedPathError(f"Worker produced an unsupported output: {stage_path}")
+            elif folder is None or not _unchanged_linked_folder(
+                folder, name, child_fd, stage_path, target.original_files, target.original_dirs,
+            ):
+                self._folder(action, child_fd, info, folder, beside, name, stage_path, target)
+        finally:
+            os.close(child_fd)
+
+    def _file(
+        self, action: _Action, src_fd: int, info: os.stat_result, folder: int | None,
+        beside: int, name: str, existed: bool,
+    ) -> None:
+        copy = f"{self.prefix}-{info.st_ino}.tmp"
+        if action == "copy":
+            _copy_file_fd(src_fd, info, beside, copy)
+        elif action == "move" and folder is not None:
+            _move_file_fd(copy, beside, folder, name, existed)
+        else:
+            with suppress(FileNotFoundError):
+                os.unlink(copy, dir_fd=beside)
+
+
+def _copy_file_fd(src_fd: int, info: os.stat_result, parent: int, name: str) -> None:
+    """Copy one staged file, its mode and its times to a new file."""
+    mode = stat.S_IMODE(info.st_mode) & 0o777
+    if _clone_fd_to_dir(src_fd, parent, name):
+        descriptor = os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            os.fchmod(descriptor, mode)
+            os.utime(descriptor, ns=(info.st_atime_ns, info.st_mtime_ns))
+        finally:
+            os.close(descriptor)
+        return
+    descriptor = os.open(
+        name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+        mode,
+        dir_fd=parent,
+    )
+    try:
+        with (
+            os.fdopen(os.dup(src_fd), "rb") as reader,
+            os.fdopen(os.dup(descriptor), "wb") as writer,
+        ):
+            shutil.copyfileobj(reader, writer)
+        os.utime(descriptor, ns=(info.st_atime_ns, info.st_mtime_ns))
+    finally:
+        os.close(descriptor)
+
+
+def _move_file_fd(copy: str, beside: int, parent: int, name: str, existed: bool) -> None:
+    """Move a copy to ``name``. A new output never replaces a file that appeared meanwhile."""
+    claimed: os.stat_result | None = None
+    if not existed:
+        try:
+            os.link(copy, name, src_dir_fd=beside, dst_dir_fd=parent, follow_symlinks=False)
+        except OSError as error:
+            if error.errno not in _NO_HARD_LINKS:
                 raise
-            try:
-                info = os.fstat(child_fd)
-                if stat.S_ISREG(info.st_mode):
-                    if info.st_nlink != 1:
-                        raise RestrictedPathError(
-                            f"Worker produced a hard-linked output: {child_stage}"
-                        )
-                    before = original_files.get(child_stage)
-                    if before != (info.st_ino, info.st_ctime_ns, info.st_size):
-                        self._publish_file_fd(
-                            child_fd, info, child_stage, destination, name, before is not None,
-                        )
-                    continue
-                if not stat.S_ISDIR(info.st_mode):
-                    raise RestrictedPathError(
-                        f"Worker produced an unsupported output: {child_stage}"
-                    )
-                if _unchanged_linked_folder(
-                    destination, name, child_fd, child_stage, original_files, original_dirs,
-                ):
-                    continue
-                try:
-                    nested = os.open(
-                        name, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=destination,
-                    )
-                except FileNotFoundError:
-                    os.mkdir(
-                        name, stat.S_IMODE(info.st_mode) & 0o777, dir_fd=destination,
-                    )
-                    nested = os.open(
-                        name, _OPEN_FLAGS | os.O_DIRECTORY, dir_fd=destination,
-                    )
-                try:
-                    self._copy_output_directory_fd(
-                        child_fd, nested, child_stage, original_files, original_dirs,
-                    )
-                finally:
-                    os.close(nested)
-            finally:
-                os.close(child_fd)
+        else:
+            os.unlink(copy, dir_fd=beside)
+            return
+        # Fallback for volumes without hard links, such as exFAT: claim the new
+        # name with O_EXCL before replacing the placeholder with the copied file.
+        claim = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=parent,
+        )
+        claimed = os.fstat(claim)
+        os.close(claim)
+    try:
+        os.replace(copy, name, src_dir_fd=beside, dst_dir_fd=parent)
+    except BaseException:
+        if claimed is not None:
+            # Remove the empty placeholder, unless another file has replaced it.
+            with suppress(OSError):
+                current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) == (claimed.st_dev, claimed.st_ino):
+                    os.unlink(name, dir_fd=parent)
+        raise
 
 
 @dataclass(slots=True)

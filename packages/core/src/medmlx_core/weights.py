@@ -1247,17 +1247,19 @@ def _complete(
         name = record.relative_to(records).with_suffix("")
         if patterns and not any(fnmatchcase(name.as_posix(), pattern) for pattern in patterns):
             continue
+        try:
+            with record.open(encoding="utf-8") as stream:
+                commit = stream.readline().strip()
+        except (OSError, UnicodeError):
+            commit = None
         if (target / name).is_file():
-            if _downloaded_commit(target, name.as_posix()) != cached_revision:
+            # Compare commits, not file dates: copying a cache can reset the dates,
+            # and the marker is removed before any download changes a file.
+            if commit != cached_revision:
                 return False
-        elif name.suffix == ".safetensors":
+        elif name.suffix == ".safetensors" and commit in (None, cached_revision):
             # Deleted shards from older revisions can leave orphan records.
-            try:
-                with record.open(encoding="utf-8") as stream:
-                    if stream.readline().strip() == cached_revision:
-                        return False
-            except (OSError, UnicodeError):
-                return False
+            return False
     return True
 
 
@@ -1299,6 +1301,10 @@ def download_weights(repo: str, revision: str, model_dir: Path) -> dict[str, str
         with _download_lock(folder):
             # A failed or interrupted update must not leave the old revision recorded.
             marker.unlink(missing_ok=True)
+            # A bundle's model folders can hold markers of their own.
+            for nested in {folder / parent for name in files for parent in Path(name).parents}:
+                if weights_revision(nested) != revision:
+                    (nested / _REVISION_FILE).unlink(missing_ok=True)
             _download_files(hub, repo, revision, folder, files)
             _reject_extra_weights(folder, files, None)
             write_atomic(marker, lambda path: path.write_text(revision + "\n", encoding="utf-8"))
