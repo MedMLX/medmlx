@@ -5,9 +5,10 @@ from __future__ import annotations
 import csv
 import json
 import math
+import os
 from collections import Counter, defaultdict
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import quantiles
@@ -15,13 +16,18 @@ from tempfile import TemporaryDirectory
 from typing import cast
 
 from medmlx_core.files import write_atomic
-from medmlx_core.outputs import validate_outputs
+from medmlx_core.outputs import Artifact, validate_outputs
 
 from medmlx import output_runner, outputs
 from medmlx.cohort_files import csv_cell
 from medmlx.output_runner import OutputBusyError
 from medmlx.payloads import JsonValue, QCDecision, QCMetrics, QCReport, QCRule
-from medmlx.restricted import RestrictedPathError, RestrictedRoot, new_output_directory
+from medmlx.restricted import (
+    RestrictedPathError,
+    RestrictedRoot,
+    is_path_key,
+    new_output_directory,
+)
 
 _MIN_REFERENCE = 8
 _DEFAULT_FRACTION = 0.99
@@ -61,13 +67,31 @@ def _rules(items: Sequence[Mapping[str, object]]) -> dict[int, QCRule]:
     return rules
 
 
-def _path(root: Path, value: object, key: str) -> str:
+def case_path(root: Path, value: object, key: str) -> str:
+    """Resolve one required path of a case against the run's root."""
     if not isinstance(value, str | Path) or not str(value).strip():
         raise ValueError(f"Missing or invalid {key}")
     return str(root / Path(value).expanduser())
 
 
-def _entries(
+def _wrote_elsewhere(entry: Mapping[str, JsonValue], case: Mapping[str, object]) -> bool:
+    """Tell whether a result lies outside every output location that its case names."""
+    result = entry.get("result")
+    outputs = result.get("outputs") if isinstance(result, dict) else None
+    folders = [
+        name for key, value in case.items()
+        if key.startswith("output") and is_path_key(key) and isinstance(value, str | Path)
+        and (name := Path(os.path.normpath(value)).name)
+    ]
+    if not folders or not isinstance(outputs, dict):
+        return False
+    return not any(
+        name in Path(path).parts
+        for path in outputs.values() if isinstance(path, str) for name in folders
+    )
+
+
+def job_entries(
     cases: Sequence[Mapping[str, object]], job: Mapping[str, object] | None,
 ) -> list[Mapping[str, JsonValue] | None]:
     """Never associate a result with a different case just because filenames look alike."""
@@ -84,8 +108,29 @@ def _entries(
         if (not isinstance(entry, dict) or entry.get("index") != i
                 or entry.get("case_id") != cases[i].get("case_id")):
             raise ValueError(f"Job index or case_id differs from input at index {i}")
+        if entry.get("case_id") is None and _wrote_elsewhere(entry, cases[i]):
+            raise ValueError(
+                f"The job result at index {i} was written for a different case. Keep the order "
+                "of the run, or give every case a case_id"
+            )
         checked.append(entry)
     return checked
+
+
+def job_mask(entry: Mapping[str, JsonValue], role: str) -> tuple[str, Artifact]:
+    """Return one completed case's mask with its declaration, or raise its failure."""
+    if entry.get("ok") is not True:
+        error = entry.get("error")
+        message = error.get("message") if isinstance(error, dict) else error
+        raise ValueError(f"Cohort case failed: {message}")
+    result = entry.get("result")
+    if entry.get("outputs_error") or not isinstance(result, dict):
+        raise ValueError(f"Invalid cohort output: {entry.get('outputs_error')}")
+    paths, artifacts = validate_outputs(result)
+    artifact = artifacts.get(role)
+    if not artifact or artifact["kind"] not in ("label_map", "binary_mask"):
+        raise ValueError(f"Role {role} is not a declared segmentation mask")
+    return paths[role], artifact
 
 
 def _pair(
@@ -101,57 +146,54 @@ def _pair(
         if "image_paths" in case:
             raise ValueError("Choose a reference channel for image_paths")
         image = case.get("image_path")
-    record.image_path = _path(root, image, "image_path")
+    record.image_path = case_path(root, image, "image_path")
     if entry is None:
         mask = case.get("mask_path")
     else:
-        if entry.get("ok") is not True:
-            error = entry.get("error")
-            message = error.get("message") if isinstance(error, dict) else error
-            raise ValueError(f"Cohort case failed: {message}")
-        result = entry.get("result")
-        if entry.get("outputs_error") or not isinstance(result, dict):
-            raise ValueError(f"Invalid cohort output: {entry.get('outputs_error')}")
-        paths, artifacts = validate_outputs(result)
-        artifact = artifacts.get(role)
-        if not artifact or artifact["kind"] not in ("label_map", "binary_mask"):
-            raise ValueError(f"Role {role} is not a declared segmentation mask")
+        mask, artifact = job_mask(entry, role)
         reference = artifact.get("grid_of")
         key = "image_path" if channel is None else "image_paths"
         if reference and reference not in (key, f"{key}.{channel}"):
             raise ValueError(f"Mask declares a different source grid: {reference}")
-        mask = paths[role]
         record.names = {row["value"]: row["name"] for row in artifact.get("labels") or []}
-    record.mask_path = _path(root, mask, "mask_path")
+    record.mask_path = case_path(root, mask, "mask_path")
     if record.mask_path == record.image_path:
         raise ValueError("Source and mask must be separate files")
 
 
-@contextmanager
-def _files(record: _Record, restricted: RestrictedRoot | None) -> Generator[tuple[Path, Path]]:
-    """Keep restricted inputs pinned only for the duration of a single parser operation."""
+def _files(
+    record: _Record, restricted: RestrictedRoot | None,
+) -> AbstractContextManager[tuple[Path, Path]]:
     assert record.image_path and record.mask_path
+    return paired_files(record.image_path, record.mask_path, restricted, "Source and mask")
+
+
+@contextmanager
+def paired_files(
+    first: str, second: str, restricted: RestrictedRoot | None, roles: str,
+) -> Generator[tuple[Path, Path]]:
+    """Keep restricted inputs pinned only for the duration of a single parser operation."""
+    problem = f"{roles} must be separate files"
     if restricted is None:
-        source, mask = Path(record.image_path), Path(record.mask_path)
+        source, mask = Path(first), Path(second)
         if source.samefile(mask):
-            raise ValueError("Source and mask must be separate files")
+            raise ValueError(problem)
         yield source, mask
         return
     with TemporaryDirectory(prefix="medmlx-qc-") as folder, closing(restricted.prepare(
-        {"image_path": record.image_path, "mask_path": record.mask_path},
-        Path(folder) / "stage", max_entries=4,
+        {"image_path": first, "mask_path": second}, Path(folder) / "stage", max_entries=4,
     )) as request:
         source = Path(cast(str, request.arguments["image_path"]))
         mask = Path(cast(str, request.arguments["mask_path"]))
         if source == mask:
-            raise ValueError("Source and mask must be separate files")
+            raise ValueError(problem)
         try:
             yield source, mask
         except OutputBusyError:
             raise
         except (ValueError, RuntimeError, OSError) as error:
-            message = str(error).replace(str(source), record.image_path)
-            raise ValueError(message.replace(str(mask), record.mask_path)) from error
+            message = str(error).replace(str(source), first)
+            raise ValueError(message.replace(str(mask), second)) from error
 
 
 def _below(value: float, limit: float) -> bool:
@@ -299,8 +341,8 @@ def qc_cohort(
         raise ValueError("allow_empty must be a boolean")
     expectations = _rules(rules)
     base = Path.cwd() if root is None else Path(root).expanduser().resolve()
-    output = Path(_path(base, output_dir, "output_dir"))
-    entries = _entries(cases, job)
+    output = Path(case_path(base, output_dir, "output_dir"))
+    entries = job_entries(cases, job)
     records: list[_Record] = []
     ids: set[str] = set()
     for i, case in enumerate(cases):

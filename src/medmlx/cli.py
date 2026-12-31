@@ -84,8 +84,10 @@ def _preview_destination(output: Path, root: Path) -> Path:
     return (root.expanduser().resolve() / candidate).resolve()
 
 
-def inline_arguments(model_id: str, pairs: list[str]) -> dict[str, JsonValue]:
+def inline_arguments(model_id: str | None, pairs: list[str]) -> dict[str, JsonValue]:
     """Parse ``KEY=VALUE`` and ``KEY:=JSON`` pairs into one runner's keyword arguments.
+
+    Without ``model_id``, every ``KEY=VALUE`` stays text and any name is accepted.
 
     ``KEY=VALUE`` converts ``VALUE`` to the type ``KEY`` declares (see
     ``api.text_arguments``); ``KEY:=JSON`` passes a finite JSON value unchanged,
@@ -115,7 +117,7 @@ def inline_arguments(model_id: str, pairs: list[str]) -> dict[str, JsonValue]:
             json.dumps(literal[name], allow_nan=False)
         except ValueError as error:
             raise ValueError(f"Argument {name!r} is not finite JSON: {error}") from None
-    return {**api.text_arguments(model_id, text), **literal}
+    return {**(text if model_id is None else api.text_arguments(model_id, text)), **literal}
 
 
 def _arguments(model_id: str, path: Path | None, pairs: list[str]) -> dict[str, JsonValue]:
@@ -297,6 +299,33 @@ def _parser() -> argparse.ArgumentParser:
     qc.add_argument("--rules", type=Path, help="JSON array of per-label QC rules.")
     qc.add_argument("--allow-empty", action="store_true", help="Allow background-only masks.")
     qc.add_argument("--root", type=Path, default=Path.cwd(), help="Base for inputs and reports.")
+    cases = commands.add_parser(
+        "cases", help="List one case for each file that fits a {case} pattern, as cohort JSON.",
+    )
+    cases.add_argument(
+        "pairs", nargs="+", metavar="KEY=VALUE",
+        help="Arguments of one run with {case} in place of the case name, such as "
+             "image_path=scans/{case}.nii.gz output_dir=results/{case}.",
+    )
+    cases.add_argument("--model", help="Check argument names and types against this model.")
+    cases.add_argument("--skip-incomplete", action="store_true",
+                       help="Leave out cases that lack one of the input files.")
+    _add_root_option(cases)
+    evaluate = commands.add_parser(
+        "evaluate", help="Score 3D masks against reference masks (Dice, surface distances).",
+    )
+    evaluate.add_argument("--cases", type=Path, required=True, help="JSON case list.")
+    evaluate.add_argument("--output-dir", type=Path, required=True, help="New report directory.")
+    evaluate.add_argument("--reference", metavar="PATTERN",
+                          help="Reference masks by case ID, such as labels/{case}.nii.gz.")
+    evaluate.add_argument("--job", type=Path,
+                          help="Completed cohort job JSON for the original cases.")
+    evaluate.add_argument("--role", default="mask", help="Segmentation role in the job outputs.")
+    evaluate.add_argument("--labels", type=Path,
+                          help="JSON array of structures with name, prediction and reference.")
+    evaluate.add_argument("--tolerance-mm", type=float, default=2.0,
+                          help="Surface Dice tolerance in millimeters (default: 2).")
+    _add_root_option(evaluate)
     cohort = commands.add_parser(
         "cohort", help="Run all cases and exit 1 if any case fails.",
     )
@@ -378,6 +407,10 @@ def _parser() -> argparse.ArgumentParser:
     convert_dicom.add_argument("output_path", help="Destination NIfTI path (.nii or .nii.gz).")
     convert_dicom.add_argument(
         "--series-uid", help="Series Instance UID when the folder contains several series.",
+    )
+    convert_dicom.add_argument(
+        "--pet-units", choices=("suv", "source"), default="suv",
+        help="Write PET in Bq/mL as body-weight SUV (default), or keep the stored values.",
     )
     _add_root_option(convert_dicom)
     export_seg = commands.add_parser(
@@ -703,6 +736,19 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
                 rules=read_cases(options.rules) if options.rules else (), root=options.root,
             )
             return report, int(bool(report["counts"].get("failed")))
+        case "cases":
+            return api.list_cases(
+                inline_arguments(options.model, options.pairs), root=options.root,
+                skip_incomplete=options.skip_incomplete,
+            ), 0
+        case "evaluate":
+            evaluation = api.evaluate_cohort(
+                read_cases(options.cases), options.output_dir, reference=options.reference,
+                job=read_arguments(options.job) if options.job else None, role=options.role,
+                labels=read_cases(options.labels) if options.labels else (),
+                tolerance_mm=options.tolerance_mm, root=options.root,
+            )
+            return evaluation, int(bool(evaluation["failed"]))
         case "cohort":
             preparation = (
                 {} if options.preparation is None else read_arguments(options.preparation)
@@ -754,6 +800,7 @@ def _execute(options: argparse.Namespace) -> tuple[object, int]:
                 options.output_path,
                 series_uid=options.series_uid,
                 root=options.root,
+                pet_units=options.pet_units,
             ), 0
         case "export-dicom-seg":
             return api.export_dicom_seg(
@@ -1112,6 +1159,17 @@ def _format_output(
     if command == "recommend":
         data = cast(Mapping[str, object], payload)
         recs = cast(list[Mapping[str, object]], data["recommendations"])
+        if not recs:
+            uncovered = cast(list[str], data["uncovered_terms"])
+            closest = cast(list[Mapping[str, object]], data["partial_matches"])
+            lines = ["No installed model matches this goal."]
+            if uncovered:
+                lines.append(f"Not covered by any candidate: {', '.join(uncovered)}")
+            lines.extend(
+                f"Closest: {m['id']} (missing {', '.join(cast(list[str], m['missing_terms']))})"
+                for m in closest
+            )
+            return "\n".join(lines) + _discovery_error_note(data)
         if compact:
             return "\n".join(
                 f"{idx}\t{r['id']}\t{r['task']}\t"
@@ -1488,8 +1546,9 @@ def main(argv: list[str] | None = None) -> int:
     options, extra = parser.parse_known_args(_normalize_argv(argv))
     if extra:
         # argparse fills the positional pairs before the first option, so
-        # ``run`` and ``check`` pairs written after an option arrive here.
-        if options.command not in ("run", "check") or any(i.startswith("-") for i in extra):
+        # ``run``, ``check`` and ``cases`` pairs written after an option arrive here.
+        takes_pairs = options.command in ("run", "check", "cases")
+        if not takes_pairs or any(item.startswith("-") for item in extra):
             parser.error(f"unrecognized arguments: {' '.join(extra)}")
         options.pairs.extend(extra)
     try:

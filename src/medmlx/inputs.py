@@ -101,6 +101,34 @@ def check_channels(options: list[InputOption], image_paths: object) -> bool:
     return any(option.get("same_grid") for option in _channel_options(options, image_paths))
 
 
+def suv_images(options: list[InputOption], supplied: Mapping[str, object]) -> dict[str, object]:
+    """Return the supplied images that must be PET in SUV, by argument or channel name.
+
+    An image counts when every alternative that fits the other arguments declares it so.
+    """
+    fitting = [
+        option for option in options
+        if all(supplied.get(key) in (None, value)
+               for key, value in option.get("arguments", {}).items())
+    ]
+    paths = supplied.get("image_paths")
+    channels: Mapping[str, object] = {}
+    if isinstance(paths, Mapping):
+        channels = cast(Mapping[str, object], paths)
+    declared: dict[str, list[ImageInput]] = {}
+    for option in fitting:
+        for name, image in _channels(option).items():
+            declared.setdefault(name, []).append(image)
+    return {
+        name: value for name, images in declared.items()
+        if (value := channels.get(name, supplied.get(name))) is not None and all(
+            canonical_modality(image["modality"]) == "pet"
+            and image.get("units", "").strip().upper() == "SUV"
+            for image in images
+        )
+    }
+
+
 type Facts = frozenset[tuple[str, str]]
 
 MODALITY_SYNONYMS: dict[str, frozenset[str]] = {

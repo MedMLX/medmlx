@@ -258,8 +258,9 @@ The matcher uses the DICOM definitions for [CT units](https://dicom.nema.org/med
 [MR acquisition contrast](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.8.13.3.html),
 [FDG](https://dicom.nema.org/medical/dicom/current/output/chtml/part16/sect_CID_3107.html)
 and [PET units](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.8.9.html).
-It recognizes FDG from the radiopharmaceutical name or code. PET activity
-concentration (`BQML`) needs a separate conversion to satisfy an SUV requirement.
+It recognizes FDG from the radiopharmaceutical name or code. PET stored as activity
+concentration (`BQML`) counts as SUV when its headers allow the conversion that
+`convert_dicom` applies. Otherwise `review` names the header that is missing.
 
 ## Run a model
 
@@ -345,7 +346,16 @@ For manual inspection or standalone conversion, `list_dicom_series` shows the se
 folder (pass `recursive: true` for nested exports to include each series's `folder`), and
 `convert_dicom` writes one image series as NIfTI with its geometry and
 rescaled values (Hounsfield units for CT). Non-image objects such as SEG, RTSTRUCT
-and SR are refused. Each slice in a stack needs a patient position within 0.001 mm of its output grid point.
+and SR are refused.
+
+PET in Bq/mL becomes body-weight SUV, calculated from the injected dose, injection
+time, half-life and patient weight in the headers. The result reports `suv_factor`
+and `decay_seconds`. If a header is missing or implausible, or the images lack
+attenuation or decay correction, the conversion is refused. Pass
+`pet_units: "source"` to keep the stored values. Models that declare SUV input also
+refuse a PET NIfTI whose values are too high to be SUV.
+
+Each slice in a stack needs a patient position within 0.001 mm of its output grid point.
 DICOM conversion uses SimpleITK and pydicom, and DICOM SEG export adds highdicom;
 all three install with `medmlx[all]` or `medmlx[dicom]`.
 
@@ -458,10 +468,12 @@ A failed job's `error` has the exception's `type` and `message`. It adds
 | `cancel_job` | `job_id` | Stop a running job and its child processes. |
 | `memory_status` | None | Report total and available memory and every MedMLX model run holding memory on this Mac, including the declared, measured and effective peaks used at admission. |
 | `list_dicom_series` | `directory`, optional `recursive` | List series with modality, description, file count, acquisition metadata and review notes; set `recursive` for nested exports and each series's `folder`. |
-| `convert_dicom` | `directory`, `output_path`, optional `series_uid` | Convert one DICOM image series to a new NIfTI file. |
+| `convert_dicom` | `directory`, `output_path`, optional `series_uid`, `pet_units` | Convert one DICOM image series to a new NIfTI file, with PET as SUV. |
 | `export_dicom_seg` | `mask_path`, `dicom_dir`, `output_path`, optional `series_uid`, `model_id`, `job_id`, `series_description`, `algorithm_type` | Export a 3D NIfTI mask as a new bit-packed `BINARY` DICOM SEG (`.dcm`) file. |
 | `discover_cohort` | `model_id`, `directory` | Check nested DICOM studies for missing scans, ambiguous series and grid mismatches. |
 | `prepare_cohort` | `model_id`, `directory`, `output_dir` | Convert eligible studies and write [run arguments](workflows.md#prepare-a-dicom-cohort) in a new directory. |
+| `list_cases` | `arguments`, optional `skip_incomplete` | [Build cohort cases](workflows.md#list-cases-from-a-folder) from files that share a `{case}` naming pattern. |
+| `evaluate_cohort` | `cases`, `output_dir`, optional `reference`, `job_id`, `role`, `labels`, `tolerance_mm` | [Score 3D masks](workflows.md#score-masks-against-references) against reference masks and export CSV and JSON. |
 | `qc_cohort` | `cases`, `output_dir`, optional `job_id`, `role`, `channel`, `rules`, `allow_empty` | [Review 3D segmentations](workflows.md#review-segmentation-masks) and export measurements and flagged overlays. |
 | `summarize_output` | `path`, optional `model_id`, `job_id`, `frame`, `image_path` | Report geometry, intensities or label volumes for NIfTI files and pixel counts for PNG masks. |
 | `preview_output` | `path`, optional `image_path`, `model_id`, `job_id`, `frame`, `axis`, `slice_index`, `montage`, `window`, `focus_label`, `grid_overlay` | Return a PNG and the output summary. Select a slice, a montage or a label to inspect. |

@@ -138,6 +138,7 @@ Run `medmlx models` to see which models are installed.
 | `unigradicon` | Deformable 3D registration and label-map warping | CT or MRI pairs | vision |
 | `multigradicon` | Deformable 3D registration across CT and MRI | CT and MRI pairs | vision |
 | `measure` | 3D organ and lesion volumetry, diameters and clinical indices | CT, MRI or NIfTI mask | all |
+| `compare-scans` | Organ and lesion volume change between a baseline and a follow-up scan | Two CT or MRI scans, or their masks | all |
 | `segment-radiomics` | Extract radiomics for one or more segmented organs | CT | segment, vision |
 | `mlxradiomics` | Radiomics features and voxel maps | Image and label mask | vision |
 | `mlx-reason-ct` | CT reports and question answering | CT | generate |
@@ -219,7 +220,7 @@ which can cause swapping or failure. The table lists each model's declared peak.
 | `mlxradiomics`, `radimagenet-inceptionv3`, `radimagenet-resnet50` | 0.2 GB |
 | `radimagenet-densenet121` | 0.1 GB |
 
-Models without a declared peak (`measure`, `mrsegmentator`, `nnunet`, `reason-ct-tools`, `segment-radiomics`) record their measured peak after each run, and `medmlx describe` reports it.
+Models without a declared peak (`compare-scans`, `measure`, `mrsegmentator`, `nnunet`, `reason-ct-tools`, `segment-radiomics`) record their measured peak after each run, and `medmlx describe` reports it.
 <!-- memory-table:end -->
 
 The MedGemma peaks above cover the smaller variants, so `medmlx check`

@@ -185,7 +185,8 @@ def check_run_arguments(
     ``_path``, ``_paths``, ``_dir``, ``_dirs``, ``_directory``, ``_directories``,
     ``_file`` or ``_files``, are checked for existence; output parameters and
     provider defaults are excluded. NIfTI inputs
-    (``.nii``, ``.nii.gz``) have their headers read. Named channels declared
+    (``.nii``, ``.nii.gz``) have their headers read. PET for a model that declares SUV
+    input also has its voxels read, to refuse values in Bq/mL. Named channels declared
     on a shared grid must have matching shapes and affines. A name the runner lacks,
     ``root`` included, sets ``arguments_valid=False`` instead of raising.
 
@@ -215,6 +216,7 @@ def check_run_arguments(
         plan, runner_args, resolved_series_uid = bind_run_arguments(
             spec, runner, arguments, series_uid=series_uid,
         )
+        outer = plan
         if plan.nested is not None:
             plan = plan.nested
             spec = plan.spec
@@ -227,21 +229,61 @@ def check_run_arguments(
                 reasons.append(f"{spec.id}: {child['reason']}")
             check["memory"] = child["memory"]
         values = plan.effective
-        supplied: dict[str, object] = dict(plan.arguments)
+        # A workflow can read more files than the segmentation call that it makes first.
+        supplied: dict[str, object] = {**outer.arguments, **plan.arguments}
         check["path_checks"] = _check_paths(supplied, directory)
         check["weights"] = weights_check(spec, values, directory)
         check["image_checks"] = _check_images(
-            check["path_checks"], measurement=model_id == "measure",
+            check["path_checks"], measurement=model_id in dicom_run.SEGMENTING_WORKFLOWS,
         )
-        if _inspect_dicom:
-            dicom_checks, dicom_reasons = dicom_run.check_dicom_inputs(
-                values, directory, series_uid=resolved_series_uid,
-                model_id=spec.id, supplied=runner_args,
-            )
-            check["image_checks"].extend(dicom_checks)
-            if dicom_reasons:
-                reasons.extend(dicom_reasons)
+        time_points = {
+            key: outer.arguments[key] for key in dicom_run.TIME_POINTS if key in outer.arguments
+        }
+        unjudged: list[str] = []
+        if all(image["valid"] for image in check["image_checks"]):
+            try:
+                # A restricted check sees copies of the headers without the voxels.
+                unjudged = dicom_run.check_suv_files(
+                    spec, {**values, **time_points}, directory, header_only=not _inspect_dicom,
+                )
+            except ValueError as error:
+                reasons.append(str(error))
                 check["run_ready"] = False
+        if _inspect_dicom:
+            # A comparison runs the same single-image segmentation on each scan.
+            folders = {
+                key: folder for key, path in time_points.items()
+                if isinstance(path, str)
+                and (folder := directory / Path(path).expanduser()).is_dir()
+            }
+            if len(folders) > 1 and isinstance(resolved_series_uid, str):
+                raise ValueError(f"Pass series_uid as a mapping keyed by {' and '.join(folders)}")
+            points = list(folders) if plan is not outer else []
+            for key in points or [None]:
+                chosen = resolved_series_uid
+                if key is not None:
+                    values = {**values, "image_path": outer.arguments[key]}
+                    chosen = chosen.get(key) if isinstance(chosen, dict) else chosen
+                dicom_checks, dicom_reasons = dicom_run.check_dicom_inputs(
+                    values, directory, series_uid=chosen,
+                    model_id=spec.id, supplied=runner_args,
+                )
+                for item in dicom_checks:
+                    item["parameter"] = key or item["parameter"]
+                check["image_checks"].extend(dicom_checks)
+                if dicom_reasons:
+                    reasons.extend(f"{key}: {reason}" if key else reason
+                                   for reason in dicom_reasons)
+                    check["run_ready"] = False
+            if len(folders) > 1 and all(image["valid"] for image in check["image_checks"]):
+                chosen = resolved_series_uid if isinstance(resolved_series_uid, dict) else {}
+                try:
+                    dicom_run.require_one_patient([
+                        (folder, chosen.get(key)) for key, folder in folders.items()
+                    ])
+                except ValueError as error:
+                    reasons.append(str(error))
+                    check["run_ready"] = False
         if plan.same_grid:
             from medmlx.grids import check_paths
 
@@ -277,6 +319,10 @@ def check_run_arguments(
                 check["memory"]["fits"] = None
         check["arguments_valid"] = True
         _judge(check, reasons, spec)
+        if unjudged:
+            reasons.append(f"The run checks that {', '.join(unjudged)} is in SUV")
+            if check["run_ready"]:
+                check["run_ready"] = None
     except (TypeError, ValueError, ImportError, AttributeError, LookupError) as error:
         check["run_ready"] = False
         reasons.append(f"Invalid arguments: {error}")

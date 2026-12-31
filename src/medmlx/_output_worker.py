@@ -12,7 +12,14 @@ from pathlib import Path
 from typing import cast
 
 from medmlx import dicom_seg, outputs
-from medmlx.payloads import DicomSeries, JsonValue, OutputNamesFrom, SegmentAlgorithmType
+from medmlx.payloads import (
+    DicomSeries,
+    EvaluationLabel,
+    JsonValue,
+    OutputNamesFrom,
+    SegmentAlgorithmType,
+)
+from medmlx.pet import PetUnits
 
 _PROTOCOL = 1
 
@@ -105,6 +112,15 @@ def _run(request: dict[str, JsonValue]) -> object:
         return outputs.measure_mask(
             Path(_string(request, "image_path")), Path(_string(request, "mask_path")),
         )
+    if action == "score_masks":
+        from medmlx.mask_agreement import score_masks
+
+        return {"scores": score_masks(
+            Path(_string(request, "mask_path")), Path(_string(request, "reference_path")),
+            labels=cast(list[EvaluationLabel], request["evaluation_labels"]),
+            names=_labels(request.get("labels")),
+            tolerance_mm=cast(float, request["tolerance_mm"]),
+        )}
     if action == "list_dicom":
         return {"series": outputs.list_dicom_series(_string(request, "directory"), root=root)}
     if action == "check_pairing":
@@ -115,6 +131,7 @@ def _run(request: dict[str, JsonValue]) -> object:
             _string(request, "directory"), _string(request, "output_path"),
             series_uid=_optional_string(request, "series_uid"), root=root,
             expected_series=cast(DicomSeries | None, request.get("expected_series")),
+            pet_units=cast(PetUnits, _string(request, "pet_units")),
         )
     if action == "export_dicom_seg":
         return dicom_seg.export_dicom_seg(

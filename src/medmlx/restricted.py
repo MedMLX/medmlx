@@ -1052,6 +1052,8 @@ class RestrictedRoot:
                     writer.write(source.read(64 * 1024))
                 elif lower.endswith(".nii"):
                     writer.write(source.read(540))
+                    # Keep the length, which readers compare with the header.
+                    writer.truncate(os.fstat(descriptor).st_size)
         finally:
             os.close(parent_fd)
 

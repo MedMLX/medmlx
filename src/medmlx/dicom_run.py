@@ -11,13 +11,14 @@ import stat
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import TracebackType
 from typing import TYPE_CHECKING, Self, cast
 
+from medmlx_core.declarations import InputOption
 from medmlx_core.files import publish, publish_new_files
 from medmlx_core.outputs import Artifact, OutputLabel, artifact, validate_outputs
 from medmlx_core.timing import measure_stage
@@ -32,6 +33,7 @@ from medmlx.payloads import (
     JsonValue,
     OutputNamesFrom,
 )
+from medmlx.pet import PetUnits, require_suv
 
 if TYPE_CHECKING:
     import nibabel
@@ -40,7 +42,7 @@ type SeriesUid = str | dict[str, str] | None
 type SeriesUidInput = str | Mapping[str, str] | None
 type _FileStamp = tuple[str, int, int, int, int, int]
 type _FolderStamp = tuple[tuple[int, int], tuple[_FileStamp, ...]]
-type _ConversionKey = tuple[Path, str | None, _FolderStamp]
+type _ConversionKey = tuple[Path, str | None, _FolderStamp, PetUnits]
 
 IMAGE_INPUT_KEYS = frozenset({
     "image_path",
@@ -48,7 +50,12 @@ IMAGE_INPUT_KEYS = frozenset({
     "input_path",
     "moving_path",
     "fixed_path",
+    "baseline_path",
+    "followup_path",
 })
+# Workflows whose DICOM inputs must suit the segmentation model they run.
+TIME_POINTS = ("baseline_path", "followup_path")
+SEGMENTING_WORKFLOWS = frozenset({"measure", "compare-scans"})
 # Directory entries sampled when deciding whether a folder holds DICOM or raster frames.
 _SNIFF_ENTRIES = 4096
 _RASTER_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"})
@@ -154,9 +161,13 @@ class DicomConversions:
         """Reuse unchanged series, checking the chosen headers again on each cache miss."""
         planned: dict[_DirectorySlot, _ConversionKey] = {}
         for slot, uid in requests:
+            units: PetUnits = "source"
             if slot in rows:
                 uid = rows[slot]["series_uid"]
-            planned[slot] = (slot.folder, uid, _folder_stamp(slot.folder))
+                # Without a declared SUV input the model takes PET in any units.
+                if (rows[slot]["image_input"] or {}).get("units") == "SUV":
+                    units = "suv"
+            planned[slot] = (slot.folder, uid, _folder_stamp(slot.folder), units)
         self._evict_unused(set(planned.values()))
         results: list[tuple[Path, ConvertedSeries]] = []
         for slot, key in planned.items():
@@ -169,7 +180,7 @@ class DicomConversions:
     def _convert_and_store(
         self, key: _ConversionKey, expected: DicomSeries | None,
     ) -> _CachedConversion:
-        folder, series_uid, _ = key
+        folder, series_uid, stamp, units = key
         slot_dir = self._root() / f"in-{self._next_id}"
         self._next_id += 1
         slot_dir.mkdir()
@@ -178,8 +189,9 @@ class DicomConversions:
             nifti_path = slot_dir / f"{_nifti_stem(folder)}.nii.gz"
             info = outputs.convert_dicom(
                 folder, nifti_path, series_uid=series_uid, expected_series=expected,
+                pet_units=units,
             )
-            if _folder_stamp(folder) != key[2]:
+            if _folder_stamp(folder) != stamp:
                 raise ValueError(f"DICOM folder changed during conversion; run it again: {folder}")
             entry = _CachedConversion(
                 directory=slot_dir,
@@ -724,8 +736,8 @@ def _dicom_provider(
     model_id: str, arguments: Mapping[str, JsonValue], preparation: Mapping[str, JsonValue] | None,
 ) -> registry.ModelSpec | None:
     """Resolve the effective segmenter without passing preparation options to the case."""
-    if model_id == "measure":
-        if arguments.get("mask_path") is not None:
+    if model_id in SEGMENTING_WORKFLOWS:
+        if any(arguments.get(key) is not None for key in ("mask_path", "baseline_mask_path")):
             return None
         from medmlx.workflows.measure_presets import measurement_model
 
@@ -734,6 +746,48 @@ def _dicom_provider(
             return None
         model_id = target
     return registry.get_model(model_id) if model_id else None
+
+
+def check_suv_files(
+    spec: registry.ModelSpec, arguments: Mapping[str, object], root: Path, *,
+    header_only: bool = False,
+) -> list[str]:
+    """Reject a supplied PET NIfTI that is not SUV when the model declares SUV input.
+
+    A comparison of two scans gives each of them to the model as its ``image_path``.
+
+    Returns:
+        The names of images that ``header_only`` left unjudged.
+
+    Raises:
+        ValueError: The file is unreadable or its values cannot be SUV.
+    """
+    if not spec.input_requirements:
+        return []
+    options = cast(list[InputOption], json.loads(spec.input_requirements))
+    points = [key for key in TIME_POINTS if arguments.get(key) is not None]
+    images = {
+        point: value for point in points
+        for value in inputs.suv_images(
+            options, {**arguments, "image_path": arguments[point]},
+        ).values()
+    } if points else inputs.suv_images(options, arguments)
+    unjudged: list[str] = []
+    for name, value in images.items():
+        if not isinstance(value, str | Path):
+            continue
+        path = root / Path(os.fspath(value).strip()).expanduser()
+        if not path.name.lower().endswith(_NIFTI_SUFFIXES) or not path.is_file():
+            continue
+        if (image := _load_nifti(path)) is None:
+            continue
+        with outputs.readable_nifti(f"{name} is unreadable"):
+            try:
+                if not require_suv(image, header_only=header_only):
+                    unjudged.append(name)
+            except ValueError as error:
+                raise ValueError(f"{name} requires PET in SUV: {error}") from error
+    return unjudged
 
 
 def checkpoint_requirements(
@@ -751,14 +805,34 @@ def checkpoint_requirements(
     return declarations
 
 
+def require_one_patient(sources: Sequence[tuple[Path, str | None]]) -> None:
+    """Refuse to compare DICOM series whose nonempty PatientIDs differ."""
+    from pydicom.filereader import dcmread
+
+    patient_ids: set[str] = set()
+    for folder, uid in sources:
+        _, files, _, _ = outputs.select_dicom_series(folder, uid)
+        header = dcmread(files[0], specific_tags=["PatientID"], stop_before_pixels=True)
+        patient_ids.add(str(header.get("PatientID") or "").strip())
+    if len(patient_ids - {""}) > 1:
+        raise ValueError(
+            "The baseline and follow-up scans have different DICOM PatientIDs. If they show the "
+            "same patient, convert each one with convert-dicom and compare the NIfTI files"
+        )
+
+
 def _validate_acquisitions(
     model_id: str, arguments: Mapping[str, JsonValue], preparation: Mapping[str, JsonValue] | None,
     selected: list[tuple[_DirectorySlot, str | None]],
 ) -> tuple[dict[_DirectorySlot, DicomSeries], dict[str, JsonValue]]:
     """Check the whole request before conversion and retain the exact headers for decoding."""
-    spec = _dicom_provider(model_id, arguments, preparation)
+    if model_id == "compare-scans":
+        require_one_patient([(slot.folder, uid) for slot, uid in selected])
+    spec = _dicom_provider(model_id, arguments, preparation) if selected else None
     if spec is None or not spec.input_requirements:
         return {}, {}
+    if model_id == "compare-scans":
+        return _validate_time_points(arguments, selected)
     supplied = {**(preparation or {}), **arguments}
     if model_id == "measure":
         for key in ("preparation_arguments", "model_arguments"):
@@ -772,6 +846,29 @@ def _validate_acquisitions(
     if reasons:
         raise ValueError("; ".join(reasons))
     return rows, mode
+
+
+def _validate_time_points(
+    arguments: Mapping[str, JsonValue], selected: list[tuple[_DirectorySlot, str | None]],
+) -> tuple[dict[_DirectorySlot, DicomSeries], dict[str, JsonValue]]:
+    """Check each DICOM time point as the single scan that the segmentation model receives."""
+    rows: dict[_DirectorySlot, DicomSeries] = {}
+    modes: list[dict[str, JsonValue]] = []
+    options = {key: value for key, value in arguments.items() if key not in IMAGE_INPUT_KEYS}
+    for slot, uid in selected:
+        scan = replace(slot, param="image_path", uid_keys=("image_path",))
+        try:
+            found, mode = _validate_acquisitions(
+                "measure", {**options, "image_path": str(slot.folder)}, None, [(scan, uid)],
+            )
+        except ValueError as error:
+            raise ValueError(f"{slot.param}: {error}") from error
+        if scan in found:
+            rows[slot] = found[scan]
+        modes.append(mode)
+    if any(mode != modes[0] for mode in modes):
+        raise ValueError("The scans need different model settings. Compare scans of one type")
+    return rows, modes[0]
 
 
 def validate_case_acquisitions(
@@ -796,13 +893,15 @@ def run_with_dicom(
     """Convert any DICOM directory image inputs, invoke ``runner``, and export DICOM SEG."""
     root = Path.cwd()
     selected = _select_dicom_slots(arguments, root, series_uid)
+    rows, mode = _validate_acquisitions(model_id, arguments, preparation, selected)
+    if (spec := _dicom_provider(model_id, arguments, preparation)) is not None:
+        check_suv_files(spec, {**(preparation or {}), **arguments}, root)
     if not selected:
         return run_provider(model_id, runner, arguments)
 
-    rows, mode = _validate_acquisitions(model_id, arguments, preparation, selected)
     total_image_inputs = sum(1 for _ in _image_inputs(arguments))
     call_arguments = dict(arguments)
-    if mode and model_id == "measure":
+    if mode and model_id in SEGMENTING_WORKFLOWS:
         extra = arguments.get("model_arguments") or {}
         if not isinstance(extra, dict):
             raise ValueError("model_arguments must be a mapping")

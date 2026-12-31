@@ -260,12 +260,14 @@ def test_restricted_root_rejects_paths_outside_it(agent_site: Path, tmp_path: Pa
     root = tmp_path / "root"
     root.mkdir()
     write_nifti(root / "ct.nii.gz", (4, 4, 4))
+    write_nifti(root / "ct.nii", (4, 4, 4))
     outside = write_nifti(tmp_path / "outside.nii.gz", (4, 4, 4))
 
     async def body(client: Client) -> None:
-        inside = await client.call_tool(
-            "check_run", {"model_id": "shape", "arguments": {"image_path": "ct.nii.gz"}})
-        assert tool_json(inside, RunCheck)["run_ready"] is True
+        for name in ("ct.nii.gz", "ct.nii"):
+            inside = await client.call_tool(
+                "check_run", {"model_id": "shape", "arguments": {"image_path": name}})
+            assert tool_json(inside, RunCheck)["run_ready"] is True
         requests: tuple[tuple[str, dict[str, object]], ...] = (
             ("check_run", {"model_id": "shape", "arguments": {"image_path": str(outside)}}),
             ("run_model", {"model_id": "shape", "arguments": {"image_path": "../outside.nii.gz"}}),

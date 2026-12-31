@@ -38,6 +38,8 @@ from medmlx.payloads import (
     CompactModelListItem,
     ConvertedSeries,
     DicomSeries,
+    EvaluationLabel,
+    EvaluationReport,
     ExportedDicomSeg,
     JobPayload,
     JobSummaryListPayload,
@@ -60,6 +62,7 @@ from medmlx.payloads import (
     SessionStepPayload,
     WorkerError,
 )
+from medmlx.pet import PetUnits
 from medmlx.probe import runtime_info as probe_runtime
 from medmlx.restricted import RestrictedRequest, RestrictedSessionWorkspace
 
@@ -81,6 +84,11 @@ class _QCRule(QCRule):
     """Accept only explicit, correctly typed label expectations."""
 
 
+@with_config(extra="forbid", strict=True)
+class _EvaluationLabel(EvaluationLabel):
+    """Accept only complete, correctly typed structures."""
+
+
 _INSTRUCTIONS = """\
 MedMLX runs medical imaging models natively on this Mac with MLX and Metal. It is
 research software: outputs require human review and are not for clinical use.
@@ -94,6 +102,9 @@ candidate series and grid errors. prepare_cohort converts eligible studies into
 a new directory. Use its execution field to select run_model or run_cohort.
 After a segmentation cohort, pass the original cases and completed job_id to
 qc_cohort for measurements, a CSV and overlays of flagged cases.
+For a folder of NIfTI scans, list_cases builds the cases for run_cohort.
+evaluate_cohort scores masks against reference masks (Dice, surface distances).
+To follow a patient over time, run compare-scans on a baseline and follow-up scan.
 summarize_output reports label volumes in mL. Pass job_id for this run's label names,
 or model_id for declared names. preview_output returns a PNG and the same summary.
 Both report names_from. Neither interprets findings.
@@ -526,6 +537,57 @@ def build_server(
         with _tool_errors(missing="unknown_job"):
             return await to_thread.run_sync(review)
 
+    async def list_cases(
+        arguments: dict[str, JsonValue], skip_incomplete: bool = False,
+    ) -> dict[str, list[dict[str, JsonValue]]]:
+        """List one cohort case for each file or folder that fits a {case} pattern.
+
+        Write one run's arguments with {case} in place of the case name, such as
+        {"image_path": "scans/{case}.nii.gz", "output_dir": "results/{case}"}. Pass the
+        returned cases to run_cohort. A case that lacks an input file raises an error
+        unless skip_incomplete is true.
+        """
+        check_paths(arguments)
+
+        def find() -> dict[str, list[dict[str, JsonValue]]]:
+            found = api.list_cases(
+                arguments, root=root, skip_incomplete=skip_incomplete,
+                restrict_paths=restrict_paths,
+            )
+            check_paths({"cases": cast(list[JsonValue], found)})
+            return {"cases": found}
+
+        with _tool_errors():
+            return await to_thread.run_sync(find)
+
+    async def evaluate_cohort(
+        ctx: Context[Jobs, object], cases: list[dict[str, JsonValue]], output_dir: str,
+        reference: str | None = None, job_id: str | None = None, role: str = "mask",
+        labels: list[_EvaluationLabel] | None = None, tolerance_mm: float = 2.0,
+    ) -> EvaluationReport:
+        """Score 3D NIfTI masks against reference masks and save CSV and JSON in a new folder.
+
+        Supply mask_path and reference_path per case, or the original cases, the completed
+        cohort job_id and reference, a pattern such as "labels/{case}.nii.gz". Use labels
+        when the masks number structures differently. Reports Dice, precision, sensitivity,
+        surface distances in mm, surface Dice at tolerance_mm and volume differences.
+        """
+        check_paths({"cases": cast(list[JsonValue], cases), "output_dir": output_dir,
+                     "reference_path": reference})
+        jobs = _jobs(ctx)
+
+        def evaluate() -> EvaluationReport:
+            job = jobs.get(job_id).to_payload() if job_id is not None else None
+            with jobs.restricted_access() if restrict_paths else nullcontext(None) as restricted:
+                return api.evaluate_cohort(
+                    cases, output_dir, reference=reference, job=job, role=role,
+                    labels=labels or [], tolerance_mm=tolerance_mm, root=root,
+                    restricted=restricted, supervised=True,
+                )
+
+        with _tool_errors(missing="unknown_job"):
+            return await to_thread.run_sync(evaluate)
+
     def run_cohort(
         ctx: Context[Jobs, object],
         model_id: str,
@@ -685,11 +747,13 @@ def build_server(
 
     async def convert_dicom(
         ctx: Context[Jobs, object], directory: str, output_path: str,
-        series_uid: str | None = None,
+        series_uid: str | None = None, pet_units: PetUnits = "suv",
     ) -> ConvertedSeries:
         """Write one DICOM series as NIfTI (.nii.gz) for model input; never replaces a file.
 
-        series_uid may be omitted when the folder holds one series.
+        series_uid may be omitted when the folder holds one series. PET in Bq/mL is written
+        as body-weight SUV, or refused when a header it needs is missing. pet_units="source"
+        keeps the stored values.
         """
         arguments: dict[str, JsonValue] = {"input_dir": directory, "output_path": output_path}
         check_paths(arguments)
@@ -700,6 +764,7 @@ def build_server(
                 converted = output_runner.convert_dicom(
                     cast(str, paths["input_dir"]), cast(str, paths["output_path"]),
                     series_uid=series_uid, root=root if request is None else None,
+                    pet_units=pet_units,
                 )
                 if request is not None:
                     request.publish()
@@ -981,6 +1046,8 @@ def build_server(
         (discover_cohort, _READ_ONLY),
         (prepare_cohort, _WRITES),
         (qc_cohort, _WRITES),
+        (list_cases, _READ_ONLY),
+        (evaluate_cohort, _WRITES),
         (setup_model, _PREPARES),
         (run_model, _RUNS),
         (run_cohort, _RUNS),

@@ -22,6 +22,9 @@ MODEL_SPECIES: dict[str, str] = {
 CROSS_MODAL_REGISTRATION_MODELS: frozenset[str] = frozenset({"multigradicon"})
 SINGLE_MODAL_REGISTRATION_MODELS: frozenset[str] = frozenset({"unigradicon"})
 
+#: Workflows that compare two scans of a patient using any segmentation model.
+COMPARISON_MODELS: frozenset[str] = frozenset({"compare-scans"})
+
 
 def default_species(model_id: str, declared: str | None = None) -> str:
     """Return normalized declared species, curated species override, or ``human``."""
@@ -38,6 +41,7 @@ def default_superseded_by(model_id: str, declared: str | None = None) -> str | N
 
 
 __all__ = [
+    "COMPARISON_MODELS",
     "CROSS_MODAL_REGISTRATION_MODELS",
     "DEFAULT_SPECIES",
     "MODEL_SPECIES",

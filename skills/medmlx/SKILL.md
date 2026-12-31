@@ -42,7 +42,12 @@ For chest CT, `lung-nodule` returns candidate boxes and scores while
 
 - For a plain-language goal, use `recommend_models` or `medmlx recommend`
   when available. Verify the anatomy, parameters and output labels with
-  `describe_model` or `medmlx describe` before choosing a match.
+  `describe_model` or `medmlx describe` before choosing a match. An empty
+  result means no installed model covers every anatomy and finding in the goal.
+  Report `uncovered_terms` and treat `partial_matches` as incomplete.
+- For change over time in one patient, use `compare-scans` with `baseline_path`
+  and `followup_path`. Add `lesions` and `modality` to follow separate lesions.
+  Check `aligned_baseline.nii.gz` before accepting the lesion pairs.
 - Match every scan in one declared `input_requirements` option, including
   sequences, phases, units and any shared grid. Filters such as `available_inputs`
   or `dicom_dir` skip models without declared requirements. Check `unmatched_inputs`,
@@ -114,6 +119,9 @@ cases below as `cases.json`.
 ]
 ```
 
+For a folder of scans, `list_cases` or `medmlx cases` builds this list from a
+pattern such as `image_path=scans/{case}.nii.gz output_dir=results/{case}`.
+
 Check each case with its runner arguments, omitting the cohort's `case_id`.
 Start with a fresh checkpoint directory. Pass the array as `cases` to
 `run_cohort` with `model_id`, `checkpoint_dir` and `csv_path`, or use the CLI.
@@ -135,6 +143,9 @@ medmlx cohort synthseg --cases cases.json --checkpoint-dir state \
   from `volumes.csv`. When masks share the original input grid, QC can also use
   the original cases with the completed job ID (CLI `--job job.json`).
   Inspect flagged overlays locally.
+- To score masks against reference labels, use `evaluate_cohort` or
+  `medmlx evaluate`. Report `missed` and `false_positive` counts with the
+  distances, which leave those cases out. Map differing label values with `labels`.
 - Join measurements from each case's output files to the case list by ID.
   Keep one row per requested case and region. The two MRIs yield four rows,
   one per side per scan. Leave failed or missing measurements blank and give

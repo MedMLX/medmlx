@@ -265,7 +265,11 @@ def _convert(
         for key, source in selection.sources.items():
             uid = source.row["series_uid"]
             file = Path(work) / f"image-{len(files) + 1}.nii.gz"
-            convert(folders[source.folder], file, series_uid=uid, expected_series=source.row)
+            image = source.row["image_input"] or {}
+            convert(
+                folders[source.folder], file, series_uid=uid, expected_series=source.row,
+                pet_units="suv" if image.get("units") == "SUV" else "source",
+            )
             files[key] = file
         if selection.option.get("same_grid"):
             check_paths(files)

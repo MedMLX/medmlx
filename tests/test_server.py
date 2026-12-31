@@ -42,6 +42,7 @@ _TOOLS = {
     "cancel_job", "check_run", "close_session", "describe_model", "get_job", "list_jobs",
     "list_models", "list_checkpoints", "list_packages", "model_readiness", "open_session",
     "recommend_models", "setup_model", "session_step", "run_model", "run_cohort", "runtime_info",
+    "list_cases", "evaluate_cohort",
     "list_dicom_series", "convert_dicom", "export_dicom_seg", "summarize_output",
     "preview_output", "memory_status",
     "discover_cohort", "prepare_cohort", "qc_cohort",
@@ -680,6 +681,74 @@ CRASHING.update(task="feature-extraction", run="fakemlx:run", summary="Radiomics
         rows = api.recommend_models(goal, limit=25)["recommendations"]
         ids = [row["id"] for row in rows]
         assert ids.index(first) < ids.index(second)
+
+
+def test_recommendations_cover_every_named_anatomy_and_finding(
+    model_site: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from medmlx import cli, registry
+
+    def model(**fields: object) -> str:
+        return repr({"task": "segmentation", "run": "fakemlx:run", "requires_weights": False}
+                    | fields)
+
+    models = {
+        "vessels": {"label": "Hepatic vessels", "labels": {"1": "hepatic vessel"},
+                    "summary": "Hepatic vessels on portal venous CT."},
+        "pancreas": {"label": "Pancreas", "labels": {"1": "pancreas"},
+                     "summary": "Pancreas segmentation on CT."},
+        "spine": {"label": "Spine", "labels": {"1": "vertebrae L1"}, "summary": "Spine CT."},
+        "ribs": {"label": "Rib fractures", "labels": {"1": "rib fracture"},
+                 "summary": "Rib fracture segmentation on chest CT."},
+        "cxr": {"label": "Radiograph anatomy", "summary": "Lungs on a chest radiograph."},
+        "kidney-old": {"label": "Kidney", "labels": {"1": "kidney"}, "summary": "Kidney CT.",
+                       "superseded_by": "kidney-z"},
+        "kidney-z": {"label": "Kidney", "labels": {"1": "kidney"}, "summary": "Renal CT."},
+        "volumetry": {"label": "Organ volumetry", "task": "workflow",
+                      "summary": "Measure the kidney or spleen from a CT."},
+        "abdomen-report": {"label": "Abdominal report", "task": "report-generation",
+                           "summary": "Draft findings for abdominal CT."},
+        "report": {"label": "CT report", "task": "report-generation", "summary": "CT reporting."},
+    }
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        for index, (model_id, fields) in enumerate(models.items()):
+            stream.write(f"GOAL_{index} = {model(id=model_id, **fields)}\n")
+    add_distribution(model_site, "goals-mlx", "[medmlx.models]\n" + "".join(
+        f"{model_id} = fakemlx:GOAL_{index}\n" for index, model_id in enumerate(models)
+    ))
+    registry.clear_cache()
+    discovered = registry.discover().models
+    only = registry.Discovery(
+        {name: discovered[name] for name in (*models, "compare-scans")}, [],
+    )
+    monkeypatch.setattr(registry, "discover", lambda: only)
+
+    def ranked(goal: str) -> list[str]:
+        return [row["id"] for row in api.recommend_models(goal, limit=25)["recommendations"]]
+
+    # A shared phase or region does not make up for the wrong organ.
+    assert ranked("pancreas segmentation portal venous CT") == ["pancreas"]
+    assert ranked("fractures of the ribs on CT") == ["ribs"]
+    # A volume request starts with the tool that reports one. A replaced model comes last.
+    assert ranked("total kidney volume on CT") == ["volumetry", "kidney-z", "kidney-old"]
+    # A question about change starts with the comparison, if some model finds the anatomy.
+    assert ranked("has the kidney grown between two CT scans")[0] == "compare-scans"
+    assert "compare-scans" not in ranked("aortic aneurysm growth since last CT")
+    assert ranked("write a report for a chest CT") == ["report"]
+    assert set(ranked("write a report for an abdominal CT")) == {"report", "abdomen-report"}
+
+    # Each model covers half of this request, so neither is recommended.
+    fracture = api.recommend_models("vertebral fracture on CT")
+    assert fracture["recommendations"] == [] and fracture["total_matches"] == 0
+    assert fracture.get("uncovered_terms") == []
+    assert {row["id"]: row["missing_terms"] for row in fracture.get("partial_matches", [])} == {
+        "ribs": ["vertebral"], "spine": ["fracture"],
+    }
+    cli.main(["recommend", "pneumothorax on chest x-ray", "--format", "table"])
+    assert "Not covered by any candidate: pneumothorax" in capsys.readouterr().out
+    # An unknown word is reported and does not hide a model that fits.
+    unknown = api.recommend_models("segment the pancreas quickly on CT")["recommendations"]
+    assert [(row["id"], row["unmatched_terms"]) for row in unknown] == [("pancreas", ["quickly"])]
 
 
 def test_registration_recommendations_require_distinct_scans(model_site: Path) -> None:

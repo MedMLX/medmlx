@@ -1,0 +1,413 @@
+"""Follow structures and separate lesions between two scans with different grids."""
+
+from __future__ import annotations
+
+import csv
+import json
+import re
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TypedDict, cast
+
+import nibabel as nib
+import numpy as np
+import pytest
+from medmlx_core.outputs import artifact
+from numpy.typing import NDArray
+from pydicom.filereader import dcmread
+
+import medmlx
+from medmlx import dicom_run
+from medmlx.payloads import JsonValue
+from medmlx.workflows import compare_scans
+from medmlx.workflows.measure_geometry import LoadedVolumes
+from tests.dicom import write_series
+
+_LABELS = {"1": "liver", "2": "tumor"}
+
+
+class _Inputs(TypedDict):
+    baseline_path: str
+    baseline_mask_path: str
+    followup_path: str
+    followup_mask_path: str
+
+
+def _save(path: Path, data: NDArray[np.generic], spacing: tuple[float, float, float],
+          *, flip: bool = False) -> str:
+    affine = np.diag([*spacing, 1.0])
+    if flip:
+        # Store the first axis right to left, with the same physical positions.
+        data = data[::-1].copy()
+        affine[0, 0], affine[0, 3] = -spacing[0], (data.shape[0] - 1) * spacing[0]
+    image = nib.Nifti1Image(data, affine)
+    image.header.set_xyzt_units("mm")
+    nib.save(image, path)
+    return str(path)
+
+
+def _shifted(shift_mm: tuple[float, float, float]) -> Callable[..., dict[str, object]]:
+    """Register by a known translation: baseline position = follow-up position + shift."""
+    def register(
+        *, moving_path: str, fixed_path: str, moving_segmentation_path: str, output_dir: str,
+        moving_modality: str, fixed_modality: str,
+    ) -> dict[str, object]:
+        assert moving_modality == fixed_modality == "ct"
+        moving, labels, fixed = (
+            cast(nib.Nifti1Image, nib.load(path))
+            for path in (moving_path, moving_segmentation_path, fixed_path)
+        )
+        assert moving.affine is not None and fixed.affine is not None and labels.affine is not None
+        np.testing.assert_allclose(labels.affine, moving.affine)
+        assert labels.shape == moving.shape
+        grid = np.moveaxis(np.indices(fixed.shape), 0, -1)
+        points = grid @ fixed.affine[:3, :3].T + fixed.affine[:3, 3] + np.array(shift_mm)
+        inverse = np.linalg.inv(moving.affine)
+        index = np.rint(points @ inverse[:3, :3].T + inverse[:3, 3]).astype(int)
+        inside = np.all((index >= 0) & (index < np.array(moving.shape)), axis=-1)
+        i, j, k = np.where(inside[..., None], index, 0).transpose(3, 0, 1, 2)
+        folder = Path(output_dir)
+        folder.mkdir()
+        outputs: dict[str, str] = {}
+        for role, source in (("warped_moving", moving), ("warped_segmentation", labels)):
+            data = np.where(inside, np.asarray(source.dataobj)[i, j, k], 0)
+            outputs[role] = str(folder / f"{role}.nii.gz")
+            nib.save(nib.Nifti1Image(data, fixed.affine), outputs[role])
+        field = np.broadcast_to(
+            np.array(shift_mm, dtype=np.float32) * np.array([-1, -1, 1], dtype=np.float32),
+            (*fixed.shape, 1, 3),
+        )
+        outputs["displacement_field"] = str(folder / "displacement_field.nii.gz")
+        nib.save(nib.Nifti1Image(field.copy(), fixed.affine), outputs["displacement_field"])
+        kinds = {"warped_moving": "registered_image", "warped_segmentation": "label_map",
+                 "displacement_field": "transform"}
+        return {
+            "outputs": outputs,
+            "artifacts": {
+                role: artifact(
+                    kind=kind, coordinate_space="image_physical", grid_of="fixed_path",
+                    labels=[] if kind == "label_map" else None,
+                )
+                for role, kind in kinds.items()
+            },
+            "details": {"mean_displacement_mm": 1.0, "max_displacement_mm": 2.0},
+        }
+    return register
+
+
+def _scans(folder: Path) -> _Inputs:
+    """Write a 1 mm baseline and a 2 mm follow-up of one patient, moved 4 mm along x.
+
+    Positions below are baseline millimeters. The follow-up starts at z = 40 mm and ends at
+    z = 120 mm, while the baseline covers 0 to 100 mm.
+    """
+    rng = np.random.default_rng(3)
+    before = np.zeros((80, 60, 100), dtype=np.uint8)
+    before[4:70, 4:50, 45:95] = 1
+    before[10:20, 10:20, 50:60] = 2     # shrinks from 1 mL to 0.216 mL
+    before[40:50, 10:20, 50:60] = 2     # disappears
+    before[10:20, 30:40, 50:60] = 2     # merges with the next one
+    before[26:36, 30:40, 50:60] = 2
+    before[60:64, 40:44, 10:14] = 2     # lies below the follow-up scan
+    after = np.zeros((40, 30, 40), dtype=np.uint8)
+
+    def box(x: tuple[int, int], y: tuple[int, int], z: tuple[int, int]) -> tuple[slice, ...]:
+        """Convert baseline millimeters to follow-up voxels."""
+        return tuple(
+            slice((start - offset) // 2, (stop - offset) // 2)
+            for (start, stop), offset in zip((x, y, z), (4, 0, 40), strict=True)
+        )
+
+    after[box((4, 70), (4, 50), (46, 96))] = 1
+    after[box((12, 18), (12, 18), (52, 58))] = 2
+    after[box((10, 36), (30, 40), (50, 60))] = 2
+    after[box((56, 62), (14, 20), (80, 86))] = 2    # appears
+    after[box((56, 62), (14, 20), (108, 114))] = 2  # lies above the baseline scan
+    images = [
+        (100.0 * mask + rng.normal(50, 5, mask.shape)).astype(np.float32)
+        for mask in (before, after)
+    ]
+    return {
+        "baseline_path": _save(folder / "a.nii.gz", images[0], (1, 1, 1), flip=True),
+        "baseline_mask_path": _save(folder / "a-mask.nii.gz", before, (1, 1, 1), flip=True),
+        "followup_path": _save(folder / "b.nii.gz", images[1], (2, 2, 2)),
+        "followup_mask_path": _save(folder / "b-mask.nii.gz", after, (2, 2, 2)),
+    }
+
+
+def test_lesions_are_followed_on_their_original_grids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("unigradicon_mlx.tasks.unigradicon.run", _shifted((4, 0, 40)))
+    result = compare_scans.run(
+        **_scans(tmp_path), labels=_LABELS, lesions="tumor", modality="ct", case_id="=P1",
+        output_dir=tmp_path / "out",
+    )
+    outputs = cast(dict[str, str], result["outputs"])
+    report = json.loads(Path(outputs["comparison"]).read_text())
+    liver, tumor = report["structures"]
+    # The follow-up scan starts at the liver's right border.
+    assert liver["structure"] == "liver" and liver["at_scan_edge"] == ["followup"]
+    assert tumor["at_scan_edge"] == []
+    assert tumor["baseline"]["volume_ml"] == 4.064 and tumor["followup"]["volume_ml"] == 3.248
+    assert tumor["change_ml"] == -0.816 and tumor["change_percent"] == -20.1
+
+    rows = {row["status"]: row for row in report["lesions"]}
+    assert len(report["lesions"]) == len(rows) == 6
+    assert rows["matched"]["baseline_ml"] == 1 and rows["matched"]["followup_ml"] == 0.216
+    assert rows["matched"]["change_percent"] == -78.4
+    assert rows["matched"]["matched_by"] == "overlap"
+    assert rows["merged"]["baseline_ml"] == 2 and rows["merged"]["followup_ml"] == 2.6
+    assert len(rows["merged"]["baseline_components"]) == 2
+    assert rows["resolved"]["followup_ml"] == 0 and rows["resolved"]["change_ml"] == -1
+    assert rows["new"]["baseline_ml"] == 0 and rows["new"]["change_percent"] is None
+    # Outside the other scan's field of view, a lesion is neither resolved nor new.
+    assert rows["outside_followup_scan"]["followup_ml"] is None
+    assert rows["outside_followup_scan"]["change_ml"] is None
+    assert rows["outside_baseline_scan"]["baseline_ml"] is None
+
+    with Path(outputs["lesions_table"]).open(newline="") as stream:
+        table = list(csv.DictReader(stream))
+    assert [row["status"] for row in table] == [row["status"] for row in report["lesions"]]
+    assert table[0]["case_id"] == "'=P1"
+    assert Path(outputs["aligned_baseline"]).is_file()
+    assert "tumor, matched: 1.0 -> 0.216 mL (-0.784 mL, -78.4%)" in (
+        Path(outputs["report"]).read_text()
+    )
+    assert not list(tmp_path.glob(".compare-scans-*"))
+
+
+def test_nearby_lesions_pair_only_within_the_distance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("unigradicon_mlx.tasks.unigradicon.run", _shifted((0, 0, 0)))
+    before, after = np.zeros((2, 40, 40, 40), dtype=np.uint8)
+    before[5:10, 5:10, 5:10] = after[14:19, 5:10, 5:10] = 2
+    # One baseline voxel is lost on the coarser grid of the follow-up.
+    before[31, 31, 31] = 2
+    coarse = np.zeros((20, 20, 20), dtype=np.uint8)
+    coarse[7:9, 3:5, 3:5] = 2
+    for name, mask, spacing in (("same", after, 1.0), ("coarse", coarse, 2.0)):
+        grid = (spacing, spacing, spacing)
+        noise = np.random.default_rng(1).normal(0, 50, mask.shape).astype(np.float32)
+        first = np.random.default_rng(1).normal(0, 50, before.shape).astype(np.float32)
+        paths: _Inputs = {
+            "baseline_path": _save(tmp_path / "a.nii.gz", first, (1, 1, 1)),
+            "baseline_mask_path": _save(tmp_path / "am.nii.gz", before, (1, 1, 1)),
+            "followup_path": _save(tmp_path / "b.nii.gz", noise, grid),
+            "followup_mask_path": _save(tmp_path / "bm.nii.gz", mask, grid),
+        }
+        for limit, expected in ((10.0, ["matched", "resolved"]), (
+            2.0, ["resolved", "resolved", "new"],
+        )):
+            out = tmp_path / f"{name}-{limit}"
+            compare_scans.run(
+                **paths, labels=_LABELS, lesions=["tumor"], modality="ct",
+                max_distance_mm=limit, output_dir=out, preview=False,
+            )
+            rows = json.loads((out / "comparison.json").read_text())["lesions"]
+            assert sorted(row["status"] for row in rows) == sorted(expected)
+            if limit == 10:
+                assert rows[0]["matched_by"] == "distance"
+                assert 4 <= rows[0]["distance_mm"] <= 6
+
+
+def _lesions(
+    folder: Path, before: NDArray[np.uint8], after: NDArray[np.uint8], step: float = 1,
+    limit: float = 10,
+) -> list[dict[str, JsonValue]]:
+    """Follow two label values that share the name ``mass`` between unmoved scans."""
+    folder.mkdir()
+    texture = np.random.default_rng(1)
+    paths: _Inputs = {
+        "baseline_path": _save(
+            folder / "a.nii", texture.normal(0, 50, before.shape).astype(np.float32), (1, 1, 1),
+        ),
+        "baseline_mask_path": _save(folder / "am.nii", before, (1, 1, 1)),
+        "followup_path": _save(
+            folder / "b.nii", texture.normal(0, 50, after.shape).astype(np.float32),
+            (step, step, step),
+        ),
+        "followup_mask_path": _save(folder / "bm.nii", after, (step, step, step)),
+    }
+    compare_scans.run(
+        **paths, labels={"1": "mass", "2": "mass", "3": "cyst"}, lesions=["mass", "cyst"],
+        modality="ct", output_dir=folder / "out", preview=False,
+        max_distance_mm=limit,
+    )
+    rows = json.loads((folder / "out/comparison.json").read_text())["lesions"]
+    return cast(list[dict[str, JsonValue]], rows)
+
+
+def _voxels(size: int, *points: tuple[int, int]) -> NDArray[np.uint8]:
+    """Draw single voxels as (x, label) in the middle of a scan that is ``size`` wide."""
+    data = np.zeros((size, 12, 12), dtype=np.uint8)
+    for x, label in points:
+        data[x, 6, 6] = label
+    return data
+
+
+def test_lesion_positions_do_not_depend_on_the_other_grid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("unigradicon_mlx.tasks.unigradicon.run", _shifted((0, 0, 0)))
+
+    # One voxel past the last follow-up slice is not covered, so it did not resolve.
+    row, = _lesions(tmp_path / "edge", _voxels(24, (12, 1)), _voxels(12))
+    assert row["status"] == "outside_followup_scan" and row["change_ml"] is None
+    row, = _lesions(tmp_path / "new", _voxels(12), _voxels(24, (12, 1)))
+    assert row["status"] == "outside_baseline_scan" and row["change_ml"] is None
+
+    # The limit itself still pairs two lesions.
+    row, = _lesions(tmp_path / "limit", _voxels(24, (2, 1)), _voxels(24, (12, 1)))
+    assert row["status"] == "matched" and row["distance_mm"] == 10
+
+    # A 1 mm lesion at x = 5 mm vanishes on a 2 mm grid. It keeps its own position.
+    before = _voxels(24, (5, 1))
+    after = np.zeros((12, 6, 6), dtype=np.uint8)
+    after[3, 3, 3] = 1
+    row, = _lesions(tmp_path / "coarse", before, after, 2, limit=1.5)
+    assert row["status"] == "matched" and row["distance_mm"] == 1
+    rows = _lesions(tmp_path / "far", before, after, 2, limit=0.5)
+    assert [item["status"] for item in rows] == ["new", "resolved"]
+
+    # Both values named "mass" are followed, each against its own value.
+    rows = _lesions(
+        tmp_path / "names", _voxels(24, (2, 1), (20, 2)), _voxels(24, (2, 1), (20, 2)),
+    )
+    assert [(item["label"], item["status"]) for item in rows] == [(1, "matched"), (2, "matched")]
+    assert _lesions(tmp_path / "none", _voxels(24), _voxels(24)) == []
+
+
+def test_positions_follow_a_curved_displacement_both_ways(tmp_path: Path) -> None:
+    grid = np.stack(np.meshgrid(*[np.arange(60) * 2.0] * 3, indexing="ij"), axis=-1)
+    shift = np.stack([
+        30 + 6 * np.sin(grid[..., 1] / 25), 4 * np.cos(grid[..., 2] / 30), grid[..., 0] * 0.08,
+    ], axis=-1)
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    path = tmp_path / "field.nii"
+    stored = (shift * [-1, -1, 1]).astype(np.float32)[:, :, :, None]
+    nib.save(nib.Nifti1Image(stored, affine), path)
+    followup = cast("LoadedVolumes", SimpleNamespace(
+        affine_mm=affine, geometry={"spacing_mm": [2.0, 2.0, 2.0]},
+    ))
+    mapping = compare_scans.ScanMapping(path, followup)
+    inner = (slice(5, 55, 7),) * 3
+    points, expected = grid[inner].reshape(-1, 3), (grid + shift)[inner].reshape(-1, 3)
+    np.testing.assert_allclose(mapping.to_baseline(points), expected, atol=0.05)
+    np.testing.assert_allclose(mapping.to_followup(expected), points, atol=0.1)
+
+
+def test_volumes_need_no_alignment_or_scans(tmp_path: Path) -> None:
+    scans = _scans(tmp_path)
+    labels: dict[str, JsonValue] = {**_LABELS}
+    result = medmlx.run(
+        "compare-scans", labels=labels, output_dir=str(tmp_path / "out"),
+        baseline_mask_path=scans["baseline_mask_path"],
+        followup_mask_path=scans["followup_mask_path"],
+    )
+    assert "lesions_table" not in result.outputs and "aligned_baseline" not in result.outputs
+    with Path(result.outputs["structures_table"]).open(newline="") as stream:
+        liver, tumor = csv.DictReader(stream)
+    assert liver["structure"] == "liver" and float(tumor["change_ml"]) == -0.816
+    assert isinstance(result.details, dict) and result.details["alignment"] is None
+
+
+def test_dicom_time_points_suit_the_segmentation_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def series(name: str, modality: str) -> str:
+        write_series(
+            tmp_path / name, 1, modality, "Portal venous" if modality == "CT" else "Axial T1",
+            study=len(name), FrameOfReferenceUID=f"1.2.3.{len(name)}", SliceThickness=1,
+            PixelSpacing=[1, 1], Rows=12, Columns=12, RescaleType="HU",
+            PixelData=np.full((12, 12), 120, dtype="<u2").tobytes(),
+        )
+        return str(tmp_path / name)
+
+    loads: list[object] = []
+
+    def predict(*, image_path: str, output_dir: str) -> dict[str, object]:
+        scan = cast(nib.Nifti1Image, nib.load(image_path))
+        mask = np.zeros(scan.shape, dtype=np.uint8)
+        mask[2:7 if "first" in image_path else 9, 2:7] = 1
+        path = Path(output_dir) / "mask.nii.gz"
+        path.parent.mkdir()
+        nib.save(nib.Nifti1Image(mask, scan.affine), path)
+        return {
+            "outputs": {"mask": str(path)},
+            "artifacts": {"mask": artifact(
+                kind="label_map", coordinate_space="image_physical", grid_of="image_path",
+                labels=[{"value": 1, "name": "kidney"}, {"value": 2, "name": "kidney tumor"},
+                        {"value": 3, "name": "kidney cyst"}],
+            )},
+            "details": {"training_labels": {}},
+        }
+
+    def load_model(**options: object) -> SimpleNamespace:
+        loads.append(options)
+        return SimpleNamespace(run=predict, close=lambda: None)
+
+    monkeypatch.setattr("nnunet_mlx.named_models.kits2023.load_model", load_model)
+    first, second, other = series("first", "CT"), series("second", "CT"), series("mri", "MR")
+    arguments: dict[str, JsonValue] = {
+        "baseline_path": first, "followup_path": other, "model_id": "nnunet-kits2023",
+        "preview": False, "output_dir": str(tmp_path / "out"),
+    }
+    reason = r"followup_path: .*requires modality CT \(found MRI\)"
+    check = medmlx.check_run("compare-scans", root=None, **arguments)
+    assert re.search(reason, check["reason"] or "")
+    with pytest.raises(ValueError, match=reason):
+        dicom_run.run_with_dicom(compare_scans.run, arguments, model_id="compare-scans")
+    arguments["followup_path"] = second
+    for name, patient in (("first", "A"), ("second", "B")):
+        for path in (tmp_path / name).iterdir():
+            header = dcmread(path)
+            header.PatientID = patient
+            header.save_as(path)
+    check = medmlx.check_run("compare-scans", root=None, **arguments)
+    assert check["run_ready"] is False and "different DICOM PatientIDs" in (check["reason"] or "")
+    with pytest.raises(ValueError, match="different DICOM PatientIDs"):
+        dicom_run.run_with_dicom(compare_scans.run, arguments, model_id="compare-scans")
+    for path in (tmp_path / "second").iterdir():
+        header = dcmread(path)
+        header.PatientID = "A"
+        header.save_as(path)
+    check = medmlx.check_run("compare-scans", root=None, **arguments)
+    assert {item["parameter"] for item in check["image_checks"]} == {
+        "baseline_path", "followup_path",
+    }
+    result = cast(dict[str, dict[str, str]], dicom_run.run_with_dicom(
+        compare_scans.run, arguments, model_id="compare-scans",
+    ))
+    assert len(loads) == 1
+    kidney, = json.loads(Path(result["outputs"]["comparison"]).read_text())["structures"]
+    assert kidney["change_ml"] == 0.02 and kidney["change_percent"] == 40
+    for time, study in (("baseline", "1.2.5"), ("followup", "1.2.6")):
+        exported = dcmread(result["outputs"][f"{time}_mask_dicom_seg"])
+        assert exported.StudyInstanceUID == study
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"followup_mask_path": None}, "both baseline_mask_path and followup_mask_path"),
+    ({"followup_path": None}, "both baseline_path and followup_path"),
+    ({"baseline_path": None, "followup_path": None}, "Supply baseline_path, followup_path"),
+    ({"modality": None}, "modality"),
+    ({"lesions": None}, "apply only with lesions"),
+    ({"lesions": "cyst"}, "No label is named 'cyst'. The masks have: liver, tumor"),
+    ({"max_distance_mm": float("nan")}, "max_distance_mm"),
+])
+def test_incomplete_comparisons_fail_before_alignment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, object], reason: str,
+) -> None:
+    def unexpected(**_: object) -> None:
+        raise AssertionError("aligned")
+
+    monkeypatch.setattr("unigradicon_mlx.tasks.unigradicon.run", unexpected)
+    arguments = {**_scans(tmp_path), "labels": _LABELS, "lesions": "tumor", "modality": "ct",
+                 "output_dir": str(tmp_path / "out"), "preview": False, **change}
+    run = cast(Callable[..., object], compare_scans.run)
+    with pytest.raises(ValueError, match=reason):
+        run(**arguments)
+    assert not (tmp_path / "out").exists()

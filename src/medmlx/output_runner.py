@@ -10,7 +10,7 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -30,13 +30,16 @@ from medmlx._process import worker_command
 from medmlx.payloads import (
     ConvertedSeries,
     DicomSeries,
+    EvaluationLabel,
     ExportedDicomSeg,
     JsonValue,
+    LabelScore,
     OutputNamesFrom,
     OutputSummary,
     QCMetrics,
     SegmentAlgorithmType,
 )
+from medmlx.pet import PetUnits
 
 _PROTOCOL = 1
 _LOG_TAIL_BYTES = 4000
@@ -252,6 +255,20 @@ def measure_mask(image_path: Path, mask_path: Path) -> QCMetrics:
     return cast(QCMetrics, _object(result, "mask measurements"))
 
 
+def score_masks(
+    mask_path: Path, reference_path: Path, *, labels: Sequence[EvaluationLabel],
+    names: Mapping[int, str], tolerance_mm: float,
+) -> list[LabelScore]:
+    """Isolate one mask and its reference in the same bounded parser used for previews."""
+    result = _object(_invoke({
+        "action": "score_masks", "mask_path": str(mask_path),
+        "reference_path": str(reference_path), "tolerance_mm": tolerance_mm,
+        "evaluation_labels": cast(JsonValue, list(labels)),
+        "labels": [[value, name] for value, name in names.items()],
+    }), "mask scores")
+    return cast(list[LabelScore], result["scores"])
+
+
 def list_dicom_series(
     directory: str | Path, *, root: str | Path | None = None,
 ) -> list[DicomSeries]:
@@ -274,6 +291,7 @@ def check_dicom_pairing(sources: list[tuple[str, str]]) -> None:
 def convert_dicom(
     directory: str | Path, output_path: str | Path, *, series_uid: str | None,
     root: str | Path | None = None, expected_series: DicomSeries | None = None,
+    pet_units: PetUnits = "suv",
 ) -> ConvertedSeries:
     """Convert bounded DICOM data in a supervised staging directory, then publish once."""
     folder = outputs.resolve_path(directory, root)
@@ -291,7 +309,7 @@ def convert_dicom(
         result = _object(_invoke({
             "action": "convert_dicom", "directory": str(folder), "output_path": str(staged),
             "series_uid": series_uid, "root": None,
-            "expected_series": cast(JsonValue, expected_series),
+            "expected_series": cast(JsonValue, expected_series), "pet_units": pet_units,
         }), "DICOM conversion")
         if not staged.is_file():
             raise RuntimeError("Medical output worker did not create the converted NIfTI")

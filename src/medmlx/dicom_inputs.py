@@ -12,6 +12,7 @@ from medmlx_core.declarations import ImageInput
 
 from medmlx.grids import SliceStack
 from medmlx.payloads import DicomHeader, DicomSeries, ImageGrid
+from medmlx.pet import stored_units, suv_scale
 
 if TYPE_CHECKING:
     from pydicom.dataset import Dataset
@@ -20,7 +21,7 @@ _TAGS = [
     "StudyInstanceUID", "SeriesInstanceUID", "PatientID", "Modality", "SOPClassUID", "ImageType",
     "SeriesDescription", "NumberOfFrames", "AcquisitionContrast", "ContrastBolusAgent",
     "ContrastBolusAgentPhase", "ContrastBolusUsageSequence", "RescaleType",
-    "MultienergyCTAcquisition", "Units", "RadiopharmaceuticalInformationSequence",
+    "MultienergyCTAcquisition", "Units", "SUVType", "RadiopharmaceuticalInformationSequence",
     "Rows", "Columns", "PixelSpacing", "ImagePositionPatient", "ImageOrientationPatient",
     "FrameOfReferenceUID",
 ]
@@ -130,10 +131,8 @@ def _mr(header: Dataset, text: str, types: tuple[str, ...], image: ImageInput) -
 
 
 def _pet(header: Dataset, image: ImageInput) -> None:
-    # GML represents SUV. Activity concentration (BQML) still needs conversion.
-    units = _text(header, "Units")
-    if units in {"GML", "BQML", "CNTS"}:
-        image["units"] = "SUV" if units == "GML" else units
+    if (units := stored_units(header)) in {"SUV", "BQML", "CNTS"}:
+        image["units"] = units
     agents = _items(header, "RadiopharmaceuticalInformationSequence")
     if not agents:
         return
@@ -286,6 +285,14 @@ def inspect_series(
     if first["modality"] == "MRI" and "sequence" not in first:
         row["review"].append("MRI sequence unspecified")
     if first["modality"] == "PET":
+        if first.get("units") == "BQML":
+            # convert_dicom scales these images, so their input is SUV once converted.
+            try:
+                suv_scale(files)
+            except ValueError as error:
+                row["review"].append(f"Cannot convert Bq/mL to SUV: {error}")
+            else:
+                first["units"], row["stored_units"] = "SUV", "BQML"
         if "tracer" not in first:
             row["review"].append("PET tracer unconfirmed")
         if first.get("units") != "SUV":

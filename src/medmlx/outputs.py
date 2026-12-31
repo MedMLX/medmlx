@@ -51,6 +51,7 @@ from medmlx.payloads import (
     QCMetrics,
     RoiIntensityStats,
 )
+from medmlx.pet import PetUnits, SuvScale, nifti_label, stored_units, suv_scale
 
 type PreviewAxis = Literal["axial", "coronal", "sagittal", "orthoview"]
 type PreviewWindow = str | tuple[float, float] | list[float]
@@ -102,7 +103,8 @@ class SpatialModule(Protocol):
 
 _DECODE_TAGS = [
     "Rows", "Columns", "NumberOfFrames", "SamplesPerPixel", "BitsAllocated",
-    "ImagePositionPatient", "PerFrameFunctionalGroupsSequence",
+    "ImagePositionPatient", "PerFrameFunctionalGroupsSequence", "RescaleSlope",
+    "RescaleIntercept",
 ]
 
 # Integer masks with more distinct values than this are treated as images.
@@ -1456,14 +1458,41 @@ def _dicom_positions(header: Dataset, frames: int) -> list[tuple[float, float, f
     return positions
 
 
-def _admit_dicom_decode(files: tuple[str, ...]) -> list[tuple[float, float, float]]:
-    """Bound decoded pixels and collect slice positions in a single pass per DICOM file."""
+def _rescale(header: Dataset) -> tuple[float, float]:
+    """Return the slope and intercept, which default to no change."""
+    slope, intercept = header.get("RescaleSlope"), header.get("RescaleIntercept")
+    return float(slope or 1), float(intercept or 0)
+
+
+def _require_one_frame_scale(header: Dataset) -> None:
+    """Refuse frames with different scales, because ITK applies the first to all of them."""
+    groups = cast("Sequence[Dataset]", header.get("PerFrameFunctionalGroupsSequence", ()))
+    scales = {
+        _rescale(item) for group in groups
+        for item in cast("Sequence[Dataset]", group.get("PixelValueTransformationSequence", ()))
+    }
+    if len(scales) > 1:
+        raise ValueError(
+            "The frames of this multiframe DICOM file have different rescale slopes or "
+            "intercepts, which is not supported"
+        )
+
+
+def _admit_dicom_decode(
+    files: tuple[str, ...], *, voxel_bytes: int | None = None,
+) -> tuple[list[tuple[float, float, float]], bool]:
+    """Bound decoded pixels and read slice positions in a single pass per DICOM file.
+
+    ``voxel_bytes`` is the size of a decoded voxel when it is not the stored one. The second
+    value tells whether the rescale slope or intercept differs between files.
+    """
     from pydicom.errors import InvalidDicomError
     from pydicom.filereader import dcmread
 
-    decoded_bytes = 0
+    decoded_bytes = voxels = 0
     budget = volume_budget_bytes()
     positions: list[tuple[float, float, float]] = []
+    scales: set[tuple[float, float]] = set()
     for name in files:
         try:
             header = dcmread(name, specific_tags=_DECODE_TAGS, stop_before_pixels=True)
@@ -1478,15 +1507,23 @@ def _admit_dicom_decode(files: tuple[str, ...]) -> list[tuple[float, float, floa
             raise ValueError(
                 f"DICOM spatial axes are limited to {MAX_SPATIAL_AXIS}; got {rows}x{columns}"
             )
+        voxels += rows * columns * frames * samples
         decoded_bytes += rows * columns * frames * samples * ((bits + 7) // 8)
         if budget is not None and decoded_bytes > budget:
             check_budget("DICOM series", decoded_bytes)
         if len(files) > 1 or frames > 1:
             positions.extend(_dicom_positions(header, frames))
-    return positions
+        if frames > 1:
+            _require_one_frame_scale(header)
+        scales.add(_rescale(header))
+    differ = len(scales) > 1
+    check_budget("DICOM series", voxels * (voxel_bytes or (8 if differ else 0)))
+    return positions, differ
 
 
-def _write_dicom_nifti(image: SimpleITK.Image, destination: Path) -> None:
+def _write_dicom_nifti(
+    image: SimpleITK.Image, destination: Path, description: str | None = None,
+) -> None:
     """Write a 3D/4D scalar SimpleITK image as NIfTI via parallel gzip with exact LPS->RAS."""
     import SimpleITK as sitk
 
@@ -1517,6 +1554,8 @@ def _write_dicom_nifti(image: SimpleITK.Image, destination: Path) -> None:
     nifti = nib.Nifti1Image(data, affine)
     nifti.header.set_data_dtype(data.dtype)
     nifti.header.set_xyzt_units("mm")
+    if description is not None:
+        nifti.header["descrip"] = description
     if dim == 4:
         cast(_Nifti4DHeader, nifti.header).set_zooms(
             tuple(float(size) for size in sitk_image.GetSpacing()[:4])
@@ -1630,11 +1669,41 @@ def check_dicom_pairing(sources: list[tuple[str, str]]) -> None:
     require_same_patient(patient_ids)
 
 
+def _pet_scale(files: tuple[str, ...], pet_units: PetUnits) -> tuple[str, SuvScale | None]:
+    """Return the units a converted PET series will have and the scale to reach them."""
+    from pydicom.filereader import dcmread
+
+    headers = [
+        dcmread(name, specific_tags=["Units", "SUVType", "RescaleSlope"], stop_before_pixels=True)
+        for name in files
+    ]
+    units = stored_units(headers[0])
+    if any(stored_units(header) != units for header in headers):
+        raise ValueError("PET units differ between the files of this series")
+    if len({bool(header.get("RescaleSlope")) for header in headers}) > 1:
+        raise ValueError("RescaleSlope is missing or zero in some files of this PET series")
+    if pet_units == "source" or units == "SUV":
+        return units, None
+    try:
+        return "SUV", suv_scale(files)
+    except ValueError as error:
+        raise ValueError(
+            f"Cannot convert this PET series to SUV: {error}. Pass pet_units='source' "
+            "(--pet-units source) to keep the stored values"
+        ) from error
+
+
 def convert_dicom(
     directory: str | Path, output_path: str | Path, *, series_uid: str | None = None,
     root: str | Path | None = None, expected_series: DicomSeries | None = None,
+    pet_units: PetUnits = "suv",
 ) -> ConvertedSeries:
     """Write one DICOM series as NIfTI, keeping its geometry and rescaled values (HU for CT).
+
+    PET stored in Bq/mL is scaled to body-weight SUV from the dose, injection time, tracer
+    half-life and patient weight in its headers. PET that cannot be scaled is refused, since
+    models trained on SUV would read other values without an error. ``pet_units="source"``
+    keeps the stored values of any PET series.
 
     With one series in the folder ``series_uid`` may be omitted. The output name
     must end in ``.nii.gz`` or ``.nii``; a completed temporary file is published
@@ -1648,10 +1717,13 @@ def convert_dicom(
         NotADirectoryError: ``directory`` is not a folder.
         ValueError: No series, several series without ``series_uid``, an unknown
             UID, a series that is not an image (such as SEG or RTSTRUCT), or a
-            non-NIfTI output name, or medical data outside the supported policy.
+            non-NIfTI output name, PET without the headers for SUV, or medical data
+            outside the supported policy.
         FileExistsError: ``output_path`` already exists.
         ImportError: SimpleITK is not installed.
     """
+    if pet_units not in ("suv", "source"):
+        raise ValueError("pet_units must be 'suv' or 'source'")
     folder = resolve_path(directory, root)
     if not folder.is_dir():
         raise NotADirectoryError(folder)
@@ -1673,9 +1745,18 @@ def convert_dicom(
         ):
             raise ValueError(f"Series {series_uid} changed after discovery")
     modality = info["modality"]
-    positions = _admit_dicom_decode(files)
+    units, scale = _pet_scale(files, pet_units) if modality == "PT" else (None, None)
+    positions, scales_differ = _admit_dicom_decode(
+        files, voxel_bytes=None if scale is None else 4,
+    )
     reader = _series_reader()
     reader.SetFileNames(files)
+    if scales_differ or scale is not None:
+        import SimpleITK as sitk
+
+        # ITK takes the voxel type from the first file. A whole-number slope there would
+        # truncate later slices that have a fractional one.
+        reader.SetOutputPixelType(sitk.sitkFloat64 if scale is None else sitk.sitkFloat32)
     image = reader.Execute()
     _check_slice_positions(image, positions)
     volume = cast(_SitkArrayImage, image)
@@ -1683,18 +1764,27 @@ def convert_dicom(
         # ITK reads one multiframe instance as (x, y, z, 1); publish it as 3D.
         image = volume[:, :, :, 0]
     del volume
+    if scale is not None:
+        import SimpleITK as sitk
+
+        image = sitk.Multiply(image, scale.factor)
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".medmlx-dicom-", dir=target.parent) as staging:
         temporary = Path(staging) / target.name
-        _write_dicom_nifti(image, temporary)
+        _write_dicom_nifti(image, temporary, None if units is None else nifti_label(units))
         check_output_bytes("Converted NIfTI", temporary.stat().st_size)
         publish_new(temporary, target)
-    return {
+    result: ConvertedSeries = {
         "output_path": target.as_posix(), "series_uid": series_uid,
         "modality": modality, "description": info["description"],
         "shape": [int(size) for size in image.GetSize()],
         "spacing_mm": [float(size) for size in image.GetSpacing()],
     }
+    if units is not None:
+        result["units"] = units
+    if scale is not None:
+        result["suv_factor"], result["decay_seconds"] = scale.factor, scale.decay_seconds
+    return result
 
 
 __all__ = ["convert_dicom", "list_dicom_series", "preview_with_summary", "summarize_output"]

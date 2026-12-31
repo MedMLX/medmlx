@@ -20,6 +20,7 @@ from medmlx.payloads import (
     ModelListPayload,
     ModelRecommendation,
     PackageListPayload,
+    PartialMatch,
     RecommendationPayload,
     UnmatchedInputs,
 )
@@ -95,12 +96,16 @@ _SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"cyst", "cysts"}),
     frozenset({"bleed", "hemorrhage", "haemorrhage"}),
     frozenset({"stroke", "ischemic", "infarct", "infarction"}),
-    frozenset({"spine", "spinal", "vertebra", "vertebrae"}),
+    frozenset({"spine", "spinal", "vertebra", "vertebrae", "vertebral"}),
     frozenset({"prostate", "prostatic"}),
     frozenset({"pancreas", "pancreatic"}),
     frozenset({"mri", "mr"}),
     frozenset({"histopathology", "pathology", "wsi"}),
     frozenset({"endoscopy", "endoscopic"}),
+    frozenset({"aorta", "aortic"}),
+    frozenset({"ventricle", "ventricles", "ventricular"}),
+    frozenset({"tooth", "teeth", "dental"}),
+    frozenset({"metastasis", "metastases", "metastatic", "mets"}),
 )
 _SYNONYMS: dict[str, frozenset[str]] = {
     word: group for group in _SYNONYM_GROUPS for word in group
@@ -120,7 +125,27 @@ _PHRASE_SYNONYMS: dict[str, tuple[frozenset[str], ...]] = {
     ),
     "gbm": (frozenset({"gbm"}), frozenset({"glioblastoma"})),
     "nsclc": (frozenset({"nsclc"}), frozenset({"lung", "cancer"}), frozenset({"lung", "tumor"})),
+    "glioma": (frozenset({"glioma"}), frozenset({"brain", "tumor"})),
+    "diffusion": (frozenset({"diffusion"}), frozenset({"dwi"}), frozenset({"adc"})),
+    # A general word accepts the specific finding, and a histology accepts a tumor model.
+    **{
+        word: tuple(frozenset({name}) for name in (
+            "tumor", "cancer", "neoplasm", "carcinoma", "metastasis", "polyp", "nodule",
+            "infarct", "hyperintensity",
+        ))
+        for word in ("lesion", "lesions")
+    },
+    **{
+        word: (frozenset({word}), frozenset({"tumor"}), frozenset({"cancer"}),
+               frozenset({"neoplasm"}))
+        for word in (
+            "tumor", "tumors", "cancer", "carcinoma", "adenocarcinoma", "sarcoma", "lymphoma",
+            "melanoma", "malignancy", "neoplasm", "mass", "masses", "metastasis", "metastases",
+            "metastatic", "mets",
+        )
+    },
 }
+_ABBREVIATIONS = frozenset({"gbm", "hcc", "nsclc", "pdac"})
 _GENERATION_INTENT = frozenset({
     "generate", "generation", "synthetic", "synthesis", "simulate", "simulated", "diffusion",
 })
@@ -153,13 +178,69 @@ _TASK_HINTS: dict[str, str] = {
 _GOAL_STOPWORDS = frozenset({
     "a", "an", "and", "best", "clinical", "find", "for", "from", "i", "image", "images", "in",
     "into", "me", "model", "models", "my", "need", "of", "on", "or", "run", "scan", "scans",
-    "show", "that", "the", "to", "two", "use", "volume", "volumes", "want", "which", "whole",
-    "with", "3d", "2d",
+    "show", "that", "the", "to", "total", "two", "use", "volume", "volumes", "want", "which",
+    "whole", "with", "3d", "2d", "analysis", "at", "between", "by", "compare", "follow", "up",
+    "about", "create", "get", "give", "how", "is", "it", "make", "patient", "patients", "please",
+    "tell", "this", "what", "write",
 })
-_REGION_MODIFIERS = frozenset({
-    "abdomen", "abdominal", "body", "chest", "head", "neck", "pelvic", "pelvis", "thoracic",
-    "torso",
+# Words for a part of the body mapped to that part. None covers the whole body.
+_REGIONS: dict[str, str | None] = {
+    "abdomen": "abdomen", "abdominal": "abdomen",
+    "chest": "chest", "thoracic": "chest", "thorax": "chest",
+    "head": "head", "intracranial": "head", "neck": "neck",
+    "pelvic": "pelvis", "pelvis": "pelvis",
+    "arm": "limb", "calf": "limb", "leg": "limb", "limb": "limb", "thigh": "limb",
+    "body": None, "torso": None, "trunk": None,
+}
+_REGION_MODIFIERS = frozenset(_REGIONS)
+_MEASUREMENT_TERMS = frozenset({
+    "burden", "diameter", "diameters", "measure", "measurement", "measurements", "measures",
+    "quantification", "quantify", "size", "sizes", "volume", "volumes", "volumetric",
+    "volumetry",
 })
+# Words that ask how something changed. "Compare" and "change" also describe other requests
+# ("compare CT and MRI", "white matter changes"), so they need a second cue.
+_FOLLOWUP_TERMS = frozenset({
+    "followup", "grew", "growing", "grown", "growth", "longitudinal", "progressed", "progression",
+    "regressed", "regression", "shrank", "shrinking", "shrunk",
+})
+_CHANGE_TERMS = frozenset({"change", "changed", "changes", "compare", "comparison"})
+_CHANGE_CUES = _MEASUREMENT_TERMS | {"baseline", "between", "over", "prior", "since", "time", "two"}
+# Declarations also say "volume" for an image, so that word alone is not a measurement.
+_REPORTS_MEASUREMENTS = re.compile(r"\b(?:measure|volumetry|regional volumes)\b", re.IGNORECASE)
+# The acquisition, the timing and the kind of result asked for. They rank models that already
+# cover the anatomy and findings, and never qualify or exclude one themselves.
+_CONTEXT_TERMS = frozenset({
+    "3t", "7t", "acute", "angiogram", "angiography", "arterial", "axial", "baseline", "change",
+    "changes", "chronic", "cine", "coronal", "contrast", "dce", "delayed", "diffusion", "dynamic",
+    "early", "ejection", "enhanced", "enhancing", "excretory", "fdg", "flair", "followup",
+    "fraction", "late", "level", "mask", "noncontrast", "phase", "phases", "plain", "portal",
+    "post", "postcontrast", "pre", "precontrast", "sagittal", "score", "sequence", "sequences",
+    "single", "swi", "t1", "t1ce", "t1gd", "t1w", "t2", "t2w", "time", "unenhanced", "venous",
+    "weighted",
+})
+# Label words too general to name what a request is about.
+_GENERIC_LABEL_WORDS = frozenset({
+    "and", "area", "avid", "background", "common", "compartment", "component", "deprecated",
+    "empty", "exterior", "first", "fourth", "gross", "long", "no", "non", "of", "or", "other",
+    "part", "primaries", "primary", "process", "proper", "second", "segment", "short",
+    "structure", "surrounding", "system", "third", "tissue", "tools", "transition", "whole",
+    "zone",
+})
+# Anatomy and findings that a request can name and no declared label may contain. A model that
+# does not mention one of them does not serve the request.
+_FINDING_TERMS = frozenset({
+    "abscess", "alzheimer", "aneurysm", "ankle", "appendicitis", "appendix", "atelectasis",
+    "atrophy", "calcification", "calcified", "calcium", "cirrhosis", "composition", "consolidation",
+    "dementia", "demyelination", "dissection", "elbow", "embolism", "embolus", "emphysema", "fat",
+    "fetal", "fibrosis", "fracture", "glaucoma", "hernia", "hydronephrosis", "knee", "ligament",
+    "lymph", "macular", "meniscus", "node", "osteoporosis", "ovarian", "ovary", "placenta",
+    "plaque", "pneumonia", "pneumothorax", "retina", "retinal", "sclerosis", "scoliosis",
+    "shoulder", "steatosis", "stenosis", "stone", "subcutaneous", "tendon", "testis", "thrombosis",
+    "thrombus", "visceral", "wrist",
+})
+# Models for these tasks take any anatomy unless their description names a region.
+_ANY_ANATOMY_TASKS = frozenset({"correspondence", "feature-extraction", "report-generation"})
 _ABDOMINAL_ANATOMY_MARKERS = frozenset({
     "liver", "spleen", "kidney", "pancreas", "stomach", "colon", "duodenum", "gallbladder",
 })
@@ -206,6 +287,21 @@ def _words(text: str) -> set[str]:
     """Treat separators in provider names such as kidney_left as word boundaries."""
     normalized = re.sub(r"\bx[- ]ray\b", "xray", text.casefold())
     return set(re.findall(r"[^\W_]+", normalized))
+
+
+def _singular(word: str) -> str:
+    """Drop a plural ending so "arteries" and "fractures" match singular label names."""
+    if word in _SYNONYMS or word in _PHRASE_SYNONYMS or len(word) < 4:
+        return word
+    if word.endswith("ies"):
+        return f"{word[:-3]}y"
+    if word.endswith("s") and not word.endswith(("as", "is", "os", "ss", "us")):
+        return word[:-1]
+    return word
+
+
+def _singular_words(text: str) -> set[str]:
+    return {_singular(word) for word in _words(text)}
 
 
 def _search_terms(field: str, text: str | None) -> set[str]:
@@ -444,6 +540,15 @@ def list_models(
     return result
 
 
+def _asks_for_change(goal_words: set[str]) -> bool:
+    """Tell whether a goal compares scans of one patient over time."""
+    return bool(
+        goal_words & _FOLLOWUP_TERMS
+        or {"follow", "up"} <= goal_words
+        or (goal_words & _CHANGE_TERMS and goal_words & _CHANGE_CUES)
+    )
+
+
 def recommend_models(
     goal: str,
     *,
@@ -457,6 +562,15 @@ def recommend_models(
     limit: int = 5,
 ) -> RecommendationPayload:
     """Rank installed models for a clinical imaging goal using synonyms, inputs and memory.
+
+    A recommended model mentions every anatomy and finding the goal names, in its labels
+    or its description. Contrast phase, sequence and body region only affect the order.
+    Registration, feature extraction and report models take any anatomy when the goal asks
+    for their task. A goal about change over time ranks ``compare-scans`` first when some
+    model segments the anatomy. When no model qualifies, ``recommendations`` is empty,
+    ``uncovered_terms`` names what no candidate mentions, and ``partial_matches`` lists
+    the closest models with the ``missing_terms`` of each. ``unmatched_terms`` of a
+    recommendation are the other goal words its declaration does not mention.
 
     Args:
         goal: Plain-English clinical description, such as ``"segment HCC on abdominal CT"``.
@@ -495,8 +609,8 @@ def recommend_models(
     registration = hinted_tasks == {"correspondence"}
     hinted_modalities = {_MODALITY_HINTS[w] for w in goal_words if w in _MODALITY_HINTS}
     clinical_terms = {
-        w for w in goal_words
-        if w not in _GOAL_STOPWORDS
+        _singular(w) for w in goal_words
+        if w not in _GOAL_STOPWORDS and w not in _MEASUREMENT_TERMS
         and (w not in _TASK_HINTS or w in {"report", "reports", "radiomics"})
         and (w not in _MODALITY_HINTS or w in _SPECIALIST_MODALITY_TERMS)
     }
@@ -505,19 +619,31 @@ def recommend_models(
     search_terms = (
         clinical_terms or {w for w in goal_words if w not in _GOAL_STOPWORDS} or goal_words
     )
+    wants_measurement = bool(goal_words & _MEASUREMENT_TERMS)
+    wants_change = _asks_for_change(goal_words)
+    goal_regions = {_REGIONS[w] for w in search_terms if w in _REGIONS} - {None}
 
     def _term_weight(term: str) -> float:
-        if term in _PHRASE_SYNONYMS:
-            return 2.0
+        if term in _REGION_MODIFIERS or term in _CONTEXT_TERMS:
+            return 0.4
         if term in _SPECIALIST_MODALITY_TERMS:
             return 1.8
-        if term in _REGION_MODIFIERS:
-            return 0.4
+        if term in _ABBREVIATIONS:
+            return 2.0
         return 1.0
 
     total_term_weight = sum(_term_weight(t) for t in search_terms) or 1.0
 
     discovery = registry.discover()
+    known_terms = _FINDING_TERMS | _SYNONYMS.keys() | _PHRASE_SYNONYMS.keys() | {
+        word for spec in discovery.models.values() for _, name in spec.labels
+        for word in _singular_words(name) if not word.isdigit()
+    } - _GENERIC_LABEL_WORDS
+    # A word that no model or list knows may be filler, so it is reported and not required.
+    required_terms = {
+        t for t in search_terms & known_terms
+        if t not in _CONTEXT_TERMS | _REGION_MODIFIERS | _SPECIALIST_MODALITY_TERMS
+    }
     members = families.family_index(families.families())
     mem_snapshot = memory.ReadinessMemory()
     avail_bytes = memory.available_bytes()
@@ -534,7 +660,9 @@ def recommend_models(
         } or {"human"}
     want_generation = "generation" in hinted_tasks or bool(goal_words & _GENERATION_INTENT)
 
-    ranked: list[tuple[float, str, ModelRecommendation]] = []
+    ranked: dict[str, tuple[float, ModelRecommendation]] = {}
+    partial: list[tuple[int, str, PartialMatch]] = []
+    mentioned: set[str] = set()
     for spec in discovery.models.values():
         if task is not None and spec.task != task:
             continue
@@ -624,27 +752,49 @@ def recommend_models(
                     if declared_mods and not covered_modalities:
                         continue
 
-        all_label_words = {word for _, label_name in spec.labels for word in _words(label_name)}
+        all_label_words = {
+            word for _, label_name in spec.labels for word in _singular_words(label_name)
+        }
         atlas_terms: set[str] = set()
         if len(all_label_words & _ABDOMINAL_ANATOMY_MARKERS) >= 3:
             atlas_terms.update({"abdominal", "abdomen", "organ", "organs"})
         if len(all_label_words & _VISCERAL_ORGAN_MARKERS) >= 3:
             atlas_terms.update({"organ", "organs"})
-        meta_words = meta_words_raw | atlas_terms
-        id_label_words = _words(f"{spec.id} {spec.label}")
+        meta_words = {_singular(word) for word in meta_words_raw} | atlas_terms
+        id_label_words = _singular_words(f"{spec.id} {spec.label}")
         hit_terms = [t for t in search_terms if _satisfies_token(meta_words, t)]
         matched_labels: dict[str, str] = {}
         label_hits: set[str] = set()
         for value, name in spec.labels:
-            name_words = _words(name)
-            matched_here = [t for t in search_terms if _satisfies_token(name_words, t)]
+            name_words = _singular_words(name)
+            # "T1" in a request is a sequence. In a label it is a vertebra.
+            matched_here = [
+                t for t in search_terms - _CONTEXT_TERMS if _satisfies_token(name_words, t)
+            ]
             if matched_here:
                 label_hits.update(matched_here)
-                specific_terms = [t for t in search_terms if t not in _REGION_MODIFIERS]
-                if all(_satisfies_token(name_words, t) for t in (specific_terms or search_terms)):
+                if all(_satisfies_token(name_words, t) for t in (required_terms or search_terms)):
                     matched_labels[str(value)] = name
         covered = set(hit_terms) | label_hits
-        if not covered and (spec.task not in hinted_tasks or (clinical_terms and not registration)):
+        if {"whole", "body"} <= meta_words and covered:
+            covered |= {t for t in search_terms if t in _REGIONS}
+        mentioned |= covered
+        # Another model finds the anatomy for a comparison, which is checked below.
+        compares = wants_change and spec.id in curation.COMPARISON_MODELS
+        if not covered and not compares and (
+            spec.task not in hinted_tasks or (clinical_terms and not registration)
+        ):
+            continue
+        missing = required_terms - covered
+        if spec.task in hinted_tasks & _ANY_ANATOMY_TASKS:
+            regions = {_REGIONS[w] for w in meta_words if w in _REGIONS}
+            if goal_regions and regions and None not in regions and not goal_regions & regions:
+                continue
+        elif missing and not compares:
+            if missing < required_terms:
+                partial.append((len(missing), spec.id, {
+                    "id": spec.id, "label": spec.label, "missing_terms": sorted(missing),
+                }))
             continue
 
         reasons: list[str] = []
@@ -665,7 +815,7 @@ def recommend_models(
             # A numbered or sided rib is a rib. A rib fracture is a different target.
             exact = any(
                 all(word.isdigit() or word in {"left", "right"} or _word_matches(search_terms, word)
-                    for word in _words(name))
+                    for word in _singular_words(name))
                 for name in matched_labels.values()
             )
             score += 20.0 if exact else 5.0
@@ -679,9 +829,18 @@ def recommend_models(
                 reasons.append(f"task is {spec.task}")
             else:
                 score -= 35.0
+        if wants_measurement and _REPORTS_MEASUREMENTS.search(f"{spec.label} {spec.summary}"):
+            score += 40.0
+            reasons.append("reports measurements")
+        if compares:
+            score += 80.0
+            reasons.append("compares two scans")
         if covered_modalities:
             score += 18.0 * len(covered_modalities) / len(hinted_modalities)
             reasons.append("matches modality")
+            # A model described for the modality precedes one that merely accepts it.
+            if any(meta_words_raw & inputs.MODALITY_SYNONYMS[m] for m in covered_modalities):
+                score += 3.0
         if model_fits is True:
             score += 5.0
             reasons.append("fits available memory")
@@ -704,6 +863,7 @@ def recommend_models(
             "score": round(score, 2),
             "reasons": reasons,
             "matched_labels": matched_labels,
+            "unmatched_terms": sorted(search_terms - covered),
             "peak_memory_gb": mem_check["effective_peak_memory_gb"],
             "fits_memory": model_fits,
             "weights_cached": is_cached,
@@ -715,10 +875,25 @@ def recommend_models(
             rec["superseded_by"] = superseded_by
         if dicom_plans is not None:
             rec["dicom_matches"] = dicom_plans
-        ranked.append((score, spec.id, rec))
+        ranked[spec.id] = (score, rec)
 
-    ranked.sort(key=lambda item: (-item[0], item[1]))
-    top = [item[2] for item in ranked[:limit]]
+    for model_id in curation.COMPARISON_MODELS & ranked.keys():
+        # A comparison can only follow what an installed model segments.
+        rec = ranked[model_id][1]
+        if required_terms & set(rec["unmatched_terms"]) and not any(
+            row["task"] == "segmentation" for _, row in ranked.values()
+        ):
+            del ranked[model_id]
+
+    def _rank(model_id: str) -> tuple[float, bool, str]:
+        """Place a superseded model after its replacement when both qualify."""
+        score, rec = ranked[model_id]
+        replacement = ranked.get(rec.get("superseded_by", ""))
+        if replacement is None:
+            return -score, False, model_id
+        return -min(score, replacement[0]), True, model_id
+
+    top = [ranked[model_id][1] for model_id in sorted(ranked, key=_rank)[:limit]]
     result: RecommendationPayload = {
         "goal": goal,
         "recommendations": top,
@@ -727,6 +902,10 @@ def recommend_models(
         "discovery_errors": discovery.errors,
         "discovery_warnings": discovery.warnings,
     }
+    if not ranked:
+        partial.sort(key=lambda item: item[:2])
+        result["uncovered_terms"] = sorted(required_terms - mentioned)
+        result["partial_matches"] = [match for _, _, match in partial[:limit]]
     if dicom_series is not None:
         result["dicom_series"] = dicom_series
     return result

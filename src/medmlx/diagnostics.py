@@ -24,6 +24,7 @@ _WORKFLOW_EXTRAS = {
     "segment-radiomics": "segment,vision",
     "reason-ct-tools": "reason-tools",
     "measure": "all",
+    "compare-scans": "all",
 }
 
 

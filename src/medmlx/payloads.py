@@ -308,6 +308,7 @@ class ModelRecommendation(TypedDict):
     score: float
     reasons: list[str]
     matched_labels: dict[str, str]
+    unmatched_terms: list[str]
     peak_memory_gb: float | None
     fits_memory: bool | None
     weights_cached: bool
@@ -318,11 +319,21 @@ class ModelRecommendation(TypedDict):
     dicom_matches: NotRequired[list[DicomMatch]]
 
 
+class PartialMatch(TypedDict):
+    """A model that covers some of the anatomy and findings in a goal, and what it lacks."""
+
+    id: str
+    label: str
+    missing_terms: list[str]
+
+
 class RecommendationPayload(TypedDict):
     """Ranked model recommendations for a clinical goal."""
 
     goal: str
     recommendations: list[ModelRecommendation]
+    uncovered_terms: NotRequired[list[str]]
+    partial_matches: NotRequired[list[PartialMatch]]
     total_matches: int
     available_memory_gb: float | None
     discovery_errors: list[DiscoveryError]
@@ -479,13 +490,16 @@ class ImageGrid(TypedDict):
 class DicomSeries(DicomHeader):
     """Study and acquisition facts checked across all instances of a series.
 
-    ``folder`` is set only by recursive listings.
+    ``folder`` is set only by recursive listings. ``stored_units`` is set when
+    ``convert_dicom`` changes them, as for PET in Bq/mL that it writes as SUV. The units in
+    ``image_input`` are those of the converted file.
     """
 
     study_uid: str | None
     image_input: ImageInput | None
     review: list[str]
     suggested_path: str | None
+    stored_units: NotRequired[str]
     grid: NotRequired[ImageGrid]
     grid_error: NotRequired[str]
     folder: NotRequired[str]
@@ -573,8 +587,82 @@ class QCReport(TypedDict):
     report_path: str
 
 
+class EvaluationLabel(TypedDict):
+    """One structure to score, made of one or more label values in each mask."""
+
+    name: str
+    prediction: list[int]
+    reference: list[int]
+
+
+class LabelScore(TypedDict):
+    """Agreement for one structure of one case.
+
+    ``status`` is ``missed`` without predicted voxels, ``false_positive`` without reference
+    voxels and ``absent`` without either. Dice is 0 for the first two and None for ``absent``.
+    Distances and surface Dice need voxels in both masks.
+    """
+
+    name: str
+    status: Literal["scored", "missed", "false_positive", "absent"]
+    dice: float | None
+    precision: float | None
+    sensitivity: float | None
+    hd95_mm: float | None
+    mean_surface_distance_mm: float | None
+    surface_dice: float | None
+    prediction_ml: float
+    reference_ml: float
+    volume_difference_ml: float
+    volume_difference_percent: float | None
+
+
+class ScoreSummary(TypedDict):
+    """Distribution of one score over the cases that have it."""
+
+    cases: int
+    mean: float
+    standard_deviation: float | None
+    median: float
+    first_quartile: float
+    third_quartile: float
+    minimum: float
+    maximum: float
+
+
+class StructureSummary(TypedDict):
+    """Agreement for one structure over a cohort, with the cases behind each status."""
+
+    name: str
+    counts: dict[str, int]
+    scores: dict[str, ScoreSummary | None]
+
+
+class EvaluationFailure(TypedDict):
+    case_id: str
+    error: str
+
+
+class EvaluationReport(TypedDict):
+    """Cohort agreement by structure. The CSV files hold every case."""
+
+    case_count: int
+    evaluated: int
+    failed: list[EvaluationFailure]
+    labels: list[StructureSummary]
+    tolerance_mm: float
+    cases_csv_path: str
+    summary_csv_path: str
+    report_path: str
+
+
 class ConvertedSeries(TypedDict):
-    """A DICOM series written as NIfTI, with its geometry."""
+    """A DICOM series written as NIfTI, with its geometry.
+
+    PET adds ``units`` (``SUV``, or the DICOM code kept by ``pet_units="source"``). A series
+    scaled from Bq/mL also has ``suv_factor``, the SUV per Bq/mL, and ``decay_seconds``, the
+    time from injection to the reference time of the images.
+    """
 
     output_path: str
     series_uid: str
@@ -582,6 +670,9 @@ class ConvertedSeries(TypedDict):
     description: str | None
     shape: list[int]
     spacing_mm: list[float]
+    units: NotRequired[str]
+    suv_factor: NotRequired[float]
+    decay_seconds: NotRequired[float]
 
 
 type SegmentAlgorithmType = Literal["AUTOMATIC", "SEMIAUTOMATIC", "MANUAL"]

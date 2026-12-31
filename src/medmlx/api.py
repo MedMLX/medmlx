@@ -5,6 +5,7 @@ The orchestration layer does not resample images or select a substitute backend.
 """
 
 from medmlx.arguments import text_arguments
+from medmlx.case_list import list_cases
 from medmlx.cohort_qc import qc_cohort
 from medmlx.diagnostics import doctor
 from medmlx.dicom_cohort import plan as plan_dicom_cohort
@@ -17,6 +18,7 @@ from medmlx.discovery import (
     prepare_cohort,
     recommend_models,
 )
+from medmlx.evaluation import evaluate_cohort
 from medmlx.execution import (
     CohortRun,
     ModelRun,
@@ -68,8 +70,10 @@ __all__ = [
     "describe_model",
     "discover_cohort",
     "doctor",
+    "evaluate_cohort",
     "export_dicom_seg",
     "export_job_dicom_seg",
+    "list_cases",
     "list_checkpoints",
     "list_models",
     "list_packages",

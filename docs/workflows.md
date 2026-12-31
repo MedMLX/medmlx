@@ -55,6 +55,10 @@ def convert_selected(row):
     return result["output_path"]
 ```
 
+PET in Bq/mL is written as body-weight SUV, and refused when the dose, injection
+time, half-life or patient weight is missing. Pass `pet_units="source"` to keep the
+stored values.
+
 ## Segment organs and extract radiomics
 
 Install the `segment` and `vision` extras. Run `medmlx describe segment-radiomics` to check your installation.
@@ -129,6 +133,43 @@ medmlx run measure mask_path=mask.nii.gz image_path=ct.nii.gz model_id=totalsegm
 
 `measure` also supports `medmlx cohort` and `medmlx.open_session` so a segmentation model stays
 loaded across a study and cohort CSV export captures each case's clinical summary.
+
+## Compare two scans of one patient
+
+`compare-scans` measures a baseline and a follow-up scan and reports how each structure
+changed. It segments both scans with one model. Add `lesions` to follow separate lesions.
+
+```sh
+medmlx run compare-scans baseline_path=january.nii.gz followup_path=june.nii.gz \
+  preset=liver output_dir=liver-change
+medmlx run compare-scans baseline_path=january.nii.gz followup_path=june.nii.gz \
+  model_id=nnunet-liver lesions=cancer modality=ct output_dir=tumor-change
+```
+
+Pass `baseline_mask_path` and `followup_mask_path` to compare masks you already have. Both
+must number their labels the same way. Scans can also be DICOM folders. Two DICOM scans with
+different PatientIDs are refused.
+
+Every volume and diameter comes from the original scan. The two scans can have different
+spacing and coverage. To pair lesions, uniGradICON aligns the baseline to the follow-up.
+Lesions that overlap are paired, then the nearest ones within `max_distance_mm` (10 by
+default), even if one of them lies just past the edge of the other scan. Each lesion gets one
+status in `lesions.csv`.
+
+| Status | Meaning |
+| --- | --- |
+| `matched` | One lesion on each scan. |
+| `merged`, `split`, `merged_and_split` | Several lesions became one, one became several, or both. |
+| `new`, `resolved` | Present only on the follow-up or only on the baseline. |
+| `outside_baseline_scan`, `outside_followup_scan` | The other scan covers less than half of the lesion's position. |
+
+- `structures.csv` lists baseline volume, follow-up volume and change per structure. A
+  structure cut off by the edge of a scan is marked in `at_scan_edge`, because its volume is
+  incomplete.
+- `report.txt` is a summary to read first. `comparison.json` holds every value.
+- Open `aligned_baseline.nii.gz` over the follow-up scan to check the alignment before you
+  rely on the lesion pairs.
+- A change can come from the segmentation or the scan protocol. Review both masks.
 
 ## Train nnU-Net
 
@@ -289,6 +330,27 @@ Preparation neither downloads weights nor runs a model.
   `model_id` and `arguments` for one `check_run` and `run_model` request.
   Renal SegResNet and UNesT use this format.
 
+## List cases from a folder
+
+Write one run's arguments with `{case}` in place of the case name. `medmlx cases` finds every
+scan that fits and prints the case list for a [cohort](#run-a-cohort).
+
+```sh
+medmlx cases --model nnunet-liver image_path=scans/{case}.nii.gz output_dir=results/{case} > cases.json
+```
+
+`--model` checks the argument names. For a model with several inputs, use the pattern in
+each of them. A folder per case works too, including DICOM folders.
+
+```sh
+medmlx cases --model nnunet-autopet output_dir=results/{case} \
+  'image_paths:={"ct":"scans/{case}_0000.nii.gz","pet":"scans/{case}_0001.nii.gz"}' > cases.json
+```
+
+A case that lacks one of its inputs stops the command and is named. Add `--skip-incomplete`
+to leave such cases out. Images and masks can share a folder, as `{case}.nii.gz` and
+`{case}_mask.nii.gz`. Python and MCP expose `list_cases`, which takes the same patterns.
+
 ## Run a cohort
 
 Submit the full list of cases to a model with a cohort loader. MedMLX processes
@@ -342,6 +404,58 @@ model reports.
 Nested results become columns such as `details.volume_ml`. Lists stay in JSON
 cells. A resumed run can update its own unchanged CSV. Choose another filename
 to keep an edited copy.
+
+## Score masks against references
+
+Compare a cohort of 3D NIfTI masks with reference masks, for example to test a model on your
+own scans. Use the case list of the cohort run, its saved job and the reference file pattern.
+
+```sh
+medmlx cohort nnunet-liver --cases cases.json > job.json
+medmlx evaluate --cases cases.json --job job.json --reference labels/{case}.nii.gz --output-dir scores
+```
+
+Give every case a `case_id`. It connects the case to its result and its reference file.
+
+For masks you already have, list both files per case and leave out `--job`.
+
+```sh
+medmlx cases mask_path=masks/{case}.nii.gz reference_path=labels/{case}.nii.gz > pairs.json
+medmlx evaluate --cases pairs.json --output-dir scores
+```
+
+In Python, use `medmlx.evaluate_cohort(cases, "scores", job=result.job, reference="labels/{case}.nii.gz")`.
+In MCP, pass `evaluate_cohort` the completed `job_id` and the original `cases`.
+
+By default, equal label values are compared. When the reference numbers its labels
+differently, or one mask splits what the other combines, describe each structure in a file
+and pass it as `--labels`.
+
+```json
+[
+  {"name": "liver", "prediction": [1, 2], "reference": [1]},
+  {"name": "tumor", "prediction": [2], "reference": [3]}
+]
+```
+
+| Score | Meaning |
+| --- | --- |
+| `dice`, `precision`, `sensitivity` | Voxel overlap, from 0 to 1. |
+| `hd95_mm` | 95th percentile Hausdorff distance, the larger of both directions. |
+| `mean_surface_distance_mm` | Mean distance over the surface voxels of both masks. |
+| `surface_dice` | Share of surface voxels within `--tolerance-mm` (2 by default) of the other surface. |
+| `volume_difference_ml`, `volume_difference_percent` | Mask minus reference. |
+
+- `summary.csv` gives the mean, standard deviation, median, quartiles and range of each
+  score per structure. `cases.csv` has one row per case and structure. `evaluation.json`
+  holds both with the file paths.
+- A structure in only one of the two masks is `missed` or `false_positive`. Its Dice is 0
+  and it has no surface distance, so read the distances together with these counts. A
+  structure in neither mask is `absent` and left out of the averages.
+- Both masks need the same grid. Nothing is resampled, and a case with different grids is
+  listed in `failed`. The command exits with code 1 if a case failed.
+- Distances use the centers of surface voxels. Other tools can place the surface at the voxel
+  edge and give slightly different values.
 
 ## Review segmentation masks
 
