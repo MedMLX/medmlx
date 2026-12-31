@@ -495,23 +495,37 @@ with `qc_cohort`.
 
 ### Required and optional arguments for `run_cohort`
 
-`run_cohort` requires `model_id` and `cases`. Pass a nonempty array
-of cases. For `nnunet-liver`, put `image_path` and a distinct `output_dir`
-inside each case. Each case can include a unique string `case_id`.
+The MCP tool `run_cohort` requires `model_id` and a nonempty `cases` array.
+For `nnunet-liver`, give each case an abdominal CT in Hounsfield units
+(`image_path`) and its own `output_dir`. There is no cohort-wide `output_dir`.
+A unique string `case_id` is optional.
+
+This request segments two CT scans after the MCP session has initialized.
+If your client asks only for tool arguments, pass the object in `params.arguments`.
 
 ```json
 {
-  "model_id": "nnunet-liver",
-  "cases": [
-    {"case_id": "CT-A", "image_path": "ct-a.nii.gz", "output_dir": "out-a"},
-    {"case_id": "CT-B", "image_path": "ct-b.nii.gz", "output_dir": "out-b"}
-  ]
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "run_cohort",
+    "arguments": {
+      "model_id": "nnunet-liver",
+      "cases": [
+        {"image_path": "ct-a.nii.gz", "output_dir": "out-a"},
+        {"image_path": "ct-b.nii.gz", "output_dir": "out-b"}
+      ]
+    }
+  }
 }
 ```
 
-Optional arguments apply to the whole job.
+Each output directory receives a `mask.nii.gz` with liver (1) and cancer (2)
+labels. Optional job settings go alongside `model_id` and `cases`.
 
-- `preparation` supplies model loader arguments. `batch_size` sets the number
+- `preparation` supplies model loader arguments, such as
+  `{"precision": "fast-fp32"}` for `nnunet-liver`. `batch_size` sets the number
   of cases per load (1–256, default 256).
 - `csv_path` saves a table of successes, failures and model results.
 - To save each outcome, add `"checkpoint_dir": "study-state"` to the initial
