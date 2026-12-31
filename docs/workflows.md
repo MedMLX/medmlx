@@ -98,6 +98,21 @@ The combined CSV has one row per scan. Feature columns are named
 `features.liver.original_firstorder_Mean`, or `features.original_firstorder_Mean`
 when `structure` is a single name.
 
+## Export brain region volumes from T1 MRI to CSV
+
+Use [SynthSeg](https://github.com/MedMLX/synthseg-mlx) with one 3D NIfTI scan per
+case, such as `scans/sub-01_T1w.nii.gz` and `scans/sub-02_T1w.nii.gz`.
+
+```sh
+medmlx cases --model synthseg 'image_path=scans/{case}_T1w.nii.gz' 'output_dir=results/{case}' > cases.json
+medmlx cohort synthseg --cases cases.json --csv brain-volumes.csv
+```
+
+`brain-volumes.csv` has one row per `case_id`. Check `status` and use rows marked
+`succeeded`. SynthSeg reports soft volumes in mm³, with separate columns such as
+`details.volumes_mm3.left hippocampus` and `details.volumes_mm3.right hippocampus`.
+Each case folder also contains `volumes.csv` and `qc.csv`.
+
 ## Measure organ and lesion volumes
 
 `measure` calculates exact 3D volume, RL x AP x SI extents, axial longest and
@@ -265,6 +280,38 @@ result.outputs["dicom_seg"]  # spleen-measure/seg.dcm
 - Empty segmentation masks complete normally without writing `seg.dcm` and record the skip reason
   in `result.details["dicom_seg_skipped"]`.
 - NIfTI inputs keep their existing behavior and do not write `seg.dcm`.
+
+### Export liver volumes from DICOM CT scans to CSV
+
+Use `medmlx[all]` for DICOM support and TotalSegmentator. Start in a new working
+directory with one folder per case, such as `scans/CT-A/` and `scans/CT-B/`.
+Keep the DICOM files directly inside each case folder.
+
+```sh
+medmlx dicom-series scans --recursive > series.json
+medmlx cases --model measure 'image_path=scans/{case}' 'output_dir=results/{case}' > cases.json
+```
+
+Match each `folder` in `series.json` to its `image_path` in `cases.json`. Check
+the modality and any `review` notes. If a folder contains several series, copy
+the `series_uid` of the intended CT series into that case. For example, replace the
+UID below with the one for CT-B.
+
+```json
+{"case_id":"CT-B","image_path":"scans/CT-B","series_uid":"1.2.3.4","output_dir":"results/CT-B"}
+```
+
+Save `{"preset":"liver"}` in `liver.json`. Keep the reviewed case list and preset
+with the results.
+
+```sh
+medmlx cohort measure --cases cases.json --preparation liver.json --csv volumes.csv
+```
+
+Check `status` for each `case_id` in `volumes.csv`. For rows marked `succeeded`,
+`details.summary.liver_volume_ml` gives the liver volume in milliliters (mL).
+If a folder contains several series and you omit `series_uid`, that case fails.
+The CLI exits with code 1 even if the job state is `completed`.
 
 ## Export a mask as DICOM SEG
 
