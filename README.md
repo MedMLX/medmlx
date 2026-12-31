@@ -76,14 +76,21 @@ print(result.outputs["mask"])
 
 </details>
 
-<details>
-<summary><a name="use-with-an-agent"></a>Connect Codex, Claude Code or another MCP client</summary>
+## Use with an agent
+
+Use the MedMLX MCP server to segment a CT with [TotalSegmentator](https://medmlx.org/models/totalsegmentator-mlx/) or label brain regions on MRI with [SynthSeg](https://medmlx.org/models/synthseg-mlx/).
 
 Connect [Codex](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md#codex), [Claude Code](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md#claude-code) or [another MCP client](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md#json-configured-clients) to list models, check inputs and run jobs.
 Set the server command to `medmlx serve --root /path/to/work`. Add
 `--restrict-root` to reject path arguments outside that folder.
 
-</details>
+For Claude Desktop, open [medmlx.mcpb](https://github.com/MedMLX/medmlx/releases/latest/download/medmlx.mcpb) and choose a folder for scans and results.
+
+The optional [MedMLX skill](https://github.com/MedMLX/medmlx/blob/main/skills/medmlx/SKILL.md) helps your agent choose a model and run it through MCP or the CLI. The Claude Code plugin already includes it. With Node.js installed, add the skill separately with
+
+```sh
+npx skills add MedMLX/medmlx --skill medmlx
+```
 
 ## Guides
 
