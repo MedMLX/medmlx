@@ -6,6 +6,7 @@ import csv
 import json
 import math
 from pathlib import Path
+from typing import cast
 
 import anyio
 import nibabel as nib
@@ -16,6 +17,7 @@ from numpy.typing import NDArray
 
 import medmlx
 from medmlx import cli, outputs
+from medmlx.cohort_qc import job_entries
 from medmlx.mask_agreement import score_masks
 from medmlx.payloads import EvaluationReport, JsonValue
 from medmlx.server import build_server
@@ -57,6 +59,20 @@ def test_scores_match_hand_calculations_on_anisotropic_voxels(tmp_path: Path) ->
     assert score["surface_dice"] == pytest.approx(40 / 56)
     near, = score_masks(moved, reference, tolerance_mm=3)
     assert near["surface_dice"] == 1
+    # Five steps of 0.4 mm are 2 mm, although the header stores 0.4 with rounding.
+    dots = [
+        _mask(tmp_path / f"{i}.nii", (1, slice(i, i + 1), cube, cube), spacing=(0.4, 1, 1))
+        for i in (2, 7)
+    ]
+    limit, = score_masks(*dots, tolerance_mm=2)
+    assert limit["surface_dice"] == 1
+    apart = [
+        _mask(tmp_path / f"apart{i}.nii", (1, slice(i, i + 1), cube, cube),
+              spacing=(1.00006103515625, 1, 1))
+        for i in (2, 3)
+    ]
+    beyond, = score_masks(*apart, tolerance_mm=1)
+    assert beyond["surface_dice"] == 0
     same, = score_masks(reference, reference)
     assert (same["dice"], same["hd95_mm"], same["surface_dice"]) == (1, 0, 1)
 
@@ -84,6 +100,15 @@ def test_masks_that_cannot_be_compared_are_refused(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="differ by up to 2 mm"):
         score_masks(thin, thick)
+    close = _mask(
+        tmp_path / "close.nii", (1, dot, dot, slice(1)), shape=(6, 6, 1), spacing=(1, 1, 1.08),
+    )
+    with pytest.raises(ValueError, match="voxel volumes differ by 8%"):
+        score_masks(close, thin)
+    flat = tmp_path / "flat.nii"
+    nib.save(nib.Nifti1Image(np.ones((4, 4), dtype=np.uint8), np.eye(4)), flat)
+    with pytest.raises(ValueError, match="must be a 3D mask"):
+        score_masks(flat, flat)
 
     # Without a coded transform, the direction of the axes is unknown.
     data = np.zeros((6, 6, 6), dtype=np.uint8)
@@ -205,16 +230,53 @@ def test_results_never_reach_another_case(tmp_path: Path) -> None:
         medmlx.evaluate_cohort(unnamed, "report", job=job, root=tmp_path)
     with pytest.raises(ValueError, match="written for a different case"):
         medmlx.qc_cohort(unnamed, "review", job=job, root=tmp_path)
+    # Folders with the same last name do not make two locations one.
+    nested = [
+        {**case, "output_dir": f"{case['output_dir']}out"} for case in unnamed
+    ]
+    for index, name in enumerate(("p1", "p2")):
+        entry = cast(dict[str, dict[str, dict[str, str]]], entries[index])
+        entry["result"]["outputs"]["mask"] = str(tmp_path / f"{name}/out/mask.nii.gz")
+        # A second output in the right folder does not vouch for the mask.
+        own = str(nested[index]["output_dir"])
+        entry["result"]["outputs"]["preview"] = str(tmp_path / own / "preview.png")
+    with pytest.raises(ValueError, match="written for a different case"):
+        medmlx.evaluate_cohort(nested, "report", job=job, root=tmp_path)
+    # One place has one path, whether it is relative or goes through ".." or a link.
+    (tmp_path / "p1").mkdir()
+    (tmp_path / "p2").mkdir()
+    (tmp_path / "p1/link").symlink_to(tmp_path / "p2")
+    (tmp_path / "alias").symlink_to(tmp_path / "p1")
+    cases: list[dict[str, JsonValue]] = [
+        {"output_dir": "", "reference_path": f"labels/{name}.nii.gz"} for name in ("p1", "p2")
+    ]
+    for places, written, good in (
+        (("1", "x/1"), ("x/1", "1"), False),
+        (("p1", "../p1"), ("../p1", "p1"), False),
+        (("p1", "p2"), ("p1/../p2", "p1"), False),
+        (("p1", "p2"), ("p1/link", "p2"), False),
+        (("", "p2"), ("p2", "p2"), False),
+        (("alias", str(tmp_path / "p2")), ("p1", "p1/link"), True),
+    ):
+        for index, (place, folder) in enumerate(zip(places, written, strict=True)):
+            cases[index]["output_dir"] = place
+            entry = cast(dict[str, dict[str, dict[str, str]]], entries[index])
+            entry["result"]["outputs"]["mask"] = f"{folder}/mask.nii.gz"
+        if not good:
+            with pytest.raises(ValueError, match="written for a different case"):
+                medmlx.evaluate_cohort(cases, "report", job=job, root=tmp_path)
+    owners = job_entries(cases, job, "mask", tmp_path)
+    assert owners == entries
     for ids, reason in (
         (["p1", "sub/../p1"], "cannot be part of a reference file name"),
         (["p1", "P1"], "name the same reference file"),
         ([None], "every case needs one"),
     ):
-        cases = [{"mask_path": "masks/p1.nii.gz"} | ({"case_id": key} if key else {})
+        listed = [{"mask_path": "masks/p1.nii.gz"} | ({"case_id": key} if key else {})
                  for key in ids]
         with pytest.raises(ValueError, match=reason):
             medmlx.evaluate_cohort(
-                cases, "report", reference="labels/{case}.nii.gz", root=tmp_path,
+                listed, "report", reference="labels/{case}.nii.gz", root=tmp_path,
             )
     assert not (tmp_path / "report").exists() and not (tmp_path / "review").exists()
 

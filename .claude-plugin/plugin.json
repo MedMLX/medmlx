@@ -1,6 +1,6 @@
 {
   "name": "medmlx",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "Local medical imaging segmentation, detection, registration, radiomics, clinical volumetry, and DICOM/NIfTI workflows on Apple Silicon.",
   "author": {
     "name": "Joseph Sandoval and Alfredo Sandoval Jr."

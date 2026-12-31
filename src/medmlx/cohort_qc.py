@@ -74,27 +74,34 @@ def case_path(root: Path, value: object, key: str) -> str:
     return str(root / Path(value).expanduser())
 
 
-def _wrote_elsewhere(entry: Mapping[str, JsonValue], case: Mapping[str, object]) -> bool:
-    """Tell whether a result lies outside every output location that its case names."""
-    result = entry.get("result")
-    outputs = result.get("outputs") if isinstance(result, dict) else None
-    folders = [
-        name for key, value in case.items()
-        if key.startswith("output") and is_path_key(key) and isinstance(value, str | Path)
-        and (name := Path(os.path.normpath(value)).name)
-    ]
-    if not folders or not isinstance(outputs, dict):
-        return False
-    return not any(
-        name in Path(path).parts
-        for path in outputs.values() if isinstance(path, str) for name in folders
-    )
+def _real_path(root: Path, value: str | Path) -> Path:
+    """Resolve links and ``..``, so that one place has one path."""
+    return Path(os.path.realpath(case_path(root, value, "path")))
+
+
+def _output_owners(
+    cases: Sequence[Mapping[str, object]], root: Path,
+) -> defaultdict[Path, set[int]]:
+    """Map every output location that the cases name to the cases that name it."""
+    owners: defaultdict[Path, set[int]] = defaultdict(set)
+    for i, case in enumerate(cases):
+        for key, value in case.items():
+            if key.startswith("output") and is_path_key(key) and value:
+                if not isinstance(value, str | Path):
+                    raise ValueError(f"Invalid {key} at index {i}")
+                owners[_real_path(root, value)].add(i)
+    return owners
 
 
 def job_entries(
-    cases: Sequence[Mapping[str, object]], job: Mapping[str, object] | None,
+    cases: Sequence[Mapping[str, object]], job: Mapping[str, object] | None, role: str,
+    root: Path,
 ) -> list[Mapping[str, JsonValue] | None]:
-    """Never associate a result with a different case just because filenames look alike."""
+    """Never associate a result with a different case just because filenames look alike.
+
+    Without a case ID, the mask must lie in the output location of its own case. ``root`` is
+    the folder that relative paths of the run start from.
+    """
     if job is None:
         return [None] * len(cases)
     result = job.get("result")
@@ -103,16 +110,27 @@ def job_entries(
     entries = cast(dict[str, object], result).get("cases")
     if not isinstance(entries, list) or len(cast(list[object], entries)) != len(cases):
         raise ValueError("Cohort job and input list have different case counts")
+    owners = _output_owners(cases, root)
+    located = set[int]().union(*owners.values())
     checked: list[Mapping[str, JsonValue] | None] = []
     for i, entry in enumerate(cast(list[JsonValue], entries)):
         if (not isinstance(entry, dict) or entry.get("index") != i
                 or entry.get("case_id") != cases[i].get("case_id")):
             raise ValueError(f"Job index or case_id differs from input at index {i}")
-        if entry.get("case_id") is None and _wrote_elsewhere(entry, cases[i]):
-            raise ValueError(
-                f"The job result at index {i} was written for a different case. Keep the order "
-                "of the run, or give every case a case_id"
+        output = entry.get("result")
+        paths = output.get("outputs") if isinstance(output, dict) else None
+        written = paths.get(role) if isinstance(paths, dict) else None
+        if entry.get("case_id") is None and owners and isinstance(written, str):
+            mask = _real_path(root, written)
+            # The deepest location counts when one lies inside another.
+            owner = next(
+                (owners[place] for place in (mask, *mask.parents) if place in owners), set[int](),
             )
+            if i not in owner and (owner or i in located):
+                raise ValueError(
+                    f"The job result at index {i} was written for a different case. Keep the "
+                    "order and root of the run, or give every case a case_id"
+                )
         checked.append(entry)
     return checked
 
@@ -342,7 +360,7 @@ def qc_cohort(
     expectations = _rules(rules)
     base = Path.cwd() if root is None else Path(root).expanduser().resolve()
     output = Path(case_path(base, output_dir, "output_dir"))
-    entries = job_entries(cases, job)
+    entries = job_entries(cases, job, role, base)
     records: list[_Record] = []
     ids: set[str] = set()
     for i, case in enumerate(cases):

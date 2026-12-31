@@ -161,7 +161,7 @@ def evaluate_cohort(
     structures = _labels(labels)
     base = Path.cwd() if root is None else Path(root).expanduser().resolve()
     output = Path(case_path(base, output_dir, "output_dir"))
-    entries = job_entries(cases, job)
+    entries = job_entries(cases, job, role, base)
     scored: dict[str, list[LabelScore]] = {}
     failed: list[EvaluationFailure] = []
     sources: dict[str, dict[str, str]] = {}

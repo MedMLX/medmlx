@@ -51,7 +51,15 @@ from medmlx.payloads import (
     QCMetrics,
     RoiIntensityStats,
 )
-from medmlx.pet import PetUnits, SuvScale, nifti_label, stored_units, suv_scale
+from medmlx.pet import (
+    PetUnits,
+    SuvScale,
+    nifti_label,
+    require_plausible_suv,
+    require_suv_pixels,
+    stored_units,
+    suv_scale,
+)
 
 type PreviewAxis = Literal["axial", "coronal", "sagittal", "orthoview"]
 type PreviewWindow = str | tuple[float, float] | list[float]
@@ -101,8 +109,10 @@ class SpatialModule(Protocol):
     def ConvexHull(self, points: NDArray[np.float64]) -> _ConvexHullResult: ...
 
 
+_UNCONFIRMED_SUV = "unconfirmed SUV"
 _DECODE_TAGS = [
-    "Rows", "Columns", "NumberOfFrames", "SamplesPerPixel", "BitsAllocated",
+    "Rows", "Columns", "NumberOfFrames", "SamplesPerPixel", "BitsAllocated", "BitsStored",
+    "PixelRepresentation",
     "ImagePositionPatient", "PerFrameFunctionalGroupsSequence", "RescaleSlope",
     "RescaleIntercept",
 ]
@@ -1464,6 +1474,28 @@ def _rescale(header: Dataset) -> tuple[float, float]:
     return float(slope or 1), float(intercept or 0)
 
 
+def _shared_voxel_type(ranges: Sequence[tuple[float, float]], whole: bool) -> tuple[str, int]:
+    """Return the smallest SimpleITK type, with its size, that holds every rescaled slice."""
+    if whole:
+        low, high = min(item[0] for item in ranges), max(item[1] for item in ranges)
+        for name, size, first, last in (
+            ("sitkInt16", 2, -(2**15), 2**15 - 1), ("sitkUInt16", 2, 0, 2**16 - 1),
+            ("sitkInt32", 4, -(2**31), 2**31 - 1), ("sitkUInt32", 4, 0, 2**32 - 1),
+        ):
+            if first <= low and high <= last:
+                return name, size
+    return "sitkFloat64", 8
+
+
+def _rescaled_range(header: Dataset, slope: float, intercept: float) -> tuple[float, float]:
+    """Return the values that the stored bits can reach after rescaling."""
+    bits = int(header.get("BitsStored") or header.get("BitsAllocated") or 16)
+    signed = bool(header.get("PixelRepresentation"))
+    low, high = (-(2 ** (bits - 1)), 2 ** (bits - 1) - 1) if signed else (0, 2**bits - 1)
+    ends = (low * slope + intercept, high * slope + intercept)
+    return min(ends), max(ends)
+
+
 def _require_one_frame_scale(header: Dataset) -> None:
     """Refuse frames with different scales, because ITK applies the first to all of them."""
     groups = cast("Sequence[Dataset]", header.get("PerFrameFunctionalGroupsSequence", ()))
@@ -1480,11 +1512,11 @@ def _require_one_frame_scale(header: Dataset) -> None:
 
 def _admit_dicom_decode(
     files: tuple[str, ...], *, voxel_bytes: int | None = None,
-) -> tuple[list[tuple[float, float, float]], bool]:
+) -> tuple[list[tuple[float, float, float]], str | None]:
     """Bound decoded pixels and read slice positions in a single pass per DICOM file.
 
     ``voxel_bytes`` is the size of a decoded voxel when it is not the stored one. The second
-    value tells whether the rescale slope or intercept differs between files.
+    value names the SimpleITK type for files with different rescale slopes or intercepts.
     """
     from pydicom.errors import InvalidDicomError
     from pydicom.filereader import dcmread
@@ -1493,6 +1525,7 @@ def _admit_dicom_decode(
     budget = volume_budget_bytes()
     positions: list[tuple[float, float, float]] = []
     scales: set[tuple[float, float]] = set()
+    ranges: list[tuple[float, float]] = []
     for name in files:
         try:
             header = dcmread(name, specific_tags=_DECODE_TAGS, stop_before_pixels=True)
@@ -1515,10 +1548,16 @@ def _admit_dicom_decode(
             positions.extend(_dicom_positions(header, frames))
         if frames > 1:
             _require_one_frame_scale(header)
-        scales.add(_rescale(header))
-    differ = len(scales) > 1
-    check_budget("DICOM series", voxels * (voxel_bytes or (8 if differ else 0)))
-    return positions, differ
+        slope, intercept = _rescale(header)
+        scales.add((slope, intercept))
+        ranges.append(_rescaled_range(header, slope, intercept))
+    if len(scales) == 1:
+        check_budget("DICOM series", voxels * (voxel_bytes or 0))
+        return positions, None
+    whole = all(value.is_integer() for scale in scales for value in scale)
+    voxel_type, size = _shared_voxel_type(ranges, whole)
+    check_budget("DICOM series", voxels * (voxel_bytes or size))
+    return positions, voxel_type
 
 
 def _write_dicom_nifti(
@@ -1670,7 +1709,10 @@ def check_dicom_pairing(sources: list[tuple[str, str]]) -> None:
 
 
 def _pet_scale(files: tuple[str, ...], pet_units: PetUnits) -> tuple[str, SuvScale | None]:
-    """Return the units a converted PET series will have and the scale to reach them."""
+    """Return the units a converted PET series will have and the scale to reach them.
+
+    Unconfirmed SUV, which only ``pet_units="source"`` lets through, is not called SUV.
+    """
     from pydicom.filereader import dcmread
 
     headers = [
@@ -1680,17 +1722,25 @@ def _pet_scale(files: tuple[str, ...], pet_units: PetUnits) -> tuple[str, SuvSca
     units = stored_units(headers[0])
     if any(stored_units(header) != units for header in headers):
         raise ValueError("PET units differ between the files of this series")
-    if len({bool(header.get("RescaleSlope")) for header in headers}) > 1:
+    # In a series already in SUV, a file without a slope needs none.
+    if units != "SUV" and len({bool(header.get("RescaleSlope")) for header in headers}) > 1:
         raise ValueError("RescaleSlope is missing or zero in some files of this PET series")
-    if pet_units == "source" or units == "SUV":
-        return units, None
     try:
-        return "SUV", suv_scale(files)
+        if units == "SUV":
+            require_suv_pixels(files)
+            return units, None
+        return (units, None) if pet_units == "source" else ("SUV", suv_scale(files))
     except ValueError as error:
-        raise ValueError(
-            f"Cannot convert this PET series to SUV: {error}. Pass pet_units='source' "
-            "(--pet-units source) to keep the stored values"
-        ) from error
+        if pet_units == "source":
+            return _UNCONFIRMED_SUV, None
+        raise _not_suv(error) from error
+
+
+def _not_suv(error: ValueError) -> ValueError:
+    return ValueError(
+        f"Cannot convert this PET series to SUV: {error}. Pass pet_units='source' "
+        "(--pet-units source) to keep the stored values"
+    )
 
 
 def convert_dicom(
@@ -1746,17 +1796,19 @@ def convert_dicom(
             raise ValueError(f"Series {series_uid} changed after discovery")
     modality = info["modality"]
     units, scale = _pet_scale(files, pet_units) if modality == "PT" else (None, None)
-    positions, scales_differ = _admit_dicom_decode(
+    positions, voxel_type = _admit_dicom_decode(
         files, voxel_bytes=None if scale is None else 4,
     )
     reader = _series_reader()
     reader.SetFileNames(files)
-    if scales_differ or scale is not None:
+    if voxel_type is not None or scale is not None:
         import SimpleITK as sitk
 
         # ITK takes the voxel type from the first file. A whole-number slope there would
         # truncate later slices that have a fractional one.
-        reader.SetOutputPixelType(sitk.sitkFloat64 if scale is None else sitk.sitkFloat32)
+        reader.SetOutputPixelType(
+            cast(int, getattr(sitk, "sitkFloat32" if scale is not None else voxel_type or ""))
+        )
     image = reader.Execute()
     _check_slice_positions(image, positions)
     volume = cast(_SitkArrayImage, image)
@@ -1768,6 +1820,16 @@ def convert_dicom(
         import SimpleITK as sitk
 
         image = sitk.Multiply(image, scale.factor)
+    elif units == "SUV":
+        import SimpleITK as sitk
+
+        peak = float(cast(_SitkArrayModule, sitk).GetArrayViewFromImage(image).max())
+        try:
+            require_plausible_suv(peak)
+        except ValueError as error:
+            if pet_units == "suv":
+                raise _not_suv(error) from error
+            units = _UNCONFIRMED_SUV
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".medmlx-dicom-", dir=target.parent) as staging:
         temporary = Path(staging) / target.name

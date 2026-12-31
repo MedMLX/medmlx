@@ -21,6 +21,7 @@ from numpy.typing import NDArray
 from medmlx import provenance, registry
 from medmlx._worker_memory import run_provider
 from medmlx.cohort_files import csv_cell
+from medmlx.grids import nifti_grid
 from medmlx.payloads import JsonValue
 from medmlx.workflows import measure
 from medmlx.workflows.lesion_pairs import (
@@ -315,12 +316,16 @@ class ScanMapping:
     def __init__(self, field: Path, followup: LoadedVolumes) -> None:
         image = _canonical(field)
         spacing = followup.geometry["spacing_mm"]
-        self._steps = [max(1, round(_SAMPLE_MM / step)) for step in spacing]
-        i, j, k = (slice(None, None, step) for step in self._steps)
+        # Sample both borders, where a lesion can leave the other scan.
+        self._samples = [
+            np.unique(np.append(np.arange(0, size, max(1, round(_SAMPLE_MM / step))), size - 1))
+            for size, step in zip(image.shape[:3], spacing, strict=True)
+        ]
+        grid = np.ix_(*self._samples)
         # NIfTI vector images store the displacement as LPS. It is smooth, so a coarse copy
         # is enough: the full field needs 12 bytes for each scan voxel.
         self._shifts = [
-            sign * np.asarray(image.dataobj[i, j, k, 0, axis], dtype=np.float32)
+            sign * np.asarray(image.dataobj[:, :, :, 0, axis], dtype=np.float32)[grid]
             for axis, sign in enumerate((-1.0, -1.0, 1.0))
         ]
         self._to_voxels = np.asarray(np.linalg.inv(followup.affine_mm), dtype=np.float64)
@@ -328,7 +333,9 @@ class ScanMapping:
     def _shift(self, points: Points) -> Points:
         """Interpolate the displacement. Outside the scan, use the one at its border."""
         ndimage = cast(_Interpolation, import_module("scipy.ndimage"))
-        index = (physical(self._to_voxels, points) / self._steps).T
+        index = physical(self._to_voxels, points).T
+        for axis, samples in enumerate(self._samples):
+            index[axis] = np.interp(index[axis], samples, np.arange(len(samples)))
         return np.stack([
             ndimage.map_coordinates(shift, index, order=1, mode="nearest", output=np.float64)
             for shift in self._shifts
@@ -601,6 +608,13 @@ def run(
         tuple(Path(path).expanduser() if path is not None else None for path in pair)
         for pair in ((baseline_path, baseline_mask_path), (followup_path, followup_mask_path))
     ]
+    for time, (_, mask) in zip(_TIMES, inputs, strict=True):
+        if mask is not None:
+            # Volumes and positions need a stated transform, not one that a reader assumes.
+            try:
+                nifti_grid(mask)
+            except ValueError as error:
+                raise InvalidInputError(f"{time}_mask_path: {error}") from error
     last = inputs[1][0] or inputs[1][1]
     assert last is not None
     identifier = case_id or last.name.removesuffix(".gz").removesuffix(".nii") or "case"

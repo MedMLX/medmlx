@@ -21,7 +21,8 @@ import medmlx
 from medmlx import dicom_run
 from medmlx.payloads import JsonValue
 from medmlx.workflows import compare_scans
-from medmlx.workflows.measure_geometry import LoadedVolumes
+from medmlx.workflows.lesion_pairs import find_lesions
+from medmlx.workflows.measure_geometry import LoadedVolumes, load_canonical_volumes
 from tests.dicom import write_series
 
 _LABELS = {"1": "liver", "2": "tumor"}
@@ -298,6 +299,62 @@ def test_positions_follow_a_curved_displacement_both_ways(tmp_path: Path) -> Non
     np.testing.assert_allclose(mapping.to_baseline(points), expected, atol=0.05)
     np.testing.assert_allclose(mapping.to_followup(expected), points, atol=0.1)
 
+    # The coarse copy of the displacement keeps the last voxels of each axis.
+    ramp = np.zeros((8, 8, 8, 1, 3), dtype=np.float32)
+    ramp[..., 0, 0] = -0.1 * np.arange(8)[:, None, None]
+    nib.save(nib.Nifti1Image(ramp, np.eye(4)), path)
+    edge = compare_scans.ScanMapping(path, cast("LoadedVolumes", SimpleNamespace(
+        affine_mm=np.eye(4), geometry={"spacing_mm": [1.0, 1.0, 1.0]},
+    )))
+    np.testing.assert_allclose(edge.to_baseline(np.array([[7.0, 3, 3]])), [[7.7, 3, 3]], atol=1e-5)
+
+
+def test_masks_keep_large_labels_apart_and_state_their_position(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("unigradicon_mlx.tasks.unigradicon.run", _shifted((0, 0, 0)))
+    data = np.zeros((8, 8, 8), dtype=np.float32)
+    data[3, 3, 3] = 2**24
+    mask, image = _save(tmp_path / "mask.nii", data, (1, 1, 1)), tmp_path / "scan.nii"
+    noise = np.random.default_rng(0).normal(size=data.shape).astype(np.float32)
+    _save(image, noise, (1, 1, 1))
+    # float32 cannot tell 2**24 from 2**24 + 1.
+    names: dict[str, str] = {str(2**24): "cyst", str(2**24 + 1): "tumor"}
+    result = cast(dict[str, dict[str, str]], compare_scans.run(
+        output_dir=tmp_path / "out", baseline_path=image, followup_path=image,
+        baseline_mask_path=mask, followup_mask_path=mask, labels=names,
+        lesions=["cyst", "tumor"], modality="ct", preview=False,
+    ))
+    row, = json.loads(Path(result["outputs"]["comparison"]).read_text())["lesions"]
+    assert (row["structure"], row["status"]) == ("cyst", "matched")
+
+    # Nor can float64 tell 2**53 from 2**53 + 1.
+    wide = np.zeros((8, 8, 8), dtype=np.int64)
+    wide[1, 1, 1], wide[6, 6, 6] = 2**53, 2**53 + 1
+    grid = nib.Nifti1Image(wide, np.eye(4), dtype=np.int64)
+    grid.header.set_xyzt_units("mm")
+    nib.save(grid, tmp_path / "wide.nii")
+    lesions, _, _ = find_lesions(
+        load_canonical_volumes(tmp_path / "wide.nii"), [2**53, 2**53 + 1], min_ml=0,
+    )
+    assert [(item.label, item.voxels.tolist()) for item in lesions] == [
+        (2**53, [[1, 1, 1]]), (2**53 + 1, [[6, 6, 6]]),
+    ]
+
+    single = np.where(wide == 2**53, wide, 0).astype(np.float64)
+    _save(tmp_path / "single.nii", single, (1, 1, 1))
+    lesions, _, _ = find_lesions(
+        load_canonical_volumes(tmp_path / "single.nii"), [2**53, 2**53 + 1], min_ml=0,
+    )
+    assert [item.label for item in lesions] == [2**53]
+
+    nib.save(nib.Nifti1Image(data, None), tmp_path / "plain.nii")
+    with pytest.raises(ValueError, match="followup_mask_path: No coded NIfTI"):
+        compare_scans.run(
+            output_dir=tmp_path / "plain", baseline_mask_path=mask,
+            followup_mask_path=tmp_path / "plain.nii", preview=False,
+        )
+
 
 def test_volumes_need_no_alignment_or_scans(tmp_path: Path) -> None:
     scans = _scans(tmp_path)
@@ -368,6 +425,13 @@ def test_dicom_time_points_suit_the_segmentation_model(
             header.save_as(path)
     check = medmlx.check_run("compare-scans", root=None, **arguments)
     assert check["run_ready"] is False and "different DICOM PatientIDs" in (check["reason"] or "")
+    with pytest.raises(ValueError, match="different DICOM PatientIDs"):
+        dicom_run.run_with_dicom(compare_scans.run, arguments, model_id="compare-scans")
+    # Any file can hold the conflicting ID, not only the first one.
+    for path, patient in zip(sorted((tmp_path / "second").iterdir()), ("", "B"), strict=True):
+        header = dcmread(path)
+        header.PatientID = patient
+        header.save_as(path)
     with pytest.raises(ValueError, match="different DICOM PatientIDs"):
         dicom_run.run_with_dicom(compare_scans.run, arguments, model_id="compare-scans")
     for path in (tmp_path / "second").iterdir():

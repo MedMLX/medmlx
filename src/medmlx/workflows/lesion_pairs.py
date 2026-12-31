@@ -109,7 +109,12 @@ def find_lesions(
     lesions: list[Lesion] = []
     skipped = 0
     for value in labels:
-        mask = loaded.mask_data == value
+        # A float32 comparison would round large label values to their neighbors, and so
+        # would a float64 one for the largest integers.
+        target = value if loaded.mask_data.dtype.kind in "iu" else np.float64(value)
+        if int(target) != value:
+            continue
+        mask = loaded.mask_data == target
         crop = binary_mask_slices(mask)
         if crop is None:
             continue

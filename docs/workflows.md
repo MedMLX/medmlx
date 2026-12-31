@@ -491,9 +491,9 @@ medmlx qc-cohort --cases cases.json --job job.json --output-dir review
 
 In Python, use `medmlx.qc_cohort(cases, "review", job=result.job)`. In MCP, pass
 `qc_cohort` the completed `job_id` and the original `cases` from `run_cohort`.
-Keep the order and case IDs. Mask paths and label names come from the job.
-Use `role` for an output other than `mask` and `channel` to select the source
-scan for `image_paths`, such as `flair`.
+Keep the order, the case IDs and the `--root` of the run. Mask paths and label
+names come from the job. Use `role` for an output other than `mask` and `channel`
+to select the source scan for `image_paths`, such as `flair`.
 
 For existing masks, supply the source and mask paths directly. Compare
 cases with the same acquisition protocol and label definitions.

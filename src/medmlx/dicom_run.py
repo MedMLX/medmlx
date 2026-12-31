@@ -806,19 +806,33 @@ def checkpoint_requirements(
 
 
 def require_one_patient(sources: Sequence[tuple[Path, str | None]]) -> None:
-    """Refuse to compare DICOM series whose nonempty PatientIDs differ."""
+    """Refuse to compare DICOM files whose nonempty PatientIDs differ."""
     from pydicom.filereader import dcmread
 
     patient_ids: set[str] = set()
     for folder, uid in sources:
         _, files, _, _ = outputs.select_dicom_series(folder, uid)
-        header = dcmread(files[0], specific_tags=["PatientID"], stop_before_pixels=True)
-        patient_ids.add(str(header.get("PatientID") or "").strip())
+        for name in files:
+            header = dcmread(name, specific_tags=["PatientID"], stop_before_pixels=True)
+            patient_ids.add(str(header.get("PatientID") or "").strip())
     if len(patient_ids - {""}) > 1:
         raise ValueError(
             "The baseline and follow-up scans have different DICOM PatientIDs. If they show the "
             "same patient, convert each one with convert-dicom and compare the NIfTI files"
         )
+
+
+def _model_settings(
+    model_id: str, arguments: Mapping[str, JsonValue], preparation: Mapping[str, JsonValue] | None,
+) -> dict[str, JsonValue]:
+    """Return the run's arguments with those that a workflow passes on to its model."""
+    supplied = {**(preparation or {}), **arguments}
+    if model_id in SEGMENTING_WORKFLOWS:
+        for key in ("preparation_arguments", "model_arguments"):
+            extra = supplied.get(key)
+            if isinstance(extra, dict):
+                supplied.update(extra)
+    return supplied
 
 
 def _validate_acquisitions(
@@ -833,12 +847,7 @@ def _validate_acquisitions(
         return {}, {}
     if model_id == "compare-scans":
         return _validate_time_points(arguments, selected)
-    supplied = {**(preparation or {}), **arguments}
-    if model_id == "measure":
-        for key in ("preparation_arguments", "model_arguments"):
-            extra = supplied.get(key)
-            if isinstance(extra, dict):
-                supplied.update(extra)
+    supplied = _model_settings(model_id, arguments, preparation)
     checks, reasons, rows, mode = _inspect_inputs(
         arguments, Path.cwd(), selected, spec=spec, supplied=supplied,
     )
@@ -895,7 +904,7 @@ def run_with_dicom(
     selected = _select_dicom_slots(arguments, root, series_uid)
     rows, mode = _validate_acquisitions(model_id, arguments, preparation, selected)
     if (spec := _dicom_provider(model_id, arguments, preparation)) is not None:
-        check_suv_files(spec, {**(preparation or {}), **arguments}, root)
+        check_suv_files(spec, _model_settings(model_id, arguments, preparation), root)
     if not selected:
         return run_provider(model_id, runner, arguments)
 

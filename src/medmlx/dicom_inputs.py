@@ -12,7 +12,7 @@ from medmlx_core.declarations import ImageInput
 
 from medmlx.grids import SliceStack
 from medmlx.payloads import DicomHeader, DicomSeries, ImageGrid
-from medmlx.pet import stored_units, suv_scale
+from medmlx.pet import FDG_CODES, require_suv_pixels, stored_units, suv_scale
 
 if TYPE_CHECKING:
     from pydicom.dataset import Dataset
@@ -146,7 +146,7 @@ def _pet(header: Dataset, image: ImageInput) -> None:
         if len(codes) != 1:
             raise ValueError("Multiple PET tracer codes")
         code = (_text(codes[0], "CodingSchemeDesignator"), _text(codes[0], "CodeValue"))
-        coded_fdg = code in {("SCT", "35321007"), ("SRT", "C-B1031")}
+        coded_fdg = code in FDG_CODES
         if name and coded_fdg != fdg:
             raise ValueError("Inconsistent PET tracer name and code")
         fdg = coded_fdg
@@ -293,6 +293,12 @@ def inspect_series(
                 row["review"].append(f"Cannot convert Bq/mL to SUV: {error}")
             else:
                 first["units"], row["stored_units"] = "SUV", "BQML"
+        elif first.get("units") == "SUV":
+            try:
+                require_suv_pixels(files)
+            except ValueError as error:
+                del first["units"]
+                row["review"].append(f"Labeled SUV, but {error}")
         if "tracer" not in first:
             row["review"].append("PET tracer unconfirmed")
         if first.get("units") != "SUV":

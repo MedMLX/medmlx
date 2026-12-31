@@ -20,6 +20,11 @@ type Points = NDArray[np.float64]
 # Two files of one grid can store it with different rounding. Voxels are compared one to one,
 # so accept corners that differ by less than this fraction of the smallest voxel size.
 _GRID_TOLERANCE = 0.05
+# Voxel volumes may differ by header rounding. More would change a reported volume.
+_VOLUME_TOLERANCE = 1e-3
+# NIfTI stores voxel sizes as float32, so a distance equal to the tolerance can exceed it by
+# this fraction.
+_DISTANCE_ROUNDING = 1e-6
 
 
 class _Ndimage(Protocol):
@@ -38,6 +43,9 @@ def _load(path: Path, role: str) -> tuple[NDArray[np.generic], Points, set[int]]
         raise ValueError(f"The {role} must be a .nii or .nii.gz file")
     with readable_nifti(f"Unreadable {role}"):
         stored = open_nifti(path)
+        # open_nifti adds a third axis of unknown thickness to a 2D image.
+        if len(cast(nib.Nifti1Image, nib.load(path)).shape) < 3:
+            raise ValueError(f"The {role} must be a 3D mask")
         # Check the stored header first: reorienting invents a transform when none is coded.
         header_grid(stored.header)
         image = nib.as_closest_canonical(stored)
@@ -69,6 +77,12 @@ def _require_same_grid(
         raise ValueError(
             f"Mask and reference grids differ by up to {distance:.3g} mm. Resample one of them "
             "to the other's grid with nearest-neighbor interpolation"
+        )
+    # A thin mask can fit that limit with a different slice thickness.
+    ratio = abs(float(np.linalg.det(a[:3, :3]) / np.linalg.det(b[:3, :3])))
+    if abs(ratio - 1.0) > _VOLUME_TOLERANCE:
+        raise ValueError(
+            f"Mask and reference voxel volumes differ by {100.0 * abs(ratio - 1.0):.2g}%"
         )
 
 
@@ -119,7 +133,9 @@ def _score(
     both = np.concatenate([outward, inward])
     score["hd95_mm"] = float(max(np.percentile(outward, 95), np.percentile(inward, 95)))
     score["mean_surface_distance_mm"] = float(both.mean())
-    score["surface_dice"] = float(np.count_nonzero(both <= tolerance_mm) / both.size)
+    score["surface_dice"] = float(
+        np.count_nonzero(both <= tolerance_mm * (1.0 + _DISTANCE_ROUNDING)) / both.size
+    )
     return score
 
 

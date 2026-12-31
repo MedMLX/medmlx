@@ -14,10 +14,12 @@ import pytest
 from mcp import Client
 from pydicom.dataset import Dataset
 from pydicom.filereader import dcmread
+from pydicom.uid import ImplicitVRLittleEndian
 
 import medmlx
 from medmlx import dicom_run
-from medmlx.payloads import RunCheck
+from medmlx.payloads import JsonValue, RunCheck
+from medmlx.pet import require_suv
 from medmlx.registry import ModelSpec
 from medmlx.server import build_server
 from tests.conftest import tool_json
@@ -26,6 +28,9 @@ from tests.dicom import write_series
 # 70 kg, 370 MBq of fluorine-18 injected one hour before the scan:
 # 70,000 g / (370e6 Bq * 2 ** (-3600 / 6586.2)) = 2.76336e-4 g/Bq.
 _FACTOR = 2.76336e-4
+_CARBON, _SUPERSCRIPT = Dataset(), Dataset()
+_CARBON.CodeMeaning = "^11^Carbon"
+_SUPERSCRIPT.SpecificCharacterSet, _SUPERSCRIPT.CodeMeaning = "ISO_IR 192", "¹¹C"
 _SUV_INPUT = """
 THRESHOLD["input_requirements"] = [{"images": {
     "image_path": {"modality": "PET", "tracer": "FDG", "units": "SUV"},
@@ -99,6 +104,11 @@ def test_bqml_series_becomes_suv_and_source_units_stay_available(tmp_path: Path)
     ({}, {"DecayCorrection": "ADMIN", "AcquisitionDate": None, "AcquisitionTime": None}, 0),
     # The first image was acquired 20 minutes into the scan and corrected back to its start.
     ({}, {"AcquisitionTime": "112000", "DecayFactor": 1.14, "ActualFrameDuration": 120000}, 3600),
+    ({"Radiopharmaceutical": "18F-FDG"}, {"PixelPaddingValue": 0}, 3600),
+    # A frame without a length, and a kit number that names no carbon-11.
+    ({}, {"AcquisitionTime": "112000", "DecayFactor": 1.14, "ActualFrameDuration": 0}, 3600),
+    ({"RadiopharmaceuticalCodeSequence": None, "Radiopharmaceutical": "PSMA-11 cold kit"},
+     {}, 3600),
 ])
 def test_decay_runs_from_injection_to_the_images_reference_time(
     tmp_path: Path, agent: dict[str, object], headers: dict[str, object], seconds: float,
@@ -136,6 +146,24 @@ def test_decay_runs_from_injection_to_the_images_reference_time(
       "RadiopharmaceuticalStartTime": None}, {}, "TimezoneOffsetFromUTC"),
     ({}, {"RescaleSlope": 0}, "RescaleSlope"),
     ({}, {"PixelPaddingValue": 65535}, "PixelPaddingValue"),
+    ({}, {"PixelPaddingValue": 0, "PixelPaddingRangeLimit": 1000}, "PixelPaddingValue"),
+    ({}, {"PixelPaddingValue": 0, "RescaleIntercept": 1000}, "PixelPaddingValue"),
+    ({}, {"PatientWeight": 1e-6}, "too small to be in kg"),
+    # The half-life of carbon-11 with a tracer coded or named as another nuclide.
+    ({"RadionuclideHalfLife": 1221.6}, {}, "named tracer"),
+    ({"RadiopharmaceuticalCodeSequence": None, "Radiopharmaceutical": "Ga-68 PSMA-11",
+      "RadionuclideHalfLife": 1221.6}, {}, "named tracer"),
+    *(({"RadiopharmaceuticalCodeSequence": None, "Radiopharmaceutical": name,
+        "RadionuclideHalfLife": 1221.6}, {}, "named tracer")
+      for name in ("F18FDG", "NaF-18", "18-FDOPA", "68-GaDOTATATE")),
+    ({"RadionuclideCodeSequence": [_SUPERSCRIPT]}, {"SpecificCharacterSet": "ISO_IR 192"},
+     "named tracer"),
+    ({}, {"DecayFactor": 1.14, "ActualFrameDuration": 0}, "started before this series"),
+    ({"RadionuclideCodeSequence": [_CARBON], "RadionuclideHalfLife": 1221.6}, {}, "named tracer"),
+    # Corrected to the time of the image, 20 minutes after the series started.
+    ({}, {"AcquisitionTime": "112000", "DecayFactor": 1.006, "ActualFrameDuration": 120000},
+     "a later time than the series start"),
+    ({}, {"DecayFactor": 0}, "invalid DecayFactor"),
     # Corrected for 20 minutes that neither the series nor the acquisition time shows.
     ({}, {"SeriesTime": "150000", "AcquisitionTime": "112000", "DecayFactor": 1.14,
           "ActualFrameDuration": 120000}, "started before this series"),
@@ -151,6 +179,82 @@ def test_pet_without_a_reliable_scale_is_refused(
     row, = medmlx.list_dicom_series(tmp_path / "pet")
     assert (row["image_input"] or {}).get("units") != "SUV"
     assert medmlx.convert_dicom(tmp_path / "pet", target, pet_units="source")
+
+
+def test_signed_padding_is_read_as_signed(tmp_path: Path) -> None:
+    for padding, intercept in ((-1000, "1"), (-32768, "-32.768")):
+        folder = tmp_path / str(padding)
+        _pet(folder, headers={
+            "Units": "GML", "PixelRepresentation": 1, "PixelPaddingValue": padding,
+            "RescaleSlope": "0.001", "RescaleIntercept": intercept,
+            "PixelData": np.array([padding, 0, 1000, 2000], dtype=np.int16).tobytes(),
+        })
+        for path in folder.iterdir():
+            image = dcmread(path)
+            image.file_meta.TransferSyntaxUID = ImplicitVRLittleEndian
+            image.save_as(path, implicit_vr=True, little_endian=True)
+    result = medmlx.convert_dicom(tmp_path / "-1000", tmp_path / "suv.nii")
+    assert result.get("units") == "SUV"
+    with pytest.raises(ValueError, match="PixelPaddingValue"):
+        medmlx.convert_dicom(tmp_path / "-32768", tmp_path / "bad.nii")
+
+
+def test_every_image_must_fit_the_assumed_scan_start(tmp_path: Path) -> None:
+    _pet(tmp_path / "pet", headers={
+        "SeriesTime": "150000", "AcquisitionTime": "112000", "ActualFrameDuration": 120000,
+    })
+    path = tmp_path / "pet/1-1.dcm"
+    second = dcmread(path)
+    second.DecayFactor = 1.14
+    second.save_as(path)
+    with pytest.raises(ValueError, match="started before this series"):
+        medmlx.convert_dicom(tmp_path / "pet", tmp_path / "suv.nii")
+
+
+@pytest.mark.parametrize(("headers", "reason"), [
+    ({"RescaleSlope": 0}, "RescaleSlope"), ({"PixelPaddingValue": 65535}, "PixelPaddingValue"),
+    ({}, "values reach 20,000, too high for SUV"),
+])
+def test_series_labeled_suv_must_hold_suv(
+    tmp_path: Path, headers: dict[str, object], reason: str,
+) -> None:
+    _pet(tmp_path / "pet", headers={"Units": "GML", **headers})
+    target = tmp_path / "suv.nii"
+    with pytest.raises(ValueError, match=reason):
+        medmlx.convert_dicom(tmp_path / "pet", target)
+    # Discovery reads headers only, so it cannot know the largest value.
+    row, = medmlx.list_dicom_series(tmp_path / "pet")
+    assert bool(headers) == ("PET values are not confirmed as SUV" in row["review"])
+    kept = medmlx.convert_dicom(tmp_path / "pet", target, pet_units="source")
+    assert kept.get("units") == "unconfirmed SUV"
+    with pytest.raises(ValueError, match="not SUV"):
+        require_suv(cast(nib.Nifti1Image, nib.load(target)))
+
+
+def test_series_already_in_suv_keeps_its_values(tmp_path: Path) -> None:
+    # 9 * 0.001 - 0.009 is 9e-19 in floating point, and this padding still means no uptake.
+    _pet(tmp_path / "pet", headers={
+        "Units": "GML", "RescaleSlope": "0.001", "RescaleIntercept": "-0.009",
+        "PixelPaddingValue": 9,
+        "PixelData": np.array([9, 1009, 5009, 20009], dtype=np.uint16).tobytes(),
+    })
+    assert medmlx.convert_dicom(tmp_path / "pet", tmp_path / "suv.nii").get("units") == "SUV"
+    assert _voxels(tmp_path / "suv.nii") == (
+        "PET units: SUV", pytest.approx([0, 1, 5, 20], abs=1e-6),
+    )
+    row, = medmlx.list_dicom_series(tmp_path / "pet")
+    assert row["image_input"] == {"modality": "PET", "units": "SUV", "tracer": "FDG"}
+
+    # A slice without a slope has the slope 1.
+    _pet(tmp_path / "mixed", headers={
+        "Units": "GML", "PixelData": np.array([1, 2, 3, 4], dtype=np.uint16).tobytes(),
+    })
+    path = tmp_path / "mixed/1-1.dcm"
+    second = dcmread(path)
+    del second.RescaleSlope
+    second.save_as(path)
+    assert medmlx.convert_dicom(tmp_path / "mixed", tmp_path / "mixed.nii").get("units") == "SUV"
+    assert _voxels(tmp_path / "mixed.nii")[1] == [1, 2, 3, 4]
 
 
 def test_slices_with_different_scales_keep_their_fractions(tmp_path: Path) -> None:
@@ -196,6 +300,24 @@ def test_ct_keeps_its_voxel_type_and_memory_limit(
     image = cast(nib.Nifti1Image, nib.load(tmp_path / "ct.nii"))
     assert image.get_data_dtype() == np.int16
     assert np.unique(np.asarray(image.dataobj)).tolist() == [-1000, 0, 40, 300]
+
+    # Whole-number scales need no fractions, only a type that holds every value.
+    for number, bits, intercept, dtype in (
+        (1, 12, "-1", np.int16), (2, 16, "-1", np.int32), (3, 16, "-100000", np.int32),
+        (4, 16, "3000000000", np.uint32),
+    ):
+        for name in ("1-0.dcm", "1-1.dcm"):
+            header = dcmread(tmp_path / "ct" / name)
+            header.BitsStored, header.HighBit = bits, bits - 1
+            if dtype == np.uint32:
+                header.PixelRepresentation = 0
+            header.RescaleIntercept = intercept if name == "1-1.dcm" else "0"
+            header.save_as(tmp_path / "ct" / name)
+        medmlx.convert_dicom(tmp_path / "ct", tmp_path / f"{number}.nii")
+        image = cast(nib.Nifti1Image, nib.load(tmp_path / f"{number}.nii"))
+        assert image.get_data_dtype() == dtype
+        slices = np.asarray(image.dataobj, dtype=np.int64)
+        assert np.array_equal(slices[..., 1], slices[..., 0] + int(intercept))
 
     # Eight voxels fit as 16-bit integers but not at the 64 bits that fractions need.
     second.RescaleSlope = "0.5"
@@ -269,6 +391,37 @@ def test_every_declared_suv_input_is_checked(
     if len(requirements) > 1:
         other = {"mode": "ct", "image_path": "bq.nii"}
         assert dicom_run.check_suv_files(spec, other, tmp_path) == []
+
+
+def test_workflow_settings_decide_whether_a_scan_must_be_suv(
+    tmp_path: Path, model_site: Path,
+) -> None:
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+THRESHOLD["input_requirements"] = [
+    {"images": {"image_path": {"modality": "PET", "units": "SUV"}}, "arguments": {"kind": "pet"}},
+    {"images": {"image_path": {"modality": "CT"}}, "arguments": {"kind": "ct"}},
+]
+""")
+    values = np.full((2, 2, 2), 20000, dtype=np.float32)
+    path = tmp_path / "bq.nii"
+    nib.save(nib.Nifti1Image(values, np.eye(4)), path)
+
+    def run(**arguments: object) -> object:
+        return arguments
+
+    for workflow, names in (("measure", ["image_path"]),
+                            ("compare-scans", ["baseline_path", "followup_path"])):
+        for kind in ("pet", "ct"):
+            arguments: dict[str, JsonValue] = {
+                **dict.fromkeys(names, str(path)), "model_id": "threshold",
+                "model_arguments": {"kind": kind},
+            }
+            if kind == "ct":
+                assert dicom_run.run_with_dicom(run, arguments, model_id=workflow) == arguments
+                continue
+            with pytest.raises(ValueError, match="requires PET in SUV"):
+                dicom_run.run_with_dicom(run, arguments, model_id=workflow)
 
 
 def test_suv_models_refuse_supplied_activity_concentrations(

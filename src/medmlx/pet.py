@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Sequence
+import unicodedata
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, time
 from typing import TYPE_CHECKING, Literal, cast
@@ -27,23 +28,30 @@ _SERIES_TAGS = [
 ]
 _TAGS = [
     *_SERIES_TAGS, "AcquisitionDate", "AcquisitionTime", "ActualFrameDuration", "DecayFactor",
-    "RescaleSlope", "PixelPaddingValue",
+    "RescaleSlope", "RescaleIntercept", "PixelPaddingValue", "PixelPaddingRangeLimit",
+    # Without it, signed padding in a file with implicit types reads as a positive number.
+    "PixelRepresentation",
 ]
 # Voxels above this cannot be SUV. Activity concentrations in Bq/mL reach tens of thousands.
 _MAX_PLAUSIBLE_SUV = 1000.0
 # A clinical or small-animal dose is at least 1 MBq. Lower values were stored in MBq or mCi.
 _MIN_DOSE_BQ = 1e6
 _MAX_DOSE_BQ = 1e10
-# Above the heaviest person on record. A higher value was stored in grams.
+# From a young mouse to above the heaviest person on record. A higher value was in grams.
+_MIN_WEIGHT_KG = 0.005
 _MAX_WEIGHT_KG = 700.0
 _MAX_HALF_LIVES = 10.0
-# Oxygen-15, rubidium-82, nitrogen-13, carbon-11, copper-62, gallium-68, fluorine-18,
-# copper-61, scandium-44, copper-64, yttrium-86, bromine-76, terbium-152, yttrium-90,
-# zirconium-89 and iodine-124.
-_HALF_LIVES_S = (
-    122.2, 75.5, 597.9, 1221.6, 580.2, 4062.6, 6586.2, 12020.0, 14500.0, 45720.0, 53064.0,
-    58320.0, 63000.0, 230600.0, 282280.0, 360800.0,
-)
+_HALF_LIVES_S = {
+    ("rubidium", "rb", 82): 75.5, ("oxygen", "o", 15): 122.2, ("copper", "cu", 62): 580.2,
+    ("nitrogen", "n", 13): 597.9, ("carbon", "c", 11): 1221.6, ("gallium", "ga", 68): 4062.6,
+    ("fluorine", "f", 18): 6586.2, ("copper", "cu", 61): 12020.0,
+    ("scandium", "sc", 44): 14500.0, ("copper", "cu", 64): 45720.0,
+    ("yttrium", "y", 86): 53064.0, ("bromine", "br", 76): 58320.0,
+    ("terbium", "tb", 152): 63000.0, ("yttrium", "y", 90): 230600.0,
+    ("zirconium", "zr", 89): 282280.0, ("iodine", "i", 124): 360800.0,
+}
+_FDG = re.compile(r"fdg|deoxyglucose", re.IGNORECASE)
+FDG_CODES = frozenset({("SCT", "35321007"), ("SRT", "C-B1031")})
 # Scanners round this factor and place the images of one bed position slightly differently.
 _DECAY_FACTOR_TOLERANCE = 1.02
 _NOTE = "PET units: "
@@ -129,27 +137,105 @@ def _injection(agent: Dataset, header: Dataset, reference: datetime) -> datetime
     return full
 
 
+def _nuclides(text: str) -> set[float]:
+    """Return the half-lives of the nuclides that a tracer name states.
+
+    Headers write a nuclide as ``F-18``, ``18F``, ``Fluorine 18``, ``^18^Fluorine`` or
+    ``¹⁸F``, and join it to the compound as in ``F18FDG``, ``NaF-18`` or ``18-FDOPA``.
+    """
+    text = unicodedata.normalize("NFKC", text)
+    found: set[float] = set()
+    for (element, symbol, mass), value in _HALF_LIVES_S.items():
+        # A capital starts a symbol inside a word. "PSMA-11 cold kit" names no carbon-11.
+        exact = f"(?:{symbol.capitalize()}|{symbol.upper()})"
+        name = rf"(?i:{element}|{symbol})"
+        if re.search(
+            rf"(?<![A-Za-z]){name}[\W_]*{mass}(?!\d)|{exact}-?{mass}(?!\d)"
+            rf"|(?<!\d){mass}(?:(?i:{symbol})|-{exact}|[\W_]*{name}(?![A-Za-z0-9]))", text,
+        ):
+            found.add(value)
+    return found or ({_HALF_LIVES_S["fluorine", "f", 18]} if _FDG.search(text) else set())
+
+
+def _named_half_lives(agent: Dataset) -> list[set[float]]:
+    """Return the half-lives that each name or code of the tracer allows."""
+    names = [str(agent.get("Radiopharmaceutical", "") or "")]
+    for key in ("RadionuclideCodeSequence", "RadiopharmaceuticalCodeSequence"):
+        for code in cast("Sequence[Dataset]", agent.get(key) or ()):
+            names.append(str(code.get("CodeMeaning", "") or ""))
+            if (code.get("CodingSchemeDesignator"), code.get("CodeValue")) in FDG_CODES:
+                names.append("FDG")
+    return [found for name in names if (found := _nuclides(name))]
+
+
 def _half_life(agent: Dataset) -> float:
-    """Return the half-life in seconds, which must be that of a known PET nuclide."""
+    """Return the half-life in seconds, which must be that of the named or a known nuclide."""
     value = _positive(agent, "RadionuclideHalfLife")
-    if not any(math.isclose(value, known, rel_tol=0.03) for known in _HALF_LIVES_S):
+
+    def fits(known: Iterable[float]) -> bool:
+        return any(math.isclose(value, item, rel_tol=0.03) for item in known)
+
+    if not fits(_HALF_LIVES_S.values()):
         raise ValueError("RadionuclideHalfLife is not that of a known PET nuclide in seconds")
+    # A name and a code can contradict each other, so the half-life must fit every one.
+    if not all(fits(named) for named in _named_half_lives(agent)):
+        raise ValueError("RadionuclideHalfLife is not that of the named tracer")
     return value
 
 
-def _require_scan_start(headers: Sequence[Dataset], begun: float, half_life: float) -> None:
-    """Refuse part of a longer scan, whose headers no longer hold the time it started.
+def _require_scan_start(headers: Sequence[Dataset], reference: datetime, half_life: float) -> None:
+    """Refuse images that were decay-corrected to another time than ``reference``.
 
-    ``DecayFactor`` is the correction applied to one image. ``begun`` is the time in seconds
-    from the assumed start of the scan to the first image, which must explain that factor.
+    ``DecayFactor`` is the correction applied to one image. It must lie between the decay from
+    ``reference``, the assumed start of the scan, to the start and to the end of that image.
+    A larger factor marks part of a longer scan, whose headers no longer hold its start.
     """
-    first = min(headers, key=lambda header: _moment(header, "Acquisition"))
-    if not first.get("DecayFactor") or not first.get("ActualFrameDuration"):
+    for header in headers:
+        if header.get("DecayFactor") is None:
+            continue
+        applied = _positive(header, "DecayFactor")
+        begun = (_moment(header, "Acquisition") - reference).total_seconds()
+        if applied * _DECAY_FACTOR_TOLERANCE < 2.0 ** (begun / half_life):
+            raise ValueError("DecayFactor shows a correction to a later time than the series start")
+        if (duration := header.get("ActualFrameDuration")) is None:
+            continue
+        ended = begun + float(duration) / 1000.0
+        if applied > _DECAY_FACTOR_TOLERANCE * 2.0 ** (ended / half_life):
+            raise ValueError("DecayFactor shows that the scan started before this series does")
+
+
+def _require_plain_pixels(header: Dataset, slope: float) -> None:
+    """Refuse a file whose padding would become uptake after rescaling."""
+    padding = header.get("PixelPaddingValue")
+    if padding is None:
         return
-    during = _positive(first, "ActualFrameDuration") / 1000.0
-    explained = 2.0 ** ((begun + during) / half_life)
-    if _positive(first, "DecayFactor") > _DECAY_FACTOR_TOLERANCE * explained:
-        raise ValueError("DecayFactor shows that the scan started before this series does")
+    # Padding is harmless only when it is the single value that means no uptake. Decimal
+    # slopes such as 0.001 leave a rounding error there.
+    offset = -float(header.get("RescaleIntercept") or 0.0)
+    empty = math.isclose(float(padding) * slope, offset, rel_tol=1e-6)
+    if not empty or header.get("PixelPaddingRangeLimit", padding) != padding:
+        raise ValueError("PixelPaddingValue marks voxels that would become uptake")
+
+
+def require_suv_pixels(files: Sequence[str]) -> None:
+    """Check that the rescaled values of a series already in SUV are SUV everywhere.
+
+    Raises:
+        ValueError: A ``RescaleSlope`` is not positive or padding would become uptake.
+    """
+    from pydicom.filereader import dcmread
+
+    for name in files:
+        header = dcmread(name, specific_tags=_TAGS, stop_before_pixels=True)
+        # Derived SUV series can omit the slope, which then changes nothing.
+        absent = header.get("RescaleSlope") is None
+        _require_plain_pixels(header, 1.0 if absent else _positive(header, "RescaleSlope"))
+
+
+def require_plausible_suv(peak: float) -> None:
+    """Refuse a largest voxel that no SUV image reaches."""
+    if peak > _MAX_PLAUSIBLE_SUV:
+        raise ValueError(f"values reach {peak:,.0f}, too high for SUV")
 
 
 def suv_scale(files: Sequence[str]) -> SuvScale:
@@ -173,9 +259,7 @@ def suv_scale(files: Sequence[str]) -> SuvScale:
     for header in headers:
         if any(header.get(key) != first.get(key) for key in _SERIES_TAGS):
             raise ValueError("PET scaling headers differ between files")
-        _positive(header, "RescaleSlope")
-        if header.get("PixelPaddingValue"):
-            raise ValueError("PixelPaddingValue marks voxels that would become uptake")
+        _require_plain_pixels(header, _positive(header, "RescaleSlope"))
     if stored_units(first) != "BQML":
         raise ValueError(f"stored units are {stored_units(first) or 'missing'}, not BQML")
     raw = first.get("CorrectedImage") or ()
@@ -192,8 +276,9 @@ def suv_scale(files: Sequence[str]) -> SuvScale:
     if not _MIN_DOSE_BQ <= dose <= _MAX_DOSE_BQ:
         size = "small" if dose < _MIN_DOSE_BQ else "large"
         raise ValueError(f"RadionuclideTotalDose is too {size} to be in Bq")
-    if weight > _MAX_WEIGHT_KG:
-        raise ValueError("PatientWeight is too large to be in kg")
+    if not _MIN_WEIGHT_KG <= weight <= _MAX_WEIGHT_KG:
+        size = "small" if weight < _MIN_WEIGHT_KG else "large"
+        raise ValueError(f"PatientWeight is too {size} to be in kg")
     correction = _text(first, "DecayCorrection").upper()
     if correction == "ADMIN":
         return SuvScale(weight * 1000.0 / dose, 0.0)
@@ -202,7 +287,7 @@ def suv_scale(files: Sequence[str]) -> SuvScale:
     half_life = _half_life(agents[0])
     acquired = min(_moment(header, "Acquisition") for header in headers)
     reference = min(_moment(first, "Series"), acquired)
-    _require_scan_start(headers, (acquired - reference).total_seconds(), half_life)
+    _require_scan_start(headers, reference, half_life)
     elapsed = (reference - _injection(agents[0], first, reference)).total_seconds()
     if not 0 <= elapsed <= _MAX_HALF_LIVES * half_life:
         raise ValueError("the injection time does not precede the scan by a plausible interval")
@@ -243,12 +328,17 @@ def require_suv(image: nibabel.Nifti1Image, *, header_only: bool = False) -> boo
     check_budget("PET", math.prod(image.shape) * image.get_data_dtype().itemsize)
     # fmax skips NaN, which some converters write outside the body.
     peak = float(np.fmax.reduce(np.asanyarray(image.dataobj), axis=None, initial=0.0))
-    if peak > _MAX_PLAUSIBLE_SUV:
+    try:
+        require_plausible_suv(peak)
+    except ValueError as error:
         raise ValueError(
-            f"values reach {peak:,.0f}, too high for SUV and typical of Bq/mL. Convert the "
-            "DICOM series with convert_dicom, which writes SUV"
-        )
+            f"{error} and typical of Bq/mL. Convert the DICOM series with convert_dicom, "
+            "which writes SUV"
+        ) from None
     return True
 
 
-__all__ = ["PetUnits", "SuvScale", "nifti_label", "require_suv", "stored_units", "suv_scale"]
+__all__ = [
+    "FDG_CODES", "PetUnits", "SuvScale", "nifti_label", "require_plausible_suv", "require_suv",
+    "require_suv_pixels", "stored_units", "suv_scale",
+]

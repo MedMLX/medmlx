@@ -709,6 +709,20 @@ def test_recommendations_cover_every_named_anatomy_and_finding(
         "abdomen-report": {"label": "Abdominal report", "task": "report-generation",
                            "summary": "Draft findings for abdominal CT."},
         "report": {"label": "CT report", "task": "report-generation", "summary": "CT reporting."},
+        "atlas": {"label": "Atlas", "summary": "Many structures on CT or MRI.",
+                  "labels": {"1": "gallbladder", "2": "left kidney cyst", "3": "prostate"}},
+        "stroke": {"label": "Stroke", "labels": {"1": "ischemic stroke lesion"},
+                   "summary": "Ischemic stroke lesions on brain MRI."},
+        "mets": {"label": "Brain metastases", "labels": {"1": "metastasis"},
+                 "summary": "Brain metastases on MRI."},
+        "gbm": {"label": "Glioblastoma", "labels": {"1": "enhancing tumor"},
+                "summary": "Glioblastoma subregions on MRI."},
+        "primary-lung-mets": {"label": "Metastases", "labels": {"1": "tumor"},
+                              "summary": "Brain metastasis on MRI."},
+        "cervix": {"label": "Cervical cancer", "labels": {"1": "cervical tumor"},
+                   "summary": "Cervical tumors on pelvic MRI."},
+        "any-tumor": {"label": "Whole-body tumors", "labels": {"1": "tumor"}, "summary": "PET/CT."},
+        "liver-tumor": {"label": "Liver tumor", "labels": {"1": "tumor"}, "summary": "Liver CT."},
     }
     with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
         for index, (model_id, fields) in enumerate(models.items()):
@@ -730,7 +744,7 @@ def test_recommendations_cover_every_named_anatomy_and_finding(
     assert ranked("pancreas segmentation portal venous CT") == ["pancreas"]
     assert ranked("fractures of the ribs on CT") == ["ribs"]
     # A volume request starts with the tool that reports one. A replaced model comes last.
-    assert ranked("total kidney volume on CT") == ["volumetry", "kidney-z", "kidney-old"]
+    assert ranked("total kidney volume on CT")[:3] == ["volumetry", "kidney-z", "kidney-old"]
     # A question about change starts with the comparison, if some model finds the anatomy.
     assert ranked("has the kidney grown between two CT scans")[0] == "compare-scans"
     assert "compare-scans" not in ranked("aortic aneurysm growth since last CT")
@@ -746,6 +760,31 @@ def test_recommendations_cover_every_named_anatomy_and_finding(
     }
     cli.main(["recommend", "pneumothorax on chest x-ray", "--format", "table"])
     assert "Not covered by any candidate: pneumothorax" in capsys.readouterr().out
+    # A finding counts only in the organ asked for, and a stroke lesion is not a tumor.
+    assert ranked("segment kidney cysts on CT") == ["atlas"]
+    for goal in ("segment pancreatic cysts on CT", "segment prostate cancer on MRI",
+                 "segment the gallbladder and gallstones on CT"):
+        assert ranked(goal) == []
+    assert ranked("segment brain metastases on MRI") == ["mets", "primary-lung-mets"]
+    # An ID can name the primary tumor, and a region can stand in the description.
+    assert ranked("segment lung cancer on MRI") == []
+    assert ranked("segment tumors on pelvic MRI") == ["cervix"]
+    assert "cervix" not in ranked("segment head tumors on MRI")
+    for word in ("hemangiomas", "abscesses"):
+        assert ranked(f"segment liver {word} on CT") == []
+    # Two sides of one scan are no change over time.
+    assert "compare-scans" not in ranked("compare left and right kidney volumes on CT")
+    for sides in ("", "left and right "):
+        goal = f"compare {sides}kidney volumes between two CT scans"
+        assert ranked(goal)[0] == "compare-scans"
+    assert ranked("segment stroke lesions on MRI") == ["stroke"]
+    # A sequence that only MRI has rules out CT models.
+    assert ranked("pancreas on CT") == ["pancreas"] and ranked("pancreas on T2w") == []
+    assert ranked("segment head and neck cancer on PET/CT") == ["any-tumor"]
+    # Naming the organ as well as a finding that implies it changes nothing.
+    assert ranked("glioblastoma MRI") == ranked("brain glioblastoma MRI") == ["gbm"]
+    for word in ("emboli", "ascites", "diverticulitis"):
+        assert api.recommend_models(f"{word} on CT").get("uncovered_terms") == [word]
     # An unknown word is reported and does not hide a model that fits.
     unknown = api.recommend_models("segment the pancreas quickly on CT")["recommendations"]
     assert [(row["id"], row["unmatched_terms"]) for row in unknown] == [("pancreas", ["quickly"])]

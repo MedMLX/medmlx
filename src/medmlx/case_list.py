@@ -147,6 +147,7 @@ def list_cases(
         paths = {name: locate(pattern, case) for name, pattern in patterns.items()}
         files[case] = {name: path for name, path in paths.items() if path.exists()}
     complete = [case for case, found in files.items() if len(found) == len(patterns)]
+    # Compare names, not the files behind links. DataLad and DVC link equal masks to one file.
     owners: dict[str, str] = {}
     for case in complete:
         for path in files[case].values():

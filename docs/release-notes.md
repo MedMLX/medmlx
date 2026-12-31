@@ -1,14 +1,34 @@
 # Release notes
 
-## Unreleased
+## 0.17.0
 
-- **Compare two scans of one patient.** `compare-scans` segments a baseline and a follow-up scan and reports the volume change of each organ or lesion. It can also pair separate lesions and mark each as matched, new, resolved, merged or split. See [Workflows](workflows.md#compare-two-scans-of-one-patient).
-- **Score masks against references.** `medmlx evaluate` reports Dice, surface distances and volume differences for a cohort. See [Workflows](workflows.md#score-masks-against-references).
-- **Build a case list from a folder.** `medmlx cases image_path=scans/{case}.nii.gz output_dir=results/{case}` writes the list that cohorts need. See [Workflows](workflows.md#list-cases-from-a-folder).
-- **PET from DICOM is converted to SUV.** `convert-dicom` used to keep Bq/mL, which PET models read as SUV, and runs on a DICOM folder refused it. Both now convert PET in Bq/mL to body-weight SUV, or refuse it when the dose, injection time, half-life or patient weight is missing or implausible. Use `--pet-units source` to keep the stored values. PET models also refuse NIfTI files whose values are too high to be SUV. **If you ran a PET model on a file from `convert-dicom`, convert the series and run it again.**
-- **DICOM series with fractional scaling keep their decimals.** When the first slice had a whole-number rescale slope and later slices did not, the later values were rounded down. This mostly affects PET. Multiframe files whose frames have different scales are now refused, because only the first scale was applied.
-- **`recommend` only suggests models that fit the request.** Each suggestion now covers every anatomy and finding you name. When none does, the result is empty and lists the closest models with what they lack.
-- **`tier` and `license` are removed from model declarations.** No runtime set them. `medmlx models --tier` and `list_models(tier=...)` are gone, and a package that still declares either field gets a discovery warning.
+Converts DICOM PET to SUV, compares two scans of one patient and scores masks against references. If you gave a PET model a file made with `convert-dicom`, convert the DICOM series again and rerun the model.
+
+### Highlights
+- **Compare two scans of one patient.** `medmlx run compare-scans` segments a baseline and a follow-up scan and reports how much each organ or tumor changed in volume. It can also follow separate lesions and mark each one as matched, new, resolved, merged or split. See [Workflows](workflows.md#compare-two-scans-of-one-patient).
+- **Score masks against references.** `medmlx evaluate` reports Dice, surface distances and volume differences for each case and for the whole cohort. See [Workflows](workflows.md#score-masks-against-references).
+- **Build a case list from a folder.** `medmlx cases image_path=scans/{case}.nii.gz output_dir=results/{case}` lists every matching scan for a cohort run, so you no longer write the list by hand. See [Workflows](workflows.md#list-cases-from-a-folder).
+- **Run PET models straight from DICOM.** Series in Bq/mL are converted to body-weight SUV with the dose, injection time, half-life and patient weight in the headers. If one is missing or implausible, the series is refused. `convert-dicom --pet-units source` keeps the stored values.
+
+### Fixes
+- **PET values in Bq/mL are no longer read as SUV.** `convert-dicom` kept Bq/mL, and PET models used those files as if they were SUV, which gave wrong results. It now writes SUV, and PET models refuse files whose values are too high to be SUV.
+- **DICOM series with fractional scaling keep their decimals.** When the first slice had a whole-number rescale slope and later slices did not, later values were rounded. This mostly affects PET. Multiframe files whose frames have different scales are now refused, because only the first scale was applied.
+- **Macs with an A18 Pro chip use the right convolutions.** Code meant for the M5 ran on this chip and could return wrong values.
+- **`recommend` only suggests models that fit the request.** Each suggestion covers every anatomy and finding you name. When no model does, the closest ones are listed with what they lack.
+
+### Runtime versions
+- [`totalsegmentator-mlx` 0.6.2](https://github.com/MedMLX/totalsegmentator-mlx/releases/tag/v0.6.2) downloads 66 MB for the first `fast` run instead of 824 MB.
+- [`mlxradiomics` 1.5.2](https://github.com/MedMLX/mlx-radiomics/releases/tag/v1.5.2) extracts features for many organs much faster on each new scan.
+- [`medsam2-mlx` 0.7.1](https://github.com/MedMLX/medsam2-mlx/releases/tag/v0.7.1) accepts aligned seed masks it used to reject because of rounding in the file header.
+- [`nnunet-mlx` 0.13.1](https://github.com/MedMLX/nnunet-mlx/releases/tag/v0.13.1) loads model folders that failed because of an unused `fold_all`.
+- [`sam3-mlx` 0.5.2](https://github.com/MedMLX/sam3-mlx/releases/tag/v0.5.2) adds soft masks and a prompt reset to its Python API.
+
+### Upgrade notes
+- **Finish running cohorts before you upgrade.** `--resume` refuses checkpoints made with an earlier `medmlx-core` version.
+- **`recommend` can return an empty list.** Scripts that take the first suggestion should check for this. The JSON output names the missing terms in `uncovered_terms` and the closest models in `partial_matches`.
+- **`qc-cohort` checks where each mask was written.** If a case has no `case_id`, its mask must be in that case's output folder. Keep the case order and pass the same `--root` as the cohort run.
+- **`tier` and `license` are removed from model declarations.** No runtime set them. `medmlx models --tier` and `list_models(tier=...)` are gone.
+- Requires [`medmlx-core` 0.3.14](https://github.com/MedMLX/medmlx/releases/tag/core-v0.3.14).
 
 ## 0.16.0
 
