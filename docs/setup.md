@@ -95,4 +95,4 @@ Providers and settings without an estimate use the existing declared or measured
 
 `checkpoints` lists known source references for the named nnU-Net models,
 including liver and AutoPET. It does not download assets or validate a checkpoint.
-The same action is available as `list_checkpoints` in Python and MCP.
+The same action is available as `list_checkpoints` in Python.

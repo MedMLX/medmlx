@@ -1,5 +1,10 @@
 # Release notes
 
+## Unreleased
+
+### Upgrade notes
+- **The MCP server has 25 tools instead of 28.** `runtime_info` now reports memory and active runs in place of `memory_status`. It also lists runtime packages in place of `list_packages` when you set `include_packages`. `list_checkpoints` is no longer an MCP tool. Update saved prompts and scripts that call the old MCP tools. The Python functions and CLI commands are unchanged.
+
 ## 0.17.0
 
 Converts DICOM PET to SUV, compares two scans of one patient and scores masks against references. If you gave a PET model a file made with `convert-dicom`, convert the DICOM series again and rerun the model.

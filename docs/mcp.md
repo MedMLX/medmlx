@@ -394,7 +394,7 @@ scan. PNG masks retain source pixel orientation and accept a same-size PNG or JP
 ## Memory
 
 By default, one model runs at a time across MedMLX sessions under the same
-Mac user account. A second run returns `busy`. Use `memory_status` to see
+Mac user account. A second run returns `busy`. Use `runtime_info` to see
 the active run. Moving the weights cache leaves the run registry at
 `~/.cache/medmlx/.runs`. If you set `MEDMLX_RUN_REGISTRY`, use the same
 directory in every session.
@@ -408,7 +408,7 @@ preprocessing, macOS and other applications.
 
 Each successful worker reports `measured_peak_memory_gb`. Peaks are saved in
 `~/.cache/medmlx/peaks.json` (`MEDMLX_PEAKS` overrides the path).
-`describe_model`, `model_readiness`, `check_run` and `memory_status` expose the
+`describe_model`, `model_readiness`, `check_run` and `runtime_info` expose the
 declared, measured and effective peaks, plus `peak_memory_source`.
 
 ## Readiness and jobs
@@ -459,11 +459,9 @@ A failed job's `error` has the exception's `type` and `message`. It adds
 
 | Tool | Arguments | Purpose |
 | --- | --- | --- |
-| `runtime_info` | None | Report server root, platform, package versions, and MLX/Metal status. |
-| `list_packages` | None | Show model families, runtime packages, installed versions, and discovery errors. |
+| `runtime_info` | Optional `include_packages` | Report the server root, platform, MLX/Metal status, available memory and every MedMLX run holding memory on this Mac. Set `include_packages` to add runtime packages, their versions and models, and discovery errors. |
 | `list_models` | Optional `task`, `family`, `query`, `output_label`, `cohort`, `modality`, `available_inputs`, `dicom_dir`, `fits_memory`, `cached`, `trainable`, `limit`, `offset`, `verbose` | Search metadata and labels with `query`. Require a full label name with `output_label`. [Filter by available scans](#match-available-scans) or [match a DICOM folder](#match-a-dicom-folder). |
 | `recommend_models` | `goal`, optional `modality`, `available_inputs`, `dicom_dir`, `task`, `fits_memory`, `cached_only`, `limit` | Rank installed models by goal, available scans and resource requirements. Supply either `available_inputs` or `dicom_dir`. |
-| `list_checkpoints` | Optional `model_id` | List checkpoint sources and channel order without downloading weights. |
 | `describe_model` | `model_id` | Show the runner's parameters, instructions, all declared `input_requirements`, `labels`, `example_arguments` and peak memory. |
 | `model_readiness` | Optional `model_ids`, `limit`, `offset`, `only_unready`, `full` | Check that models are installed and Metal works; returns a compact summary plus a paginated page when `model_ids` is omitted. |
 | `check_run` | `model_id`, `arguments` | Check a run's arguments, input and weight paths, required weights, and NIfTI or DICOM headers without running the model. |
@@ -476,7 +474,6 @@ A failed job's `error` has the exception's `type` and `message`. It adds
 | `get_job` | `job_id`, optional `wait_seconds` | Get a job's state, log tail, and eventual result or error. |
 | `list_jobs` | None | List the server's jobs. |
 | `cancel_job` | `job_id` | Stop a running job and its child processes. |
-| `memory_status` | None | Report total and available memory and every MedMLX model run holding memory on this Mac, including the declared, measured and effective peaks used at admission. |
 | `list_dicom_series` | `directory`, optional `recursive` | List series with modality, description, file count, acquisition metadata and review notes; set `recursive` for nested exports and each series's `folder`. |
 | `convert_dicom` | `directory`, `output_path`, optional `series_uid`, `pet_units` | Convert one DICOM image series to a new NIfTI file, with PET as SUV. |
 | `export_dicom_seg` | `mask_path`, `dicom_dir`, `output_path`, optional `series_uid`, `model_id`, `job_id`, `series_description`, `algorithm_type` | Export a 3D NIfTI mask as a new bit-packed `BINARY` DICOM SEG (`.dcm`) file. |
@@ -488,10 +485,9 @@ A failed job's `error` has the exception's `type` and `message`. It adds
 | `summarize_output` | `path`, optional `model_id`, `job_id`, `frame`, `image_path` | Report geometry, intensities or label volumes for NIfTI files and pixel counts for PNG masks. |
 | `preview_output` | `path`, optional `image_path`, `model_id`, `job_id`, `frame`, `axis`, `slice_index`, `montage`, `window`, `focus_label`, `grid_overlay` | Return a PNG and the output summary. Select a slice, a montage or a label to inspect. |
 
-If models are missing, check the installed family and `discovery_errors`. If a
-run is blocked, inspect `runtime_info`, the `check_run` reason and setup hint, and
-the job's error and log tail. `list_checkpoints` is a source catalog, not a list
-of installed or validated model weights.
+If models are missing, call `runtime_info` with `include_packages` and check the
+installed family and `discovery_errors`. If a run is blocked, inspect
+`runtime_info`, the `check_run` reason and setup hint, and the job's error and log tail.
 
 The server also exposes MCP resources (`medmlx://models`, `medmlx://models/{model_id}`,
 `medmlx://jobs/{job_id}`) and workflow prompts (`segment-ct`, `measure-organ`,

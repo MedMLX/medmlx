@@ -18,7 +18,6 @@ from mcp.types import TextResourceContents
 
 from medmlx import api, cli
 from medmlx.payloads import (
-    CheckpointListPayload,
     DiscoveryError,
     JobPayload,
     JobSummaryListPayload,
@@ -26,7 +25,6 @@ from medmlx.payloads import (
     ModelDescription,
     ModelListPagePayload,
     ModelPayload,
-    PackageListPayload,
     ReadinessPayload,
     RecommendationPayload,
     RunCheck,
@@ -40,11 +38,11 @@ from tests.conftest import BROKEN_MLX, NO_METAL_MLX, add_distribution, set_mlx, 
 
 _TOOLS = {
     "cancel_job", "check_run", "close_session", "describe_model", "get_job", "list_jobs",
-    "list_models", "list_checkpoints", "list_packages", "model_readiness", "open_session",
+    "list_models", "model_readiness", "open_session",
     "recommend_models", "setup_model", "session_step", "run_model", "run_cohort", "runtime_info",
     "list_cases", "evaluate_cohort",
     "list_dicom_series", "convert_dicom", "export_dicom_seg", "summarize_output",
-    "preview_output", "memory_status",
+    "preview_output",
     "discover_cohort", "prepare_cohort", "qc_cohort",
 }
 _SERVED = ["crashing", "failing", "sleeper", "threshold"]
@@ -138,6 +136,8 @@ def test_stdio_server_discovers_models_and_reports_the_runtime(
             assert _fake_ids(cast(Sequence[ModelPayload], listed["models"])) == _SERVED
             runtime = await _call(client, "runtime_info", {}, RuntimeToolPayload)
             assert runtime["root"] == root.resolve().as_posix()
+            assert runtime["memory"]["max_runs"] == 1
+            assert "runtime_packages" not in runtime
             assert runtime["mlx"] == {
                 "usable": True, "version": "0.0-fake", "metal_available": True,
                 "default_device": "Device(gpu, 0)",
@@ -609,7 +609,7 @@ THRESHOLD.update(summary="Liver tumor MRI reconstruction",
         api.list_models(query="  --  ")
 
 
-def test_list_packages_shows_families_sub_packages_and_their_models(
+def test_runtime_info_shows_families_sub_packages_and_their_models(
     model_site: Path, tmp_path: Path,
 ) -> None:
     add_distribution(model_site, "loose-mlx", "[medmlx.models]\nloose = fakemlx:LOOSE\n")
@@ -618,7 +618,11 @@ def test_list_packages_shows_families_sub_packages_and_their_models(
                       '"task": "workflow", "run": "fakemlx:sleep"}\n')
 
     async def body(client: Client) -> None:
-        tree = await _call(client, "list_packages", {}, PackageListPayload)
+        runtime = await _call(
+            client, "runtime_info", {"include_packages": True}, RuntimeToolPayload,
+        )
+        tree = runtime.get("runtime_packages")
+        assert tree is not None
         families = {family["name"]: family["packages"] for family in tree["families"]}
         assert list(families) == ["segment", "generate", "vision", "vlm"]
         assert [(row["name"], row["models"]) for row in families["segment"]] == [
@@ -640,8 +644,7 @@ def test_list_packages_shows_families_sub_packages_and_their_models(
 
 def test_checkpoint_catalog_does_not_register_or_qualify_research_sources(tmp_path: Path) -> None:
     async def body(client: Client) -> None:
-        listed = await _call(client, "list_checkpoints", {"model_id": "nnunet-autopet"},
-                             CheckpointListPayload)
+        listed = api.list_checkpoints("nnunet-autopet")
         assert listed["checkpoints"]
         assert all(row["model_id"] == "nnunet-autopet" for row in listed["checkpoints"])
         assert all(row["qualification"] == "not_assessed_by_catalog"

@@ -33,7 +33,6 @@ from medmlx import __version__, api, dicom_cohort, output_runner, outputs
 from medmlx.jobs import Jobs, latest_job_progress
 from medmlx.payloads import (
     MAX_COHORT_BATCH_SIZE,
-    CheckpointListPayload,
     CohortPlan,
     CompactModelListItem,
     ConvertedSeries,
@@ -44,12 +43,10 @@ from medmlx.payloads import (
     JobPayload,
     JobSummaryListPayload,
     JsonValue,
-    MemoryStatus,
     ModelDescription,
     ModelListItem,
     ModelListPagePayload,
     OutputSummary,
-    PackageListPayload,
     QCReport,
     QCRule,
     ReadinessPayload,
@@ -250,7 +247,7 @@ Weights: when weights_path is omitted, runs download the model's pinned weights 
 first use; setup_model downloads them ahead of time as a job. Some models need a
 local weights_path; describe_model says which.
 Memory: one model runs at a time on this Mac across every MedMLX session, so models
-never pile up in unified memory; memory_status shows what is running. check_run
+never pile up in unified memory; runtime_info shows what is running. check_run
 compares the larger of a model's declared peak and its highest measured MLX peak
 for the installed version with the available memory and reports it as a reason; it
 never blocks a run. Measurements exclude NumPy and preprocessing memory.
@@ -274,7 +271,7 @@ _HINTS = {
     "invalid_arguments": "Call describe_model for the runner's parameter names.",
     "manual_setup": "Pass a local weights_path folder; describe_model lists the assets.",
     "output_busy": "Wait for the active medical output request to finish, then retry.",
-    "busy": "Wait for the running model to finish (memory_status shows it), or cancel it.",
+    "busy": "Wait for the running model to finish (runtime_info shows it), or cancel it.",
     "metal_unavailable": "Use an Apple Silicon Mac with MLX installed and Metal available.",
     "missing_dependency": "Install the model's family, for example medmlx[all,mcp].",
     "path_outside_root": "Use paths inside the server root.",
@@ -449,14 +446,6 @@ def build_server(
         auth=auth,
     )
 
-    def list_packages() -> PackageListPayload:
-        """Compare optional runtime packages, installed versions and the models each declares.
-
-        Use list_models for discovered IDs and runtime_info for the host environment. This
-        inventory installs nothing.
-        """
-        return api.list_packages()
-
     async def matching_series(
         ctx: Context[Jobs, object], dicom_dir: str | None,
         available_inputs: list[_AvailableImage] | None,
@@ -606,20 +595,6 @@ def build_server(
                 limit=limit,
             ))
 
-    def list_checkpoints(
-        model_id: Annotated[
-            str | None,
-            Field(description=(
-                "Filter by exact model ID, even if its runner is absent. Omit to "
-                "search the full catalog."
-            )),
-        ] = None,
-    ) -> CheckpointListPayload:
-        """Look up checkpoint sources and input channel order without downloading or testing
-        weights. runner_installed reports discovery only. Use model_readiness to check the
-        local runtime and weight status."""
-        return api.list_checkpoints(model_id)
-
     def describe_model(model_id: _ModelId) -> ModelDescription:
         """Inspect one installed model before building a request.
 
@@ -698,14 +673,27 @@ def build_server(
                     RunCheck, request.restore_canonical(cast(JsonValue, checked)),
                 )
 
-    def runtime_info() -> RuntimeToolPayload:
-        """Inspect the server root, platform, installed runtime versions and MLX Metal device.
+    def runtime_info(
+        include_packages: Annotated[
+            bool,
+            Field(description=(
+                "Add every runtime package with its installed version, declared models and "
+                "discovery errors. Use this when an expected model is missing."
+            )),
+        ] = False,
+    ) -> RuntimeToolPayload:
+        """Inspect the server root, platform, MLX Metal device, memory and active runs on this Mac.
 
-        Use this to resolve relative paths or diagnose host problems. For one model's dependencies,
-        call model_readiness.
+        Use this to resolve relative paths, diagnose host problems or see which run holds memory
+        in any MedMLX session. A null memory estimate means the host could not report it. For one
+        model's dependencies, call model_readiness. For jobs this server controls, use list_jobs.
         """
-
-        return {"root": root.as_posix(), **probe_runtime()}
+        payload: RuntimeToolPayload = {
+            "root": root.as_posix(), **probe_runtime(), "memory": api.memory_status(),
+        }
+        if include_packages:
+            payload["runtime_packages"] = api.list_packages()
+        return payload
 
     def run_model(
         ctx: Context[Jobs, object],
@@ -985,12 +973,6 @@ def build_server(
         """
         with _tool_errors(invalid="manual_setup"):
             return api.start_setup(_jobs(ctx), model_id)
-
-    def memory_status() -> MemoryStatus:
-        """Check total and available memory in GB and active MedMLX runs across sessions on this
-        Mac. A null estimate means the host could not report it. Use list_jobs to find jobs
-        this server controls."""
-        return api.memory_status()
 
     async def summarize_output(
         ctx: Context[Jobs, object],
@@ -1314,7 +1296,7 @@ def build_server(
         """List running and finished jobs started by this server, oldest first.
 
         Use each summary's job_id with get_job for logs and full results. For activity across
-        sessions, use memory_status.
+        sessions, use runtime_info.
         """
 
         return {"jobs": [job.to_summary_payload() for job in _jobs(ctx).all()]}
@@ -1506,15 +1488,12 @@ def build_server(
         return {"session_id": session_id, "model_id": session.model_id, "closed": True}
 
     tools: tuple[tuple[Tool, ToolAnnotations], ...] = (
-        (list_packages, _READ_ONLY),
         (list_models, _READ_ONLY),
         (recommend_models, _READ_ONLY),
-        (list_checkpoints, _READ_ONLY),
         (describe_model, _READ_ONLY),
         (model_readiness, _READ_ONLY),
         (check_run, _READ_ONLY),
         (runtime_info, _READ_ONLY),
-        (memory_status, _READ_ONLY),
         (list_dicom_series, _READ_ONLY),
         (convert_dicom, _WRITES),
         (export_dicom_seg, _WRITES),

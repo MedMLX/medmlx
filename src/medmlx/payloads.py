@@ -184,9 +184,14 @@ class RuntimePayload(TypedDict):
 
 
 class RuntimeToolPayload(RuntimePayload):
-    """Runtime facts plus the server root used for relative model paths."""
+    """Runtime facts, memory use and the server root used for relative model paths.
+
+    ``runtime_packages`` is present only when the caller asks for it.
+    """
 
     root: str
+    memory: MemoryStatus
+    runtime_packages: NotRequired[PackageListPayload]
 
 
 class ModelPayload(TypedDict):

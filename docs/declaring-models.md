@@ -284,7 +284,7 @@ Each runtime registers its own models. `nnunet-mlx` declares `nnunet-pancreas`,
 
 ## Checkpoint discovery
 
-`list_checkpoints` (CLI: `medmlx checkpoints`) lists source references and
+`medmlx.list_checkpoints` (CLI: `medmlx checkpoints`) lists source references and
 channel order. `runner_installed` reports whether a runner was discovered;
 `qualification=not_assessed_by_catalog` is the catalog's status.
 
