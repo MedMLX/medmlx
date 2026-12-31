@@ -366,7 +366,7 @@ _ACTIVATIONS: dict[PackActivation, int] = {"none": 0, "silu": 1, "relu": 2, "lea
 def nax_available(mx: MlxRuntime, *, disable_env: str | None = None) -> bool:
     """Return whether this process should use the NAX 3D convolution.
 
-    Requires an Apple GPU of generation 17 or newer (M5 family) and macOS 26.2
+    Requires an Apple GPU with neural accelerators (M5 family) and macOS 26.2
     or newer for Metal 4 tensor operations. Setting ``MEDMLX_NAX_CONV=0`` (or
     ``disable_env=0`` when given) disables it.
     """
@@ -390,7 +390,7 @@ def require_nax(mx: MlxRuntime, caller: str) -> None:
     """
     if not _nax_hardware(mx):
         raise RuntimeError(
-            f"{caller} requires an Apple GPU of generation 17 or newer (M5) on macOS 26.2 "
+            f"{caller} requires an Apple GPU with neural accelerators (M5) on macOS 26.2 "
             "or newer; check nax_available() and use mx.conv3d on other GPUs"
         )
 
@@ -703,6 +703,106 @@ def nax_single_slab(
     ).single_slab
 
 
+def _max_ncdhw_width(exact: bool) -> int:
+    """Widest ncdhw row whose staging copy fits in threadgroup memory.
+
+    The pack kernel stages at least 8 channels plus a 2-channel bank pad, with
+    separate hi and lo halves in FP32.
+    """
+    return _THREADGROUP_BYTES // ((8 + 2) * (4 if exact else 2))
+
+
+def nax_conv3d_suitable(
+    x: Array,
+    weight: Array,
+    *,
+    layout: ConvLayout = "ncdhw",
+    weight_layout: ConvLayout | None = None,
+    stride: int | tuple[int, int, int] = 1,
+    fused: bool = False,
+    single_slab: bool = False,
+    mx: MlxRuntime,
+) -> bool:
+    """Whether :func:`nax_conv3d` should replace ``mx.conv3d`` for this padding-1 layer.
+
+    True when the GPU has NAX, ``weight`` is ``3x3x3``, ``x`` is FP16 or FP32 and
+    :func:`nax_conv3d_beneficial` favors the grid. ``weight_layout`` defaults to
+    ``layout``. ``fused`` means the kernel also applies an affine, activation or
+    residual. Set ``single_slab`` inside ``mx.compile``, where the evaluations
+    between slabs of a larger input are not allowed.
+    """
+    if (
+        x.ndim != 5
+        or x.dtype not in (mx.float16, mx.float32)
+        or not nax_eligible(weight, layout=weight_layout or layout)
+        or not nax_available(mx)
+    ):
+        return False
+    channels_last = layout == "ndhwc"
+    batch = int(x.shape[0])
+    in_channels = int(x.shape[4 if channels_last else 1])
+    first = 1 if channels_last else 2
+    depth, height, width = (int(size) for size in x.shape[first : first + 3])
+    out_channels = int(weight.shape[0])
+    exact = x.dtype == mx.float32
+    if not channels_last and width > _max_ncdhw_width(exact):
+        return False
+    return nax_conv3d_beneficial(
+        (depth, height, width), in_channels, out_channels,
+        stride=stride, fused=fused, dtype_bits=32 if exact else 16,
+    ) and (
+        not single_slab
+        or nax_single_slab(
+            batch, depth, height, width, in_channels,
+            exact=exact, stride=stride, channels_last=channels_last, out_channels=out_channels,
+        )
+    )
+
+
+def try_nax_conv3d(
+    x: Array,
+    weight: Array,
+    bias: Array | None = None,
+    *,
+    cache: PackedWeightCache,
+    layout: ConvLayout = "ncdhw",
+    weight_layout: ConvLayout | None = None,
+    affine: Array | None = None,
+    activation: PackActivation = "none",
+    leaky_slope: float = 0.01,
+    stride: int | tuple[int, int, int] = 1,
+    output_scale: float = 1.0,
+    residual: Array | None = None,
+    fused: bool = False,
+    single_slab: bool = False,
+    mx: MlxRuntime,
+) -> Array | None:
+    """Run :func:`nax_conv3d` if :func:`nax_conv3d_suitable` allows it, else return ``None``.
+
+    On ``None`` the caller runs ``mx.conv3d`` and applies the affine, activation,
+    scale and residual itself. ``weight`` is packed in ``x``'s dtype and kept in
+    ``cache`` for as long as the caller keeps ``weight``.
+    """
+    if not nax_conv3d_suitable(
+        x, weight, layout=layout, weight_layout=weight_layout,
+        stride=stride, fused=fused, single_slab=single_slab, mx=mx,
+    ):
+        return None
+    return nax_conv3d(
+        x,
+        cache.get(weight, layout=weight_layout or layout, dtype=x.dtype, mx=mx),
+        mx.zeros((int(weight.shape[0]),), dtype=mx.float32) if bias is None else bias,
+        layout=layout,
+        affine=affine,
+        activation=activation,
+        leaky_slope=leaky_slope,
+        stride=stride,
+        output_scale=output_scale,
+        residual=residual,
+        mx=mx,
+    )
+
+
 def nax_conv3d(
     x: Array,
     packed: Array,
@@ -800,12 +900,9 @@ def nax_conv3d(
             f"nax_conv3d affine must have float16/float32 size {2 * batch * in_channels}, "
             f"got shape {affine.shape} dtype {affine.dtype}"
         )
-    # The ncdhw pack kernel stages a whole row of at least 8 channels, plus a
-    # 2-channel bank pad, in threadgroup memory (hi and lo halves in FP32).
-    row_bytes = (8 + 2) * (4 if exact else 2)
-    if not channels_last and w * row_bytes > _THREADGROUP_BYTES:
+    if not channels_last and w > _max_ncdhw_width(exact):
         raise ValueError(
-            f"nax_conv3d ncdhw input width {w} exceeds {_THREADGROUP_BYTES // row_bytes} "
+            f"nax_conv3d ncdhw input width {w} exceeds {_max_ncdhw_width(exact)} "
             f"for {x.dtype}; use layout='ndhwc' or mx.conv3d"
         )
     require_nax(mx, "nax_conv3d")

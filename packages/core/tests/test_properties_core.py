@@ -324,6 +324,15 @@ def test_read_monai_volume_round_trip(tmp_path: Path) -> None:
     np.testing.assert_array_equal(vol.affine, affine)
 
 
+def test_parse_precision_accepts_a_runtime_own_tiers() -> None:
+    tiers = ("source-fp32", "fast-fp16")
+    assert precision_tiers.parse_precision("fast-fp16", tiers) == "fast-fp16"
+    assert precision_tiers.parse_precision("tf32") == "tf32"
+    for value in ("tf32", None):
+        with pytest.raises(InvalidInputError, match="must be one of 'source-fp32', 'fast-fp16'"):
+            precision_tiers.parse_precision(value, tiers)
+
+
 def test_precision_tiers_cast_and_tf32_opt_in() -> None:
     bf16 = _MX.ones((1, 3, 4, 4), dtype=_MX.bfloat16)
     assert precision_tiers.cast_visual_input(bf16, "source-fp32", mx=_MX).dtype == _MX.float32
