@@ -493,16 +493,36 @@ The server also exposes MCP resources (`medmlx://models`, `medmlx://models/{mode
 `discover_cohort` and `prepare_cohort`. [Review the masks](workflows.md#review-segmentation-masks)
 with `qc_cohort`.
 
-Pass the full case list to `run_cohort`. Each case can include a unique string
-`case_id`. Use separate output paths for each case. The default batch size is 256.
-Poll `get_job` for `progress`, which reports counts, percent, batch number and
-`eta_seconds`. The estimate starts after the first new case finishes.
+### Required and optional arguments for `run_cohort`
 
-Set `checkpoint_dir` to save outcomes and `csv_path` for a final table of
-successes, failures and model results. After an interruption, send the same
-request with `resume` set to `true`. To include failed cases, fix their
-inputs in place and set `retry_failed` to `true`. Check `result.failed` even
-when the job completed.
+`run_cohort` requires `model_id` and `cases`. Pass a nonempty array
+of cases. For `nnunet-liver`, put `image_path` and a distinct `output_dir`
+inside each case. Each case can include a unique string `case_id`.
+
+```json
+{
+  "model_id": "nnunet-liver",
+  "cases": [
+    {"case_id": "CT-A", "image_path": "ct-a.nii.gz", "output_dir": "out-a"},
+    {"case_id": "CT-B", "image_path": "ct-b.nii.gz", "output_dir": "out-b"}
+  ]
+}
+```
+
+Optional arguments apply to the whole job.
+
+- `preparation` supplies model loader arguments. `batch_size` sets the number
+  of cases per load (1–256, default 256).
+- `csv_path` saves a table of successes, failures and model results.
+- To save each outcome, add `"checkpoint_dir": "study-state"` to the initial
+  request. Start with a new or empty directory.
+- To resume, repeat the request with the same `checkpoint_dir` and add
+  `"resume": true`. To retry failed cases too, correct their inputs in place
+  and add `"retry_failed": true` instead. Both options require saved checkpoints.
+
+Poll `get_job` with the returned `job_id`. The `progress` field reports counts,
+percent, batch number and `eta_seconds`. The estimate starts after the first
+new case finishes. Check `result.failed` even when the job completed.
 
 With `--restrict-root`, the server copies each finished case's outputs, and the
 checkpoint folder when set, back to the root when it finalizes the job,

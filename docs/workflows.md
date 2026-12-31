@@ -376,17 +376,39 @@ with medmlx.start_cohort(
         print(case.case_id, case.outputs if case.ok else case.error)
 ```
 
-For the CLI, save the array above as `cases.json`. Progress goes to standard
-error as JSON lines. Standard output holds the final JSON result. The command
-exits with code 1 if any case failed.
+Exiting the Python context early cancels the worker.
 
-```sh
-medmlx cohort nnunet-liver --cases cases.json --checkpoint-dir study-state --csv study.csv --progress
+### Run a cohort with `medmlx cohort`
+
+The CLI requires a model ID and `--cases`. Save the case list as a JSON array
+in `cases.json`. Give each scan its own output directory.
+
+```json
+[
+  {"case_id": "CT-A", "image_path": "ct-a.nii.gz", "output_dir": "out-a"},
+  {"case_id": "CT-B", "image_path": "ct-b.nii.gz", "output_dir": "out-b"}
+]
 ```
 
-Checkpoints and CSV export are optional. Use a separate output location for
-each case and an empty checkpoint directory for a new study. MedMLX saves each
-outcome as it finishes. Exiting the Python context early cancels the worker.
+```sh
+medmlx cohort nnunet-liver --cases cases.json
+```
+
+For a resumable run, use this command instead. Start with a new or empty
+checkpoint directory. MedMLX saves each outcome as it finishes.
+
+```sh
+medmlx cohort nnunet-liver --cases cases.json --checkpoint-dir study-state
+```
+
+To use `--resume` or `--retry-failed`, supply the original checkpoint directory
+with `--checkpoint-dir`.
+
+Optional flags include `--csv study.csv` for a results table and `--progress`
+for JSON progress on standard error. Use `--preparation settings.json` for
+model loader arguments and `--batch-size` for cases per load (1–256, default 256).
+The CLI writes the final job as JSON to standard output and exits with code 1
+if any case failed.
 
 - After an interruption, repeat the command with `--resume` (`resume=True`).
   MedMLX runs unfinished cases and retains recorded failures.
