@@ -85,7 +85,7 @@ def test_report_serializes_without_backend_objects() -> None:
     assert json.loads(json.dumps(payload)) == payload
 
 
-@pytest.mark.parametrize("version", ["0.32.3", "0.32.5rc1", "0.33.0", "unknown"])
+@pytest.mark.parametrize("version", ["0.32.3", "0.33.0rc1", "0.34.0", "unknown"])
 def test_unsupported_mlx_versions_fail_before_backend_execution(version: str) -> None:
     with (
         patch.object(runtime.platform, "system", return_value="Darwin"),
@@ -212,18 +212,38 @@ def test_evaluate_and_apple_gpu_generation_helpers() -> None:
         assert runtime.supports_nax(typed_backend) is True
         assert runtime.supports_pre_nax_simdgroup_conv(typed_backend) is False
 
-    m3 = cast(
+
+@pytest.mark.parametrize(
+    ("architecture", "generation", "nax"),
+    [
+        ("applegpu_g15g", 15, False),
+        ("applegpu_g17p", 17, False),
+        ("applegpu_g17g", 17, True),
+        ("applegpu_g18p", 18, True),
+    ],
+)
+def test_nax_support_follows_the_gpu_variant(
+    architecture: str, generation: int, nax: bool
+) -> None:
+    """A phone-class generation 17 GPU has no neural accelerators, unlike an M5."""
+    from typing import cast
+
+    from medmlx_core.typing import MlxRuntime
+
+    gpu = cast(
         MlxRuntime,
         SimpleNamespace(
             metal=SimpleNamespace(is_available=lambda: True),
             gpu="gpu",
-            device_info={"gpu": {"architecture": "applegpu_g15g"}}.__getitem__,
+            device_info={"gpu": {"architecture": architecture}}.__getitem__,
         ),
     )
+    assert runtime.apple_gpu_generation(gpu) == generation
     with patch.object(runtime, "_macos_release", return_value=(26, 2)):
-        assert runtime.apple_gpu_generation(m3) == 15
-        assert runtime.supports_nax(m3) is False
-        assert runtime.supports_pre_nax_simdgroup_conv(m3) is True
+        assert runtime.supports_nax(gpu) is nax
+        assert runtime.supports_pre_nax_simdgroup_conv(gpu) is not nax
+    with patch.object(runtime, "_macos_release", return_value=(26, 1)):
+        assert runtime.supports_nax(gpu) is False
 
 
 @pytest.mark.parametrize(

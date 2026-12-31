@@ -7,7 +7,7 @@ import threading
 from dataclasses import dataclass
 from functools import cache
 from importlib import import_module
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast, overload
 
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.runtime import TF32_VARIABLE, import_mlx, request_tf32, require_tf32, tf32_active
@@ -26,14 +26,21 @@ _DEFAULT_FP32_ERROR = (
 _TF32_LOCK = threading.Lock()
 
 
-def parse_precision(value: object) -> Precision:
-    """Validate an explicit execution precision tier."""
-    for option in PRECISIONS:
+@overload
+def parse_precision(value: object) -> Precision: ...
+@overload
+def parse_precision[TierT: str](value: object, allowed: tuple[TierT, ...]) -> TierT: ...
+def parse_precision(value: object, allowed: tuple[str, ...] = PRECISIONS) -> str:
+    """Return ``value`` if it is one of the ``allowed`` precision names.
+
+    Raises:
+        InvalidInputError: ``value`` is not an allowed name.
+    """
+    for option in allowed:
         if value == option:
             return option
-    raise InvalidInputError(
-        f"precision must be 'source-fp32', 'tf32', or 'fast-bf16'; got {value!r}"
-    )
+    names = ", ".join(repr(option) for option in allowed)
+    raise InvalidInputError(f"precision must be one of {names}; got {value!r}")
 
 
 def reduced_float32_matmul(mx: MlxRuntime | None = None) -> bool:
@@ -60,6 +67,20 @@ def check_matmul_precision(precision: Precision, mx: MlxRuntime | None = None) -
             "runs them in TF32 (MLX_ENABLE_TF32=1). Pass precision='tf32', or "
             "start a new process without MLX_ENABLE_TF32=1."
         )
+
+
+def prepare_runtime(precision: Precision = "source-fp32") -> MlxRuntime:
+    """Load MLX for ``precision`` and check that its float32 products match.
+
+    Raises:
+        InvalidInputError: ``precision`` is unknown, or this process already
+            runs float32 products in the other mode.
+        MissingDependencyError: MLX or its Metal GPU is unavailable.
+    """
+    request_precision(precision)
+    mx = import_mlx()
+    check_matmul_precision(precision, mx)
+    return mx
 
 
 def require_runtime(
@@ -209,6 +230,7 @@ __all__ = [
     "copy_layer",
     "parse_precision",
     "precision_layers",
+    "prepare_runtime",
     "reduced_float32_matmul",
     "request_precision",
     "require_runtime",

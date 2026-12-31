@@ -189,6 +189,35 @@ def test_group_norm_affine_from_partials_matches_full_affine() -> None:
     )
 
 
+@pytest.mark.parametrize("dtype", [mx.float16, mx.float32])
+def test_depth_slabs_give_the_bits_of_the_whole_volume(dtype: mx.Dtype) -> None:
+    # Runtimes that never hold the whole volume reduce it slab by slab. Each 128 x 128
+    # plane is one chunk, and the outlier would expose a different centering.
+    from medmlx_core.group_norm import (
+        group_norm_affine,
+        group_norm_affine_from_moments,
+        group_norm_moments,
+    )
+
+    rng = np.random.default_rng(31)
+    x_np = rng.normal(0.3, 1.0, size=(1, 8, 10, 128, 128)).astype(np.float32)
+    x_np[:, :, 0, 0, 0] = 150.0
+    x = mx.array(x_np).astype(dtype)
+    weight, bias = (mx.array(rng.normal(size=8).astype(np.float32)) for _ in range(2))
+    whole = group_norm_affine(x, weight, bias, groups=2, eps=1e-5, mx=_MX)
+    slabs = [
+        group_norm_moments(mx.contiguous(x[:, :, start:stop]), groups=8, mx=_MX)
+        for start, stop in ((0, 8), (8, 10))
+    ]
+    slabbed = group_norm_affine_from_moments(
+        mx.concatenate(slabs, axis=2), weight, bias,
+        batch=1, groups=2, channels=8, size=4 * 10 * 128 * 128, eps=1e-5, mx=_MX,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(slabbed, dtype=np.float32), np.asarray(whole, dtype=np.float32)
+    )
+
+
 def test_outlying_first_voxel_keeps_statistics_precise() -> None:
     # Padded scan corners sit tens of standard deviations from the group mean.
     from medmlx_core.group_norm import group_norm_affine

@@ -1,5 +1,19 @@
 # medmlx-core release notes
 
+## 0.3.14
+
+Stops wrong results on Macs with an A18 Pro chip, adds MLX 0.33 support and gives runtimes shared code for work they each did on their own.
+
+### Highlights
+- **Works with MLX 0.33.** Any release from 0.32.4 through 0.33 is accepted.
+- **Weights for nnInteractive v2.0.** Later `nninteractive-mlx` versions download them as `nninteractive-v2`. Version 0.2.0 and earlier keep using v1.0.
+- **Detect 16-bit images before they are damaged.** `exceeds_8_bits` in `medmlx_core.images` finds color TIFF and PNG files that Pillow opens as 8-bit RGB, which turns a 12-bit image almost black.
+- **Normalize a volume in slabs.** `group_norm_moments` and `group_norm_affine_from_moments` give the same bits as normalizing the whole volume at once.
+- **Less code in each runtime.** `try_nax_conv3d` picks the M5 convolution when it is supported and faster, `LoadedModel` handles opening and closing a model, and `parse_precision` accepts a runtime's own precision names.
+
+### Fixes
+- **M5-only convolutions stay off on A18 Pro Macs.** This chip reports the same GPU generation as an M5 but has no neural accelerators, so those convolutions could return wrong values. It now uses the standard path, as MLX does.
+
 ## 0.3.13
 
 Lets a model download only the weights a run needs.

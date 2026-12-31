@@ -18,6 +18,7 @@ from medmlx_core.nax_conv import (
     nax_eligible,
     pack_upsample_weight,
     pack_weight,
+    try_nax_conv3d,
 )
 from medmlx_core.nax_dual_conv import (
     NaxActivation,
@@ -286,6 +287,58 @@ def test_nax_helpers_and_disable_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not nax_conv3d_beneficial((16, 16, 16), 320, 320, dtype_bits=16)
 
 
+@pytest.mark.parametrize("weight_layout", ["ncdhw", "ndhwc"])
+@pytest.mark.parametrize("dtype_name", ["float16", "float32"])
+def test_try_nax_conv3d_packs_and_runs_the_same_kernel(
+    dtype_name: str, weight_layout: ConvLayout
+) -> None:
+    mx = import_mlx()
+    if not nax_available(mx):
+        pytest.skip("NAX convolution requires an M5-class GPU on macOS 26.2+")
+    dtype = mx.float16 if dtype_name == "float16" else mx.float32
+    rng = np.random.default_rng(5)
+    x = mx.array(rng.standard_normal((1, 8, 12, 16, 32)).astype(np.float32)).astype(dtype)
+    filters = (rng.standard_normal((48, 3, 3, 3, 32)) / np.sqrt(27 * 32)).astype(np.float32)
+    ndhwc = mx.array(filters)
+    weight = ndhwc if weight_layout == "ndhwc" else mx.transpose(ndhwc, (0, 4, 1, 2, 3))
+    cache = PackedWeightCache()
+    packed = pack_weight(ndhwc.astype(dtype), mx, layout="ndhwc")
+    for bias in (None, mx.array(rng.standard_normal(48).astype(np.float32))):
+        actual = try_nax_conv3d(
+            x, weight, bias, cache=cache, layout="ndhwc", weight_layout=weight_layout,
+            single_slab=True, mx=mx,
+        )
+        expected = nax_conv3d(
+            x, packed, mx.zeros((48,)) if bias is None else bias, layout="ndhwc", mx=mx
+        )
+        assert actual is not None and actual.dtype == dtype
+        assert bool(mx.all(actual == expected))
+
+
+def test_try_nax_conv3d_leaves_unsuited_layers_to_mlx(monkeypatch: pytest.MonkeyPatch) -> None:
+    mx = import_mlx()
+    cache = PackedWeightCache()
+    x = mx.zeros((1, 8, 8, 8, 32))
+    weight = mx.zeros((32, 3, 3, 3, 32))
+
+    def runs(x: array, weight: array, *, stride: int = 1, fused: bool = False) -> bool:
+        result = try_nax_conv3d(
+            x, weight, cache=cache, layout="ndhwc", stride=stride, fused=fused, mx=mx
+        )
+        return result is not None
+
+    assert runs(x, weight) is nax_available(mx)
+    assert runs(x, weight, stride=2, fused=True) is nax_available(mx)
+    assert not runs(x, weight, stride=2)
+    assert not runs(x, mx.zeros((32, 1, 1, 1, 32)))
+    assert not runs(x[..., :1], weight[..., :1])
+    assert not runs(x.astype(mx.bfloat16), weight)
+    wide = mx.zeros((1, 32, 2, 2, 1024))
+    assert try_nax_conv3d(wide, mx.zeros((32, 32, 3, 3, 3)), cache=cache, mx=mx) is None
+    monkeypatch.setenv("MEDMLX_NAX_CONV", "0")
+    assert not runs(x, weight)
+
+
 def test_nax_kernels_raise_before_m5() -> None:
     """Earlier GPUs compile the NAX tiles with another fragment layout and return wrong values."""
     mx = import_mlx()
@@ -294,9 +347,9 @@ def test_nax_kernels_raise_before_m5() -> None:
     x = mx.zeros((1, 6, 6, 32, 32), dtype=mx.float32)
     packed = pack_weight(mx.zeros((32, 3, 3, 3, 32), dtype=mx.float32), mx, layout="ndhwc")
     bias = mx.zeros((32,), dtype=mx.float32)
-    with pytest.raises(RuntimeError, match="generation 17"):
+    with pytest.raises(RuntimeError, match="neural accelerators"):
         nax_conv3d(x, packed, bias, layout="ndhwc", mx=mx)
-    with pytest.raises(RuntimeError, match="generation 17"):
+    with pytest.raises(RuntimeError, match="neural accelerators"):
         nax_dual_conv3d(x, x, packed, packed, compute_fp16=False, mx=mx)
 
 

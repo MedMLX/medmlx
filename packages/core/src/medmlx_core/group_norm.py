@@ -226,7 +226,7 @@ def group_norm_affine_from_partials(
     ``partials`` holds each chunk's sum and sum of squares about its group's reference
     shift, which ``anchor`` supplies at channel ``g * (C // G)`` with stride
     ``anchor_channel_stride`` elements per channel. A shift far from the group mean
-    costs FP32 precision.
+    costs FP32 precision, which ``group_norm_affine_from_moments`` avoids.
     """
     return _affine_from_partials(
         anchor,
@@ -260,7 +260,7 @@ def _affine_from_partials(
     mx: MlxRuntime,
 ) -> array:
     if batch <= 0 or groups <= 0 or channels <= 0 or size <= 0 or anchor_channel_stride <= 0:
-        raise ValueError("group_norm_affine_from_partials requires positive dimensions")
+        raise ValueError("Group normalization requires positive dimensions")
     if channels % groups != 0 or size % 4 != 0:
         raise ValueError(f"Invalid groups={groups} for channels={channels}, size={size}")
     if size > 2**24 and size % _CHUNK != 0:
@@ -287,6 +287,77 @@ def _affine_from_partials(
     )[0]
 
 
+def group_norm_moments(x: array, *, groups: int, mx: MlxRuntime) -> array:
+    """Return the FP32 mean and M2 of every ``GROUP_NORM_CHUNK``-value chunk of each group.
+
+    A volume can be reduced in depth slabs. If every slab's ``D * H * W`` is a multiple
+    of ``GROUP_NORM_CHUNK``, call this on each slab with ``groups=C`` and concatenate
+    the results on axis 2. ``group_norm_affine_from_moments`` then returns the same
+    bits as ``group_norm_affine`` on the whole volume.
+
+    Args:
+        x: Contiguous ``(B, C, D, H, W)`` float16 or float32 input satisfying
+            ``native_group_norm_eligible``.
+        groups: Number of groups dividing ``C``.
+        mx: The imported ``mlx.core`` module.
+
+    Returns:
+        FP32 ``(B, groups, chunks, 2)`` array of (mean, sum of squared deviations).
+    """
+    if not native_group_norm_eligible(x, groups):
+        raise ValueError(
+            f"x shape {tuple(x.shape)} dtype {x.dtype} is not eligible "
+            f"for native_group_norm(groups={groups})"
+        )
+    batch = int(x.shape[0])
+    size = int(x.size) // (batch * groups)
+    chunks = -(-size // _CHUNK)
+    return _kernels(mx)[0](
+        inputs=[x, mx.array([size, chunks], dtype=mx.uint32)],
+        template=[
+            ("CHUNK", _CHUNK),
+            ("TG", _THREADS),
+        ],
+        grid=(_THREADS * chunks, batch * groups, 1),
+        threadgroup=(_THREADS, 1, 1),
+        output_shapes=[(batch, groups, chunks, 2)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+def group_norm_affine_from_moments(
+    moments: array,
+    weight: array,
+    bias: array,
+    *,
+    batch: int,
+    groups: int,
+    channels: int,
+    size: int,
+    eps: float,
+    mx: MlxRuntime,
+) -> array:
+    """Merge ``group_norm_moments`` chunks and ``weight``/``bias`` into FP32 affine pairs.
+
+    ``size`` is the number of values in one group, ``C / groups * D * H * W``. The
+    result has the layout ``group_norm_affine`` returns.
+    """
+    return _affine_from_partials(
+        moments,  # The kernel reads no anchor in this mode.
+        moments,
+        weight,
+        bias,
+        batch=batch,
+        groups=groups,
+        channels=channels,
+        size=size,
+        anchor_channel_stride=1,
+        eps=eps,
+        moments=True,
+        mx=mx,
+    )
+
+
 def group_norm_affine(
     x: array, weight: array, bias: array, *, groups: int, eps: float, mx: MlxRuntime
 ) -> array:
@@ -306,41 +377,17 @@ def group_norm_affine(
         scale and offset that normalize channel ``i = b * C + c`` as
         ``x * scale + offset``.
     """
-    if not native_group_norm_eligible(x, groups):
-        raise ValueError(
-            f"x shape {tuple(x.shape)} dtype {x.dtype} is not eligible "
-            f"for native_group_norm(groups={groups})"
-        )
+    moments = group_norm_moments(x, groups=groups, mx=mx)
     batch, channels = int(x.shape[0]), int(x.shape[1])
-    _validate_weight_bias(weight, bias, channels, mx)
-    spatial = math.prod(int(size) for size in x.shape[2:])
-    size = channels // groups * spatial
-    chunks = -(-size // _CHUNK)
-    partial_kernel, _, _ = _kernels(mx)
-    partial_dims = mx.array([size, chunks], dtype=mx.uint32)
-    partials = partial_kernel(
-        inputs=[x, partial_dims],
-        template=[
-            ("CHUNK", _CHUNK),
-            ("TG", _THREADS),
-        ],
-        grid=(_THREADS * chunks, batch * groups, 1),
-        threadgroup=(_THREADS, 1, 1),
-        output_shapes=[(batch * groups * chunks * 2,)],
-        output_dtypes=[mx.float32],
-    )[0]
-    return _affine_from_partials(
-        x,
-        partials,
+    return group_norm_affine_from_moments(
+        moments,
         weight,
         bias,
         batch=batch,
         groups=groups,
         channels=channels,
-        size=size,
-        anchor_channel_stride=spatial,
+        size=int(x.size) // (batch * groups),
         eps=eps,
-        moments=True,
         mx=mx,
     )
 

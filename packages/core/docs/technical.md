@@ -6,7 +6,7 @@ Only macOS arm64 with MLX on Metal is supported. `import_mlx()` admits the host
 and selects the Metal GPU. Unsupported hosts are rejected before importing MLX;
 unavailable Metal is an error. There are no backend extras or backend fallback.
 The existing `require_mlx_device("mlx")` API checks explicit MLX readiness.
-Python is `>=3.13,<3.15`; MLX is `>=0.32.4,<0.33`. Runtime admission rejects
+Python is `>=3.13,<3.15`; MLX is `>=0.32.4,<0.34`. Runtime admission rejects
 older or unsupported MLX versions before inference.
 
 With `MLX_ENABLE_TF32` unset, MLX on M5 lets float32 matmul and some
@@ -38,6 +38,8 @@ version or source revision. Reference frameworks are absent from runtime imports
 | `weights.py` | Managed model folders, `weights_file` and `load_tensors` (safetensors names, shapes, dtypes and finite values); direct contract tests |
 | `volumes.py` | `read_volume`, `write_volume` and `write_like`: 3D NIfTI admission, millimeter geometry and output on a reference grid; nibabel round trips |
 | `transforms.py` | NumPy ports of the MONAI 1.6.1 transforms the model bundles share: header correction, Orientation, Spacing and SpatialResample (bilinear and nearest, forward and inverse), ScaleIntensityRange, the CropForeground box and channel argmax; compared bit for bit with MONAI 1.6.1 when it is installed |
+| `images.py` | `exceeds_8_bits` for 2D files opened with Pillow, which opens 16-bit color as 8-bit; direct file tests |
+| `loaded_model.py` | `LoadedModel`, the base class for models that run several cases and free their memory on `close`; direct contract tests |
 | `cli.py` | Command generated from a runner's signature and docstring; direct contract tests |
 | `typing.py` | MLX protocols for an injected runtime; `tests/typing_contract.py` checks them against the installed MLX stubs |
 | `checkpoints.py` | Duplicate-safe host mappings; original seeded arrays |
@@ -46,6 +48,9 @@ version or source revision. Reference frameworks are absent from runtime imports
 | `ops.py` split convolutions | Actual MONAI `MaisiConvolution`, including its overlap, integer size-ratio checks and crop semantics |
 | `upsample.py` | Kernel=stride=2 transpose convolution; PyTorch functional operations |
 | `precision.py` | Metal FP32 convolution and GroupNorm versus PyTorch; custom epsilon decomposition and Welford moments versus NumPy float64 |
+| `precision_tiers.py` | `parse_precision` for a runtime's own precision names, `prepare_runtime` and the TF32 checks; direct contract tests |
+| `group_norm.py` | Native NCDHW GroupNorm; `group_norm_moments` and `group_norm_affine_from_moments` reduce a volume in depth slabs with the bits of the whole-volume result |
+| `nax_conv.py` | 3x3x3 convolution on M5 neural accelerators versus NumPy float64; `try_nax_conv3d` runs it where it is supported and faster, and otherwise returns `None` |
 | `sliding_window.py` | MONAI `inferers/utils.py` and `data/utils.py` |
 | `channel_last.py` | PyTorch layers, MONAI Swish and `UnetResBlock`; individual layers and complete seeded 2D/3D graphs |
 
