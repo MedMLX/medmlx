@@ -129,7 +129,7 @@ Adds over 100 models, prepares and resumes cohorts from DICOM, and keeps models 
 | :--- | :--- |
 | `segment` | `nnunet-mlx` 0.12, `totalsegmentator-mlx` 0.5, `nninteractive-mlx` 0.1, `medsam2-mlx` 0.6, `sam3-mlx` 0.5, `biomedparse-mlx` 0.4, `mlx-segment-ct` 0.5, `musclemap-mlx` 0.5, `segresnet-mlx` 0.7, `swin-unetr-mlx` 0.5, `unest-mlx` 0.5, `synthseg-mlx` 0.6, `flexray-mlx` 0.4, `flexible-unet-mlx` 0.4.2 |
 | `generate` | `mlx-reason-ct` 0.10, `mlx-generate-ctmr` 0.9, `lesiondiffusion-mlx` 0.5, `fdg-pet-ct-mlx` 0.6 |
-| `vision` | `merlin-mlx` 0.2, `biomedclip-mlx` 0.1, `unigradicon-mlx` 0.1, `lung-nodule-mlx` 0.4, `radimagenet-mlx` 0.5, `mlxradiomics` 1.4 |
+| `vision` | `merlin-mlx` 0.2, `unigradicon-mlx` 0.1, `lung-nodule-mlx` 0.4, `radimagenet-mlx` 0.5, `mlxradiomics` 1.4 |
 
 ### Upgrade notes
 - **MedGemma moved to `med-vlm-mlx`.** The bundled adapter is removed; install it alongside medmlx:
