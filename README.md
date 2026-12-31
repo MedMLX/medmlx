@@ -6,7 +6,7 @@ Run medical imaging models on Apple Silicon with Python, the command line or an 
 
 <a href="https://medmlx.org/models/siam/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/siam.png" width="25%" alt="SIAM"></a><a href="https://medmlx.org/models/totalsegmentator-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/totalsegmentator-mlx.png" width="25%" alt="TotalSegmentator"></a><a href="https://medmlx.org/models/mlxradiomics/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/mlxradiomics.png" width="25%" alt="Radiomics"></a><a href="https://medmlx.org/models/synthseg-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/medmlx/main/docs/models/synthseg-mlx.png" width="25%" alt="SynthSeg"></a>
 
-[Browse models](https://medmlx.org/models/) · [Get started](https://medmlx.org/get-started/) · [Python API](https://medmlx.org/python/) · [MCP guide](https://medmlx.org/mcp/) · [Weights](https://huggingface.co/MedMLX) · [Paper](https://www.medrxiv.org/content/10.64898/2026.10.28.26366762v1)
+[Browse models](https://medmlx.org/models/) · [Workflows](https://medmlx.org/workflows/) · [Get started](https://medmlx.org/get-started/) · [Python API](https://medmlx.org/python/) · [MCP guide](https://medmlx.org/mcp/) · [Weights](https://huggingface.co/MedMLX) · [Paper](https://www.medrxiv.org/content/10.64898/2026.10.28.26366762v1)
 
 </div>
 

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "medmlx"
 version = "0.17.0"
-description = "MedMLX Python API, CLI, and MCP for independent medical imaging runtimes"
+description = "Segment CT and MRI scans, measure organ volumes and extract radiomics features on a Mac with Python, the command line or MCP."
 readme = "README.md"
 classifiers = [
   "Development Status :: 4 - Beta",
