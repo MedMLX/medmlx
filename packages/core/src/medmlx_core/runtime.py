@@ -464,27 +464,47 @@ def _macos_release() -> tuple[int, ...]:
     return tuple(int(part) for part in (platform.mac_ver()[0] or "0").split(".")[:2])
 
 
-def apple_gpu_generation(mx: MlxRuntime | None = None) -> int | None:
-    """Return the Apple GPU family number (for example ``17`` on M5), or ``None``."""
+def _apple_gpu(mx: MlxRuntime | None) -> tuple[int, str] | None:
+    """Return the Apple GPU family number and its last architecture letter."""
     runtime = import_mlx() if mx is None else mx
     if not runtime.metal.is_available():
         return None
     # The caller can select the CPU as default while running Metal kernels.
     architecture = str(runtime.device_info(runtime.gpu).get("architecture", ""))
     match = re.fullmatch(r"applegpu_g(\d+)\w*", architecture)
-    return None if match is None else int(match.group(1))
+    return None if match is None else (int(match.group(1)), architecture[-1])
+
+
+def apple_gpu_generation(mx: MlxRuntime | None = None) -> int | None:
+    """Return the Apple GPU family number (for example ``17`` on M5), or ``None``.
+
+    The number alone does not show whether the GPU has NAX: an A18 Pro is also
+    ``17``. Use :func:`supports_nax` for that.
+    """
+    gpu = _apple_gpu(mx)
+    return None if gpu is None else gpu[0]
+
+
+def _has_nax(gpu: tuple[int, str]) -> bool:
+    """Whether the GPU has neural accelerators, by the same rule as MLX.
+
+    Phone-class GPUs (``applegpu_g17p``, used in some Macs) gained them one
+    generation later than the M-series.
+    """
+    generation, variant = gpu
+    return generation >= (18 if variant == "p" else 17)
 
 
 def supports_nax(mx: MlxRuntime | None = None) -> bool:
-    """Whether Metal exposes Apple GPU generation 17+ NAX on macOS 26.2+."""
-    generation = apple_gpu_generation(mx)
-    return generation is not None and generation >= 17 and _macos_release() >= (26, 2)
+    """Whether the GPU has neural accelerators (M5 family) and macOS is 26.2 or newer."""
+    gpu = _apple_gpu(mx)
+    return gpu is not None and _has_nax(gpu) and _macos_release() >= (26, 2)
 
 
 def supports_pre_nax_simdgroup_conv(mx: MlxRuntime | None = None) -> bool:
-    """Whether Metal is an Apple GPU before generation 17 (M1-M4 simdgroup MMA)."""
-    generation = apple_gpu_generation(mx)
-    return generation is not None and generation < 17
+    """Whether Metal is an Apple GPU without neural accelerators (M1-M4 simdgroup MMA)."""
+    gpu = _apple_gpu(mx)
+    return gpu is not None and not _has_nax(gpu)
 
 
 class DeviceRuntime(Protocol):
