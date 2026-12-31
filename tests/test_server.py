@@ -94,6 +94,13 @@ async def _finish(client: Client, model_id: str, arguments: dict[str, object]) -
     return await _call(client, "get_job", request, JobPayload)
 
 
+def _check_input_descriptions(owner: str, schema: dict[str, object]) -> None:
+    fields = cast(dict[str, dict[str, object]], schema.get("properties", {}))
+    for name, field in fields.items():
+        description = field.get("description")
+        assert isinstance(description, str) and description.strip(), f"{owner}.{name}"
+
+
 def test_stdio_server_discovers_models_and_reports_the_runtime(
     model_site: Path, tmp_path: Path,
 ) -> None:
@@ -112,6 +119,11 @@ def test_stdio_server_discovers_models_and_reports_the_runtime(
             documented = re.findall(r"^\| `([a-z_]+)` \| ([^|]+) \|", table, re.MULTILINE)
             assert sorted(name for name, _ in documented) == sorted(_TOOLS)
             for tool in listed_tools:
+                assert tool.description and tool.description.strip(), tool.name
+                _check_input_descriptions(tool.name, tool.input_schema)
+                definitions = cast(dict[str, dict[str, object]], tool.input_schema.get("$defs", {}))
+                for name, schema in definitions.items():
+                    _check_input_descriptions(f"{tool.name}.{name}", schema)
                 args = dict(documented)[tool.name].lower()
                 required, _, optional = args.partition("optional")
                 properties = cast(dict[str, object], tool.input_schema["properties"])

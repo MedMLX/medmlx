@@ -6,7 +6,7 @@ import hmac
 import json
 import os
 import threading
-from collections.abc import AsyncGenerator, Callable, Generator
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 from contextlib import (
     AbstractContextManager,
     asynccontextmanager,
@@ -74,19 +74,152 @@ _COMPACT_OMIT_KEYS = frozenset({
 })
 
 
-@with_config(extra="forbid")
+def _describe_fields(**descriptions: str) -> Callable[[Mapping[str, object]], None]:
+    """Describe inherited fields in MCP without changing the shared payload types."""
+
+    def describe(schema: Mapping[str, object]) -> None:
+        properties = cast(dict[str, dict[str, object]], schema["properties"])
+        for name, description in descriptions.items():
+            properties[name]["description"] = description
+
+    return describe
+
+
+@with_config(
+    extra="forbid",
+    json_schema_extra=_describe_fields(
+        modality="Acquisition modality such as CT, MRI or PET.",
+        phase="Acquisition phase such as arterial or portal venous.",
+        sequence="Image sequence such as T1 or T2 for MRI.",
+        contrast="Contrast status of the acquisition.",
+        units="Intensity units, for example SUV for PET.",
+        tracer="Radiotracer used for the scan.",
+    ),
+)
 class _AvailableImage(ImageInput):
-    """Reject misspelled scan attributes before MCP can discard them."""
+    """Describe one image using known acquisition facts. Omit unknown attributes."""
 
 
-@with_config(extra="forbid", strict=True)
+@with_config(
+    extra="forbid",
+    strict=True,
+    json_schema_extra=_describe_fields(
+        value="Unique positive integer label in the mask.",
+        required="Flag a case if this label is absent.",
+        min_ml="Minimum acceptable volume in mL, at least zero.",
+        max_ml="Maximum acceptable volume in mL, at least the minimum.",
+        min_largest_fraction="Minimum share of label voxels in the largest component, from 0 to 1.",
+    ),
+)
 class _QCRule(QCRule):
-    """Accept only explicit, correctly typed label expectations."""
+    """Set review thresholds for one foreground label."""
 
 
-@with_config(extra="forbid", strict=True)
+@with_config(
+    extra="forbid",
+    strict=True,
+    json_schema_extra=_describe_fields(
+        name="Unique structure name in the report.",
+        prediction="Label values to combine in the predicted mask.",
+        reference="Corresponding label values in the reference mask.",
+    ),
+)
 class _EvaluationLabel(EvaluationLabel):
-    """Accept only complete, correctly typed structures."""
+    """Compare one structure using the label values assigned in each mask."""
+
+
+_Task = Annotated[str | None, Field(description="Exact task value from a model listing.")]
+_Modality = Annotated[
+    str | None,
+    Field(description="Require this input modality, such as CT or MRI. MR also matches MRI."),
+]
+_AvailableInputs = Annotated[
+    list[_AvailableImage] | None,
+    Field(description="One image per required channel. Extra images are allowed. Omit dicom_dir."),
+]
+_StudyFolder = Annotated[
+    str | None,
+    Field(description="Match DICOM series by study in nested folders. Omit available_inputs."),
+]
+_ModelId = Annotated[
+    str,
+    Field(description="Exact installed model ID returned by list_models or recommend_models."),
+]
+_RunArguments = Annotated[
+    dict[str, JsonValue],
+    Field(description=(
+        "Adapt describe_model.example_arguments to the runner. Paths are relative to "
+        "the server root. Include series_uid for a multi-series DICOM folder."
+    )),
+]
+_JobId = Annotated[
+    str,
+    Field(description="ID from a job started on this server. Find it with list_jobs."),
+]
+_CohortModelId = Annotated[
+    str,
+    Field(description="Installed ID from list_models with cohort set to true."),
+]
+_Preparation = Annotated[
+    dict[str, JsonValue] | None,
+    Field(description=(
+        "Shared loader options such as weights_path. Keep per-case inputs in the "
+        "individual calls."
+    )),
+]
+_SessionId = Annotated[
+    str,
+    Field(description=(
+        "Live session_id from open_session, distinct from the worker job_id. Reopen "
+        "an expired session."
+    )),
+]
+_DicomFolder = Annotated[str, Field(description="Folder containing the source DICOM instances.")]
+_SeriesUid = Annotated[
+    str | None,
+    Field(description=(
+        "Series Instance UID from list_dicom_series. Required when the folder holds "
+        "multiple series."
+    )),
+]
+_LabelModelId = Annotated[
+    str | None,
+    Field(description="Installed model ID from list_models for declared label names."),
+]
+_OutputJobId = Annotated[
+    str | None,
+    Field(description=(
+        "Completed job that produced this file. Matching artifacts can supply "
+        "run-specific label names."
+    )),
+]
+_StudyModelId = Annotated[
+    str,
+    Field(description="Installed model ID whose declared inputs guide series selection."),
+]
+_StudyRoot = Annotated[
+    str,
+    Field(description="Root of the DICOM study folders to scan recursively."),
+]
+_CohortJobId = Annotated[
+    str | None,
+    Field(description="Completed run_cohort job supplying masks for the original cases."),
+]
+_MaskRole = Annotated[
+    str,
+    Field(description="Segmentation output key to select from the completed job, usually mask."),
+]
+_OutputPath = Annotated[
+    str,
+    Field(description="NIfTI volume or PNG mask. Resolve relative paths from the server root."),
+]
+_Frame = Annotated[
+    int,
+    Field(description=(
+        "Zero-based frame to read from a multi-frame NIfTI volume. Use 0 for a single "
+        "frame."
+    )),
+]
 
 
 _INSTRUCTIONS = """\
@@ -317,7 +450,11 @@ def build_server(
     )
 
     def list_packages() -> PackageListPayload:
-        """Show optional runtime families, installed versions and declared models."""
+        """Compare optional runtime packages, installed versions and the models each declares.
+
+        Use list_models for discovered IDs and runtime_info for the host environment. This
+        inventory installs nothing.
+        """
         return api.list_packages()
 
     async def matching_series(
@@ -332,24 +469,67 @@ def build_server(
 
     async def list_models(
         ctx: Context[Jobs, object],
-        task: str | None = None, family: str | None = None, query: str | None = None,
-        output_label: str | None = None, cohort: bool | None = None,
-        modality: str | None = None, available_inputs: list[_AvailableImage] | None = None,
-        dicom_dir: str | None = None,
-        fits_memory: bool | None = None, cached: bool | None = None,
-        trainable: bool | None = None,
-        limit: Annotated[int, Field(ge=1, le=200)] = 25,
-        offset: Annotated[int, Field(ge=0)] = 0,
-        verbose: bool = False,
+        task: _Task = None,
+        family: Annotated[
+            str | None,
+            Field(description="Restrict results to one MedMLX runtime family."),
+        ] = None,
+        query: Annotated[
+            str | None,
+            Field(description="Match model and label text using synonyms such as CXR and X-ray."),
+        ] = None,
+        output_label: Annotated[
+            str | None,
+            Field(description="Match a complete declared label, ignoring word order."),
+        ] = None,
+        cohort: Annotated[
+            bool | None,
+            Field(description="Select models with a cohort loader (true) or without one (false)."),
+        ] = None,
+        modality: _Modality = None,
+        available_inputs: _AvailableInputs = None,
+        dicom_dir: _StudyFolder = None,
+        fits_memory: Annotated[
+            bool | None,
+            Field(description=(
+                "Filter on whether the estimated peak fits available memory. Omit to "
+                "include unknowns."
+            )),
+        ] = None,
+        cached: Annotated[
+            bool | None,
+            Field(description=(
+                "Select cached or weight-free models (true) or uncached models "
+                "(false)."
+            )),
+        ] = None,
+        trainable: Annotated[
+            bool | None,
+            Field(description="Filter on whether the model declares a trainer."),
+        ] = None,
+        limit: Annotated[
+            int,
+            Field(ge=1, le=200, description=(
+                "Maximum models on this page. Use total_count to see the size of the "
+                "full match."
+            )),
+        ] = 25,
+        offset: Annotated[
+            int,
+            Field(ge=0, description="Number of matching models to skip before this page."),
+        ] = 0,
+        verbose: Annotated[
+            bool,
+            Field(description=(
+                "Include provider and dispatch details in each row instead of the "
+                "compact fields."
+            )),
+        ] = False,
     ) -> ModelListPagePayload:
-        """Find installed models by task, family, clinical query, inputs, memory or cache.
+        """Browse installed models and return matching IDs, input options and a page of results.
 
-        Returns paginated compact rows (default 25 per page) with total_count, offset
-        and has_more; pass verbose=True to include internal provider dispatch fields.
-        query expands clinical synonyms (e.g. xray/cxr, renal, hepatic, hcc, cardiac,
-        brain, interactive) and ranks relevant matches ahead of synthetic generators.
-        Use output_label for a complete declared label name. Pass available_inputs or
-        dicom_dir (inspected recursively by study) to match declared input requirements.
+        Use recommend_models to rank a goal or describe_model to inspect one ID. Scan filters
+        compare metadata without converting files. Follow has_more using offset and limit.
         """
         series = await matching_series(ctx, dicom_dir, available_inputs)
         with _tool_errors():
@@ -383,18 +563,35 @@ def build_server(
 
     async def recommend_models(
         ctx: Context[Jobs, object],
-        goal: str,
-        modality: str | None = None,
-        available_inputs: list[_AvailableImage] | None = None,
-        dicom_dir: str | None = None,
-        task: str | None = None,
-        fits_memory: bool = False,
-        cached_only: bool = False,
-        limit: Annotated[int, Field(ge=1, le=25)] = 5,
+        goal: Annotated[
+            str,
+            Field(description="Plain-language goal, for example segment the liver on CT."),
+        ],
+        modality: _Modality = None,
+        available_inputs: _AvailableInputs = None,
+        dicom_dir: _StudyFolder = None,
+        task: _Task = None,
+        fits_memory: Annotated[
+            bool,
+            Field(description=(
+                "Exclude models known to exceed available memory. Unknown estimates "
+                "remain eligible."
+            )),
+        ] = False,
+        cached_only: Annotated[
+            bool,
+            Field(description="Keep only models with cached weights or no weight requirement."),
+        ] = False,
+        limit: Annotated[
+            int,
+            Field(ge=1, le=25, description="Maximum recommendations to return, in rank order."),
+        ] = 5,
     ) -> RecommendationPayload:
-        """Rank installed models for a plain-English clinical goal, inputs and memory.
+        """Rank installed models for an imaging goal.
 
-        Pass available_inputs or dicom_dir (inspected recursively by study) to filter by scans.
+        Use list_models to browse by exact filters. Phase and sequence affect rank. If
+        recommendations is empty, inspect uncovered_terms and partial_matches for missing anatomy
+        or findings.
         """
         series = await matching_series(ctx, dicom_dir, available_inputs)
         with _tool_errors():
@@ -409,28 +606,67 @@ def build_server(
                 limit=limit,
             ))
 
-    def list_checkpoints(model_id: str | None = None) -> CheckpointListPayload:
-        """List checkpoint source references and channel order; no downloads or qualification."""
+    def list_checkpoints(
+        model_id: Annotated[
+            str | None,
+            Field(description=(
+                "Filter by exact model ID, even if its runner is absent. Omit to "
+                "search the full catalog."
+            )),
+        ] = None,
+    ) -> CheckpointListPayload:
+        """Look up checkpoint sources and input channel order without downloading or testing
+        weights. runner_installed reports discovery only. Use model_readiness to check the
+        local runtime and weight status."""
         return api.list_checkpoints(model_id)
 
-    def describe_model(model_id: str) -> ModelDescription:
-        """Return a model's declaration and provider-authored guidance, not validation."""
+    def describe_model(model_id: _ModelId) -> ModelDescription:
+        """Inspect one installed model before building a request.
+
+        Read its parameters, example_arguments, labels and provider instructions. Adapt the example
+        to local paths, then use check_run to validate the request. This lookup imports the runner
+        without running inference.
+        """
         with _tool_errors():
             return api.describe_model(model_id)
 
     def model_readiness(
-        model_ids: list[str] | None = None,
-        limit: Annotated[int | None, Field(ge=1, le=200)] = None,
-        offset: Annotated[int, Field(ge=0)] = 0,
-        only_unready: bool = False,
-        full: bool = False,
+        model_ids: Annotated[
+            list[str] | None,
+            Field(description=(
+                "Installed IDs from list_models. Omit or pass an empty list to check "
+                "all discovered models."
+            )),
+        ] = None,
+        limit: Annotated[
+            int | None,
+            Field(ge=1, le=200, description=(
+                "Cap the returned rows. An unfiltered request normally returns 15. An "
+                "explicit limit still applies with full."
+            )),
+        ] = None,
+        offset: Annotated[
+            int,
+            Field(ge=0, description="Skip this many rows after applying the readiness filter."),
+        ] = 0,
+        only_unready: Annotated[
+            bool,
+            Field(description=(
+                "Return rows only for models whose runtime is blocked. The summary "
+                "still includes all checked models."
+            )),
+        ] = False,
+        full: Annotated[
+            bool,
+            Field(description=(
+                "Remove the default page limit for the full catalog. Explicit filters "
+                "and pagination still apply."
+            )),
+        ] = False,
     ) -> ReadinessPayload:
-        """Check that installed models and Metal work without running inference.
-
-        When model_ids is omitted and full is False, returns an aggregate summary plus
-        a paginated slice (15 models per page by default) instead of a full dump.
-        Pass only_unready=True to list blocked models or full=True for every row.
-        """
+        """Check provider imports or readiness probes, Metal, weight status and memory estimates
+        without running inference. The summary covers every checked model. Use check_run for
+        a specific set of inputs."""
         with _tool_errors():
             if limit is None and not full and not model_ids:
                 limit = _READINESS_PAGE
@@ -439,14 +675,15 @@ def build_server(
             )
 
     def check_run(
-        ctx: Context[Jobs, object], model_id: str, arguments: dict[str, JsonValue],
+        ctx: Context[Jobs, object],
+        model_id: _ModelId,
+        arguments: _RunArguments,
     ) -> RunCheck:
-        """Check arguments, input and weight paths, NIfTI/DICOM headers and required shared grids.
+        """Validate a proposed run without inference or downloads.
 
-        Image inputs may be DICOM series folders; pass series_uid inside arguments
-        when a folder holds several series. run_ready true means every local check
-        passed, null that something could not be checked, false that reason names a
-        blocker. Paths resolve against the server root.
+        Check argument binding, Metal, weights, image headers and required grids. A true run_ready
+        means local checks passed, false gives a blocker in reason, and null means a check was
+        inconclusive. Resolve issues before run_model.
         """
         check_paths(arguments)
         with _tool_errors():
@@ -462,18 +699,24 @@ def build_server(
                 )
 
     def runtime_info() -> RuntimeToolPayload:
-        """Report the platform, package versions, and MLX Metal availability and device."""
+        """Inspect the server root, platform, installed runtime versions and MLX Metal device.
+
+        Use this to resolve relative paths or diagnose host problems. For one model's dependencies,
+        call model_readiness.
+        """
 
         return {"root": root.as_posix(), **probe_runtime()}
 
     def run_model(
-        ctx: Context[Jobs, object], model_id: str, arguments: dict[str, JsonValue],
+        ctx: Context[Jobs, object],
+        model_id: _ModelId,
+        arguments: _RunArguments,
     ) -> JobPayload:
-        """Check argument binding and Metal, start a worker, and return its job; poll get_job.
+        """Start a supervised inference job and poll get_job with its job_id.
 
-        Image inputs may be DICOM series folders (pass series_uid inside arguments when
-        a folder holds several series); segmentation runs from DICOM also write seg.dcm
-        beside the mask and include it under outputs.dicom_seg.
+        Validate inputs with check_run first. The worker may download weights and write outputs.
+        DICOM segmentation also writes seg.dcm beside the mask in outputs.dicom_seg. Use run_cohort
+        for a batch.
         """
         check_paths(arguments)
         with _tool_errors():
@@ -495,34 +738,78 @@ def build_server(
             )
 
     async def discover_cohort(
-        ctx: Context[Jobs, object], model_id: str, directory: str,
+        ctx: Context[Jobs, object],
+        model_id: _StudyModelId,
+        directory: _StudyRoot,
     ) -> CohortPlan:
-        """Inspect nested DICOM folders without writing files. Report missing inputs,
-        ambiguous series and incompatible grids per study. Ready means the input
-        headers match. Verify anatomy and registration before inference.
+        """Check nested DICOM studies against a model's input requirements without writing files.
+
+        Inspect each study for missing channels, ambiguous series and grid mismatches. Ready means
+        headers match. Review anatomy and alignment before converting with prepare_cohort.
         """
         return await to_thread.run_sync(plan_studies, ctx, model_id, directory, None)
 
     async def prepare_cohort(
-        ctx: Context[Jobs, object], model_id: str, directory: str, output_dir: str,
+        ctx: Context[Jobs, object],
+        model_id: _StudyModelId,
+        directory: _StudyRoot,
+        output_dir: Annotated[
+            str,
+            Field(description=(
+                "New folder for converted inputs and the cases.json or runs.json "
+                "manifest when cases are prepared."
+            )),
+        ],
     ) -> CohortPlan:
-        """Recheck studies and convert eligible series into a new output directory.
+        """Convert eligible DICOM studies to NIfTI without inference.
 
-        No inference. Check issues and failed studies. For execution=run_cohort, pass
-        cases to run_cohort. For execution=run_model each item is a separate request.
+        Inspect with discover_cohort first. Check the returned issues and failed studies. If
+        execution is run_cohort, submit the returned cases as a batch. For run_model, each entry is
+        a separate request.
         """
         return await to_thread.run_sync(plan_studies, ctx, model_id, directory, output_dir)
 
     async def qc_cohort(
-        ctx: Context[Jobs, object], cases: list[dict[str, JsonValue]], output_dir: str,
-        job_id: str | None = None, role: str = "mask", channel: str | None = None,
-        rules: list[_QCRule] | None = None, allow_empty: bool = False,
+        ctx: Context[Jobs, object],
+        cases: Annotated[
+            list[dict[str, JsonValue]],
+            Field(description=(
+                "Supply image_path and mask_path pairs, or the original cases from "
+                "one completed cohort together with job_id."
+            )),
+        ],
+        output_dir: Annotated[
+            str,
+            Field(description="New directory for the review tables and flagged previews."),
+        ],
+        job_id: _CohortJobId = None,
+        role: _MaskRole = "mask",
+        channel: Annotated[
+            str | None,
+            Field(description=(
+                "Key in image_paths to use as the reference image for multi-channel "
+                "cases."
+            )),
+        ] = None,
+        rules: Annotated[
+            list[_QCRule] | None,
+            Field(description=(
+                "One set of expectations per foreground label. Volumes use mL and "
+                "component size uses a fraction from 0 to 1."
+            )),
+        ] = None,
+        allow_empty: Annotated[
+            bool,
+            Field(description=(
+                "Permit an empty mask without the empty_mask flag. Required label "
+                "checks still apply."
+            )),
+        ] = False,
     ) -> QCReport:
-        """Review 3D NIfTI masks and save qc.csv, qc.json and flagged PNGs in a new folder.
+        """Review 3D NIfTI segmentation masks and write qc.csv, qc.json and flagged PNGs.
 
-        Supply a homogeneous list of image_path and mask_path pairs, or the original
-        cases and completed cohort job_id. Choose a channel for image_paths. Rules
-        set expectations by label value. Inspect failed cases and review flags.
+        Inspect failures and flags before accepting results. Use evaluate_cohort for agreement with
+        reference masks.
         """
         check_paths({"cases": cast(list[JsonValue], cases), "output_dir": output_dir})
         jobs = _jobs(ctx)
@@ -540,14 +827,26 @@ def build_server(
             return await to_thread.run_sync(review)
 
     async def list_cases(
-        arguments: dict[str, JsonValue], skip_incomplete: bool = False,
+        arguments: Annotated[
+            dict[str, JsonValue],
+            Field(description=(
+                "One request with {case} in an input path, such as "
+                "{\"image_path\":\"scans/{case}.nii.gz\"}. Omit case_id."
+            )),
+        ],
+        skip_incomplete: Annotated[
+            bool,
+            Field(description=(
+                "Skip cases missing an input if at least one complete case remains. "
+                "Otherwise missing inputs raise an error."
+            )),
+        ] = False,
     ) -> dict[str, list[dict[str, JsonValue]]]:
-        """List one cohort case for each file or folder that fits a {case} pattern.
+        """Build cases in natural case_id order from file or folder patterns.
 
-        Write one run's arguments with {case} in place of the case name, such as
-        {"image_path": "scans/{case}.nii.gz", "output_dir": "results/{case}"}. Pass the
-        returned cases to run_cohort. A case that lacks an input file raises an error
-        unless skip_incomplete is true.
+        The same {case} fills output paths such as results/{case}. Pass cases to run_cohort,
+        qc_cohort or evaluate_cohort. No files are written. Use discover_cohort for DICOM study
+        matching.
         """
         check_paths(arguments)
 
@@ -563,16 +862,43 @@ def build_server(
             return await to_thread.run_sync(find)
 
     async def evaluate_cohort(
-        ctx: Context[Jobs, object], cases: list[dict[str, JsonValue]], output_dir: str,
-        reference: str | None = None, job_id: str | None = None, role: str = "mask",
-        labels: list[_EvaluationLabel] | None = None, tolerance_mm: float = 2.0,
+        ctx: Context[Jobs, object],
+        cases: Annotated[
+            list[dict[str, JsonValue]],
+            Field(description=(
+                "Give mask_path and reference_path per case, or pass the original "
+                "cohort cases with job_id and a reference pattern."
+            )),
+        ],
+        output_dir: Annotated[
+            str,
+            Field(description="New directory for per-case scores and summary reports."),
+        ],
+        reference: Annotated[
+            str | None,
+            Field(description=(
+                "Reference mask pattern such as labels/{case}.nii.gz. Each case needs "
+                "a case_id to fill the placeholder."
+            )),
+        ] = None,
+        job_id: _CohortJobId = None,
+        role: _MaskRole = "mask",
+        labels: Annotated[
+            list[_EvaluationLabel] | None,
+            Field(description=(
+                "Group prediction and reference values under the same structure name. "
+                "Omit to compare labels by value."
+            )),
+        ] = None,
+        tolerance_mm: Annotated[
+            float,
+            Field(description="Nonnegative distance in millimeters used for surface Dice."),
+        ] = 2.0,
     ) -> EvaluationReport:
-        """Score 3D NIfTI masks against reference masks and save CSV and JSON in a new folder.
+        """Compare 3D NIfTI masks on the same grid without resampling.
 
-        Supply mask_path and reference_path per case, or the original cases, the completed
-        cohort job_id and reference, a pattern such as "labels/{case}.nii.gz". Use labels
-        when the masks number structures differently. Reports Dice, precision, sensitivity,
-        surface distances in mm, surface Dice at tolerance_mm and volume differences.
+        Write CSV and JSON reports with Dice, precision, sensitivity, surface distances and volume
+        differences. Inspect failed cases. Without reference masks, use qc_cohort.
         """
         check_paths({"cases": cast(list[JsonValue], cases), "output_dir": output_dir,
                      "reference_path": reference})
@@ -592,21 +918,54 @@ def build_server(
 
     def run_cohort(
         ctx: Context[Jobs, object],
-        model_id: str,
-        cases: list[dict[str, JsonValue]],
-        preparation: dict[str, JsonValue] | None = None,
-        batch_size: int = MAX_COHORT_BATCH_SIZE,
-        checkpoint_dir: str | None = None,
-        resume: bool = False,
-        retry_failed: bool = False,
-        csv_path: str | None = None,
+        model_id: _CohortModelId,
+        cases: Annotated[
+            list[dict[str, JsonValue]],
+            Field(description=(
+                "Per-case runner inputs from list_cases or a prepared batch. Each "
+                "optional case_id must be a unique string. Include series_uid for "
+                "multi-series inputs."
+            )),
+        ],
+        preparation: _Preparation = None,
+        batch_size: Annotated[
+            int,
+            Field(description="Number of cases per model load, from 1 to 256."),
+        ] = MAX_COHORT_BATCH_SIZE,
+        checkpoint_dir: Annotated[
+            str | None,
+            Field(description=(
+                "Directory for per-case outcomes. Reuse it only with matching cases "
+                "and preparation."
+            )),
+        ] = None,
+        resume: Annotated[
+            bool,
+            Field(description=(
+                "Reuse saved outcomes in checkpoint_dir and rerun unfinished cases or "
+                "those missing outputs."
+            )),
+        ] = False,
+        retry_failed: Annotated[
+            bool,
+            Field(description=(
+                "Resume from checkpoint_dir and rerun saved failures as well. Implies "
+                "resume."
+            )),
+        ] = False,
+        csv_path: Annotated[
+            str | None,
+            Field(description=(
+                "Destination for one row per case. Use a new file unless resuming "
+                "this cohort."
+            )),
+        ] = None,
     ) -> JobPayload:
-        """Run ordered batches of up to 256 cases per load. Poll get_job for progress.
+        """Start a supervised job for ordered cases and poll get_job with its job_id.
 
-        Supply checkpoint_dir to save each outcome. Resume runs unfinished cases.
-        retry_failed also retries saved errors. csv_path exports one row per case.
-        Cases can include a unique string case_id and optional series_uid when an
-        image input is a multi-series DICOM folder.
+        Use run_model for a single request. The worker may download weights and write outputs.
+        Inspect each case's ok flag even after completion. Resume can replace the cohort's
+        unchanged CSV.
         """
         prep = preparation or {}
         check_paths({"preparation": prep, "cases": cast(list[JsonValue], cases),
@@ -618,29 +977,40 @@ def build_server(
                 csv_path=csv_path,
             )
 
-    def setup_model(ctx: Context[Jobs, object], model_id: str) -> JobPayload:
-        """Download a model's pinned weights as a job and return it; poll get_job.
+    def setup_model(ctx: Context[Jobs, object], model_id: _ModelId) -> JobPayload:
+        """Download pinned weights into the local cache before inference.
 
-        Cached weights finish at once. The log tail shows status lines and JSON
-        byte events; the result gives the weights_path folder. Models that need
-        manual assets are rejected.
+        Poll get_job with the returned job_id for progress and the resulting weights_path. Cached
+        weights finish immediately. For manual assets, follow describe_model instead.
         """
         with _tool_errors(invalid="manual_setup"):
             return api.start_setup(_jobs(ctx), model_id)
 
     def memory_status() -> MemoryStatus:
-        """Report this Mac's memory and every MedMLX model run holding it, from any session."""
+        """Check total and available memory in GB and active MedMLX runs across sessions on this
+        Mac. A null estimate means the host could not report it. Use list_jobs to find jobs
+        this server controls."""
         return api.memory_status()
 
     async def summarize_output(
-        ctx: Context[Jobs, object], path: str, model_id: str | None = None,
-        job_id: str | None = None, frame: int = 0, image_path: str | None = None,
+        ctx: Context[Jobs, object],
+        path: _OutputPath,
+        model_id: _LabelModelId = None,
+        job_id: _OutputJobId = None,
+        frame: _Frame = 0,
+        image_path: Annotated[
+            str | None,
+            Field(description=(
+                "Intensity image on the same physical grid as the 3D NIfTI label mask "
+                "for per-label statistics."
+            )),
+        ] = None,
     ) -> OutputSummary:
-        """Report NIfTI intensities or label volumes, or count each label in a PNG mask.
+        """Measure an output without rendering it.
 
-        Supply image_path for a 3D NIfTI label mask on a matching grid to include per-label
-        ROI intensity stats (mean/median/std/iqr/p5/p95), 3D bbox, centroid, equivalent
-        diameter and axial longest diameter. frame selects a zero-based NIfTI frame.
+        Return NIfTI intensities, label volumes in mL or PNG mask pixel counts. With a matching
+        image, report per-label intensity statistics and geometry. Check names_from for the source
+        of label names. Use preview_output for a PNG.
         """
         check_paths({"output_path": path, "image_path": image_path})
         jobs = _jobs(ctx)
@@ -668,18 +1038,56 @@ def build_server(
             return await to_thread.run_sync(_summarize)
 
     async def preview_output(
-        ctx: Context[Jobs, object], path: str, image_path: str | None = None,
-        model_id: str | None = None, job_id: str | None = None, frame: int = 0,
-        axis: outputs.PreviewAxis = "axial", slice_index: int | None = None,
-        montage: int | None = None, window: str | list[float] | None = None,
-        focus_label: int | None = None, grid_overlay: bool = False,
+        ctx: Context[Jobs, object],
+        path: _OutputPath,
+        image_path: Annotated[
+            str | None,
+            Field(description=(
+                "Matching background image for a mask overlay. A NIfTI background "
+                "must share the mask's physical grid."
+            )),
+        ] = None,
+        model_id: _LabelModelId = None,
+        job_id: _OutputJobId = None,
+        frame: _Frame = 0,
+        axis: Annotated[
+            outputs.PreviewAxis,
+            Field(description="Viewing plane. For orthoview omit slice_index and montage."),
+        ] = "axial",
+        slice_index: Annotated[
+            int | None,
+            Field(description=(
+                "Zero-based index in the canonical viewing plane. Omit for automatic "
+                "selection or a montage."
+            )),
+        ] = None,
+        montage: Annotated[
+            int | None,
+            Field(description=(
+                "Tile 2 to 25 evenly spaced slices. Omit slice_index and select a "
+                "single plane."
+            )),
+        ] = None,
+        window: Annotated[
+            str | list[float] | None,
+            Field(description=(
+                "Use soft_tissue, lung, bone, brain, liver or a [low, high] intensity "
+                "pair."
+            )),
+        ] = None,
+        focus_label: Annotated[
+            int | None,
+            Field(description="Show only this label value in the mask preview."),
+        ] = None,
+        grid_overlay: Annotated[
+            bool,
+            Field(description="Draw a millimeter reference grid on the volume preview."),
+        ] = False,
     ) -> CallToolResult:
-        """Return a NIfTI slice, montage or orthoview preview (or PNG mask), with its summary.
+        """Return a PNG preview and numeric summary without saving the preview.
 
-        axis selects axial, coronal, sagittal or orthoview. slice_index picks one canonical
-        slice; montage tiles 2..25 evenly spaced slices. window accepts soft_tissue, lung,
-        bone, brain, liver or [low, high]. focus_label isolates one label; grid_overlay draws
-        a millimeter reference grid.
+        Use summarize_output for measurements alone. For NIfTI choose a single slice, a montage or
+        an orthogonal view. PNG masks do not support volume display options.
         """
         check_paths({"output_path": path, "image_path": image_path})
         jobs = _jobs(ctx)
@@ -710,14 +1118,18 @@ def build_server(
         )
 
     async def list_dicom_series(
-        ctx: Context[Jobs, object], directory: str, recursive: bool = False,
+        ctx: Context[Jobs, object],
+        directory: _DicomFolder,
+        recursive: Annotated[
+            bool,
+            Field(description="Scan subfolders and include the source folder for each series."),
+        ] = False,
     ) -> dict[str, list[DicomSeries]]:
-        """Inspect a DICOM folder (or nested folders with recursive=True) for series metadata.
+        """Inspect DICOM headers without converting files.
 
-        Each row reports modality, acquisition metadata and review notes; recursive
-        listings also include each series's folder. image_input is null for excluded
-        or conflicting series. suggested_path is a proposed conversion destination
-        only. Use list_models(dicom_dir=...) to match model inputs by study.
+        Use the series UID to select a series for convert_dicom. A null image_input marks excluded
+        or conflicting series. suggested_path is only a proposed destination. Use discover_cohort
+        to check multiple studies for one model.
         """
         check_paths({"input_dir": directory})
 
@@ -738,14 +1150,25 @@ def build_server(
             return {"series": await to_thread.run_sync(inspect)}
 
     async def convert_dicom(
-        ctx: Context[Jobs, object], directory: str, output_path: str,
-        series_uid: str | None = None, pet_units: PetUnits = "suv",
+        ctx: Context[Jobs, object],
+        directory: _DicomFolder,
+        output_path: Annotated[
+            str,
+            Field(description="New .nii.gz file for the converted volume."),
+        ],
+        series_uid: _SeriesUid = None,
+        pet_units: Annotated[
+            PetUnits,
+            Field(description=(
+                "Use suv to convert Bq/mL to body-weight SUV or source to retain the "
+                "original units."
+            )),
+        ] = "suv",
     ) -> ConvertedSeries:
-        """Write one DICOM series as NIfTI (.nii.gz) for model input; never replaces a file.
+        """Write one DICOM series to a new NIfTI file for reuse across runs.
 
-        series_uid may be omitted when the folder holds one series. PET in Bq/mL is written
-        as body-weight SUV, or refused when a header it needs is missing. pet_units="source"
-        keeps the stored values.
+        Use list_dicom_series to resolve ambiguous folders. Existing files are protected. PET
+        conversion to SUV fails when required metadata is missing.
         """
         arguments: dict[str, JsonValue] = {"input_dir": directory, "output_path": output_path}
         check_paths(arguments)
@@ -768,22 +1191,40 @@ def build_server(
 
     async def export_dicom_seg(
         ctx: Context[Jobs, object],
-        mask_path: str,
-        dicom_dir: str,
-        output_path: str,
-        series_uid: str | None = None,
-        model_id: str | None = None,
-        job_id: str | None = None,
-        series_description: str | None = None,
-        algorithm_type: SegmentAlgorithmType | None = None,
+        mask_path: Annotated[
+            str,
+            Field(description=(
+                "3D label mask matching the source series in physical space, voxel "
+                "for voxel."
+            )),
+        ],
+        dicom_dir: Annotated[
+            str,
+            Field(description=(
+                "Folder containing the original DICOM images referenced by the "
+                "segmentation."
+            )),
+        ],
+        output_path: Annotated[str, Field(description="New .dcm file for the segmentation.")],
+        series_uid: _SeriesUid = None,
+        model_id: _LabelModelId = None,
+        job_id: _OutputJobId = None,
+        series_description: Annotated[
+            str | None,
+            Field(description="Text to place in the exported DICOM Series Description."),
+        ] = None,
+        algorithm_type: Annotated[
+            SegmentAlgorithmType | None,
+            Field(description=(
+                "Override the algorithm classification to reflect how the mask was "
+                "created."
+            )),
+        ] = None,
     ) -> ExportedDicomSeg:
-        """Export a 3D NIfTI mask as a bit-packed BINARY DICOM SEG (.dcm); never replaces a file.
+        """Write a binary DICOM SEG for a 3D NIfTI mask on the source series grid.
 
-        The mask must match the source DICOM series voxel-for-voxel in physical space without
-        resampling. Pass job_id for this run's label names, or model_id for declared names.
-        algorithm_type defaults to AUTOMATIC with an explicit model_id or when the mask matches
-        a completed job output from a known segmenter. It defaults to MANUAL otherwise.
-        series_uid may be omitted when dicom_dir holds one series.
+        No resampling or overwriting. Use list_dicom_series to select the source. An explicit
+        model_id or a matched segmentation job defaults to AUTOMATIC, otherwise MANUAL.
         """
         check_paths({"mask_path": mask_path, "input_dir": dicom_dir, "output_path": output_path})
         jobs = _jobs(ctx)
@@ -816,13 +1257,20 @@ def build_server(
 
     async def get_job(
         ctx: Context[Jobs, object],
-        job_id: str,
+        job_id: _JobId,
         wait_seconds: Annotated[
             float,
-            Field(ge=0, le=_MAX_WAIT_SECONDS, description="Wait up to this long for the job."),
+            Field(ge=0, le=_MAX_WAIT_SECONDS, description=(
+                "Maximum time to wait in seconds. Use 0 for an immediate status "
+                "check. A timeout leaves the job running."
+            )),
         ] = 30,
     ) -> JobPayload:
-        """Return a job's state, log tail, and its result or error once finished."""
+        """Poll one job for state, progress and recent logs.
+
+        A wait can end while the job is still running. Poll again for its final result or error.
+        Use list_jobs to find the ID or cancel_job to stop the worker.
+        """
 
         with _tool_errors(missing="unknown_job"):
             jobs = _jobs(ctx)
@@ -863,29 +1311,41 @@ def build_server(
             return job.to_payload()
 
     def list_jobs(ctx: Context[Jobs, object]) -> JobSummaryListPayload:
-        """List summary status for jobs this server started; call get_job for full results."""
+        """List running and finished jobs started by this server, oldest first.
+
+        Use each summary's job_id with get_job for logs and full results. For activity across
+        sessions, use memory_status.
+        """
 
         return {"jobs": [job.to_summary_payload() for job in _jobs(ctx).all()]}
 
-    def cancel_job(ctx: Context[Jobs, object], job_id: str) -> JobPayload:
-        """Stop a running job and its child processes."""
+    def cancel_job(ctx: Context[Jobs, object], job_id: _JobId) -> JobPayload:
+        """Stop a running job and its child processes, then return its final state.
+
+        A finished job returns unchanged. This can interrupt writes. Use get_job for progress or
+        close_session to finish a resident session gracefully.
+        """
 
         with _tool_errors(missing="unknown_job"):
             return _jobs(ctx).cancel(job_id).to_payload()
 
     async def open_session(
         ctx: Context[Jobs, object],
-        model_id: str,
-        preparation: dict[str, JsonValue] | None = None,
+        model_id: _CohortModelId,
+        preparation: _Preparation = None,
         idle_timeout_seconds: Annotated[
             float,
-            Field(gt=0, le=3600, description="Auto-unload after this many idle seconds."),
+            Field(gt=0, le=3600, description=(
+                "Unload after this many seconds between calls. An active step "
+                "continues until it finishes."
+            )),
         ] = 300.0,
     ) -> SessionPayload:
-        """Load a cohort-capable model once and keep it resident for interactive session_step calls.
+        """Load a cohort-capable model once for repeated calls with session_step.
 
-        Auto-unloads and releases GPU memory after idle_timeout_seconds without activity.
-        Call close_session when finished.
+        The resident worker holds memory until close_session or idle expiry. Use the returned
+        session_id and methods for steps. The separate job_id identifies the worker. Loading may
+        download weights. For one request use run_model.
         """
         prep = preparation or {}
         check_paths({"preparation": prep})
@@ -942,11 +1402,31 @@ def build_server(
 
     async def session_step(
         ctx: Context[Jobs, object],
-        session_id: str,
-        method: str = "run",
-        arguments: dict[str, JsonValue] | None = None,
+        session_id: _SessionId,
+        method: Annotated[
+            str,
+            Field(description=(
+                "Use a name in open_session.methods. Specify it if run is absent. A "
+                "provider may support set_image to load a scan, add_prompt or refine "
+                "to edit a mask, propagate to track it across frames, chat for "
+                "dialogue, or reset to discard interactive state."
+            )),
+        ] = "run",
+        arguments: Annotated[
+            dict[str, JsonValue] | None,
+            Field(description=(
+                "Pass keyword inputs for the selected method, e.g. "
+                "{\"image_path\":\"scan.nii.gz\"} for nnInteractive set_image. Omit for a "
+                "method with no inputs."
+            )),
+        ] = None,
     ) -> SessionStepPayload:
-        """Invoke a named method (run, refine, set_image, add_prompt, propagate, chat, reset)."""
+        """Apply one method to a live model from open_session.
+
+        Use run_model for a one-off job. A step can update state or write files. Read ok and then
+        result or error. Cancelling the client call can leave the step running. Call close_session
+        when finished.
+        """
         step_args = arguments or {}
         check_paths(step_args)
         with sessions_lock:
@@ -999,9 +1479,14 @@ def build_server(
             return await to_thread.run_sync(_invoke_step, abandon_on_cancel=True)
 
     async def close_session(
-        ctx: Context[Jobs, object], session_id: str,
+        ctx: Context[Jobs, object],
+        session_id: _SessionId,
     ) -> SessionClosePayload:
-        """Close a resident model session and release its GPU memory immediately."""
+        """Wait for the active step to finish, unload the resident model and return closed=true.
+
+        Further calls with this ID fail with unknown_session. To interrupt a running worker, use
+        cancel_job with its job_id.
+        """
         del ctx
         with sessions_lock:
             session = sessions.pop(session_id, None)
