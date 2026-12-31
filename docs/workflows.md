@@ -136,19 +136,36 @@ loaded across a study and cohort CSV export captures each case's clinical summar
 
 ## Compare two scans of one patient
 
-`compare-scans` measures a baseline and a follow-up scan and reports how each structure
-changed. It segments both scans with one model. Add `lesions` to follow separate lesions.
+Use `medmlx run compare-scans` to measure change between a baseline CT
+(`baseline_path`) and a follow-up CT (`followup_path`). Choose a new
+`output_dir` for each comparison. The liver preset segments both scans with
+TotalSegmentator.
 
 ```sh
 medmlx run compare-scans baseline_path=january.nii.gz followup_path=june.nii.gz \
   preset=liver output_dir=liver-change
+```
+
+To track individual liver tumors, select the `cancer` label of `nnunet-liver`.
+Lesion matching needs both scans and their `modality`.
+
+```sh
 medmlx run compare-scans baseline_path=january.nii.gz followup_path=june.nii.gz \
   model_id=nnunet-liver lesions=cancer modality=ct output_dir=tumor-change
 ```
 
-Pass `baseline_mask_path` and `followup_mask_path` to compare masks you already have. Both
-must number their labels the same way. Scans can also be DICOM folders. Two DICOM scans with
-different PatientIDs are refused.
+Both commands write `baseline_mask.nii.gz` and `followup_mask.nii.gz`.
+Use [`medmlx.evaluate_cohort`](#score-masks-against-references) to score each
+mask against its own reference. Scans can also be DICOM folders. MedMLX
+rejects two DICOM scans with different PatientIDs.
+
+If you already have masks with the same label definitions, compare their
+volumes without running segmentation.
+
+```sh
+medmlx run compare-scans baseline_mask_path=january-mask.nii.gz \
+  followup_mask_path=june-mask.nii.gz output_dir=mask-change
+```
 
 Every volume and diameter comes from the original scan. The two scans can have different
 spacing and coverage. To pair lesions, uniGradICON aligns the baseline to the follow-up.
@@ -446,8 +463,30 @@ medmlx cases mask_path=masks/{case}.nii.gz reference_path=labels/{case}.nii.gz >
 medmlx evaluate --cases pairs.json --output-dir scores
 ```
 
-In Python, use `medmlx.evaluate_cohort(cases, "scores", job=result.job, reference="labels/{case}.nii.gz")`.
-In MCP, pass `evaluate_cohort` the completed `job_id` and the original `cases`.
+In Python, `medmlx.evaluate_cohort` takes a list of cases and a new output
+directory. For example, pair the masks from the [tumor comparison](#compare-two-scans-of-one-patient)
+with reference masks on each scan's grid. Here both sets use 1 for liver and 2 for cancer.
+
+```python
+import medmlx
+
+cases = [
+    {
+        "case_id": visit,
+        "mask_path": f"tumor-change/{visit}_mask.nii.gz",
+        "reference_path": f"labels/{visit}.nii.gz",
+    }
+    for visit in ("baseline", "followup")
+]
+report = medmlx.evaluate_cohort(cases, output_dir="tumor-scores")
+print(report["evaluated"], report["failed"], report["summary_csv_path"])
+```
+
+For a cohort started in Python, save `result = cohort.wait()`. Use the
+original case list and the completed job in
+`medmlx.evaluate_cohort(cases, "scores", job=result.job, reference="labels/{case}.nii.gz")`.
+The MCP tool `evaluate_cohort` takes `job_id` in place of `job`, along with
+`cases`, `reference` and `output_dir`.
 
 By default, equal label values are compared. When the reference numbers its labels
 differently, or one mask splits what the other combines, describe each structure in a file
