@@ -781,3 +781,23 @@ THRESHOLD["cohort"] = "fakemlx:load_model"
         jobs.close()
     assert summary["names_from"] == "outputs"
     assert [row["name"] for row in summary["labels"]] == ["liver"]
+
+
+def test_cli_says_what_is_wrong_with_a_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    absent = tmp_path / "absent.nii.gz"
+    assert cli.main(["summarize", str(absent)]) == 1
+    assert capsys.readouterr().err == f"medmlx: FileNotFoundError: {absent}\n"
+
+
+def test_reader_that_closes_the_pipe_gets_no_traceback() -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-m", "medmlx", "models", "--all"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    assert process.stdout is not None and process.stderr is not None
+    process.stdout.close()
+    assert process.stderr.read() == ""
+    assert process.wait(timeout=60) == 1
+    process.stderr.close()

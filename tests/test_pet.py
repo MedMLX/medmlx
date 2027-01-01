@@ -30,6 +30,10 @@ from tests.dicom import write_series
 _FACTOR = 2.76336e-4
 _CARBON, _SUPERSCRIPT = Dataset(), Dataset()
 _CARBON.CodeMeaning = "^11^Carbon"
+_ZIRCONIUM = {
+    "RadiopharmaceuticalCodeSequence": None, "Radiopharmaceutical": "Zr-89 trastuzumab",
+    "RadionuclideHalfLife": 282280.0,
+}
 _SUPERSCRIPT.SpecificCharacterSet, _SUPERSCRIPT.CodeMeaning = "ISO_IR 192", "¹¹C"
 _SUV_INPUT = """
 THRESHOLD["input_requirements"] = [{"images": {
@@ -101,6 +105,7 @@ def test_bqml_series_becomes_suv_and_source_units_stay_available(tmp_path: Path)
     ({"RadiopharmaceuticalStartDateTime": "20250102090000-0600",
       "RadiopharmaceuticalStartTime": None}, {"TimezoneOffsetFromUTC": "-0500"}, 3600),
     ({"RadiopharmaceuticalStartDateTime": "20250102"}, {}, 3600),
+    ({"RadiopharmaceuticalStartDateTime": "2025010210"}, {}, 3600),
     ({}, {"DecayCorrection": "ADMIN", "AcquisitionDate": None, "AcquisitionTime": None}, 0),
     # The first image was acquired 20 minutes into the scan and corrected back to its start.
     ({}, {"AcquisitionTime": "112000", "DecayFactor": 1.14, "ActualFrameDuration": 120000}, 3600),
@@ -129,6 +134,7 @@ def test_decay_runs_from_injection_to_the_images_reference_time(
     ({"RadiopharmaceuticalStartTime": None}, {}, "RadiopharmaceuticalStartTime"),
     ({"RadiopharmaceuticalStartTime": "120000"}, {}, "does not precede the scan"),
     ({"RadiopharmaceuticalStartDateTime": "20250102093000"}, {}, "disagree"),
+    ({"RadiopharmaceuticalStartDateTime": "2025010209"}, {}, "disagree"),
     ({}, {"CorrectedImage": ["DECY"]}, "attenuation correction"),
     ({}, {"CorrectedImage": "ATTN"}, "decay correction"),
     ({}, {"DecayCorrection": "NONE"}, "DecayCorrection"),
@@ -142,6 +148,11 @@ def test_decay_runs_from_injection_to_the_images_reference_time(
     ({"RadiopharmaceuticalStartDateTime": "20250102", "RadiopharmaceuticalStartTime": None}, {},
      "missing RadiopharmaceuticalStartTime"),
     ({"RadiopharmaceuticalStartTime": "10"}, {}, "no minutes"),
+    # Zirconium-89 is often imaged days after the injection, so a time alone is not enough.
+    ({**_ZIRCONIUM, "RadiopharmaceuticalStartTime": "100000"}, {},
+     "missing RadiopharmaceuticalStartDateTime"),
+    ({"RadiopharmaceuticalStartDateTime": "20251345100000"}, {},
+     "invalid RadiopharmaceuticalStartDateTime"),
     ({"RadiopharmaceuticalStartDateTime": "20250102100000-0600",
       "RadiopharmaceuticalStartTime": None}, {}, "TimezoneOffsetFromUTC"),
     ({}, {"RescaleSlope": 0}, "RescaleSlope"),
@@ -197,6 +208,26 @@ def test_signed_padding_is_read_as_signed(tmp_path: Path) -> None:
     assert result.get("units") == "SUV"
     with pytest.raises(ValueError, match="PixelPaddingValue"):
         medmlx.convert_dicom(tmp_path / "-32768", tmp_path / "bad.nii")
+
+
+def test_injection_days_before_the_scan_keeps_its_decay(tmp_path: Path) -> None:
+    _pet(tmp_path / "pet", agent={
+        **_ZIRCONIUM, "RadiopharmaceuticalStartDateTime": "20241228100000",
+    })
+    result = medmlx.convert_dicom(tmp_path / "pet", tmp_path / "suv.nii")
+    seconds = 5 * 86400 + 3600
+    assert result.get("decay_seconds") == seconds
+    assert result.get("suv_factor") == pytest.approx(
+        70_000 / (370e6 * 2 ** (-seconds / 282280)), rel=1e-9,
+    )
+
+
+def test_unreadable_dates_are_refused_without_their_values(tmp_path: Path) -> None:
+    _pet(tmp_path / "pet", headers={"SeriesDate": "2025-01-02"})
+    with pytest.raises(ValueError, match="invalid SeriesDate") as error:
+        medmlx.convert_dicom(tmp_path / "pet", tmp_path / "suv.nii")
+    row, = medmlx.list_dicom_series(tmp_path / "pet")
+    assert "2025-01-02" not in str(error.value) + json.dumps(row["review"])
 
 
 def test_every_image_must_fit_the_assumed_scan_start(tmp_path: Path) -> None:

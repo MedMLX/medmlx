@@ -23,6 +23,7 @@ from medmlx_core.declarations import ImageInput
 from medmlx_core.files import write_atomic
 
 from medmlx import api, families, outputs, registry
+from medmlx._json import error_text
 from medmlx.diagnostics import DoctorReport
 from medmlx.payloads import MAX_COHORT_BATCH_SIZE, JsonValue
 
@@ -1554,20 +1555,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         payload, code = _execute(options)
     except (OSError, ValueError, LookupError, RuntimeError, ImportError) as error:
-        print(f"medmlx: {error}", file=sys.stderr)
+        print(f"medmlx: {error_text(error)}", file=sys.stderr)
         return 1
     if payload is not None:
         show_all_models = options.command == "models" and bool(
             options.all or options.query or options.output_label
         )
-        print(
-            _format_output(
-                options.command,
-                payload,
-                _output_format(options),
-                show_all_models=show_all_models,
-            )
+        text = _format_output(
+            options.command, payload, _output_format(options), show_all_models=show_all_models,
         )
+        try:
+            print(text, flush=True)
+        except BrokenPipeError:
+            # The reader, such as ``head``, closed the pipe. Python flushes stdout again at exit.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            return 1
     return code
 
 

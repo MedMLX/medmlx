@@ -846,6 +846,7 @@ def test_check_run_validation_and_restricted_mcp(
     assert ok_check["run_ready"] is True
     assert not ok_check["weights"]["required"]
 
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path / "empty-cache"))
     cases: list[tuple[dict[str, JsonValue], str, dict[str, JsonValue]]] = [
         ({"preset": "spleen"}, "totalsegmentator", {"model_part": "organs"}),

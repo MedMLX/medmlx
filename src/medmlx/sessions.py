@@ -205,9 +205,14 @@ def open_session_in_jobs(
     preparation: Mapping[str, JsonValue] | None = None,
     idle_timeout_seconds: float | None = 300.0,
     owns_jobs: bool = False,
+    on_start: Callable[[str], None] | None = None,
     on_close: Callable[[], None] | None = None,
 ) -> ModelSession:
-    """Start a resident model session inside an existing ``Jobs`` supervisor."""
+    """Start a resident model session inside an existing ``Jobs`` supervisor.
+
+    ``on_start`` receives the worker's job ID before the model loads, so another
+    thread can cancel a slow load. An exception from it stops the worker.
+    """
     timeout = _validate_idle_timeout(idle_timeout_seconds)
     spec, arguments = prepared_arguments(model_id, preparation or {})
     default_method = registry.operation(spec)
@@ -222,6 +227,8 @@ def open_session_in_jobs(
                 peak_memory_gb=spec.peak_memory_gb, version=spec.version,
             )
             job_id = job.job_id
+        if on_start is not None:
+            on_start(job_id)
         try:
             handshake = cast(dict[str, object], json.loads(parent.recv_bytes()))
         except (EOFError, ConnectionError) as error:

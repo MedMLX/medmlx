@@ -205,6 +205,95 @@ def test_registration_outputs_must_share_the_followup_grid(
     assert not (tmp_path / "out").exists()
 
 
+def _oblique(*degrees: float) -> NDArray[np.float64]:
+    """Rotate 1.5 mm voxels about the x, y and z axes in turn."""
+    affine = np.diag([1.5, 1.5, 1.5, 1.0])
+    for axis, angle in enumerate(np.deg2rad(degrees)):
+        turn = np.eye(4)
+        first, second = (axis + 1) % 3, (axis + 2) % 3
+        turn[first, first] = turn[second, second] = np.cos(angle)
+        turn[first, second], turn[second, first] = -np.sin(angle), np.sin(angle)
+        affine = turn @ affine
+    affine[:3, 3] = [10.0, -20.0, 30.0]
+    return affine
+
+
+@pytest.mark.parametrize("degrees", [(0.0, 0.0, 135.0), (0.0, 45.0, 45.0)])
+def test_alignment_keeps_voxel_order_when_two_world_axes_are_equally_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, degrees: tuple[float, float, float],
+) -> None:
+    """At 45 degrees, header rounding decides which world axis a voxel axis is closest to."""
+    monkeypatch.setattr("unigradicon_mlx.tasks.unigradicon.run", _shifted((0, 0, 0)))
+    affine = _oblique(*degrees)
+    mask = np.zeros((16, 16, 16), dtype=np.uint8)
+    mask[2:5, 9:13, 6:8] = 1
+    noise = np.random.default_rng(0).normal(0, 50, mask.shape).astype(np.float32)
+    for name, data in (("scan", noise), ("mask", mask)):
+        image = nib.Nifti1Image(data, affine)
+        image.header.set_xyzt_units("mm")
+        nib.save(image, tmp_path / f"{name}.nii")
+    result = compare_scans.run(
+        baseline_path=tmp_path / "scan.nii", followup_path=tmp_path / "scan.nii",
+        baseline_mask_path=tmp_path / "mask.nii", followup_mask_path=tmp_path / "mask.nii",
+        labels={"1": "tumor"}, lesions="tumor", modality="ct", preview=False,
+        output_dir=tmp_path / "out",
+    )
+    outputs = cast(dict[str, str], result["outputs"])
+    row, = json.loads(Path(outputs["comparison"]).read_text())["lesions"]
+    assert (row["status"], row["matched_by"]) == ("matched", "overlap")
+
+    # A mask with only a qform reads the same grid with different rounding than the field.
+    image = nib.Nifti1Image(mask, affine)
+    image.set_qform(affine, 1)
+    image.set_sform(None, 0)
+    nib.save(image, tmp_path / "qform.nii")
+    index = np.moveaxis(np.indices(mask.shape), 0, -1)
+    shift = index * [0.2, -0.1, 0.15]
+    stored = (shift * [-1, -1, 1]).astype(np.float32)[:, :, :, None]
+    nib.save(nib.Nifti1Image(stored, affine), tmp_path / "field.nii")
+    mapping = compare_scans.ScanMapping(
+        tmp_path / "field.nii", load_canonical_volumes(tmp_path / "qform.nii"),
+    )
+    points = index @ affine[:3, :3].T + affine[:3, 3]
+    np.testing.assert_allclose(
+        mapping.to_baseline(points.reshape(-1, 3)), (points + shift).reshape(-1, 3), atol=1e-4,
+    )
+
+
+def test_lesion_map_keeps_the_transform_of_a_nifti2_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    register = _shifted((0, 0, 0))
+
+    def exact(**arguments: str) -> dict[str, object]:
+        labels, moving = (
+            cast(nib.Nifti1Image, nib.load(arguments[role]))
+            for role in ("moving_segmentation_path", "moving_path")
+        )
+        assert labels.affine is not None and moving.affine is not None
+        # Registration rejects a label map more than 1e-4 mm from its scan.
+        np.testing.assert_allclose(labels.affine, moving.affine, rtol=0, atol=1e-4)
+        return register(**arguments)
+
+    monkeypatch.setattr("unigradicon_mlx.tasks.unigradicon.run", exact)
+    affine = np.eye(4)
+    affine[0, 3] = 3000.12  # float32 stores this 1.2e-4 mm away.
+    mask = np.zeros((12, 12, 12), dtype=np.uint8)
+    mask[4:7, 4:7, 4:7] = 1
+    noise = np.random.default_rng(0).normal(0, 50, mask.shape).astype(np.float32)
+    for name, data in (("scan", noise), ("mask", mask)):
+        image = nib.Nifti2Image(data, affine)
+        image.header.set_xyzt_units("mm")
+        nib.save(image, tmp_path / f"{name}.nii")
+    result = compare_scans.run(
+        baseline_path=tmp_path / "scan.nii", followup_path=tmp_path / "scan.nii",
+        baseline_mask_path=tmp_path / "mask.nii", followup_mask_path=tmp_path / "mask.nii",
+        labels={"1": "tumor"}, lesions="tumor", modality="ct", preview=False,
+        output_dir=tmp_path / "out",
+    )
+    assert cast(dict[str, object], result["details"])["lesion_counts"] == {"matched": 1}
+
+
 def test_size_filter_keeps_both_sides_of_a_match(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

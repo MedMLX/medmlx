@@ -13,6 +13,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 from mcp import Client
+from nibabel.orientations import aff2axcodes
 from numpy.typing import NDArray
 
 import medmlx
@@ -90,6 +91,30 @@ def test_orientation_and_rounding_do_not_change_a_grid(tmp_path: Path) -> None:
         score_masks(_mask(tmp_path / "c.nii.gz", shape=(20, 18, 16), shift=0.5), first)
     with pytest.raises(ValueError, match="dimensions differ"):
         score_masks(_mask(tmp_path / "d.nii.gz"), first)
+
+
+def test_header_forms_that_round_to_different_axes_at_45_degrees_agree(tmp_path: Path) -> None:
+    """At 135 degrees two world axes are equally close, so the header form decides the order."""
+    turn = np.sqrt(0.5) * 1.5
+    affine = np.array([[-turn, -turn, 0, 10], [turn, -turn, 0, -20], [0, 0, 1.5, 30], [0, 0, 0, 1]])
+    data = np.zeros((16, 12, 4), dtype=np.uint8)
+    data[2:5, 6:11, 1:3] = 1
+    first = _write(tmp_path / "sform.nii", data, affine)
+    image = nib.Nifti1Image(data, affine)
+    image.header.set_xyzt_units("mm")
+    image.set_qform(affine, 1)
+    image.set_sform(None, 0)
+    second = tmp_path / "qform.nii"
+    nib.save(image, second)
+    axes: list[tuple[str | None, ...]] = []
+    for path in (first, second):
+        stored = nib.load(path)
+        assert isinstance(stored, nib.Nifti1Image) and stored.affine is not None
+        axes.append(aff2axcodes(stored.affine))
+    assert axes[0] != axes[1]
+    for prediction, reference in ((first, second), (second, first)):
+        score, = score_masks(prediction, reference)
+        assert score["dice"] == 1 and score["hd95_mm"] == 0
 
 
 def test_masks_that_cannot_be_compared_are_refused(tmp_path: Path) -> None:

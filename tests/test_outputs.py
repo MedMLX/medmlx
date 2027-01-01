@@ -18,6 +18,7 @@ import SimpleITK as sitk
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from mcp import Client
+from nibabel.orientations import aff2axcodes
 from PIL import Image
 
 import medmlx
@@ -405,6 +406,32 @@ def test_overlay_matches_a_scan_stored_with_a_reversed_slice_axis(tmp_path: Path
         nib.save(nib.Nifti1Image(data, affine), reference)
         assert medmlx.preview_output(mask, image_path=native, frame=index) == medmlx.preview_output(
             mask, image_path=reference, frame=index)
+
+
+def test_overlay_matches_forms_that_round_to_different_axes_at_45_degrees(tmp_path: Path) -> None:
+    """At 135 degrees two world axes are equally close, so the header form decides the order."""
+    mask, reference, scan = (tmp_path / name for name in ("mask.nii", "ct.nii", "scan.nii"))
+    turn = np.sqrt(0.5) * 1.5
+    affine = np.array([[-turn, -turn, 0, 10], [turn, -turn, 0, -20], [0, 0, 1.5, 30], [0, 0, 0, 1]])
+    labels = np.zeros((16, 16, 4), dtype=np.uint8)
+    labels[2:5, 9:13, 1:3] = 1
+    values = ct_crop(labels.shape).astype(np.int16)
+    nib.save(nib.Nifti1Image(values, affine), scan)
+    for path, data in ((mask, labels), (reference, values)):
+        image = nib.Nifti1Image(data, affine)
+        image.set_qform(affine, 1)
+        image.set_sform(None, 0)
+        nib.save(image, path)
+    axes: list[tuple[str | None, ...]] = []
+    for path in (scan, mask):
+        stored = nib.load(path)
+        assert isinstance(stored, nib.Nifti1Image) and stored.affine is not None
+        axes.append(aff2axcodes(stored.affine))
+    assert axes[0] != axes[1]
+    expected = medmlx.preview_output(mask, image_path=reference)
+    assert medmlx.preview_output(mask, image_path=scan) == expected
+    rows = medmlx.summarize_output(mask, image_path=scan)["labels"]
+    assert rows == medmlx.summarize_output(mask, image_path=reference)["labels"]
 
 
 @pytest.mark.parametrize("difference", ["origin", "spacing", "shear", "units"])

@@ -11,9 +11,9 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from typing import TYPE_CHECKING, Literal, cast
 
 if TYPE_CHECKING:
@@ -93,11 +93,19 @@ def _positive(header: Dataset, key: str) -> float:
     return value
 
 
+def _parsed[T](parse: Callable[[str], T], value: str, key: str) -> T:
+    """Parse one header value. The parser's own error would repeat the patient's dates."""
+    try:
+        return parse(value)
+    except ValueError:
+        raise ValueError(f"invalid {key}") from None
+
+
 def _clock(value: str, key: str) -> time:
     """Parse a DICOM time. One without minutes is too coarse to compute decay."""
     from pydicom.valuerep import TM
 
-    parsed = TM(value) if re.match(r"\d{4}", value) else None
+    parsed = _parsed(TM, value, key) if re.match(r"\d{4}", value) else None
     if parsed is None:
         raise ValueError(f"{key} has no minutes")
     return parsed
@@ -106,30 +114,49 @@ def _clock(value: str, key: str) -> time:
 def _moment(header: Dataset, prefix: str) -> datetime:
     from pydicom.valuerep import DA
 
-    date = DA(_text(header, f"{prefix}Date"))
+    date = _parsed(DA, _text(header, f"{prefix}Date"), f"{prefix}Date")
     if date is None:
         raise ValueError(f"missing {prefix}Date")
     return datetime.combine(date, _clock(_text(header, f"{prefix}Time"), f"{prefix}Time"))
 
 
-def _injection(agent: Dataset, header: Dataset, reference: datetime) -> datetime:
-    """Return the injection time on the scanner clock; a time alone is on the scan day."""
+def _injection(
+    agent: Dataset, header: Dataset, reference: datetime, half_life: float,
+) -> datetime:
+    """Return the injection time on the scanner clock.
+
+    A time without a date is on the scan day, unless the tracer lasts long enough that the
+    same time on the day before is plausible too.
+    """
     from pydicom.valuerep import DA, DT
 
     stamp = str(agent.get("RadiopharmaceuticalStartDateTime", "") or "").strip()
     clock = str(agent.get("RadiopharmaceuticalStartTime", "") or "").strip()
     start = _clock(clock, "RadiopharmaceuticalStartTime") if clock else None
     # DICOM allows a date and time to stop after any part, such as the day.
-    full = DT(stamp) if re.match(r"\d{12}", stamp) else None
+    key = "RadiopharmaceuticalStartDateTime"
+    full = _parsed(DT, stamp, key) if re.match(r"\d{12}", stamp) else None
     if full is None:
         if start is None:
             raise ValueError("missing RadiopharmaceuticalStartTime")
-        day = DA(stamp[:8]) if re.match(r"\d{8}", stamp) else None
-        return datetime.combine(day or reference.date(), start)
+        day = _parsed(DA, stamp[:8], key) if re.match(r"\d{8}", stamp) else None
+        if day is not None:
+            hour = stamp[8:10]
+            if hour.isdigit() and int(hour) != start.hour:
+                raise ValueError(f"{key} and StartTime disagree")
+            return datetime.combine(day, start)
+        same_day = datetime.combine(reference.date(), start)
+        earlier = reference - same_day + timedelta(days=1)
+        if earlier.total_seconds() <= _MAX_HALF_LIVES * half_life:
+            raise ValueError(f"missing {key}, so the day of the injection is unknown")
+        return same_day
     if full.tzinfo is not None:
         zone = str(header.get("TimezoneOffsetFromUTC", "") or "").strip()
         if zone:
-            full = full.astimezone(datetime.strptime(zone, "%z").tzinfo)
+            offset = _parsed(
+                lambda text: datetime.strptime(text, "%z"), zone, "TimezoneOffsetFromUTC",
+            )
+            full = full.astimezone(offset.tzinfo)
         elif start is None:
             raise ValueError("missing TimezoneOffsetFromUTC for the time zone of the injection")
         full = full.replace(tzinfo=None)
@@ -295,7 +322,7 @@ def suv_scale(files: Sequence[str]) -> SuvScale:
     acquired = min(_moment(header, "Acquisition") for header in headers)
     reference = min(_moment(first, "Series"), acquired)
     _require_scan_start(headers, reference, half_life)
-    elapsed = (reference - _injection(agents[0], first, reference)).total_seconds()
+    elapsed = (reference - _injection(agents[0], first, reference, half_life)).total_seconds()
     if not 0 <= elapsed <= _MAX_HALF_LIVES * half_life:
         raise ValueError("the injection time does not precede the scan by a plausible interval")
     decayed = dose * 2.0 ** (-elapsed / half_life)

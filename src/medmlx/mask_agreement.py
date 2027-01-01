@@ -22,9 +22,16 @@ type Points = NDArray[np.float64]
 _DISTANCE_ROUNDING = 1e-6
 
 
-def _load(path: Path, role: str) -> tuple[NDArray[np.generic], Points, set[int]]:
-    """Read a label map in canonical orientation with its transform in millimeters."""
+def _load(
+    path: Path, role: str, grid_mm: Points | None = None,
+) -> tuple[NDArray[np.generic], Points, set[int]]:
+    """Read a label map in canonical orientation with its transform in millimeters.
+
+    With ``grid_mm``, follow the voxel axes of that grid instead. On a 45 degree oblique
+    scan, header rounding alone can change the closest world axis of one of two equal grids.
+    """
     import nibabel as nib
+    from nibabel.orientations import io_orientation
 
     if not path.name.lower().endswith((".nii", ".nii.gz")):
         raise ValueError(f"The {role} must be a .nii or .nii.gz file")
@@ -34,8 +41,9 @@ def _load(path: Path, role: str) -> tuple[NDArray[np.generic], Points, set[int]]
         if len(cast(nib.Nifti1Image, nib.load(path)).shape) < 3:
             raise ValueError(f"The {role} must be a 3D mask")
         # Check the stored header first: reorienting invents a transform when none is coded.
-        header_grid(stored.header)
-        image = nib.as_closest_canonical(stored)
+        source = np.asarray(header_grid(stored.header)["affine_mm"], dtype=np.float64)
+        axes = source if grid_mm is None else np.linalg.inv(grid_mm) @ source
+        image = stored.as_reoriented(io_orientation(axes))
         affine = np.asarray(header_grid(image.header)["affine_mm"], dtype=np.float64)
         data = np.asanyarray(image.dataobj)
     counts = label_counts(data)
@@ -129,7 +137,7 @@ def score_masks(
             share a name.
     """
     predicted, a, present = _load(mask_path, "mask")
-    reference, b, expected = _load(reference_path, "reference")
+    reference, b, expected = _load(reference_path, "reference", a)
     if predicted.shape != reference.shape:
         raise ValueError(
             f"Mask and reference dimensions differ: {predicted.shape} and {reference.shape}"

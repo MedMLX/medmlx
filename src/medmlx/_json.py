@@ -1,4 +1,4 @@
-"""JSON response contracts shared by single-case and cohort workers."""
+"""Error descriptions and JSON response contracts shared by workers and clients."""
 
 from typing import cast
 
@@ -19,6 +19,22 @@ _CATEGORIES: tuple[tuple[type[Exception], ErrorCategory], ...] = (
     (InvalidInputError, "InvalidInputError"),
     (ModelExecutionError, "ModelExecutionError"),
 )
+
+
+_PATH_ERRORS = (FileExistsError, FileNotFoundError, IsADirectoryError, NotADirectoryError)
+
+
+def error_text(error: Exception) -> str:
+    """Return the message to show for ``error``, never empty and never only a path.
+
+    Path checks raise, for example, ``FileNotFoundError(path)``, whose text is the
+    path alone. The class name then says what is wrong with it.
+    """
+    name = type(error).__name__
+    message = str(error)
+    if isinstance(error, _PATH_ERRORS) and error.strerror is None:
+        return f"{name}: {message}"
+    return message or name
 
 
 def worker_error(error: Exception) -> WorkerError:

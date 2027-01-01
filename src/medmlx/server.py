@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import sys
 import threading
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 from contextlib import (
@@ -23,13 +24,18 @@ from anyio import to_thread
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import (
+    ResourceError,
+    ResourceNotFoundError,
+    ToolError,
+)
 from mcp.server.mcpserver.utilities.types import Image
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from medmlx_core.declarations import ImageInput
 from pydantic import Field, with_config
 
 from medmlx import __version__, api, dicom_cohort, output_runner, outputs
+from medmlx._json import error_text
 from medmlx.jobs import Jobs, latest_job_progress
 from medmlx.payloads import (
     MAX_COHORT_BATCH_SIZE,
@@ -307,7 +313,7 @@ def _tool_errors(
     try:
         yield
     except (LookupError, OSError, ValueError, ImportError, RuntimeError) as error:
-        message = str(error) or type(error).__name__
+        message = error_text(error)
         if isinstance(error, LookupError):
             code = missing
         elif isinstance(error, ImportError):
@@ -328,6 +334,20 @@ def _tool_errors(
         resolved_hint = hint if isinstance(hint, str) and hint else _HINTS.get(code)
         suffix = f"\nNext: {resolved_hint}" if resolved_hint else ""
         raise ToolError(f"{code}: {message}{suffix}") from error
+
+
+@contextmanager
+def _resource_errors(*, missing: str = "unknown_model") -> Generator[None]:
+    """Report the same code, message and next step when reading a resource.
+
+    The SDK hides the text of any other exception, ``ToolError`` included.
+    """
+    try:
+        with _tool_errors(missing=missing):
+            yield
+    except ToolError as error:
+        absent = isinstance(error.__cause__, LookupError)
+        raise (ResourceNotFoundError if absent else ResourceError)(str(error)) from error
 
 
 class _StaticTokenVerifier:
@@ -434,6 +454,10 @@ def build_server(
         finally:
             await to_thread.run_sync(_cancel_all_sessions)
             await to_thread.run_sync(jobs.close)
+            # A provider's print can still sit in Python's buffer. The stdio transport
+            # sends stdout to stderr until this returns; later it would follow the protocol.
+            if sys.stdout is not None:
+                sys.stdout.flush()
 
     server: MCPServer[Jobs] = MCPServer(
         "medmlx",
@@ -1346,6 +1370,16 @@ def build_server(
                 with suppress(Exception):
                     stale_workspace.close()
 
+        worker_id: str | None = None
+        abandoned = False
+
+        def _started(job_id: str) -> None:
+            nonlocal worker_id
+            with sessions_lock:
+                worker_id = job_id
+                if abandoned:
+                    raise RuntimeError("The client left before the model loaded")
+
         def _open() -> api.ModelSession:
             # Jobs stages preparation paths in the worker's own mirror for the session's
             # lifetime; pass root paths, since it rejects paths already staged elsewhere.
@@ -1355,13 +1389,22 @@ def build_server(
                 preparation=prep,
                 idle_timeout_seconds=idle_timeout_seconds,
                 owns_jobs=False,
+                on_start=_started,
                 on_close=_drop,
             )
 
         try:
             with _tool_errors():
-                session = await to_thread.run_sync(_open)
+                session = await to_thread.run_sync(_open, abandon_on_cancel=True)
         except BaseException:
+            # A client that leaves or cancels never learns the session ID, so stop the
+            # load instead of holding the model until it idles out.
+            with sessions_lock:
+                abandoned = True
+                loading = worker_id
+            if loading is not None:
+                with anyio.CancelScope(shield=True):
+                    await to_thread.run_sync(jobs.cancel, loading)
             _drop()
             raise
         with sessions_lock:
@@ -1478,13 +1521,19 @@ def build_server(
                 with suppress(Exception):
                     workspace.close()
             raise _failure("unknown_session", f"Unknown or expired session_id {session_id!r}")
-        try:
-            with _tool_errors(missing="unknown_session"):
-                await to_thread.run_sync(session.close)
-        finally:
-            if workspace is not None:
-                with suppress(Exception):
-                    await to_thread.run_sync(workspace.close)
+
+        def _close() -> None:
+            try:
+                session.close()
+            finally:
+                if workspace is not None:
+                    with suppress(Exception):
+                        workspace.close()
+
+        with _tool_errors(missing="unknown_session"):
+            # Closing waits behind an active step. As in session_step, abandon the
+            # thread on disconnect so that shutdown can stop the worker.
+            await to_thread.run_sync(_close, abandon_on_cancel=True)
         return {"session_id": session_id, "model_id": session.model_id, "closed": True}
 
     tools: tuple[tuple[Tool, ToolAnnotations], ...] = (
@@ -1539,7 +1588,7 @@ def build_server(
         mime_type="application/json",
     )
     def model_resource(model_id: str) -> str:
-        with _tool_errors():
+        with _resource_errors():
             return json.dumps(api.describe_model(model_id))
 
     @server.resource(
@@ -1550,7 +1599,7 @@ def build_server(
         mime_type="application/json",
     )
     def job_resource(job_id: str, ctx: Context[Jobs, object]) -> str:
-        with _tool_errors(missing="unknown_job"):
+        with _resource_errors(missing="unknown_job"):
             return json.dumps(_jobs(ctx).get(job_id).to_payload())
 
     @server.prompt(

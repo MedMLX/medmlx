@@ -13,7 +13,7 @@ from typing import cast
 
 import anyio
 import pytest
-from mcp import Client, StdioServerParameters
+from mcp import Client, MCPError, StdioServerParameters
 from mcp.types import TextResourceContents
 
 from medmlx import api, cli
@@ -145,6 +145,44 @@ def test_stdio_server_discovers_models_and_reports_the_runtime(
             }
 
     anyio.run(run)
+
+
+def test_stdout_carries_only_protocol_messages(model_site: Path, tmp_path: Path) -> None:
+    """A provider that prints while it is imported must not write to the client."""
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write('\nprint("provider banner")\n')
+    requests: list[dict[str, object]] = [
+        {"id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        }},
+        {"method": "notifications/initialized"},
+        {"id": 2, "method": "tools/call", "params": {
+            "name": "describe_model", "arguments": {"model_id": "threshold"},
+        }},
+    ]
+    with subprocess.Popen(
+        [sys.executable, "-m", "medmlx", "serve", "--root", str(tmp_path)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as server:
+        assert server.stdin is not None and server.stdout is not None
+        for request in requests:
+            server.stdin.write(json.dumps({"jsonrpc": "2.0", **request}) + "\n")
+            server.stdin.flush()
+            if "id" in request:
+                assert json.loads(server.stdout.readline())["id"] == request["id"]
+        rest, errors = server.communicate(timeout=30)
+    assert rest == ""
+    assert "provider banner" in errors
+
+
+def test_missing_output_error_says_what_is_wrong(model_site: Path, tmp_path: Path) -> None:
+    async def body(client: Client) -> None:
+        result = await client.call_tool("summarize_output", {"path": "absent.nii.gz"})
+        assert result.is_error
+        assert "filesystem_error: FileNotFoundError: " in str(result.content)
+
+    _with_client(tmp_path, body)
 
 
 @pytest.mark.parametrize("restricted", [False, True])
@@ -1065,8 +1103,9 @@ def load_model() -> _SessionModel:
     assert json.loads((tmp_path / "clicks.json").read_text()) == [2]
 
 
+@pytest.mark.parametrize("closing", [False, True], ids=["step", "close-behind-step"])
 def test_disconnect_during_a_session_step_stops_its_worker_promptly(
-    model_site: Path, tmp_path: Path,
+    model_site: Path, tmp_path: Path, closing: bool,
 ) -> None:
     import time
 
@@ -1091,11 +1130,50 @@ def load_model() -> _SlowModel:
         async with anyio.create_task_group() as group:
             group.start_soon(client.call_tool, "session_step", step)
             await anyio.sleep(0.5)
+            if closing:
+                session = {"session_id": opened["session_id"]}
+                group.start_soon(client.call_tool, "close_session", session)
+                await anyio.sleep(0.5)
             group.cancel_scope.cancel()
 
     started = time.monotonic()
     _with_client(tmp_path, body)
     # Clients give the server about 2 s after disconnecting; the step would take 30 s.
+    assert time.monotonic() - started < 10
+    assert memory.active_runs() == []
+
+
+@pytest.mark.parametrize("disconnect", [True, False], ids=["disconnect", "cancel"])
+def test_abandoning_a_loading_session_stops_its_worker(
+    model_site: Path, tmp_path: Path, disconnect: bool,
+) -> None:
+    """The client never learns the session ID, so nothing else would unload the model."""
+    import time
+
+    from medmlx import memory
+
+    with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+THRESHOLD["cohort"] = "fakemlx:load_model"
+def load_model() -> object:
+    time.sleep(20)
+    raise RuntimeError("loaded")
+""")
+
+    async def body(client: Client) -> None:
+        async with anyio.create_task_group() as group:
+            group.start_soon(client.call_tool, "open_session", {"model_id": "threshold"})
+            while not memory.active_runs():
+                await anyio.sleep(0.05)
+            group.cancel_scope.cancel()
+        if not disconnect:
+            with anyio.fail_after(10):
+                while (await _jobs(client))[0]["state"] == "running":
+                    await anyio.sleep(0.05)
+            assert (await _jobs(client))[0]["state"] == "cancelled"
+
+    started = time.monotonic()
+    _with_client(tmp_path, body)
     assert time.monotonic() - started < 10
     assert memory.active_runs() == []
 
@@ -1445,6 +1523,11 @@ def test_mcp_resources_compact_rows_readiness_pages_and_default_wait(
         started = await _start(client, "sleeper", {"seconds": 0.15})
         polled = await _call(client, "get_job", {"job_id": started["job_id"]}, JobPayload)
         assert polled["state"] == "completed"
+        for uri, code in (
+            ("medmlx://models/absent", "unknown_model"), ("medmlx://jobs/absent", "unknown_job"),
+        ):
+            with pytest.raises(MCPError, match=rf"^{code}: .*\nNext: "):
+                await client.read_resource(uri)
         job_res = await client.read_resource(f"medmlx://jobs/{started['job_id']}")
         job_content = job_res.contents[0]
         assert isinstance(job_content, TextResourceContents)

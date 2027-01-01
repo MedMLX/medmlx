@@ -14,7 +14,7 @@ import numpy as np
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.outputs import Artifact, artifact, validate_outputs
-from medmlx_core.transforms import axis_codes, orient
+from medmlx_core.transforms import orient
 from numpy.typing import NDArray
 
 from medmlx import provenance, registry
@@ -202,13 +202,21 @@ def _edges(loaded: LoadedVolumes) -> set[int]:
     return {int(value) for face in faces for value in np.unique(face) if value}
 
 
-def _canonical(path: Path) -> nibabel.Nifti1Image:
+def _alignment_output(
+    path: Path, followup: LoadedVolumes,
+) -> tuple[nibabel.Nifti1Image, NDArray[np.float64]]:
+    """Open an alignment output and find the reorientation to the measured mask's voxel axes.
+
+    Both files describe one grid. On a 45 degree oblique scan, header rounding alone can
+    change the closest world axis, so match the voxel axes instead.
+    """
     import nibabel as nib
+    from nibabel.orientations import io_orientation
 
     image = nib.load(path)
-    if not isinstance(image, nib.Nifti1Image):
+    if not isinstance(image, nib.Nifti1Image) or image.affine is None:
         raise ModelExecutionError(f"Alignment wrote an unexpected file type: {path.name}")
-    return nib.as_closest_canonical(image)
+    return image, io_orientation(np.linalg.inv(followup.affine_mm) @ image.affine)
 
 
 @dataclass(frozen=True)
@@ -240,11 +248,13 @@ def _check_registration_grids(paths: Mapping[str, str], fixed: Path) -> None:
 
 
 def _align(
-    baseline: _Scan, followup: _Scan, lesion_ids: NDArray[np.uint16], loaded: LoadedVolumes,
-    stage: Path, *, modality: Modality, weights_path: str | Path | None,
+    baseline: _Scan, followup: _Scan, lesion_ids: NDArray[np.uint16],
+    loaded: tuple[LoadedVolumes, LoadedVolumes], stage: Path, *,
+    modality: Modality, weights_path: str | Path | None,
 ) -> _Aligned:
     """Register the baseline scan to the follow-up and carry the lesion IDs with it."""
     import nibabel as nib
+    from nibabel.orientations import apply_orientation
 
     assert baseline.image is not None and followup.image is not None
     # Measurement can use a provider's resampled reference. Registration uses
@@ -259,14 +269,13 @@ def _align(
                     f"Lesion matching requires the scan grid. {error}"
                 ) from error
     source = nib.load(baseline.image)
-    affine = loaded.mask_image.affine
+    affine = loaded[0].mask_image.affine
     if not isinstance(source, nib.Nifti1Image) or source.affine is None or affine is None:
         raise InvalidInputError("Matching lesions needs NIfTI scans with a spatial affine")
-    # The registration model requires the lesion map in the scan's stored orientation.
-    stored, _ = orient(
-        lesion_ids[None], np.asarray(affine, dtype=np.float64), axis_codes(source.affine),
-    )
-    carried = nib.Nifti1Image(np.ascontiguousarray(stored[0]), source.affine)
+    # The registration model requires the lesion map in the scan's stored voxel order.
+    stored, _ = orient(lesion_ids[None], np.linalg.inv(source.affine) @ affine, "RAS")
+    # Keep the NIfTI version. NIfTI-1 rounds the float64 transform of a NIfTI-2 scan.
+    carried = type(source)(stored[0], source.affine)
     carried.header.set_xyzt_units(source.header.get_xyzt_units()[0])
     carried_path = stage / "lesion-ids.nii.gz"
     nib.save(carried, carried_path)
@@ -294,8 +303,9 @@ def _align(
         "max_displacement_mm": details["max_displacement_mm"],
         "image_correlation": _correlation(warped, followup.image, modality),
     }
+    labels, orientation = _alignment_output(Path(paths["warped_segmentation"]), loaded[1])
     return _Aligned(
-        image=warped, ids=np.asarray(_canonical(Path(paths["warped_segmentation"])).dataobj),
+        image=warped, ids=apply_orientation(np.asarray(labels.dataobj), orientation),
         field=Path(paths["displacement_field"]), summary=summary,
         provider=provenance.provider(
             spec.package, spec.version, provenance.parameters(arguments, runner),
@@ -337,12 +347,15 @@ class ScanMapping:
     """Convert positions between the follow-up and the baseline scan, in RAS millimeters."""
 
     def __init__(self, field: Path, followup: LoadedVolumes) -> None:
-        image = _canonical(field)
+        from nibabel.orientations import apply_orientation
+
+        image, orientation = _alignment_output(field, followup)
+        shape = [image.shape[int(axis)] for axis in np.argsort(orientation[:, 0])]
         spacing = followup.geometry["spacing_mm"]
         # Sample both borders, where a lesion can leave the other scan.
         self._samples = [
             np.unique(np.append(np.arange(0, size, max(1, round(_SAMPLE_MM / step))), size - 1))
-            for size, step in zip(image.shape[:3], spacing, strict=True)
+            for size, step in zip(shape, spacing, strict=True)
         ]
         grid = np.ix_(*self._samples)
         # NIfTI vector images store the displacement as LPS. It is smooth, so a coarse copy
@@ -352,7 +365,7 @@ class ScanMapping:
             component = np.asarray(image.dataobj[:, :, :, 0, axis], dtype=np.float32)
             if not np.isfinite(component).all():
                 raise ModelExecutionError("Registration returned non-finite displacements")
-            self._shifts.append(sign * component[grid])
+            self._shifts.append(sign * apply_orientation(component, orientation)[grid])
             del component
         self._to_voxels = np.asarray(np.linalg.inv(followup.affine_mm), dtype=np.float64)
 
@@ -707,7 +720,7 @@ def run(
             rows = []
             if len(before) > skipped[0] or len(after) > skipped[1]:
                 aligned = _align(
-                    baseline, followup, before_ids, loaded[0], work,
+                    baseline, followup, before_ids, loaded, work,
                     modality=modality, weights_path=registration_weights_path,
                 )
                 rows, skipped = _match(

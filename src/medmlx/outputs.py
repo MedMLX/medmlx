@@ -714,7 +714,11 @@ def _open_matching_scan(
     path: Path, output: nibabel.Nifti1Image, output_shape: tuple[int, ...],
     *, scan: nibabel.Nifti1Image | None = None,
 ) -> tuple[nibabel.Nifti1Image, NDArray[np.float64], NDArray[np.intp]]:
-    """Verify the canonical overlay grid, allowing header rounding at the volume corners."""
+    """Match the scan's voxel axes to the canonical output, allowing header rounding.
+
+    On a 45 degree oblique scan, header rounding alone can change the closest world
+    axis. Match the voxel axes of the two files, then compare the volume corners.
+    """
     import numpy as np
     from nibabel.orientations import inv_ornt_aff, io_orientation
 
@@ -722,20 +726,20 @@ def _open_matching_scan(
 
     if scan is None:
         scan = open_nifti(path)
-    affine = scan.affine
-    if affine is None or output.affine is None:
+    if scan.affine is None or output.affine is None:
         raise ValueError("Output affine differs from scan affine; overlay grids must match")
-    orientation = io_orientation(affine)
+    scan_mm, output_mm = scan.affine.copy(), output.affine.copy()
+    scan_mm[:3] *= millimetres_per_unit(scan)
+    output_mm[:3] *= millimetres_per_unit(output)
+    orientation = io_orientation(np.linalg.inv(output_mm) @ scan_mm)
     axis_order = np.argsort(orientation[:, 0])
     shape = tuple(scan.shape[int(axis)] for axis in axis_order)
     if shape != output_shape:
         raise ValueError(f"Output grid {list(output_shape)} differs from scan grid {list(shape)}")
-    canonical_affine = affine @ inv_ornt_aff(orientation, scan.shape[:3])
-    output_mm = output.affine.copy()
-    output_mm[:3] *= millimetres_per_unit(output)
-    canonical_affine[:3] *= millimetres_per_unit(scan)
     try:
-        require_matching_affines(shape, output_mm, canonical_affine)
+        require_matching_affines(
+            shape, output_mm, scan_mm @ inv_ornt_aff(orientation, scan.shape[:3]),
+        )
     except ValueError as error:
         raise ValueError(f"Output affine differs from scan affine. {error}") from error
     return scan, orientation, axis_order
