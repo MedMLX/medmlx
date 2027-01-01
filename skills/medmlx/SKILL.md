@@ -68,10 +68,13 @@ For chest CT, `lung-nodule` returns candidate boxes and scores while
 
 Choose a new output directory for each stage. Pass the model ID and arguments to
 `check_run` or `medmlx check`. If `run_ready` is false, fix the blocker. If
-null, resolve the unchecked inputs or weights. For `weights.source=download`
-in MCP, use `setup_model` and recheck after it succeeds. The CLI can download
-weights on first use or in advance with `medmlx setup MODEL_ID`. A passing
-header check cannot confirm that a mask contains the requested label.
+null, resolve any unchecked inputs. For the sample CT, use `mode=fast` with
+`totalsegmentator` or with `measure` and `preset=liver`. Let `run_model` fetch
+the 66 MB of weights if that download is the only pending check
+(`weights.source=download`). For other MCP downloads, use `setup_model`
+and recheck after it succeeds. The CLI can download weights on first use or
+in advance with `medmlx setup MODEL_ID`. A passing header check cannot confirm
+that a mask contains the requested label.
 
 Run with the checked arguments using `run_model` or `medmlx run`. Keep the MCP
 session open and poll `get_job` with each setup, run or cohort `job_id` until

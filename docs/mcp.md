@@ -284,9 +284,13 @@ behalf. A typical sequence is:
 2. Call `describe_model` for the selected ID. Its `parameters` come from the
    runner signature, and `instructions` reproduce the provider's docstring.
    Follow the provider's requirements for inputs, weights, units, and output.
-3. Call `check_run` with the model ID and the intended arguments. Fix any
-   known blockers before starting a run. If its `weights.source` is
-   `download`, call `setup_model` and wait for that job with `get_job`.
+3. Call `check_run` with the model ID and arguments. For the
+   [sample CT](https://raw.githubusercontent.com/wasserth/TotalSegmentator/d89e47f73d24f5fba732a715aeb6fdc0ae34526b/tests/reference_files/example_ct_sm.nii.gz), use `mode=fast` with
+   `totalsegmentator` or with `measure` and `preset=liver`. If the only pending
+   check is the 66 MB fast weight download (`run_ready` is `null` and
+   `weights.source` is `download`), go straight to step 4. For other downloads,
+   call `setup_model`, wait for that job with `get_job` and repeat `check_run`
+   after setup succeeds. Resolve any other issues before running.
 4. Call `run_model`, retain its `job_id`, and call `get_job` until the state is
    terminal. Inspect the result or error and the provider's output files.
 5. Call `summarize_output` and `preview_output` on output masks with that `job_id`

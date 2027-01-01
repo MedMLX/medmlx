@@ -230,9 +230,16 @@ MedMLX runs medical imaging models natively on this Mac with MLX and Metal. It i
 research software: outputs require human review and are not for clinical use.
 Workflow: recommend_models or list_models -> describe_model (parameters,
 example_arguments, labels and provider instructions) -> convert_dicom for DICOM folders
-(list_dicom_series first if several series) -> setup_model when weights are uncached ->
-check_run -> run_model, run_cohort, or open_session/session_step/close_session ->
+(list_dicom_series first if several series) -> check_run ->
+run_model, run_cohort, or open_session/session_step/close_session ->
 get_job until terminal -> summarize_output, preview_output, or export_dicom_seg.
+For the sample CT demo, use mode=fast with totalsegmentator or with measure
+(preset=liver). Call check_run first. Skip setup_model for this demo. Call run_model
+directly if run_ready is true. If run_ready is null, continue only when weights.source
+is download and the 66 MB of fast weights are the only pending check. Stop on any
+other issue.
+For other runs with weights.source=download, call setup_model and repeat check_run
+after setup succeeds.
 For nested DICOM studies, start with discover_cohort and review missing inputs,
 candidate series and grid errors. prepare_cohort converts eligible studies into
 a new directory. Use its execution field to select run_model or run_cohort.
