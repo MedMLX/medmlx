@@ -128,11 +128,6 @@ into a new output directory. The mask and any accompanying scan need a coded
 NIfTI sform or qform. Axial and 3D diameters span foreground voxel centers.
 Extents include the full width of the outer voxels.
 
-**Version differences.** Version 0.17.0 also accepts files without a coded
-transform, leaves tumors out of kidney volume, reports an unlabeled prostate zone
-as zero and takes the effusion midline from the lungs alone. The description here
-is the development version.
-
 Run a clinical preset on a scan to segment and measure in one command:
 
 ```sh
@@ -207,15 +202,12 @@ Try the [paired masks from Longitudinal-CT case `006f52e910`](longitudinal-ct.ip
 The labeled volume drops from 22.815 to 1.458 mL. Run the example with masks
 alone, then add both scans to check the match and compare mean CT values.
 
-MedMLX measures each mask on its own grid. The development version also accepts
-NIfTI-2 scans for lesion matching and keeps the axis order on scans near 45
-degrees. To match lesions, each mask must
-share its scan's grid. The two scans can have different spacing and coverage.
+MedMLX measures each mask on its own grid. Scans for lesion matching can be NIfTI-1
+or NIfTI-2. To match lesions, each mask must share its scan's grid. The two scans can have different spacing and coverage.
 
-**Version differences.** The development version saves each mask's dimensions
-and voxel-to-world transform in `comparison.json` under `mask_grids`. It applies
-`min_lesion_ml` after pairing. Version 0.17.0 omits `mask_grids` and filters
-small components before pairing. Use the same version for all cases in a study.
+`comparison.json` saves each mask's dimensions and voxel-to-world transform under
+`mask_grids`. MedMLX applies `min_lesion_ml` after pairing; 0.17.0 and earlier
+filtered small components first. Use the same version for all cases in a study.
 
 To pair lesions, uniGradICON aligns the baseline to the follow-up.
 The warped scan, warped labels and displacement field must all match the follow-up
@@ -225,7 +217,7 @@ can move a lesion without moving its mask.
 
 Lesions that overlap are paired, then the nearest ones within `max_distance_mm` (10 by
 default), even if one of them lies just past the edge of the other scan. Each lesion gets one
-status in `lesions.csv`. On the development branch, a row stays
+status in `lesions.csv`. A row stays
 in the report when any component on either scan reaches `min_lesion_ml`. Matching supports
 up to 65,535 components per scan across the selected labels, before size filtering.
 

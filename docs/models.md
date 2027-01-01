@@ -162,7 +162,7 @@ which can cause swapping or failure. The table lists each model's declared peak.
 <!-- memory-table:start -->
 | Model | Peak MLX memory |
 | :--- | ---: |
-| `merlin-report` | 16.0 GB |
+| `merlin-report` | 15.2 GB |
 | `mlx-reason-ct` | 12.5 GB |
 | `siam-v4` | 9.9 GB |
 | `nnunet-enhance-pet-1-6k-ct` | 9.2 GB |
@@ -174,7 +174,6 @@ which can cause swapping or failure. The table lists each model's declared peak.
 | `mlx-generate-ctmr-mr-brain`, `nnunet-toothfairy3` | 7.0 GB |
 | `medgemma-2` | 6.6 GB |
 | `swin-unetr` | 6.3 GB |
-| `nninteractive` | 6.2 GB |
 | `nnunet-duke-liver` | 6.0 GB |
 | `lung-nodule` | 5.9 GB |
 | `nnunet-liver` | 5.6 GB |
@@ -189,7 +188,7 @@ which can cause swapping or failure. The table lists each model's declared peak.
 | `nnunet-amos2022`, `nnunet-crossmoda2022-cet1`, `nnunet-flare2022` | 4.2 GB |
 | `nnunet-word` | 4.1 GB |
 | `multigradicon`, `nnunet-curvas`, `nnunet-imagecas`, `nnunet-kits2023`, `nnunet-nih-pancreas-ct`, `unest`, `unigradicon` | 4.0 GB |
-| `biomedparse-v2`, `nnunet-mrbrains2018`, `nnunet-verse2019` | 3.9 GB |
+| `biomedparse-v2`, `nninteractive`, `nnunet-mrbrains2018`, `nnunet-verse2019` | 3.9 GB |
 | `nnunet-adrenal-acc-ki67`, `nnunet-aiib2023`, `nnunet-cirrmri600`, `nnunet-kits2019`, `nnunet-kits2021`, `nnunet-lidc-idri`, `nnunet-nsclc-radiomics` | 3.7 GB |
 | `mlx-segment-ct` | 3.6 GB |
 | `nnunet-atm2022`, `nnunet-autopet2023`, `nnunet-brain-mets-lung-mri`, `nnunet-brats2024-men-rt`, `nnunet-fedbca`, `nnunet-mnms` | 3.5 GB |

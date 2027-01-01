@@ -3,7 +3,7 @@
 ## Model weights
 
 These commands apply to the [published Python package](https://pypi.org/project/medmlx/).
-See the [release notes](release-notes.md) for changes on the development branch.
+See the [release notes](release-notes.md) for what changed in each version.
 
 Install the [CLI and MCP server](../README.md#install) or add MedMLX to a
 [Python project](../README.md#python). You can choose a smaller

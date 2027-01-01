@@ -5,11 +5,9 @@ starts `medmlx serve` and communicates over standard input/output (stdio).
 
 This is the inference server in the `medmlx` Python package. See the
 [release notes](release-notes.md) for what changed in each version.
-This page describes the development server. Release 0.17.0 has 28 tools. There,
-use `memory_status` and `list_packages` where this page says `runtime_info`
-reports memory or packages; `runtime_info` takes no arguments and
-`list_checkpoints` is also a tool. Check the tool list in your connected client
-before reusing a saved prompt. Other unreleased behavior is marked below.
+Version 0.18.0 has 25 tools; 0.17.0 had 28. `runtime_info` replaced `memory_status`
+and `list_packages`, and `list_checkpoints` is no longer a tool. Check the tool list
+in your connected client before reusing a saved prompt.
 
 ## Install and connect
 
@@ -174,7 +172,7 @@ client setting; installing MedMLX does not register it automatically.
 
 ## Source checkout (development)
 
-For development and unreleased changes, install from a source checkout. This
+To work on MedMLX or try changes before a release, install from a source checkout. This
 example installs MCP and the segmentation family; use `generate`, `vision`,
 `vlm` or `all` in place of `segment` for other families:
 
@@ -255,9 +253,9 @@ grouping series by study, and comparing slice headers. Discovery creates no file
    in `check_run`. Adjust paths if you chose different destinations.
 
 Automatic matching covers classic single-frame CT, MR and PET series.
-It excludes localizers, reformats and multiframe objects. The development
-version rejects MONOCHROME1 for these modalities because the reader inverts the
-stored values for display. Use a MONOCHROME2 export.
+It excludes localizers, reformats and multiframe objects. MONOCHROME1
+is rejected for these modalities because the reader inverts the stored values for
+display. Use a MONOCHROME2 export.
 
 Phase and sequence names can come from the series description. A contrast
 agent name alone does not establish timing. If the description is ambiguous,
@@ -364,16 +362,15 @@ and SR are refused.
 PET in Bq/mL becomes body-weight SUV, calculated from the injected dose, injection
 time, half-life and patient weight in the headers. The result reports `suv_factor`
 and `decay_seconds`. If a header is missing or implausible, or the images lack
-attenuation or decay correction, the conversion is refused. The development
-version also refuses a long-lived tracer such as zirconium-89 when the injection
-time has no date and the injection could have been on an earlier day. Pass
+attenuation or decay correction, the conversion is refused. A long-lived tracer such
+as zirconium-89 is also refused when the injection time has no date and the injection
+could have been on an earlier day. Pass
 `pet_units: "source"` to keep the stored values. Models that declare SUV input also
 refuse a PET NIfTI whose values are too high to be SUV.
 
 Slices must share pixel spacing and orientation. Each slice in a stack needs a
 patient position within 0.001 mm of its output grid point. For a single slice,
-conversion uses `SpacingBetweenSlices` when available, then `SliceThickness`
-(unreleased; 0.17.0 uses 1 mm).
+conversion uses `SpacingBetweenSlices` when available, then `SliceThickness`.
 DICOM conversion uses SimpleITK and pydicom, and DICOM SEG export adds highdicom;
 all three install with `medmlx[all]` or `medmlx[dicom]`.
 
@@ -410,7 +407,7 @@ scan. PNG masks retain source pixel orientation and accept a same-size PNG or JP
 By default, one model runs at a time across MedMLX sessions under the same
 Mac user account. A second run returns `busy`. Use `runtime_info` to see
 the active run. The run registry is `~/.cache/medmlx/.runs` even when you move
-the weights cache (on 0.17.0 it moves with `MEDMLX_ASSET_CACHE`). If you set
+the weights cache. If you set
 `MEDMLX_RUN_REGISTRY`, use the same directory in every session.
 `MEDMLX_MAX_RUNS` raises this limit. Downloads can run alongside inference.
 
@@ -448,17 +445,15 @@ Tool errors carry a code and a next step, for example
 parameter names.` The codes are `unknown_model`, `unknown_job`,
 `unknown_session`, `invalid_arguments`, `manual_setup`, `busy`, `output_busy`,
 `metal_unavailable`, `missing_dependency`, `path_outside_root`,
-`filesystem_error` and `runtime_error`. In the development version, resource
-reads return the same codes and next steps; 0.17.0 reports only that the
-resource could not be created.
+`filesystem_error` and `runtime_error`. Resource reads return the same codes and
+next steps.
 
 Jobs have states `running`, `completed`, `failed`, or `cancelled`. `get_job`
 accepts `wait_seconds` from 0 to 60; its default is 30 (pass `0` for an instant
 poll). It returns a log tail and, once available, a result or error. `list_jobs`
 lists the server's jobs, and `cancel_job` stops a running worker and its child
 processes. In stdio mode, each client starts its own server, and disconnecting
-cancels active workers and removes temporary control files. In the development
-version, cancelling `open_session` or disconnecting during it or `close_session`
+cancels active workers and removes temporary control files. Cancelling `open_session` or disconnecting during it or `close_session`
 stops the session's worker at once. A
 `medmlx serve --http` server keeps jobs across reconnects and shares them with
 every connected client.

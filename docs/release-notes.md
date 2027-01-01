@@ -1,26 +1,33 @@
 # Release notes
 
-## Unreleased
+## 0.18.0
+
+The full MedMLX install now works with MLX 0.33 and includes nnInteractive v2.0. PET values and scan alignment are checked before measurements are reported.
 
 ### Fixes
 
-- **Lesion matching checks the registration grid.** A shifted registration output could have the expected array dimensions and still pair lesions in the wrong locations. The comparison now stops if the warped scan, warped labels or displacement field differs from the follow-up grid.
-- **Long-lived tracers need an injection date.** PET conversion now refuses tracers such as zirconium-89 when the header gives the injection time without a date and the injection could have been on an earlier day.
-- **PET headers that contradict themselves are refused.** This now covers an injection date that includes only the hour. Messages about unreadable dates no longer repeat the date.
-- **Oblique scans.** On scans turned by exactly 45 degrees, header rounding could reorder the voxel axes of two equal grids. `compare-scans`, `evaluate`, previews and label summaries now match the voxel axes of the two files. `compare-scans` also accepts NIfTI-2 scans.
-- **MCP resource errors explain themselves.** Reading a resource now returns the same error code, message and next step as a tool call.
-- **Leaving a session call stops the worker.** A client that cancels or disconnects during `open_session` or `close_session` no longer leaves the worker running.
-- **Downloaded weights work on read-only storage.** A complete cache needs no write access.
-- **Incomplete caches trigger a retry.** The shared runtime checks for empty SafeTensors shards and missing dataset or plan files in downloaded DKFZ nnU-Net bundles, and a retry replaces a file that a crash cut short. To refresh a managed download manually, run `medmlx setup MODEL_ID --refresh`.
+- **Check scaled PET values.** Conversion validates the values after applying the DICOM scale, so an invalid SUV cannot pass a check on raw pixels alone.
+- **Check PET injection dates.** A long-lived tracer such as zirconium-89 is refused when its injection time has no date and could fall on an earlier day. Headers whose injection times disagree are also refused.
+- **Check lesion alignment.** Paired scans now stop when the registration output does not match the follow-up grid or its inverse mapping is unreliable. Either could place a lesion in the wrong location.
+- **Keep axes on tilted scans.** At 45 degrees, header rounding could swap the axes of two matching grids, or of masks from VISTA-3D, SegResNet, SwinUNETR and UNesT. Lesion matching also accepts NIfTI-2 scans.
+- **Keep each mask on its grid.** Output details identify each mask’s grid, and saved masks keep their compression suffix.
+- **Keep image context in MedGemma.** Follow-up requests use the correct image embeddings when they reuse an earlier prompt.
+- **Avoid extra radiomics grid cells.** Small rounding differences near whole voxels no longer add a cell to an IBSI grid.
+- **Keep earlier results when a disk fills.** A restricted job that cannot copy all its outputs now leaves the existing files in place.
+- **Repair interrupted downloads.** A retry replaces a weight file that a crash cut short, and a complete download works from read-only storage. To download a model again, run `medmlx setup MODEL_ID --refresh`.
+- **Stop abandoned sessions.** An MCP client that cancels or disconnects while it opens a session no longer leaves the model loaded.
+- **Explain failed resource reads.** An MCP resource now returns the same error code and next step as a tool call.
 
 ### Upgrade notes
 
-- **`measure` needs a coded NIfTI transform.** A mask or scan with neither an sform nor a qform code is now refused.
-- **Kidney and prostate results changed.** The `kidneys` preset counts labeled tumors in total kidney volume. The `prostate` preset reports a central gland label separately, and a zone without a label as unavailable instead of zero.
-- **Effusion sides changed.** The `effusion` preset takes the midline from the lungs and pleural fluid together.
-- **DICOM conversion changed.** `MONOCHROME1` CT, MR and PET series are refused. A single slice without `SpacingBetweenSlices` takes its depth from `SliceThickness`.
-- **Run records stay in `~/.cache/medmlx/.runs`.** `MEDMLX_ASSET_CACHE` no longer moves them. `MEDMLX_RUN_REGISTRY` still does.
-- **The MCP server has 25 tools instead of 28.** `runtime_info` now reports memory and active runs in place of `memory_status`. It also lists runtime packages in place of `list_packages` when you set `include_packages`. `list_checkpoints` is no longer an MCP tool. Update saved prompts and scripts that call the old MCP tools. The Python functions and CLI commands are unchanged.
+- **Update prompts that call MCP tools.** `runtime_info` now reports memory and active runs in place of `memory_status`. Set `include_packages` to list runtime packages in place of `list_packages`. `list_checkpoints` is no longer an MCP tool. The Python functions and CLI commands still work.
+- **Measure files with a coded transform.** `measure` now refuses a mask or scan whose NIfTI header has neither an sform nor a qform code.
+- **Repeat earlier kidney, prostate and effusion measurements.** Kidney volume now includes labeled tumors. Prostate reports list the central gland separately and mark an unlabeled zone as unavailable instead of zero. The effusion midline comes from the lungs and pleural fluid together.
+- **Export DICOM as MONOCHROME2.** Conversion refuses `MONOCHROME1` CT, MR and PET series. A single slice without `SpacingBetweenSlices` takes its depth from `SliceThickness`.
+- **Find run records in the default folder.** `MEDMLX_ASSET_CACHE` no longer moves them from `~/.cache/medmlx/.runs`. Set `MEDMLX_RUN_REGISTRY` to move them.
+- **Replace local nnInteractive weights.** Use the converted v2.0 checkpoint for local inference. Managed installs download it on first use.
+- **Update direct nnU-Net imports.** Import named DKFZ models from `nnunet_mlx.named_models.dkfz`. MedMLX model names still work.
+- **Send individual MedGemma requests.** Call the single-request generation API for each prompt. Remove unsupported sampling options from HTTP requests to avoid a 422 response.
 
 ## 0.17.0
 

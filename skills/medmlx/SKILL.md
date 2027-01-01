@@ -13,8 +13,7 @@ install the Python package.
 uv tool install --python 3.13 "medmlx[all,mcp]"
 ```
 
-Check Metal, package versions and memory with `runtime_info` (on MedMLX 0.17.0,
-memory is in `memory_status`), or with `medmlx runtime` and `medmlx memory`.
+Check Metal, package versions and memory with `runtime_info`, or with `medmlx runtime` and `medmlx memory`.
 Use the installed tool schemas or `--help` for optional arguments. Relative
 paths start at the server root or the CLI working directory.
 
