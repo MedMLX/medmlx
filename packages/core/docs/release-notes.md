@@ -1,5 +1,15 @@
 # medmlx-core release notes
 
+## 0.3.15
+
+Managed downloads now verify cached weight files against the recorded revision before reuse. A partial or mixed checkpoint can no longer pass as a complete download.
+
+### Fixes
+
+- **Repair interrupted downloads.** A retry replaces a weight file that a crash cut short.
+- **Use weights on read-only storage.** A complete download no longer needs write access to its folder.
+- **Match NiBabel on oblique scans.** Steeply tilted scans now get the same voxel axis order as in NiBabel.
+
 ## 0.3.14
 
 Stops wrong results on Macs with an A18 Pro chip, adds MLX 0.33 support and gives runtimes shared code for work they each did on their own.
