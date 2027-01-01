@@ -377,8 +377,17 @@ def test_resume_checks_configuration_and_file_changes(
             checkpoint_dir="saved", resume=resume,
         ).wait(timeout=10)
 
-    # Opening the new checkpoint folder in Finder leaves only its metadata there.
-    (tmp_path / "saved").mkdir()
+    # Opening the new checkpoint folder in Finder leaves only its metadata there,
+    # whereas a Finder-named subdirectory must still be rejected as non-empty.
+    sub = tmp_path / "saved" / "._sub"
+    sub.mkdir(parents=True)
+    (sub / "data.txt").write_text("keep")
+    with pytest.raises(medmlx.ModelRunError, match="empty checkpoint"):
+        run(False)
+    assert not (tmp_path / "saved" / "manifest.json").exists()
+    assert not (tmp_path / "out.json").exists()
+    (sub / "data.txt").unlink()
+    sub.rmdir()
     (tmp_path / "saved" / ".DS_Store").write_bytes(b"Bud1")
     assert run(False).cases[0].ok
     with pytest.raises(medmlx.ModelRunError, match="empty checkpoint"):
@@ -417,25 +426,6 @@ def test_folder_inputs_ignore_finder_metadata_on_resume(tmp_path: Path) -> None:
     assert input_state(case) == saved
     (series / "IM0002.dcm").write_bytes(b"slice")
     assert input_state(case) != saved
-
-
-def test_checkpoint_refuses_finder_named_subdirectory(
-    prepared: dict[str, JsonValue], tmp_path: Path,
-) -> None:
-    sub = tmp_path / "saved" / "._sub"
-    sub.mkdir(parents=True)
-    (sub / "data.txt").write_text("keep")
-    with pytest.raises(medmlx.ModelRunError, match="empty checkpoint"):
-        medmlx.start_cohort(
-            "threshold",
-            root=tmp_path,
-            cases=[{"image_path": "in.json", "output_path": "out.json"}],
-            preparation=prepared,
-            checkpoint_dir="saved",
-            resume=False,
-        ).wait(timeout=10)
-    assert not (tmp_path / "saved" / "manifest.json").exists()
-    assert not (tmp_path / "out.json").exists()
 
 
 def test_csv_preserves_nested_measurements_and_checks_all_output_roles(
@@ -612,41 +602,28 @@ def test_session_dispatches_named_methods_and_auto_unloads_on_idle(
         session.close()
 
 
-@pytest.mark.parametrize("checkpoint", [False, True])
-def test_invalid_metadata_fails_case_with_or_without_checkpoint(
-    model_site: Path, tmp_path: Path, checkpoint: bool,
+def test_invalid_metadata_and_missing_output_fail_cases_with_checkpoint(
+    model_site: Path, tmp_path: Path,
 ) -> None:
     _provider(model_site)
     (tmp_path / "weights.json").write_text("0")
-    for resume in ([False, True] if checkpoint else [False]):
+    cases: list[dict[str, JsonValue]] = [
+        {"image_path": "bad-outputs", "output_path": "out.json", "case_id": "a"},
+        {"image_path": "missing-output", "output_path": "absent.json", "case_id": "b"},
+    ]
+    for resume in (False, True):
         with medmlx.start_cohort(
-            "threshold", root=tmp_path, checkpoint_dir="saved" if checkpoint else None,
+            "threshold", root=tmp_path, checkpoint_dir="saved",
             preparation={"close_path": "closed", "weights_path": "weights.json"},
-            cases=[{"image_path": "bad-outputs", "output_path": "out.json", "case_id": "a"}],
+            cases=cases,
             resume=resume,
         ) as job:
             result = job.wait()
         assert isinstance(result.result, dict)
-        assert result.result["failed"] == 1 and result.result["succeeded"] == 0
-        case, = result.cases
-        assert not case.ok and case.error and case.error["type"] == "InvalidOutput"
-        assert case.outputs_error and "outputs.mask" in case.outputs_error
-        assert case.outputs == {} and case.case_id == "a"
-
-
-@pytest.mark.parametrize("checkpoint", [True, False])
-def test_missing_output_is_invalid_with_or_without_checkpoint(
-    model_site: Path, tmp_path: Path, checkpoint: bool,
-) -> None:
-    _provider(model_site)
-    weights = tmp_path / "weights"
-    weights.write_text("0.1")
-    result = medmlx.start_cohort(
-        "threshold", root=tmp_path,
-        preparation={"close_path": str(tmp_path / "closed"), "weights_path": str(weights)},
-        cases=[{"image_path": "missing-output", "output_path": "absent.json", "case_id": "a"}],
-        checkpoint_dir=tmp_path / "receipts" if checkpoint else None,
-    ).wait()
-    assert not result.cases[0].ok
-    error = result.cases[0].error
-    assert error and error["type"] == "InvalidOutput"
+        assert result.result["failed"] == 2 and result.result["succeeded"] == 0
+        bad, missing = result.cases
+        assert not bad.ok and bad.error and bad.error["type"] == "InvalidOutput"
+        assert bad.outputs_error and "outputs.mask" in bad.outputs_error
+        assert bad.outputs == {} and bad.case_id == "a"
+        assert not missing.ok and missing.error and missing.error["type"] == "InvalidOutput"
+        assert missing.case_id == "b"

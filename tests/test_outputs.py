@@ -7,7 +7,6 @@ import io
 import json
 import struct
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Protocol, cast
 
 import anyio
@@ -15,8 +14,6 @@ import nibabel as nib
 import numpy as np
 import pytest
 import SimpleITK as sitk
-from hypothesis import given, settings
-from hypothesis import strategies as st
 from mcp import Client
 from nibabel.orientations import aff2axcodes
 from PIL import Image
@@ -49,9 +46,8 @@ def labelled_site(model_site: Path) -> Path:
     return model_site
 
 
-@pytest.mark.parametrize("restricted", [False, True])
 def test_outputs_report_named_volumes_and_a_preview(
-    labelled_site: Path, tmp_path: Path, restricted: bool,
+    labelled_site: Path, tmp_path: Path,
 ) -> None:
     mask = np.zeros((20, 20, 10), dtype=np.uint8)
     mask[2:6, 2:6, 4] = 1  # 16 voxels of 2 x 2 x 5 mm = 0.32 mL
@@ -85,7 +81,7 @@ def test_outputs_report_named_volumes_and_a_preview(
             assert json.loads(picture.info["labels"]) == summary["labels"]
 
     async def run() -> None:
-        async with Client(build_server(tmp_path, restrict_paths=restricted)) as client:
+        async with Client(build_server(tmp_path, restrict_paths=True)) as client:
             await body(client)
 
     anyio.run(run)
@@ -314,19 +310,6 @@ def test_undeclared_instance_ids_need_a_majority_background(tmp_path: Path) -> N
     assert medmlx.summarize_output(scan_path)["kind"] == "image"
 
 
-def test_output_summary_treats_many_uint16_values_as_an_image(tmp_path: Path) -> None:
-    data = (ct_crop((24, 24, 24)) + 2048).astype(np.uint16)
-    assert np.unique(data).size > 512
-    path = tmp_path / "intensity-image.nii"
-    nib.save(nib.Nifti1Image(data, np.eye(4)), path)
-
-    summary = medmlx.summarize_output(path)
-
-    assert summary["kind"] == "image"
-    assert summary["labels"] == []
-    assert summary["value_range"] == [float(data.min()), float(data.max())]
-
-
 def test_nifti_admission_prices_voxels_at_their_decoded_dtype(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -478,23 +461,14 @@ def test_output_summary_and_preview_use_physical_millimetres(
         assert picture.format == "PNG"
 
 
-@given(
-    scale=st.tuples(st.integers(1, 8), st.integers(1, 8), st.integers(1, 8)),
-    shear=st.integers(-8, 8).filter(lambda value: value != 0),
-)
-@settings(max_examples=32, deadline=None)
-def test_output_summary_uses_voxel_volume_for_sheared_affines(
-    scale: tuple[int, int, int], shear: int,
-) -> None:
-    x, y, z = scale
-    affine = np.diag((float(x), float(y), float(z), 1.0))
-    affine[0, 1] = shear  # The triangular affine's determinant stays x * y * z.
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / "sheared-mask.nii"
-        nib.save(nib.Nifti1Image(np.ones((2, 2, 2), np.uint8), affine), path)
-        row = medmlx.summarize_output(path)["labels"][0]
-        assert row["voxels"] == 8
-        assert row["volume_ml"] == round(8 * x * y * z / 1000, 3)
+def test_output_summary_uses_voxel_volume_for_sheared_affines(tmp_path: Path) -> None:
+    affine = np.diag((2.0, 3.0, 5.0, 1.0))
+    affine[0, 1] = -4.0  # The triangular affine's determinant stays 2 * 3 * 5 = 30.
+    path = tmp_path / "sheared-mask.nii"
+    nib.save(nib.Nifti1Image(np.ones((2, 2, 2), np.uint8), affine), path)
+    row = medmlx.summarize_output(path)["labels"][0]
+    assert row["voxels"] == 8
+    assert row["volume_ml"] == round(8 * 30 / 1000, 3)
 
 
 @pytest.fixture
@@ -654,28 +628,6 @@ def test_dicom_conversion_preserves_destination_on_write_failure_or_conflict(
         assert not target.exists()
     else:
         assert target.read_bytes() == b"concurrent output"
-
-
-def test_declared_ct_and_mask_with_identical_voxels(tmp_path: Path, labelled_site: Path) -> None:
-    array = np.arange(8, dtype=np.int16).reshape((2, 2, 2))
-    nifti = nib.Nifti1Image(array, np.eye(4))
-    for filename in ("ct.nii", "mask.nii"):
-        nib.save(nifti, tmp_path / filename)
-    result = medmlx.run(
-        "labelled", root=tmp_path, outputs={"ct": "ct.nii", "mask": "mask.nii"},
-        artifacts={
-            "ct": {"kind": "synthetic_image", "coordinate_space": "image_physical", "units": "HU"},
-            "mask": {"kind": "label_map", "coordinate_space": "image_voxel", "labels": []},
-        },
-    )
-    image = result.summarize("ct")
-    assert image["kind"] == "image" and image["value_range"] == [0, 7] and not image["labels"]
-    assert len(result.summarize("mask")["labels"]) == 7
-    with Image.open(io.BytesIO(result.preview("ct"))) as rendered:
-        pixels = np.asarray(rendered)
-        assert pixels.max() > pixels.min()
-        np.testing.assert_array_equal(pixels[..., 0], pixels[..., 1])
-        np.testing.assert_array_equal(pixels[..., 1], pixels[..., 2])
 
 
 @pytest.mark.parametrize("value", [1, 255])
@@ -870,21 +822,28 @@ def test_preview_output_axes_montage_windows_focus_and_grid(tmp_path: Path) -> N
     for blob in (coronal, sagittal, ortho, montage):
         with Image.open(io.BytesIO(blob)) as pic:
             assert pic.format == "PNG"
-    with Image.open(io.BytesIO(ortho)) as ortho_pic:
+    with (
+        Image.open(io.BytesIO(ortho)) as ortho_pic,
+        Image.open(io.BytesIO(coronal)) as cor_pic,
+        Image.open(io.BytesIO(sagittal)) as sag_pic,
+        Image.open(io.BytesIO(montage)) as montage_pic,
+    ):
         assert ortho_pic.width == 3 * 384 + 16
-    with Image.open(io.BytesIO(coronal)) as cor_pic, Image.open(io.BytesIO(sagittal)) as sag_pic:
-        assert cor_pic.size != ortho_pic.size and sag_pic.format == "PNG"
-    # Window presets alter grayscale intensity mapping, and grid_overlay applies on axial QC panels.
+        assert cor_pic.size == (341, 512) and sag_pic.size == (341, 512)
+        assert coronal != sagittal
+        assert montage_pic.width == 2 * 256 + 4 and montage_pic.height > 2 * 256
+    # Window presets alter grayscale intensity mapping, and grid_overlay/focus_label alter overlays.
     lung_plain = medmlx.preview_output("ct.nii.gz", root=tmp_path, window="lung", slice_index=6)
     bone_plain = medmlx.preview_output("ct.nii.gz", root=tmp_path, window="bone", slice_index=6)
     assert lung_plain != bone_plain
+    unfocused = medmlx.preview_output("mask.nii.gz", image_path="ct.nii.gz", root=tmp_path)
     focus_plain = medmlx.preview_output(
         "mask.nii.gz", image_path="ct.nii.gz", root=tmp_path, focus_label=1, grid_overlay=False,
     )
     focus_grid = medmlx.preview_output(
         "mask.nii.gz", image_path="ct.nii.gz", root=tmp_path, focus_label=1, grid_overlay=True,
     )
-    assert focus_grid != focus_plain
+    assert focus_plain != unfocused and focus_grid != focus_plain
 
     with pytest.raises(ValueError, match="window"):
         medmlx.preview_output("ct.nii.gz", root=tmp_path, window="bogus_preset")

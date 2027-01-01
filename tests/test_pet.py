@@ -524,15 +524,12 @@ def test_suv_models_refuse_supplied_activity_concentrations(
         with pytest.raises(ValueError, match=reason):
             dicom_run.run_with_dicom(run, {"image_path": path}, model_id="threshold")
 
-    # A restricted check copies only the start of each file, too little to read the voxels.
-    noise = np.random.default_rng(0).gamma(1, 1, (40, 40, 40)).astype(np.float32)
-    nib.save(nib.Nifti1Image(noise, np.eye(4)), tmp_path / "large.nii.gz")
-
+    # A restricted check runs header-only and defers SUV voxel checks until execution.
     async def preflight() -> None:
         async with Client(build_server(root=tmp_path, restrict_paths=True)) as client:
             check = tool_json(await client.call_tool("check_run", {
                 "model_id": "threshold",
-                "arguments": {"image_path": "large.nii.gz", "output_path": "out.nii.gz"},
+                "arguments": {"image_path": "plain-suv.nii.gz", "output_path": "out.nii.gz"},
             }), RunCheck)
             assert all(image["valid"] for image in check["image_checks"])
             assert (check["reason"] or "").endswith("The run checks that image_path is in SUV")

@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import json
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from importlib import import_module
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -96,22 +94,6 @@ class FixtureMetadata:
 REFERENCE = ReferenceSpec(**json.loads((Path(__file__).parent / "reference_spec.json").read_text()))
 
 
-class ChannelFixtureRecorder(Protocol):
-    """Operations that rebuild seeded channel-last test inputs."""
-
-    def seeded_arrays(self) -> tuple[np.random.Generator, dict[str, HostArray]]:
-        """Recreate the initial inputs and advance the generator."""
-        ...
-
-    def record_extra_layers(self, rng: np.random.Generator, arrays: dict[str, HostArray]) -> None:
-        """Recreate parameters for additional operators."""
-        ...
-
-    def record_residuals(self, rng: np.random.Generator, arrays: dict[str, HostArray]) -> None:
-        """Recreate the reduced residual-block parameters."""
-        ...
-
-
 def _restore_seeded_inputs(name: str, arrays: dict[str, HostArray]) -> None:
     """Recreate test inputs and parameters while retaining recorded source outputs."""
     if name in {"layout", "ops", "upsample", "precision"}:
@@ -123,17 +105,34 @@ def _restore_seeded_inputs(name: str, arrays: dict[str, HostArray]) -> None:
                 1, 2, 3, 4, 0
             )
     elif name == "channel_last":
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-        recorder = cast(ChannelFixtureRecorder, import_module("make_channel_last_fixtures"))
-        import torch
-
-        rng, inputs = recorder.seeded_arrays()
-        with torch.no_grad():
-            recorder.record_extra_layers(rng, inputs)
-            recorder.record_residuals(rng, inputs)
-        arrays.update(
-            {key: value for key, value in inputs.items() if not key.startswith("expected_")}
-        )
+        rng = np.random.default_rng(20261007)
+        arrays.update({
+            "input_2d": rng.normal(size=(1, 5, 7, 4)).astype(np.float32),
+            "conv.weight": rng.normal(size=(6, 2, 3, 3)).astype(np.float32),
+            "conv.bias": rng.normal(size=(6,)).astype(np.float32),
+            "bn.weight": rng.normal(size=(6,)).astype(np.float32),
+            "bn.bias": rng.normal(size=(6,)).astype(np.float32),
+            "bn.running_mean": rng.normal(size=(6,)).astype(np.float32),
+            "bn.running_var": rng.uniform(0.1, 1, size=(6,)).astype(np.float32),
+            "input_3d": rng.normal(size=(1, 3, 4, 5, 2)).astype(np.float32),
+            "deconv.weight": rng.normal(size=(2, 3, 2, 2, 2)).astype(np.float32),
+            "projection.weight": rng.normal(size=(3, 4)).astype(np.float32),
+            "projection.bias": rng.normal(size=(3,)).astype(np.float32),
+            "ln.weight": rng.normal(size=(4,)).astype(np.float32),
+            "ln.bias": rng.normal(size=(4,)).astype(np.float32),
+            "volume.weight": rng.normal(size=(3, 2, 3, 3, 3)).astype(np.float32),
+            "residual_same.conv1.conv.weight": rng.normal(size=(2, 2, 3, 3, 3)).astype(np.float32),
+            "residual_same.conv2.conv.weight": rng.normal(size=(2, 2, 3, 3, 3)).astype(np.float32),
+            "residual_project.conv1.conv.weight": rng.normal(size=(3, 2, 3, 3, 3)).astype(
+                np.float32
+            ),
+            "residual_project.conv2.conv.weight": rng.normal(size=(3, 3, 3, 3, 3)).astype(
+                np.float32
+            ),
+            "residual_project.conv3.conv.weight": rng.normal(size=(3, 2, 1, 1, 1)).astype(
+                np.float32
+            ),
+        })
     elif name in {"sliding_window_constant", "sliding_window_gaussian"}:
         rng = np.random.default_rng(20261007)
         rng.integers(-64, 65, (1, 1, 11, 9, 7))

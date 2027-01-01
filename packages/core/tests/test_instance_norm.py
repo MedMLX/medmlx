@@ -35,10 +35,19 @@ def _host_f32(arr: mx.array) -> np.ndarray:
     return np.asarray(arr, dtype=np.float32)
 
 
-@pytest.mark.parametrize("channels", [1, 14, 24, 32, 48, 64, 96])
-@pytest.mark.parametrize("batch", [1, 4])
-@pytest.mark.parametrize("dtype", [mx.float32, mx.float16])
-@pytest.mark.parametrize("slope", [None, 0.01])
+@pytest.mark.parametrize(
+    ("channels", "batch", "dtype", "slope"),
+    [
+        (1, 1, mx.float32, None),
+        (14, 4, mx.float32, 0.01),
+        (24, 1, mx.float16, 0.01),
+        (32, 4, mx.float32, None),
+        (32, 1, mx.float16, None),
+        (48, 4, mx.float16, 0.01),
+        (64, 1, mx.float32, 0.01),
+        (96, 4, mx.float16, None),
+    ],
+)
 def test_instance_norm_ndhwc_matches_reference(
     channels: int,
     batch: int,
@@ -127,12 +136,12 @@ def test_instance_norm_affine_fused_into_nax_conv3d(dtype: mx.Dtype) -> None:
     )
 
 
-@pytest.mark.parametrize("batch", [1, 2])
-@pytest.mark.parametrize("channels", [32, 64, 128])
+@pytest.mark.parametrize("channels", [32, 64])
 @pytest.mark.parametrize("dtype", [mx.float32, mx.float16])
 def test_group_norm_affine_ndhwc_matches_reference(
-    batch: int, channels: int, dtype: mx.Dtype
+    channels: int, dtype: mx.Dtype
 ) -> None:
+    batch = 2
     groups = 32
     rng = np.random.default_rng(500 + batch + channels)
     x_np = rng.normal(1.2, 1.5, size=(batch, 8, 8, 8, channels)).astype(

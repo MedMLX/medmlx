@@ -79,7 +79,6 @@ def _maybe_array(value: object) -> HostArray | None:
 
 __all__ = [
     "HostArray",
-    "_maybe_array",
     "mapping_from_pairs",
     "tensor_mapping_from_payload",
 ]

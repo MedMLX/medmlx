@@ -289,10 +289,8 @@ def _has_dicom_magic(path: Path) -> bool:
     return len(header) >= 132 and header[128:132] == b"DICM"
 
 
-def _is_dicom_dir(folder: Path, *, explicit_uid: bool) -> bool:
+def _is_dicom_dir(folder: Path) -> bool:
     """Decide whether a directory should be converted as DICOM without catching JPEG frame dirs."""
-    if explicit_uid:
-        return True
     saw_regular = False
     all_raster = True
     probed = 0
@@ -389,11 +387,11 @@ def _select_dicom_slots(
         return [
             (slot, None)
             for slot in slots
-            if _is_dicom_dir(slot.folder, explicit_uid=False)
+            if _is_dicom_dir(slot.folder)
         ]
 
     if isinstance(series_uid, str):
-        detected = [slot for slot in slots if _is_dicom_dir(slot.folder, explicit_uid=False)]
+        detected = [slot for slot in slots if _is_dicom_dir(slot.folder)]
         if not detected and len(slots) == 1:
             detected = slots
         if not detected:
@@ -422,7 +420,7 @@ def _select_dicom_slots(
     selected: list[tuple[_DirectorySlot, str | None]] = []
     for index, slot in enumerate(slots):
         explicit = matched_by_index.get(index)
-        if explicit is not None or _is_dicom_dir(slot.folder, explicit_uid=False):
+        if explicit is not None or _is_dicom_dir(slot.folder):
             selected.append((slot, explicit))
     if not selected:
         raise ValueError("series_uid applies only when an image input is a DICOM directory")
@@ -956,7 +954,6 @@ def check_dicom_inputs(
     root: Path,
     *,
     series_uid: SeriesUid,
-    same_grid: bool = False,
     model_id: str = "",
     supplied: Mapping[str, object] | None = None,
 ) -> tuple[list[ImageCheck], list[str]]:
@@ -968,14 +965,14 @@ def check_dicom_inputs(
     spec = registry.get_model(model_id) if model_id else None
     checks, reasons, _, _ = _inspect_inputs(
         arguments, root, selected, spec=spec,
-        supplied=arguments if supplied is None else supplied, same_grid=same_grid,
+        supplied=arguments if supplied is None else supplied,
     )
     return checks, reasons
 
 
 def _inspect_inputs(
     arguments: Mapping[str, object], root: Path, selected: list[tuple[_DirectorySlot, str | None]],
-    *, spec: registry.ModelSpec | None, supplied: Mapping[str, object], same_grid: bool = False,
+    *, spec: registry.ModelSpec | None, supplied: Mapping[str, object],
 ) -> tuple[list[ImageCheck], list[str], dict[_DirectorySlot, DicomSeries], dict[str, JsonValue]]:
     """Inspect only selected series, then check their roles and physical grids together."""
     from medmlx.dicom_inputs import inspect_series, require_same_patient, series_grid
@@ -1025,13 +1022,13 @@ def _inspect_inputs(
     if not all(c["valid"] for c in checks):
         return checks, reasons, rows, mode
     try:
+        same_grid = False
         if spec and spec.input_requirements:
-            required, mode = inputs.bind_acquisitions(
+            same_grid, mode = inputs.bind_acquisitions(
                 json.loads(spec.input_requirements),
                 {slot.uid_keys[0]: row for slot, row in rows.items()},
                 arguments, supplied, model_id=spec.id,
             )
-            same_grid = same_grid or required
         if same_grid:
             require_same_patient(patient_ids)
             if len({row["study_uid"] for row in rows.values()}) > 1:

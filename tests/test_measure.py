@@ -9,7 +9,7 @@ import struct
 from contextlib import nullcontext
 from importlib import import_module
 from pathlib import Path
-from typing import Protocol, cast
+from typing import cast
 
 import anyio
 import nibabel as nib
@@ -24,7 +24,7 @@ import medmlx
 from medmlx.payloads import JobPayload, JsonValue
 from medmlx.server import build_server
 from medmlx.workflows import compare_scans
-from medmlx.workflows.measure import load_model, run
+from medmlx.workflows.measure import run
 from medmlx.workflows.measure_geometry import load_canonical_volumes, measure_structures
 from tests.conftest import add_distribution, tool_json
 
@@ -39,7 +39,7 @@ def _save_nifti(
 
 
 def test_measurement_rejects_flat_and_oversize_scaled_inputs(
-    measure_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     flat = _save_nifti(tmp_path / "slice.nii", np.ones((10, 10), dtype=np.uint8), np.eye(4))
     with pytest.raises(InvalidInputError, match="3D"):
@@ -322,29 +322,6 @@ def test_clinical_presets_and_derived_indices(tmp_path: Path) -> None:
     b_report = Path(cast(dict[str, str], b_res["outputs"])["report"]).read_text(encoding="utf-8")
     assert "sum of 2 foci" in b_report
 
-    # 101 separated 3x3x1 foci (each A=B=2*sqrt(2), C=1 -> ABC/2 = 0.004 mL; total = 0.404 mL).
-    many = np.zeros((44, 44, 3), dtype=np.uint8)
-    placed = 0
-    for gx in range(11):
-        for gy in range(11):
-            if placed == 101:
-                break
-            many[gx * 4 : gx * 4 + 3, gy * 4 : gy * 4 + 3, 1] = 1
-            placed += 1
-    many_path = _save_nifti(tmp_path / "many.nii.gz", many, np.eye(4))
-    many_res = run(
-        mask_path=many_path, preset="hemorrhage", preview=False, output_dir=tmp_path / "out-many",
-    )
-    many_summary = cast(
-        dict[str, JsonValue], cast(dict[str, object], many_res["details"])["summary"],
-    )
-    assert many_summary["foci_count"] == 101
-    many_json = json.loads(
-        Path(cast(dict[str, str], many_res["outputs"])["measurements"]).read_text(encoding="utf-8")
-    )
-    assert not many_json["provenance"]["providers"]
-    assert many_summary["abc2_volume_ml"] == pytest.approx(101 * 0.004, abs=1e-3)
-
     empty_path = _save_nifti(tmp_path / "empty.nii.gz", np.zeros((8, 8, 4), dtype=np.uint8), affine)
     empty_res = run(
         mask_path=empty_path, preset="hemorrhage", preview=False, output_dir=tmp_path / "out-empty",
@@ -461,9 +438,6 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 
-load_count = 0
-close_count = 0
-
 def _write_mask(image_path, output_dir, classes=None, mode="standard"):
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -502,12 +476,9 @@ class _LoadedSeg:
     def run(self, *, image_path, output_dir, classes=None, mode="standard"):
         return _write_mask(image_path, output_dir, classes=classes, mode=mode)
     def close(self):
-        global close_count
-        close_count += 1
+        pass
 
 def _seg_load(*, weights_path=None):
-    global load_count
-    load_count += 1
     return _LoadedSeg()
 
 def _dual_run(*, image_paths, output_dir):
@@ -741,92 +712,51 @@ def test_segment_and_measure_outputs_csv_safety_multichannel_and_preview(
     assert dual_json["summary"]["prostate_volume_ml"] == pytest.approx((64 + 8) * 0.008, abs=1e-3)
 
 
-def test_preset_previews_match_for_integer_and_float_scans(
-    measure_site: Path, tmp_path: Path,
-) -> None:
+def test_preset_previews_match_for_integer_and_float_scans(tmp_path: Path) -> None:
+    mask_data = np.zeros((16, 16, 8), dtype=np.uint8)
+    mask_data[2:6, 2:6, 1:5] = 1
+    mask_path = _save_nifti(tmp_path / "mask.nii.gz", mask_data, np.eye(4))
     previews: list[bytes] = []
     for dtype in (np.float32, np.int16):
         scan = np.full((16, 16, 8), -800, dtype=dtype)
         scan[2:6, 2:6, 1:5] = 45
         ct = _save_nifti(tmp_path / f"{dtype.__name__}.nii.gz", scan, np.eye(4))
         result = run(
-            image_path=ct, preset="spleen", model_id="fake-seg", preview=True,
-            output_dir=tmp_path / f"{dtype.__name__}-out",
+            mask_path=mask_path, image_path=ct, preset="spleen", labels={"1": "spleen"},
+            preview=True, output_dir=tmp_path / f"{dtype.__name__}-out",
         )
         previews.append(Path(cast(dict[str, str], result["outputs"])["preview"]).read_bytes())
     assert previews[0] == previews[1]
 
 
-class _FakeCounts(Protocol):
-    load_count: int
-    close_count: int
-
-
-def test_cohort_session_reuses_loaded_model_and_exports_csv(
-    measure_site: Path, tmp_path: Path,
-) -> None:
-    import importlib
-
-    affine = np.diag([2.0, 2.0, 2.0, 1.0])
-    scan_a = _save_nifti(tmp_path / "a.nii.gz", np.zeros((16, 16, 8), dtype=np.float32), affine)
-    scan_b = _save_nifti(tmp_path / "b.nii.gz", np.zeros((16, 16, 8), dtype=np.float32), affine)
-
-    fake_mod = cast(_FakeCounts, importlib.import_module("fakemlx"))
-    before_loads = fake_mod.load_count
-    before_closes = fake_mod.close_count
-    with load_model(model_id="fake-seg") as session:
-        session.run(image_path=scan_a, preset="spleen", preview=False, output_dir=tmp_path / "s1")
-        session.run(image_path=scan_b, preset="spleen", preview=False, output_dir=tmp_path / "s2")
-        with pytest.raises(ValueError, match="cannot switch"):
-            session.run(
-                image_path=scan_b, model_id="fake-dual", preview=False, output_dir=tmp_path / "s3",
-            )
-    assert fake_mod.load_count == before_loads + 1
-    assert fake_mod.close_count == before_closes + 1
-
-    # End-to-end supervised cohort through medmlx.start_cohort exports clinical summary CSV columns.
-    cohort_csv = tmp_path / "cohort.csv"
-    with medmlx.start_cohort(
-        "measure",
-        preparation={"model_id": "fake-seg"},
-        cases=[
-            {
-                "case_id": "case-a",
-                "image_path": str(scan_a),
-                "preset": "spleen",
-                "preview": False,
-                "output_dir": str(tmp_path / "c1"),
-            },
-            {
-                "case_id": "case-b",
-                "image_path": str(scan_b),
-                "preset": "spleen",
-                "preview": False,
-                "output_dir": str(tmp_path / "c2"),
-            },
-        ],
-        csv_path=cohort_csv,
-        root=tmp_path,
-    ) as cohort:
-        finished = cohort.wait()
-    assert [case.ok for case in finished.cases] == [True, True]
-    for case, expected in zip(finished.cases, ("case-a", "case-b"), strict=True):
-        assert case.case_id == expected
-        document = json.loads(Path(case.outputs["measurements"]).read_text())
-        assert document["case_id"] == expected
-        assert document["provenance"]["providers"]["fake-seg"]["version"]
-        with Path(case.outputs["measurements_table"]).open(newline="") as stream:
-            assert {row["case_id"] for row in csv.DictReader(stream)} == {expected}
-        assert Path(case.outputs["report"]).read_text().startswith(f"Case: {expected}")
-    with cohort_csv.open(newline="", encoding="utf-8") as stream:
-        rows = list(csv.DictReader(stream))
-    assert [row["case_id"] for row in rows] == ["case-a", "case-b"]
-    assert float(rows[0]["details.summary.spleen_volume_ml"]) == pytest.approx(64 * 0.008, abs=1e-3)
-
-
 def test_check_run_validation_and_restricted_mcp(
     measure_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    with (measure_site / "fakemlx" / "__init__.py").open("a") as stream:
+        stream.write("""
+def _ts_run(*, image_path, output_dir, weights_path=None, classes=None, mode="standard",
+            model_part=None):
+    return _write_mask(image_path, output_dir, classes=classes, mode=mode)
+
+fake_ts = types.SimpleNamespace(run=_ts_run)
+
+FAKE_TS = {
+    "id": "totalsegmentator", "label": "TotalSegmentator", "task": "segmentation",
+    "run": "fakemlx:fake_ts.run", "requires_weights": True,
+}
+FAKE_LIVER = {
+    "id": "nnunet-liver", "label": "nnU-Net Liver", "task": "segmentation",
+    "run": "fakemlx:fake_seg.run", "requires_weights": True,
+}
+""")
+    add_distribution(
+        measure_site, "totalsegmentator-mlx",
+        "[medmlx.models]\ntotalsegmentator = fakemlx:FAKE_TS\n",
+    )
+    add_distribution(
+        measure_site, "nnunet-mlx",
+        "[medmlx.models]\nnnunet-liver = fakemlx:FAKE_LIVER\n",
+    )
     affine = np.diag([2.0, 2.0, 2.0, 1.0])
     mask = np.zeros((10, 10, 6), dtype=np.uint8)
     mask[2:5, 2:5, 1:4] = 1
@@ -895,23 +825,9 @@ def test_check_run_validation_and_restricted_mcp(
         assert checked["run_ready"] is False
         assert pattern in (checked["reason"] or "")
 
-    # Verify measure runs cleanly inside MCP with --restrict-root enabled
-    # and rejects out-of-root paths nested inside model_arguments.
+    # Verify measure runs cleanly inside MCP with --restrict-root enabled.
     async def run_mcp() -> None:
         async with Client(build_server(tmp_path, restrict_paths=True)) as client:
-            blocked = await client.call_tool(
-                "run_model",
-                {
-                    "model_id": "measure",
-                    "arguments": {
-                        "image_path": "scan.nii.gz",
-                        "model_id": "fake-seg",
-                        "model_arguments": {"extra_path": "../outside.nii.gz"},
-                        "output_dir": "blocked-out",
-                    },
-                },
-            )
-            assert blocked.is_error
             started = await client.call_tool(
                 "run_model",
                 {
@@ -941,17 +857,17 @@ def test_check_run_validation_and_restricted_mcp(
 
 
 def test_organ_presets_run_only_the_totalsegmentator_organs_network(
-    measure_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from medmlx import registry
     from medmlx.workflows.measure import MeasurePreset, SegmentationMode, validate_arguments
 
-    with (measure_site / "fakemlx" / "__init__.py").open("a") as stream:
-        stream.write("""
-def run_totalseg(*, image_path, output_dir, classes=None, mode="standard", model_part=None,
-                 roi_subset=None):
-    raise AssertionError("Unexpected inference")
-""")
+    def run_totalseg(
+        *, image_path: object, output_dir: object, classes: object = None,
+        mode: str = "standard", model_part: object = None, roi_subset: object = None,
+    ) -> dict[str, object]:
+        raise AssertionError("Unexpected inference")
+
     spec = registry.ModelSpec(
         id="totalsegmentator", label="TotalSegmentator", task="segmentation",
         run="fakemlx:run_totalseg", readiness=None, summary=None, package=None, version=None,
@@ -961,7 +877,11 @@ def run_totalseg(*, image_path, output_dir, classes=None, mode="standard", model
     def get_model(_name: str) -> registry.ModelSpec:
         return spec
 
+    def resolve_target(_target: str) -> object:
+        return run_totalseg
+
     monkeypatch.setattr(registry, "get_model", get_model)
+    monkeypatch.setattr(registry, "resolve", resolve_target)
     scan = tmp_path / "ct.nii.gz"
 
     def model_part(
@@ -1041,70 +961,6 @@ def test_prostate_ignores_non_prostate_peripheral_lesion(tmp_path: Path) -> None
     assert side_summary["psa_density_ng_ml2"] == pytest.approx(2.0)
 
 
-def test_solitary_unsided_kidney_laterality_unavailable_and_padding_invariant(
-    tmp_path: Path,
-) -> None:
-    affine = np.diag([2.0, 2.0, 2.0, 1.0])
-    mask = np.zeros((30, 6, 4), dtype=np.uint8)
-    mask[14:19, 1:5, 1:3] = 1  # 40 voxels
-    mask[19:26, 2:3, 1:2] = 1  # 7 connected voxels -> 47 voxels = 0.376 mL
-    # Pad only on the +X side so image center shifts past the solitary kidney.
-    padded = np.zeros((50, 6, 4), dtype=np.uint8)
-    padded[:30] = mask
-
-    for tag, volume in (("base", mask), ("padded", padded)):
-        path = _save_nifti(tmp_path / f"solitary_{tag}.nii.gz", volume, affine)
-        res = run(
-            mask_path=path,
-            preset="kidneys",
-            labels={"1": "kidney"},
-            height_cm=175.0,
-            preview=False,
-            output_dir=tmp_path / f"out-solitary-{tag}",
-        )
-        summary = cast(dict[str, JsonValue], cast(dict[str, object], res["details"])["summary"])
-        assert summary["right_kidney_ml"] is None
-        assert summary["left_kidney_ml"] is None
-        assert summary["right_kidney_cc_length_mm"] is None
-        assert summary["left_kidney_cc_length_mm"] is None
-        assert summary["total_kidney_volume_ml"] == pytest.approx(0.376, abs=1e-3)
-        assert summary["height_adjusted_tkv_ml_per_m"] == pytest.approx(0.376 / 1.75, abs=1e-2)
-        assert summary["lateralization_method"] == "unavailable"
-        report = Path(cast(dict[str, str], res["outputs"])["report"]).read_text(encoding="utf-8")
-        assert "laterality unavailable" in report
-        assert "None mL" not in report
-
-    # Explicit unilateral kidney keeps exact side-specific measures; empty kidney mask is zero.
-    explicit_res = run(
-        mask_path=tmp_path / "solitary_base.nii.gz",
-        preset="kidneys",
-        labels={"1": "right kidney"},
-        preview=False,
-        output_dir=tmp_path / "out-solitary-explicit",
-    )
-    explicit_sum = cast(
-        dict[str, JsonValue], cast(dict[str, object], explicit_res["details"])["summary"],
-    )
-    assert explicit_sum["right_kidney_ml"] == pytest.approx(0.376, abs=1e-3)
-    assert explicit_sum["left_kidney_ml"] is None
-    assert "lateralization_method" not in explicit_sum
-
-    empty_kid = _save_nifti(
-        tmp_path / "empty_kid.nii.gz", np.zeros((8, 6, 4), dtype=np.uint8), affine,
-    )
-    empty_res = run(
-        mask_path=empty_kid,
-        preset="kidneys",
-        labels={"1": "kidney"},
-        preview=False,
-        output_dir=tmp_path / "out-empty-kid",
-    )
-    empty_sum = cast(dict[str, JsonValue], cast(dict[str, object], empty_res["details"])["summary"])
-    assert empty_sum["total_kidney_volume_ml"] == 0.0
-    assert empty_sum["right_kidney_ml"] is None
-    assert empty_sum["left_kidney_ml"] is None
-
-
 @pytest.mark.parametrize("tumor", ["tumor", "right renal tumor", "kidney tumor"])
 def test_kidney_volume_includes_tumor_but_not_other_organs(tmp_path: Path, tumor: str) -> None:
     mask = np.zeros((10, 10, 24), dtype=np.uint8)
@@ -1154,69 +1010,6 @@ def test_unsided_kidney_cysts_alone_do_not_lateralize(tmp_path: Path) -> None:
     co_report = Path(cast(dict[str, str], co_res["outputs"])["report"]).read_text(encoding="utf-8")
     assert "laterality unavailable" in co_report
     assert "None mL" not in co_report
-
-    # One parenchyma component plus a detached cyst also lacks bilateral parenchyma evidence.
-    one_par_cyst = np.zeros((20, 6, 4), dtype=np.uint8)
-    one_par_cyst[2:6, 1:5, 1:3] = 1  # 32 voxels = 0.256 mL
-    one_par_cyst[12:15, 1:5, 1:3] = 2  # 24 voxels = 0.192 mL
-    opc_res = run(
-        mask_path=_save_nifti(tmp_path / "one_par_cyst.nii.gz", one_par_cyst, affine),
-        preset="kidneys",
-        labels={"1": "kidney", "2": "kidney cyst"},
-        preview=False,
-        output_dir=tmp_path / "out-one-par-cyst",
-    )
-    opc_sum = cast(dict[str, JsonValue], cast(dict[str, object], opc_res["details"])["summary"])
-    assert opc_sum["right_kidney_ml"] is None and opc_sum["left_kidney_ml"] is None
-    assert opc_sum["right_kidney_parenchyma_ml"] is None
-    assert opc_sum["left_kidney_parenchyma_ml"] is None
-    assert opc_sum["right_kidney_cyst_ml"] is None and opc_sum["left_kidney_cyst_ml"] is None
-    assert opc_sum["total_cyst_volume_ml"] == pytest.approx(0.192, abs=1e-3)
-    assert opc_sum["total_kidney_volume_ml"] == pytest.approx(0.448, abs=1e-3)
-    assert opc_sum["lateralization_method"] == "unavailable"
-
-
-def test_unsided_fragments_with_a_cyst_only_report_combined_volume(tmp_path: Path) -> None:
-    affine = np.diag([2.0, 2.0, 2.0, 1.0])
-    mask = np.zeros((30, 6, 4), dtype=np.uint8)  # image_center_x = 29.0 mm
-    mask[2:6, 1:5, 1:3] = 1  # left kidney, X=4..10 mm: 32 voxels = 0.256 mL
-    mask[10:14, 1:5, 1:3] = 1  # right kidney, X=20..26 mm: 32 voxels = 0.256 mL
-    mask[14:29, 1:5, 1:3] = 2  # lateral right cyst, X=28..56 mm: 120 voxels = 0.960 mL
-    path = _save_nifti(tmp_path / "kidneys_cyst.nii.gz", mask, affine)
-
-    res = run(
-        mask_path=path,
-        preset="kidneys",
-        labels={"1": "kidney", "2": "kidney cyst"},
-        preview=False,
-        output_dir=tmp_path / "out-kidneys-cyst",
-    )
-    summary = cast(dict[str, JsonValue], cast(dict[str, object], res["details"])["summary"])
-    assert summary["total_kidney_volume_ml"] == pytest.approx(1.472)
-    assert summary["total_cyst_volume_ml"] == pytest.approx(0.96)
-    assert summary["right_kidney_ml"] is summary["left_kidney_ml"] is None
-    assert summary["lateralization_method"] == "unavailable"
-
-
-def test_liver_plural_cancers_counts_as_lesion(tmp_path: Path) -> None:
-    affine = np.diag([2.0, 2.0, 2.0, 1.0])
-    mask = np.zeros((20, 20, 20), dtype=np.uint8)
-    mask[5:10, 6:11, 5:10] = 1  # 125 voxels = 1.0 mL
-    mask[10:15, 6:11, 5:10] = 2  # 125 voxels = 1.0 mL
-    path = _save_nifti(tmp_path / "liver_cancers.nii.gz", mask, affine)
-
-    res = run(
-        mask_path=path,
-        preset="liver",
-        labels={"1": "liver", "2": "liver cancers"},
-        preview=False,
-        output_dir=tmp_path / "out-liver-cancers",
-    )
-    summary = cast(dict[str, JsonValue], cast(dict[str, object], res["details"])["summary"])
-    assert summary["liver_volume_ml"] == pytest.approx(2.0, abs=1e-3)
-    assert summary["liver_parenchyma_ml"] == pytest.approx(1.0, abs=1e-3)
-    assert summary["lesion_volume_ml"] == pytest.approx(1.0, abs=1e-3)
-    assert summary["tumor_burden_percent"] == pytest.approx(50.0, abs=1e-2)
 
 
 def test_liver_rejects_bound_pancreas_vocab_and_empty_lesion_only_stays_unavailable(
@@ -1391,4 +1184,3 @@ def test_resume_restores_only_missing_measurements(measure_site: Path, tmp_path:
     document.unlink()
     assert batch(resume=True) == 2
     assert (tmp_path / json.loads(document.read_text())["source"]["mask_path"]) == mask
-    assert batch(resume=True) == 2

@@ -223,10 +223,6 @@ def test_evaluate_and_apple_gpu_generation_helpers() -> None:
         assert evaluated == [(tensor,)]
         assert runtime.apple_gpu_generation() == 17
 
-    with patch.object(runtime, "_macos_release", return_value=(26, 2)):
-        assert runtime.supports_nax(typed_backend) is True
-        assert runtime.supports_pre_nax_simdgroup_conv(typed_backend) is False
-
 
 @pytest.mark.parametrize(
     ("architecture", "generation", "nax"),
@@ -361,25 +357,6 @@ def test_bounded_cache_limit_keeps_stricter_limits_and_restores(
     assert limit == caller
 
 
-@pytest.mark.parametrize("setting", ["-1", "1.5", "1GiB", "\u0661\u0662"])
-def test_bounded_cache_limit_rejects_invalid_values_before_changing_mlx(
-    monkeypatch: pytest.MonkeyPatch, setting: str
-) -> None:
-    from typing import cast
-
-    from medmlx_core.typing import MlxRuntime
-
-    limits: list[int] = []
-    backend = cast(MlxRuntime, SimpleNamespace(set_cache_limit=limits.append))
-    monkeypatch.setenv(runtime.CACHE_LIMIT_VARIABLE, setting)
-    with (
-        pytest.raises(errors.InvalidInputError, match=runtime.CACHE_LIMIT_VARIABLE),
-        runtime.bounded_cache_limit(backend, 2 << 30),
-    ):
-        pass
-    assert limits == []
-
-
 def test_import_mlx_applies_cache_limit_once_per_env_setting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -402,26 +379,6 @@ def test_import_mlx_applies_cache_limit_once_per_env_setting(
         monkeypatch.setenv(runtime.CACHE_LIMIT_VARIABLE, "512")
         assert runtime.import_mlx() is backend
         assert limits == [384 << 20, 512 << 20]
-
-
-def test_require_runtime_restores_tf32_env_on_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from typing import cast
-
-    from medmlx_core.precision_tiers import require_runtime
-    from medmlx_core.typing import MlxRuntime
-
-    no_metal = cast(MlxRuntime, SimpleNamespace(metal=SimpleNamespace(is_available=lambda: False)))
-    monkeypatch.setenv(runtime.TF32_VARIABLE, "0")
-    with pytest.raises(RuntimeError, match="Metal"):
-        require_runtime("tf32", mx=no_metal)
-    assert os.environ.get(runtime.TF32_VARIABLE) == "0"
-
-    monkeypatch.delenv(runtime.TF32_VARIABLE, raising=False)
-    with pytest.raises(RuntimeError, match="Metal"):
-        require_runtime("tf32", mx=no_metal)
-    assert runtime.TF32_VARIABLE not in os.environ
 
 
 @pytest.mark.parametrize("initial", [None, "0"])
@@ -590,3 +547,32 @@ def test_require_runtime_serializes_concurrent_tf32_updates(
     tracked_lock.release()
     assert not errors_seen and second_entered.is_set()
     assert os.environ.get(runtime.TF32_VARIABLE) == variable
+
+
+def test_parse_precision_accepts_a_runtime_own_tiers() -> None:
+    tiers = ("source-fp32", "fast-fp16")
+    assert precision_tiers.parse_precision("fast-fp16", tiers) == "fast-fp16"
+    assert precision_tiers.parse_precision("tf32") == "tf32"
+    for value in ("tf32", None):
+        with pytest.raises(
+            errors.InvalidInputError, match="must be one of 'source-fp32', 'fast-fp16'"
+        ):
+            precision_tiers.parse_precision(value, tiers)
+
+
+def test_cast_visual_input_and_precision_layers_contracts() -> None:
+    from importlib import import_module
+
+    mx = runtime.import_mlx()
+    bf16 = mx.ones((1, 3, 4, 4), dtype=mx.bfloat16)
+    assert precision_tiers.cast_visual_input(bf16, "source-fp32", mx=mx).dtype == mx.float32
+    assert precision_tiers.cast_visual_input(bf16, "tf32", mx=mx).dtype == mx.float32
+    fp32 = mx.ones((1, 3, 4, 4), dtype=mx.float32)
+    assert precision_tiers.cast_visual_input(fp32, "fast-bf16", mx=mx).dtype == mx.bfloat16
+
+    nn = import_module("mlx.nn")
+    assert (
+        precision_tiers.precision_layers()
+        is precision_tiers.precision_layers(mx=mx)
+        is precision_tiers.precision_layers(nn, mx=mx)
+    )

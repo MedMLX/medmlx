@@ -21,11 +21,6 @@ type _ProbeKey = tuple[
 _CACHE: dict[_ProbeKey, RuntimePayload] = {}
 
 
-def clear_cache() -> None:
-    """Clear the cached MLX runtime probe results."""
-    _CACHE.clear()
-
-
 def _probe_environment() -> dict[str, str]:
     """Copy the parent environment without its ambient Python import path."""
     return {name: value for name, value in os.environ.items() if name != "PYTHONPATH"}

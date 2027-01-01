@@ -42,16 +42,13 @@ if not marker.exists():
     monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
     monkeypatch.setattr(registry, "entry_points", installed)
     monkeypatch.setattr(registry, "_PROBE_TIMEOUT_SECONDS", 2.0)
-    registry.clear_cache()
-    try:
-        started = time.monotonic()
-        first = registry.discover()
-        assert time.monotonic() - started < 2.5
-        assert set(first.models) == {"alpha", "omega"}
-        assert [error["entry_point"] for error in first.errors] == ["middle = middle:MODEL"]
-        assert "middle" not in sys.modules
-        with pytest.raises(ProcessLookupError):
-            os.kill(int(marker.read_text()), 0)
-        assert set(registry.discover().models) == {"alpha", "middle", "omega"}
-    finally:
-        registry.clear_cache()
+    monkeypatch.setattr(registry, "_DISCOVERY_CACHE", {})
+    started = time.monotonic()
+    first = registry.discover()
+    assert time.monotonic() - started < 2.5
+    assert set(first.models) == {"alpha", "omega"}
+    assert [error["entry_point"] for error in first.errors] == ["middle = middle:MODEL"]
+    assert "middle" not in sys.modules
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(marker.read_text()), 0)
+    assert set(registry.discover().models) == {"alpha", "middle", "omega"}

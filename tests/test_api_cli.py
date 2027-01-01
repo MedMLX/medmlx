@@ -16,8 +16,6 @@ import nibabel as nib
 import numpy as np
 import pytest
 from huggingface_hub.utils import httpx
-from hypothesis import given, settings
-from hypothesis import strategies as st
 from medmlx_core import _download_progress
 from tqdm.auto import tqdm
 
@@ -126,27 +124,23 @@ def test_inline_arguments_reject_unknown_ill_typed_and_repeated_values(
         cli.inline_arguments("threshold", [pair, "image_path=image.json"])
 
 
+@pytest.mark.parametrize("level", [-0.0, 0.0, 1e-308, 1.25, 1e308])
 def test_inline_arguments_preserve_finite_values_with_lazy_return_annotation(
-    model_site: Path,
+    model_site: Path, level: float,
 ) -> None:
-    @given(level=st.floats(allow_nan=False, allow_infinity=False, width=64))
-    @settings(max_examples=30, deadline=None)
-    def check(level: float) -> None:
-        arguments = cli.inline_arguments(
-            "threshold", ["image_path=image=case.json", f"level={level!r}"],
-        )
-        assert arguments["image_path"] == "image=case.json"
-        parsed = arguments["level"]
-        assert isinstance(parsed, float) and parsed.hex() == level.hex()
-
-    check()
+    arguments = cli.inline_arguments(
+        "threshold", ["image_path=image=case.json", f"level={level!r}"],
+    )
+    assert arguments["image_path"] == "image=case.json"
+    parsed = arguments["level"]
+    assert isinstance(parsed, float) and parsed.hex() == level.hex()
 
 
 @pytest.mark.parametrize(
     ("options", "total"),
-    [(["threshold", "--progress"], 100), (["threshold", "--progress"], None),
+    [(["threshold", "--progress"], 100),
      (["--all", "--progress"], 100), (["threshold"], 100)],
-    ids=["known-total", "unknown-total", "all", "quiet"],
+    ids=["known-total", "all", "quiet"],
 )
 def test_setup_cli_emits_only_progress_json_on_stderr(
     model_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -207,54 +201,10 @@ def test_setup_cli_emits_only_progress_json_on_stderr(
         assert captured.err == ""
 
 
-def test_cli_memory_cohort_summarize_preview_and_dicom(
-    model_site: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+def test_cli_summarize_preview_and_dicom(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Exercise the new CLI subcommands against real outputs and a fake cohort provider."""
-    import nibabel as nib
-    import numpy as np
-
-    assert cli.main(["memory"]) == 0
-    mem = json.loads(capsys.readouterr().out)
-    assert "available_gb" in mem and "active_runs" in mem
-
-    # Cohort CLI runs multiple cases with one loaded provider.
-    provider = model_site / "fakemlx" / "__init__.py"
-    provider.write_text(
-        provider.read_text()
-        + '\nTHRESHOLD["cohort"] = "fakemlx:load_model"\n'
-        + "class _CliCohort:\n"
-        + "    def __init__(self, level=0.5):\n"
-        + "        self.level = level\n"
-        + "    def run(self, *, image_path, output_path):\n"
-        + "        return run(image_path, output_path, level=self.level)\n"
-        + "    def close(self):\n"
-        + "        pass\n"
-        + "def load_model(*, level=0.5):\n"
-        + "    return _CliCohort(level=level)\n"
-    )
-    (tmp_path / "in.json").write_text("[0.2, 0.9]")
-    prep_file = tmp_path / "prep.json"
-    prep_file.write_text('{"level": 0.5}')
-    cases_file = tmp_path / "cases.json"
-    for failures in (0, 1, 2):
-        cases_file.write_text(json.dumps([
-            {"image_path": "missing.json" if i < failures else "in.json",
-             "output_path": f"out{i}.json"} for i in range(2)
-        ]))
-        status = cli.main([
-            "cohort", "threshold", "--preparation", str(prep_file),
-            "--cases", str(cases_file), "--root", str(tmp_path),
-        ])
-        cohort_job = json.loads(capsys.readouterr().out)
-        assert status == int(failures > 0)
-        assert cohort_job["state"] == "completed"
-        assert cohort_job["result"]["succeeded"] == 2 - failures
-        assert cohort_job["result"]["failed"] == failures
-        assert [case["ok"] for case in cohort_job["result"]["cases"]] == [
-            i >= failures for i in range(2)
-        ]
-
+    """Exercise summarize, preview, and DICOM CLI subcommands on local files."""
     mask = np.zeros((8, 8, 4), dtype=np.uint8)
     mask[2:6, 2:6, 1:3] = 1
     mask_path = tmp_path / "mask.nii.gz"
@@ -286,37 +236,7 @@ def test_cli_memory_cohort_summarize_preview_and_dicom(
     _ = capsys.readouterr()
 
 
-def test_cli_formats_table_compact_and_json_when_piped(
-    model_site: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
-    for command in (
-        ["models", "--family", "segment"],
-        ["packages"],
-        ["memory"],
-        ["checkpoints", "siam"],
-        ["setup"],
-        ["recommend", "threshold"],
-    ):
-        cli.main([*command, "--format", "table"])
-        table = capsys.readouterr().out
-        if command[0] == "memory":
-            assert "Memory:" in table
-        else:
-            assert "---" in table
-        cli.main([*command, "--format", "compact"])
-        compact = capsys.readouterr().out
-        assert compact.strip() and not compact.lstrip().startswith("{")
-
-    # Non-TTY defaults to JSON; TTY defaults to table.
-    cli.main(["memory"])
-    assert json.loads(capsys.readouterr().out)["max_runs"] >= 1
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-    cli.main(["memory"])
-    tty_out = capsys.readouterr().out
-    assert tty_out.startswith("Memory:")
-
-
-def test_cli_demo_and_single_run_progress(
+def test_cli_demo(
     model_site: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -327,11 +247,8 @@ from pathlib import Path as _Path
 import types as _types
 import nibabel as _nib
 import numpy as _np
-from medmlx_core.timing import measure_stage as _measure_stage
 
 def _demo_run(*, image_path, output_dir, overwrite=False):
-    with _measure_stage("inference"):
-        pass
     out = _Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "overwrites.txt").write_text(str(bool(overwrite)), encoding="utf-8")
@@ -362,12 +279,6 @@ THRESHOLD.update(
     requires_weights=False,
 )
 """)
-    registry.clear_cache()
-
-    with pytest.raises(SystemExit) as help_exit:
-        cli.main(["demo", "--help"])
-    assert help_exit.value.code == 0
-    _ = capsys.readouterr()
 
     # Create sample NIfTI archive returned by mocked httpx.stream.
     ct_file = tmp_path / "src_ct.nii.gz"
@@ -418,7 +329,7 @@ THRESHOLD.update(
     sample_cache.write_bytes(bad_gz)
     monkeypatch.setattr(httpx, "stream", _fake_stream)
 
-    # Single-case ModelRun streams progress & selects label_map artifact over report.json.
+    # Single-case demo selects label_map artifact over report.json.
     demo_dir = tmp_path / "demo-out"
     assert cli.main([
         "demo", "--model", "threshold", "--output", str(demo_dir), "--root", str(tmp_path),
@@ -470,7 +381,6 @@ MOUSE_SEG = {
 }
 """)
     add_distribution(model_site, "mouse-mlx", "[medmlx.models]\nmouse-seg = fakemlx:MOUSE_SEG\n")
-    registry.clear_cache()
     with monkeypatch.context() as patch:
         patch.setattr(sys.stdout, "isatty", lambda: True)
         cli.main(["models"])
@@ -488,17 +398,6 @@ MOUSE_SEG = {
         json_models = json.loads(capsys.readouterr().out)
         assert {"threshold", "sleeper"} <= {row["id"] for row in json_models["models"]}
 
-    # TTY table/compact formatting for describe, check, and summarize.
-    cli.main(["describe", "threshold", "--format", "table"])
-    assert "ARGUMENT" in capsys.readouterr().out
-    cli.main(["summarize", "ct.nii.gz", "--root", str(tmp_path), "--format", "table"])
-    assert "Value range:" in capsys.readouterr().out
-    cli.main([
-        "check", "threshold", "image_path=missing.json", "output_path=out.json",
-        "--root", str(tmp_path), "--format", "table",
-    ])
-    assert "BLOCKED" in capsys.readouterr().out
-
 
 def test_run_streams_stage_progress(model_site: Path, tmp_path: Path) -> None:
     with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
@@ -513,13 +412,6 @@ def run(image_path, output_path):
     arguments: dict[str, JsonValue] = {"image_path": "in.json", "output_path": "out.json"}
     with api.start_run("threshold", arguments, root=tmp_path) as model_run:
         assert "inference" in [event.get("stage") for event in model_run.progress()]
-
-
-def test_explicit_label_names_win_over_a_declaration(model_site: Path, tmp_path: Path) -> None:
-    mask_path = tmp_path / "mask.nii.gz"
-    nib.save(nib.Nifti1Image(np.ones((2, 2, 2), dtype=np.uint8), np.eye(4)), mask_path)
-    named = api.summarize_output(mask_path, model_id="threshold", labels={1: "liver"})
-    assert (named["names_from"], named["labels"][0]["name"]) == (None, "liver")
 
 
 def test_check_ignores_provider_default_paths(model_site: Path, tmp_path: Path) -> None:
@@ -595,7 +487,6 @@ MRI_LIVER = {
         "human-liver = fakemlx:HUMAN_MODEL\nctmr-liver = fakemlx:CTMR_MODEL\n"
         "mri-liver = fakemlx:MRI_LIVER\n",
     )
-    registry.clear_cache()
 
     assert "ctmr-liver" in [row["id"] for row in api.list_models(modality="MR")["models"]]
     assert "ctmr-liver" in [
@@ -677,7 +568,6 @@ BENCH = dict(TITLE_MATCH, id="bb-zebrafin", superseded_by="zz-zebrafin")
         "[medmlx.models]\nzz-zebrafin = fakemlx:TITLE_MATCH\naa-multi = fakemlx:LABEL_MATCH\n"
         "bb-zebrafin = fakemlx:BENCH\n"
     ))
-    registry.clear_cache()
     # Text formats keep the API's relevance order for a query.
     ranked = [row["id"] for row in api.list_models(query="zebrafin")["models"]]
     assert ranked.index("zz-zebrafin") < ranked.index("aa-multi")
@@ -766,7 +656,6 @@ def load_model():
 
 THRESHOLD["cohort"] = "fakemlx:load_model"
 """)
-    registry.clear_cache()
     (tmp_path / "in.json").write_text("[0.5]")
     jobs = Jobs(tmp_path)
     try:

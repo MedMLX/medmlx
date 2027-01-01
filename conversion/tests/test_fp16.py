@@ -7,8 +7,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from hypothesis import given
-from hypothesis import strategies as st
 
 from medmlx_convert import export_and_check
 from medmlx_convert.boundary import as_tensor, as_tensors
@@ -20,14 +18,14 @@ from medmlx_convert.rewrites import TiledGroupNorm, TiledInstanceNorm3d
 from medmlx_convert.runtime_benchmark import Profile, Workload
 
 
-@given(output=st.text(min_size=1, max_size=20), mode=st.sampled_from(list(LabelMode)),
-       minimum=st.floats(0, 1, allow_nan=False, allow_infinity=False))
-def test_label_requirement_roundtrip(output: str, mode: LabelMode, minimum: float) -> None:
-    requirement = LabelRequirement(output, mode, minimum)
-    assert LabelRequirement.parse(json.loads(json.dumps(asdict(requirement)))) == requirement
+def test_label_requirement_roundtrip() -> None:
+    for mode, minimum in zip(LabelMode, (0.999, 0.5), strict=False):
+        requirement = LabelRequirement("logits", mode, minimum)
+        assert LabelRequirement.parse(json.loads(json.dumps(asdict(requirement)))) == requirement
+    sample = asdict(LabelRequirement("logits", LabelMode.MULTICLASS, 0.999))
     invalid_values: tuple[object, ...] = (
-        None, [], {**asdict(requirement), "mode": "unknown"},
-        {**asdict(requirement), "minimum_agreement": float("nan")},
+        None, [], {**sample, "mode": "unknown"},
+        {**sample, "minimum_agreement": float("nan")},
     )
     for invalid in invalid_values:
         with pytest.raises((TypeError, ValueError)):

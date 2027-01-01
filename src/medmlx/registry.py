@@ -351,11 +351,6 @@ _PROBE_TIMEOUT_SECONDS = 60.0
 _MAX_ISOLATION_PROBES = 32
 
 
-def clear_cache() -> None:
-    """Clear the cached ``medmlx.models`` discovery results."""
-    _DISCOVERY_CACHE.clear()
-
-
 def _file_stamp(path: str) -> _FileStamp | None:
     try:
         info = os.stat(path)

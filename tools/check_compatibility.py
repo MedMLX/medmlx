@@ -19,7 +19,7 @@ from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import Version
 
 ROOT = Path(__file__).resolve().parents[1]
-_TEST_PACKAGES = ("pytest", "hypothesis")
+_TEST_PACKAGES = ("pytest",)
 _FULL_WORKFLOW_TESTS = (
     ROOT / "tests/test_compare_scans.py",
     ROOT / "tests/test_measure_seg.py",

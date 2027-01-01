@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
-from medmlx_core.group_norm import native_group_norm
+from medmlx_core import ops, precision
+from medmlx_core.group_norm import native_group_norm, native_group_norm_eligible
 from medmlx_core.typing import ArrayEvaluator, MlxRuntime
 
 _MX = cast(MlxRuntime, mx)
@@ -35,10 +36,19 @@ def _ref_group_norm(
     )
 
 
-@pytest.mark.parametrize("activation", ["none", "silu", "relu", "leaky_relu"])
-@pytest.mark.parametrize("with_residual", [False, True])
-@pytest.mark.parametrize("in_dtype", [mx.float32, mx.float16])
-@pytest.mark.parametrize("out_dtype", [mx.float32, mx.float16])
+@pytest.mark.parametrize(
+    ("activation", "with_residual", "in_dtype", "out_dtype"),
+    [
+        ("none", False, mx.float32, mx.float32),
+        ("none", True, mx.float16, mx.float32),
+        ("silu", False, mx.float32, mx.float16),
+        ("silu", True, mx.float16, mx.float16),
+        ("relu", False, mx.float16, mx.float16),
+        ("relu", True, mx.float32, mx.float32),
+        ("leaky_relu", False, mx.float32, mx.float16),
+        ("leaky_relu", True, mx.float16, mx.float32),
+    ],
+)
 def test_native_group_norm_epilogue_matches_reference(
     activation: Literal["none", "silu", "relu", "leaky_relu"],
     with_residual: bool,
@@ -93,8 +103,10 @@ def test_native_group_norm_epilogue_matches_reference(
     )
 
 
-@pytest.mark.parametrize("shape", [(1, 1, 1, 1, 4), (1, 2, 4, 4, 4)])
-@pytest.mark.parametrize("with_residual", [False, True])
+@pytest.mark.parametrize(
+    ("shape", "with_residual"),
+    [((1, 1, 1, 1, 4), False), ((1, 1, 1, 1, 4), True), ((1, 2, 4, 4, 4), False)],
+)
 @pytest.mark.parametrize("dtype", [mx.float16, mx.float32])
 def test_native_group_norm_small_buffers(
     shape: tuple[int, ...], with_residual: bool, dtype: mx.Dtype
@@ -136,6 +148,19 @@ def test_native_group_norm_validation_errors() -> None:
         native_group_norm(x, w, b, groups=4, eps=1e-5, mx=_MX, output_dtype=mx.int32)
     with pytest.raises(ValueError, match="weight shape"):
         native_group_norm(x, mx.ones((4,), dtype=mx.float32), b, groups=4, eps=1e-5, mx=_MX)
+
+
+@pytest.mark.parametrize("bad_groups", [-1, 0])
+def test_group_norm_and_precision_operators_reject_non_positive_groups(bad_groups: int) -> None:
+    x = mx.zeros((1, 4, 2, 2, 2), dtype=mx.float32)
+    w = mx.ones((4,), dtype=mx.float32)
+    b = mx.zeros((4,), dtype=mx.float32)
+    with pytest.raises(ValueError, match="positive"):
+        ops.group_norm_ncdhw(x, w, b, num_groups=bad_groups, eps=1e-5, mx=_MX)
+    assert not native_group_norm_eligible(x, bad_groups)
+    op = precision.Float32Operators(_MX, groups=bad_groups, eps=1e-5)
+    with pytest.raises(ValueError, match="positive group"):
+        op.norm(x, w, b)
 
 
 def test_group_norm_affine_from_partials_matches_full_affine() -> None:

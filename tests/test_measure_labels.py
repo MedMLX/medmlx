@@ -28,7 +28,6 @@ def declare(model, labels):
     return dict(id=model, label=model, task="segmentation", labels=labels,
                 cohort="decoded:load_model", requires_weights=False)
 
-kits21 = declare("nnunet-kits2021", {1: "kidney", 2: "kidney tumor", 3: "kidney cyst"})
 kits23 = declare("nnunet-kits2023", {1: "kidney", 2: "kidney tumor", 3: "kidney cyst"})
 lld = declare("nnunet-lld-mmri", {1: "liver lesion"})
 
@@ -36,8 +35,7 @@ def run(*, model, image_path, output_dir, legacy=False):
     if model == "nnunet-lld-mmri":
         labels = {1: "lesion" if legacy else "liver lesion"}
     else:
-        raw = "cyst" if model == "nnunet-kits2021" else "masses"
-        labels = {1: "kidney", 2: "kidney tumor", 3: raw if legacy else "kidney cyst"}
+        labels = {1: "kidney", 2: "kidney tumor", 3: "masses" if legacy else "kidney cyst"}
     target = Path(output_dir) / "mask.nii"
     target.parent.mkdir()
     copyfile(image_path, target)
@@ -65,22 +63,19 @@ def decoded(model_site: Path) -> Iterator[None]:
     (model_site / "decoded.py").write_text(_PROVIDER)
     add_distribution(
         model_site, "nnunet-mlx",
-        "[medmlx.models]\nnnunet-kits2021 = decoded:kits21\n"
-        "nnunet-kits2023 = decoded:kits23\nnnunet-lld-mmri = decoded:lld\n",
+        "[medmlx.models]\nnnunet-kits2023 = decoded:kits23\nnnunet-lld-mmri = decoded:lld\n",
     )
     yield
     sys.modules.pop("decoded", None)
 
 
-@pytest.mark.parametrize("model", ["nnunet-kits2021", "nnunet-kits2023", "nnunet-lld-mmri"])
-def test_named_measurement_round_trip(model: str, tmp_path: Path) -> None:
-    kidney = model != "nnunet-lld-mmri"
-    preset = "kidneys" if kidney else "liver"
-    names = {1: "kidney", 3: "kidney cyst"} if kidney else {1: "liver lesion"}
+def test_named_measurement_round_trip(tmp_path: Path) -> None:
+    model = "nnunet-kits2023"
+    preset = "kidneys"
+    names = {1: "kidney", 3: "kidney cyst"}
     data = np.zeros((24, 14, 14), np.uint8)
     data[2:12, 2:12, 2:12] = 1
-    if kidney:
-        data[12:22, 2:12, 2:12] = 3
+    data[12:22, 2:12, 2:12] = 3
     affine = np.eye(4)
     affine[:3, 3] = [-11.5, 42, -4]
     image = nib.Nifti1Image(data, affine)
@@ -112,7 +107,7 @@ def test_named_measurement_round_trip(model: str, tmp_path: Path) -> None:
         artifact = result.artifacts["mask"]
         assert artifact.get("grid_of") == "image_path"
         labels = {row["value"]: row["name"] for row in artifact.get("labels") or []}
-        assert labels == ({**names, 2: "kidney tumor"} if kidney else names)
+        assert labels == {**names, 2: "kidney tumor"}
 
         reloaded = tmp_path / f"{mask.parent.name}-reloaded"
         measure.run(
@@ -132,7 +127,7 @@ def test_named_measurement_round_trip(model: str, tmp_path: Path) -> None:
             assert all(int(row["voxels"]) == 1000 and float(row["volume_ml"]) == 1 for row in rows)
             report = (folder / "report.txt").read_text()
             assert "scan-a" in report and "1.0 mL" in report
-            assert ("laterality unavailable" if kidney else "Liver: n/a") in report
+            assert "laterality unavailable" in report
             summaries.append(doc["summary"])
         assert isinstance(result.details, dict)
         assert result.details["summary"] == summaries[-1]
@@ -143,20 +138,13 @@ def test_named_measurement_round_trip(model: str, tmp_path: Path) -> None:
     with (tmp_path / "cases.csv").open(newline="") as stream:
         row, = csv.DictReader(stream)
     assert row["case_id"] == "scan-a"
-    if kidney:
-        assert summary["total_kidney_volume_ml"] == 2 and summary["total_cyst_volume_ml"] == 1
-        assert summary["right_kidney_ml"] is None and summary["left_kidney_ml"] is None
-        assert float(row["details.summary.total_kidney_volume_ml"]) == 2
-        assert row["details.summary.left_kidney_ml"] == ""
-    else:
-        assert summary["lesion_volume_ml"] == 1
-        assert summary["liver_volume_ml"] is None and summary["tumor_burden_percent"] is None
-        assert float(row["details.summary.lesion_volume_ml"]) == 1
-        assert row["details.summary.tumor_burden_percent"] == ""
+    assert summary["total_kidney_volume_ml"] == 2 and summary["total_cyst_volume_ml"] == 1
+    assert summary["right_kidney_ml"] is None and summary["left_kidney_ml"] is None
+    assert float(row["details.summary.total_kidney_volume_ml"]) == 2
+    assert row["details.summary.left_kidney_ml"] == ""
 
 
 @pytest.mark.parametrize(("model", "raw", "corrected"), [
-    ("nnunet-kits2021", "cyst", "renal cyst"),
     ("nnunet-kits2023", "masses", "renal cyst"),
     ("nnunet-lld-mmri", "lesion", "hepatic lesion"),
 ])
@@ -208,7 +196,7 @@ def test_checkpoint_distinguishes_changed_label_meanings(
     def batch(resume: bool) -> None:
         with medmlx.start_cohort(
             "measure", root=tmp_path, checkpoint_dir="records", resume=resume,
-            preparation={"model_id": "nnunet-kits2021", "preset": "kidneys"},
+            preparation={"model_id": "nnunet-kits2023", "preset": "kidneys"},
             cases=[{"mask_path": str(mask), "output_dir": "out", "preview": False}],
         ) as job:
             assert job.wait().cases[0].ok

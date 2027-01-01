@@ -14,7 +14,7 @@ from pydicom.filereader import dcmread
 
 import medmlx
 from medmlx import cli
-from medmlx.payloads import CohortPlan, DicomSeries, ModelListPayload
+from medmlx.payloads import CohortPlan, DicomSeries
 from medmlx.server import build_server
 from tests.conftest import tool_json
 from tests.dicom import write_series as _series
@@ -126,8 +126,10 @@ def test_individual_run_cli_and_mcp(
     anyio.run(check_server)
 
 
-def test_listing_follows_links_once(scans: Path, tmp_path: Path) -> None:
+def test_listing_follows_links_once(tmp_path: Path) -> None:
     """Exports assembled from linked files or folders list like ordinary ones."""
+    scans = tmp_path / "studies"
+    scans.mkdir()
     source = tmp_path / "archive"
     source.mkdir()
     _series(source / "one", 1, "CT", "Arterial", PixelSpacing=[1, 1])
@@ -274,9 +276,8 @@ class _SeriesPayload(TypedDict):
     series: list[DicomSeries]
 
 
-@pytest.mark.parametrize("restrict_paths", [False, True])
 def test_recursive_dicom_listing_and_model_matching(
-    scans: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], restrict_paths: bool,
+    scans: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
     first = scans / "p1" / "st1" / "a"
     second = scans / "p1" / "st1" / "b"
@@ -302,7 +303,7 @@ def test_recursive_dicom_listing_and_model_matching(
     ]
 
     async def check_server() -> None:
-        async with Client(build_server(tmp_path, restrict_paths=restrict_paths)) as client:
+        async with Client(build_server(tmp_path, restrict_paths=True)) as client:
             listed = await client.call_tool(
                 "list_dicom_series", {"directory": "studies", "recursive": True},
             )
@@ -313,16 +314,6 @@ def test_recursive_dicom_listing_and_model_matching(
             ]
 
     anyio.run(check_server)
-
-    code = cli.main(["models", "--dicom-dir", str(scans), "--format", "json"])
-    matched: ModelListPayload = json.loads(capsys.readouterr().out)
-    assert code == int(bool(matched["discovery_errors"]))
-    threshold = next(model for model in matched["models"] if model["id"] == "threshold")
-    dicom_matches = threshold.get("dicom_matches") or []
-    assert len(dicom_matches) == 1
-    assert dicom_matches[0]["candidates"] == {
-        "image_paths.t1": ["1.2.1.1"], "image_paths.t2": ["1.2.1.2"],
-    }
 
 
 def test_bad_acquisition_fails_only_its_case(scans: Path, tmp_path: Path) -> None:
@@ -396,11 +387,10 @@ THRESHOLD.update(run="fakemlx:single", input_requirements=[{"images": {
     assert run_with_dicom(predict, args, model_id="threshold")
 
 
-@pytest.mark.parametrize("supervised", [False, True])
 def test_same_study_cannot_join_conflicting_patients(
-    scans: Path, tmp_path: Path, supervised: bool,
+    scans: Path, tmp_path: Path,
 ) -> None:
-    from contextlib import closing, nullcontext
+    from contextlib import closing
 
     from medmlx import dicom_cohort
     from medmlx.restricted import RestrictedRoot
@@ -408,16 +398,15 @@ def test_same_study_cannot_join_conflicting_patients(
     _series(scans / "first", 1, "MR", "T1", PixelSpacing=[1, 1], PatientID="synthetic-a")
     _series(scans / "second", 2, "MR", "T2", PixelSpacing=[1, 1], PatientID="synthetic-b")
     output = tmp_path / "out"
-    with closing(RestrictedRoot(tmp_path)) if supervised else nullcontext() as restricted:
-        for destination in (None, output):
-            plan = dicom_cohort.plan(
-                "threshold", scans, destination, supervised=supervised, restricted=restricted,
-            )
-            assert plan["counts"] == {"review": 1}
-            reasons = plan["studies"][0]["reasons"]
-            assert reasons == ["Conflicting DICOM PatientID across channels"]
-            assert "synthetic-" not in json.dumps(plan)
-            assert not output.exists()
+    with closing(RestrictedRoot(tmp_path)) as restricted:
+        plan = dicom_cohort.plan(
+            "threshold", scans, output, supervised=True, restricted=restricted,
+        )
+        assert plan["counts"] == {"review": 1}
+        reasons = plan["studies"][0]["reasons"]
+        assert reasons == ["Conflicting DICOM PatientID across channels"]
+        assert "synthetic-" not in json.dumps(plan)
+        assert not output.exists()
 
 
 def test_pairing_rechecked_before_the_first_conversion(

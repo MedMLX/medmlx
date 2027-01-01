@@ -544,16 +544,12 @@ def split_right_left_ml(
     reference_labels: set[int],
     *,
     reference_name: str,
-    whole_components: bool = False,
 ) -> tuple[float, float, str]:
     """Split ``target_labels`` volume into patient right/left (mL) in RAS world X.
 
-    By default, each voxel is split against the midpoint of the ``reference_labels``
-    X span when that span straddles the image center (reported as ``reference_name``),
-    or the image center otherwise (``image_center``). With ``whole_components=True``,
-    the midline is the center of the X gap between the two largest 26-connected
-    reference components when their X ranges do not overlap (or ``image_center``
-    otherwise), and each 26-connected target component goes to the side of its centroid.
+    Each voxel is split against the midpoint of the ``reference_labels`` X span when
+    that span straddles the image center (reported as ``reference_name``), or the
+    image center otherwise (``image_center``).
     """
     voxel_ml = loaded.voxel_mm3 / 1000.0
     row_x = loaded.affine_mm[0, :3]
@@ -576,26 +572,6 @@ def split_right_left_ml(
                     + offset_x
                 )
 
-    def _component_x(mask_bool: NDArray[np.bool_]) -> NDArray[np.float64]:
-        """Return voxel count and RAS X sum, minimum and maximum per 26-connected component."""
-        box = binary_mask_slices(mask_bool)
-        if box is None or len(box) != 3:
-            return np.empty((4, 0), dtype=np.float64)
-        labeled, count = ndimage_module().label(
-            mask_bool[box], structure=np.ones((3, 3, 3), dtype=np.bool_),
-        )
-        rows = np.zeros((4, count + 1), dtype=np.float64)
-        rows[2], rows[3] = math.inf, -math.inf
-        planes = (labeled[:, :, k] for k in range(labeled.shape[2]))
-        # Both iterate the occupied slices in order and each slice's voxels in C order.
-        occupied = (plane[plane > 0] for plane in planes if plane.any())
-        for xs, ids in zip(_ras_x(mask_bool), occupied, strict=True):
-            rows[0] += np.bincount(ids, minlength=count + 1)
-            rows[1] += np.bincount(ids, weights=xs, minlength=count + 1)
-            np.minimum.at(rows[2], ids, xs)
-            np.maximum.at(rows[3], ids, xs)
-        return rows[:, 1:]
-
     midline_source = "image_center"
     image_center_x = float(
         row_x @ ((np.asarray(loaded.mask_data.shape, dtype=np.float64) - 1.0) / 2.0) + offset_x
@@ -603,32 +579,17 @@ def split_right_left_ml(
     midline_x = image_center_x
     if reference_labels:
         ref_mask = np.isin(loaded.mask_data, list(reference_labels))
-        if whole_components:
-            components = _component_x(ref_mask)
-            largest = np.argsort(-components[0], kind="stable")[:2]
-            if largest.size == 2:
-                _, _, starts, ends = components[:, largest]
-                # Positive only when the two X ranges are disjoint.
-                if starts.max() > ends.min():
-                    midline_x = 0.5 * float(starts.max() + ends.min())
-                    midline_source = reference_name
-        else:
-            low, high = math.inf, -math.inf
-            for xs in _ras_x(ref_mask):
-                low, high = min(low, float(xs.min())), max(high, float(xs.max()))
-            # Require bilateral coverage straddling the scan center so a single lung
-            # (pneumonectomy, collapse) does not place the midline inside that organ.
-            if low < image_center_x < high:
-                midline_x = 0.5 * (low + high)
-                midline_source = reference_name
+        low, high = math.inf, -math.inf
+        for xs in _ras_x(ref_mask):
+            low, high = min(low, float(xs.min())), max(high, float(xs.max()))
+        # Require bilateral coverage straddling the scan center so a single lung
+        # (pneumonectomy, collapse) does not place the midline inside that organ.
+        if low < image_center_x < high:
+            midline_x = 0.5 * (low + high)
+            midline_source = reference_name
 
     right_voxels = total_voxels = 0
-    if target_labels and whole_components:
-        voxels, x_sum, _, _ = _component_x(np.isin(loaded.mask_data, list(target_labels)))
-        total_voxels = int(voxels.sum())
-        # A component is right when its centroid X, sum(x) / n, lies at or past the midline.
-        right_voxels = int(voxels[x_sum >= midline_x * voxels].sum())
-    elif target_labels:
+    if target_labels:
         for xs in _ras_x(np.isin(loaded.mask_data, list(target_labels))):
             total_voxels += int(xs.size)
             right_voxels += int(np.count_nonzero(xs >= midline_x))

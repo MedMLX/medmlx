@@ -291,9 +291,6 @@ class ReasonSession:
         self.closed = True
 
 
-UNRELATED_MODEL_REPORT = "A description unrelated to the requested tool results."
-
-
 def providers(
     monkeypatch: pytest.MonkeyPatch,
     responses: list[str],
@@ -315,9 +312,8 @@ def providers(
         response_choices: object = None,
         **arguments: object,
     ) -> object:
+        assert response_choices, "workflow must not make unconstrained report calls"
         output_dir.mkdir(parents=True)
-        if response_choices is None:
-            return {"details": {"report": UNRELATED_MODEL_REPORT}}
         return {"details": answer(responses.pop(0))}
 
     def detect(
@@ -409,7 +405,6 @@ def test_workflow_rejects_bad_actions_and_persists_grounded_results(
     assert "18 voxels" in report and "432.00 mm³" in report and "9.38 mm" in report
     assert "candidate-002" in report and "not segmented" in report
     assert "human review" in report.casefold()
-    assert UNRELATED_MODEL_REPORT not in report
     assert (tmp_path / "out/candidate-001/mask.nii.gz").is_file()
     assert not (tmp_path / "escape").exists()
     # Every decision shares one session, released at the end.
@@ -424,6 +419,11 @@ def test_workflow_reports_no_candidates_without_ruling_out_disease(
         [tool_choice("detect_nodules"), tool_choice("finish")],
         detector_scores=(0.1,),
     )
+
+    def unexpected(*_args: object, **_kwargs: object) -> Path:
+        pytest.fail("Explicit weight paths must be used as given")
+
+    monkeypatch.setattr(weights, "weights_dir", unexpected)
     result = run_fixture(tmp_path)
     details = cast(dict[str, object], result["details"])
     assert details["status"] == "completed"
@@ -433,7 +433,6 @@ def test_workflow_reports_no_candidates_without_ruling_out_disease(
     assert "score cutoff: 0.25" in report.casefold()
     assert "no candidates were offered" in report.casefold()
     assert "does not rule out disease" in report
-    assert UNRELATED_MODEL_REPORT not in report
 
 
 def test_invalid_workflow_measurement_does_not_publish_completed_report(
@@ -481,23 +480,6 @@ def test_omitted_weights_use_each_models_automatic_download(
     assert saved["weights"] == dict(
         zip(("mlx-reason-ct", "lung-nodule", "medsam2"), paths, strict=True)
     )
-
-
-def test_explicit_weights_never_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    providers(
-        monkeypatch,
-        [
-            tool_choice("detect_nodules"),
-            tool_choice("segment_candidate", "candidate-001"),
-            tool_choice("finish"),
-        ],
-    )
-
-    def unexpected(*_args: object, **_kwargs: object) -> Path:
-        pytest.fail("Explicit weight paths must be used as given")
-
-    monkeypatch.setattr(weights, "weights_dir", unexpected)
-    run_fixture(tmp_path)
 
 
 def test_exhausted_decisions_leave_an_incomplete_trace(

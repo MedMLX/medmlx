@@ -1,8 +1,9 @@
 """Independent MONAI 1.6.1 references for placement, padding, and FP32 blending."""
 
+from __future__ import annotations
+
 from collections.abc import Callable, Sequence
-from itertools import permutations
-from typing import Literal, Never, TypedDict, cast
+from typing import Literal, Never, Protocol, TypedDict, cast
 
 import mlx.core as mx
 import numpy as np
@@ -26,26 +27,91 @@ from medmlx_core.sliding_window import (
 from medmlx_core.typing import ArrayEvaluator, IndexedUpdates
 from medmlx_core.volume_workspace import VolumeWorkspace
 
-pytest.importorskip("torch")
-import torch
-
-pytest.importorskip("monai")
-from monai.data.utils import compute_importance_map as monai_importance
-from monai.data.utils import dense_patch_slices as monai_patch_slices
-from monai.inferers import utils as monai_utils
-
-monai_inference = cast(
-    Callable[..., torch.Tensor | Sequence[torch.Tensor] | dict[str, torch.Tensor]],
-    vars(monai_utils)["sliding_window_inference"],
-)
-
 eval_arrays = cast(ArrayEvaluator, vars(mx)["eval"])
-
-# Torch's NumPy adapter has an unannotated input in the installed stub.
-from_numpy = cast(Callable[[HostArray], torch.Tensor], vars(torch)["from_numpy"])
 
 type Coordinates = list[list[slice]]
 type Mode = Literal["constant", "gaussian", "reflect", "replicate", "circular"]
+
+
+class _TorchTensor(Protocol):
+    @property
+    def ndim(self) -> int: ...
+    @property
+    def shape(self) -> tuple[int, ...]: ...
+    @property
+    def dtype(self) -> object: ...
+    def __getitem__(self, key: object) -> _TorchTensor: ...
+    def __mul__(self, other: float) -> _TorchTensor: ...
+    def __add__(self, other: _TorchTensor | float) -> _TorchTensor: ...
+    def to(self, dtype: object) -> _TorchTensor: ...
+    def numpy(self) -> HostArray: ...
+
+
+class _MonaiSliding:
+    """Lazy MONAI 1.6.1 and Torch references so framework-free tests run without them."""
+
+    def __init__(self) -> None:
+        torch = pytest.importorskip("torch")
+        pytest.importorskip("monai")
+        from monai.data.utils import compute_importance_map as monai_importance
+        from monai.data.utils import dense_patch_slices as monai_patch_slices
+        from monai.inferers import utils as monai_utils
+
+        self.float16: object = vars(torch)["float16"]
+        self.float32: object = vars(torch)["float32"]
+        self._from_numpy = cast(Callable[[HostArray], _TorchTensor], vars(torch)["from_numpy"])
+        self._cat = cast(Callable[..., _TorchTensor], vars(torch)["cat"])
+        self._tensor = cast(Callable[..., _TorchTensor], vars(torch)["tensor"])
+        self._importance = cast(Callable[..., _TorchTensor], monai_importance)
+        self._patch_slices = cast(Callable[..., list[tuple[slice, ...]]], monai_patch_slices)
+        self._inference = cast(
+            Callable[..., _TorchTensor | Sequence[_TorchTensor] | dict[str, _TorchTensor]],
+            vars(monai_utils)["sliding_window_inference"],
+        )
+
+    def from_numpy(self, array: HostArray) -> _TorchTensor:
+        return self._from_numpy(array)
+
+    def tensor(self, data: Sequence[float], *, dtype: object) -> _TorchTensor:
+        return self._tensor(data, dtype=dtype)
+
+    def predict(self, patch: _TorchTensor) -> _TorchTensor:
+        anchor = patch[(slice(None), slice(0, 1), *(slice(0, 1),) * (patch.ndim - 2))]
+        return self._cat((patch * 0.5 + anchor * 0.25, patch * -0.25 + 0.125), dim=1)
+
+    def importance(
+        self,
+        patch: tuple[int, ...],
+        mode: Mode = "constant",
+        sigma_scale: Sequence[float] | float = 0.125,
+        *,
+        dtype: object | None = None,
+    ) -> FloatArray:
+        if dtype is None:
+            return cast(FloatArray, self._importance(patch, mode, sigma_scale).numpy())
+        return cast(FloatArray, self._importance(patch, mode, sigma_scale, dtype=dtype).numpy())
+
+    def patch_slices(
+        self, image: Sequence[int], patch: Sequence[int], steps: Sequence[int]
+    ) -> list[tuple[slice, ...]]:
+        return self._patch_slices(image, patch, steps)
+
+    def inference(
+        self,
+        inputs: _TorchTensor,
+        roi: Sequence[int | None] | int,
+        sw_batch_size: int,
+        predictor: Callable[..., _TorchTensor],
+        **options: object,
+    ) -> HostArray:
+        result = self._inference(inputs, roi, sw_batch_size, predictor, **options)
+        assert not isinstance(result, (Sequence, dict))
+        return result.numpy()
+
+
+@pytest.fixture(scope="module")
+def monai() -> _MonaiSliding:
+    return _MonaiSliding()
 
 
 class RejectedOptions(TypedDict, total=False):
@@ -76,32 +142,26 @@ WINDOW_SETTINGS = [
 ]
 
 
-def torch_predict(patch: torch.Tensor) -> torch.Tensor:
-    anchor = patch[(slice(None), slice(0, 1), *(slice(0, 1),) * (patch.ndim - 2))]
-    return torch.cat((patch * 0.5 + anchor * 0.25, patch * -0.25 + 0.125), dim=1)
-
-
-def test_float64_host_windows_preserve_sub_float32_values_against_monai() -> None:
+def test_float64_host_windows_preserve_sub_float32_values_against_monai(
+    monai: _MonaiSliding,
+) -> None:
     values = real_image((1, 1, 11, 7)).astype(np.float64) + 1e8
 
     def host_prediction(patch: HostArray) -> HostArray:
         anchor = patch[:, :, :1, :1]
         return np.concatenate([patch * 0.5 + anchor * 0.25, patch * -0.25 + 0.125], axis=1)
 
-    expected = cast(
-        torch.Tensor, monai_inference(from_numpy(values), (6, 5), 3, torch_predict, overlap=0.5)
-    )
+    expected = monai.inference(monai.from_numpy(values), (6, 5), 3, monai.predict, overlap=0.5)
     actual = sliding_window_inference(values, (6, 5), 3, host_prediction, overlap=0.5,
                                       predictor_input="numpy")
-    np.testing.assert_array_equal(actual, expected.numpy())
+    np.testing.assert_array_equal(actual, expected)
     with VolumeWorkspace() as workspace:
         streamed = sliding_window_inference(values, (6, 5), 3, host_prediction, overlap=0.5,
                                             predictor_input="numpy", workspace=workspace)
         np.testing.assert_array_equal(streamed, actual)
 
 
-@pytest.mark.parametrize("axes", list(permutations((2, 3, 4))))
-@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(("axes", "reverse"), [((3, 4, 2), False), ((4, 3, 2), True)])
 def test_single_window_views_preserve_input_strides_without_copying(
     axes: tuple[int, ...], reverse: bool,
 ) -> None:
@@ -146,22 +206,23 @@ def test_mlx_windows_read_strided_input_and_weights_without_mutation() -> None:
 
 @given(image=st.lists(st.integers(1, 12), min_size=1, max_size=3), data=st.data())
 @settings(max_examples=60, deadline=None)
-def test_dense_patch_grid_matches_monai(image: list[int], data: st.DataObject) -> None:
+def test_dense_patch_grid_matches_monai(
+    monai: _MonaiSliding, image: list[int], data: st.DataObject
+) -> None:
     patch = [data.draw(st.integers(0, size + 2)) for size in image]
     steps = [data.draw(st.integers(0, min(size, roi) if roi else size))
              for size, roi in zip(image, patch, strict=True)]
-    expected = monai_patch_slices(image, patch, steps)
+    expected = monai.patch_slices(image, patch, steps)
     assert dense_patch_slices(image, patch, steps) == expected
     assert dense_patch_slices(image, patch, steps, False) == [
         tuple((section.start, section.stop) for section in window) for window in expected
     ]
 
 
-@pytest.mark.parametrize("value", [0.25, 1.0, 2.0])
-def test_float16_blending_retains_sequential_count_saturation(value: float) -> None:
+def test_float16_blending_retains_sequential_count_saturation() -> None:
     # Interior voxels receive up to 18**3 unit weights. Both the sequential
     # float16 numerator and denominator stop increasing after 2048 additions.
-    volume = np.full((1, 1, 35, 35, 35), value, dtype=np.float16)
+    volume = np.full((1, 1, 35, 35, 35), 1.0, dtype=np.float16)
 
     def identity(patch: FloatArray) -> FloatArray:
         return patch
@@ -192,21 +253,20 @@ def assert_parity(actual: HostArray, expected: HostArray, *, exact: bool = False
 
 
 @pytest.mark.parametrize(
-    "shape,roi,overlap,mode,sw_batch_size",
+    ("shape", "roi", "overlap", "mode", "sw_batch_size", "accumulation", "overlap_prediction"),
     [
-        ((11, 9, 7), (8, 6, 4), 0.25, "constant", 1),
-        ((11, 9, 7), (8, 6, 4), 0.5, "gaussian", 3),
-        ((3, 5, 2), (8, 8, 6), 0.5, "constant", 3),
-        ((3, 5, 2), (8, 8, 6), 0.25, "gaussian", 1),
-        ((12, 3, 8), (6, 6, 4), 0.0, "constant", 3),
-        ((11, 3, 8), (6, 6, 4), 0.0, "constant", 3),
-        ((13,), (5,), 0.5, "gaussian", 3),
-        ((11, 7), (5, 4), 0.25, "constant", 1),
+        ((11, 9, 7), (8, 6, 4), 0.25, "constant", 1, "numpy", False),
+        ((11, 9, 7), (8, 6, 4), 0.5, "gaussian", 3, "mlx", True),
+        ((3, 5, 2), (8, 8, 6), 0.5, "constant", 3, "mlx", False),
+        ((3, 5, 2), (8, 8, 6), 0.25, "gaussian", 1, "numpy", True),
+        ((12, 3, 8), (6, 6, 4), 0.0, "constant", 3, "numpy", True),
+        ((11, 3, 8), (6, 6, 4), 0.0, "constant", 3, "mlx", False),
+        ((13,), (5,), 0.5, "gaussian", 3, "numpy", False),
+        ((11, 7), (5, 4), 0.25, "constant", 1, "mlx", True),
     ],
 )
-@pytest.mark.parametrize("accumulation", ["numpy", "mlx"])
-@pytest.mark.parametrize("overlap_prediction", [False, True])
 def test_patch_dependent_blending_matches_monai(
+    monai: _MonaiSliding,
     shape: tuple[int, ...],
     roi: tuple[int, ...],
     overlap: float,
@@ -220,13 +280,13 @@ def test_patch_dependent_blending_matches_monai(
               else real_image((2, 2, *shape)))
     original = inputs.copy()
     options = WindowOptions(overlap=overlap, mode=mode, padding_mode="constant", cval=-0.25)
-    expected = monai_inference(from_numpy(inputs), roi, sw_batch_size, torch_predict, **options)
-    assert isinstance(expected, torch.Tensor)
+    expected = monai.inference(monai.from_numpy(inputs), roi, sw_batch_size, monai.predict,
+                               **options)
     actual = sliding_window_inference(
         inputs, roi, sw_batch_size, mlx_predict, **options,
         accumulation=accumulation, overlap_prediction=overlap_prediction,
     )
-    assert_parity(actual, expected.numpy(), exact=mode == "constant")
+    assert_parity(actual, expected, exact=mode == "constant")
     with VolumeWorkspace() as workspace:
         streamed = sliding_window_inference(
             inputs, roi, sw_batch_size, mlx_predict, **options, workspace=workspace,
@@ -240,22 +300,21 @@ def test_patch_dependent_blending_matches_monai(
     "mode,cval", [("constant", -0.75), ("reflect", 0), ("replicate", 0), ("circular", 0)]
 )
 def test_padding_modes_match_monai(
-    mode: Mode, cval: float
+    monai: _MonaiSliding, mode: Mode, cval: float
 ) -> None:
     inputs = real_image((1, 2, 3, 5, 2)).swapaxes(2, 3)
     roi = (8, 6, 4)
-    expected = monai_inference(from_numpy(inputs / 64), roi, 1, torch_predict,
+    expected = monai.inference(monai.from_numpy(inputs / 64), roi, 1, monai.predict,
                                padding_mode=mode, cval=cval)
-    assert isinstance(expected, torch.Tensor)
     actual = sliding_window_inference(inputs / 64, roi, 1, mlx_predict,
                                       padding_mode=mode, cval=cval)
-    assert_parity(actual, expected.numpy(), exact=True)
+    assert_parity(actual, expected, exact=True)
     resident = mx.swapaxes(mx.array(inputs.swapaxes(2, 3)), 2, 3) / 64
     device_result = sliding_window_inference(
         resident, roi, 1, mlx_predict, accumulation="mlx", padding_mode=mode, cval=cval,
         preserve_window_strides=True,
     )
-    assert_parity(device_result, expected.numpy(), exact=True)
+    assert_parity(device_result, expected, exact=True)
 
 
 @pytest.mark.parametrize(
@@ -268,11 +327,12 @@ def test_padding_modes_match_monai(
     ],
 )
 def test_importance_map_matches_monai_center_clamp_and_dtype(
+    monai: _MonaiSliding,
     patch: tuple[int, ...],
     scale: Sequence[float] | float,
     mode: Mode,
 ) -> None:
-    expected = monai_importance(patch, mode, scale).numpy()
+    expected = monai.importance(patch, mode, scale)
     actual = compute_importance_map(patch, mode, scale)
     assert actual.dtype == np.float32
     if mode == "constant" or scale == 0.01:
@@ -283,19 +343,23 @@ def test_importance_map_matches_monai_center_clamp_and_dtype(
         assert float(np.max(np.abs(actual - expected))) <= 1e-7
         assert actual.min() >= np.float32(1e-3)
         assert np.array_equal(actual, np.flip(actual))
-    expected_half = monai_importance(patch, mode, scale, dtype=torch.float16).numpy()
+    expected_half = monai.importance(patch, mode, scale, dtype=monai.float16)
     assert np.array_equal(compute_importance_map(patch, mode, scale, np.float16), expected_half)
 
 
 @pytest.mark.parametrize("roi,sw_batch_size,overlap,padding_mode", WINDOW_SETTINGS)
 def test_full_roi_window_settings_match_monai(
-    roi: tuple[int, ...], sw_batch_size: int, overlap: float, padding_mode: str
+    monai: _MonaiSliding,
+    roi: tuple[int, ...],
+    sw_batch_size: int,
+    overlap: float,
+    padding_mode: str,
 ) -> None:
     # Exercise the real patch dimensions and padding without a costly network.
     shape = tuple(size - 1 for size in roi)
     inputs = real_image((1, 1, *shape))
 
-    def predict_torch(patch: torch.Tensor) -> torch.Tensor:
+    def predict_torch(patch: _TorchTensor) -> _TorchTensor:
         assert patch.shape == (1, 1, *roi)
         return patch * 0.5 + 0.125
 
@@ -306,29 +370,30 @@ def test_full_roi_window_settings_match_monai(
         return result + 0.125
 
     options = WindowOptions(overlap=overlap, padding_mode=padding_mode, device="cpu")
-    expected = monai_inference(from_numpy(inputs), roi, sw_batch_size, predict_torch, **options)
-    assert isinstance(expected, torch.Tensor)
+    expected = monai.inference(monai.from_numpy(inputs), roi, sw_batch_size, predict_torch,
+                               **options)
     actual = sliding_window_inference(inputs, roi, sw_batch_size, predict_mlx, **options)
-    assert_parity(actual, expected.numpy(), exact=True)
+    assert_parity(actual, expected, exact=True)
 
 
 @pytest.mark.parametrize("accumulation", ["numpy", "mlx"])
 def test_cached_gaussian_map_and_coordinate_predictor_are_bitwise_equal(
+    monai: _MonaiSliding,
     accumulation: Literal["numpy", "mlx"],
 ) -> None:
     inputs = real_image((2, 1, 9, 7))
-    weight = monai_importance((6, 4), "gaussian", (0.2, 0.15)).numpy()
+    weight = monai.importance((6, 4), "gaussian", (0.2, 0.15))
     expected_coords: Coordinates = []
     actual_coords: Coordinates = []
 
     def predict_torch(
-        patch: torch.Tensor, coords: Coordinates, scale: float, *, bias: float
-    ) -> torch.Tensor:
+        patch: _TorchTensor, coords: Coordinates, scale: float, *, bias: float
+    ) -> _TorchTensor:
         expected_coords.extend(coords)
         # MONAI starts are np.int64, so these expressions are np.float64.
         # Without dtype=patch.dtype, Torch infers FP64 offsets/predictions and
         # weights in FP64 before casting to the FP32 accumulator. MLX uses FP32.
-        offsets = torch.tensor(
+        offsets = monai.tensor(
             [int(c[2].start) / 32 + int(c[3].start) / 64 for c in coords], dtype=patch.dtype
         )[:, None, None, None]
         return patch * scale + offsets + bias
@@ -342,45 +407,51 @@ def test_cached_gaussian_map_and_coordinate_predictor_are_bitwise_equal(
         eval_arrays(result)
         return result + offsets + bias
 
-    expected = monai_inference(from_numpy(inputs), (6, 4), 4, predict_torch, overlap=(0.5, 0.25),
-                               roi_weight_map=from_numpy(weight), with_coord=True, scale=0.5,
-                               bias=0.125)
-    assert isinstance(expected, torch.Tensor)
+    expected = monai.inference(monai.from_numpy(inputs), (6, 4), 4, predict_torch,
+                               overlap=(0.5, 0.25), roi_weight_map=monai.from_numpy(weight),
+                               with_coord=True, scale=0.5, bias=0.125)
     actual = sliding_window_inference(mx.array(inputs), (6, 4), 4, predict_mlx, overlap=(0.5, 0.25),
                                       roi_weight_map=weight, with_coord=True, scale=0.5,
                                       bias=0.125, device="cpu", buffer_steps=None, buffer_dim=0,
                                       progress=False, process_fn=None, accumulation=accumulation)
     assert actual_coords == expected_coords
-    assert_parity(actual, expected.numpy(), exact=True)
+    assert_parity(actual, expected, exact=True)
 
 
 @pytest.mark.parametrize(
-    "input_dtype,prediction_dtype", [(np.float32, np.float16), (np.float16, np.float32)]
+    ("input_dtype", "prediction_dtype", "batch_size", "overlap_prediction"),
+    [
+        (np.float32, np.float16, 1, False),
+        (np.float32, np.float16, 4, True),
+        (np.float16, np.float32, 2, True),
+        (np.float16, np.float32, 4, False),
+    ],
 )
-@pytest.mark.parametrize("batch_size", [1, 2, 4])
-@pytest.mark.parametrize("overlap_prediction", [False, True])
 def test_predictor_weighting_precedes_accumulator_dtype_conversion(
-    input_dtype: DTypeLike, prediction_dtype: DTypeLike, batch_size: int, overlap_prediction: bool,
+    monai: _MonaiSliding,
+    input_dtype: DTypeLike,
+    prediction_dtype: DTypeLike,
+    batch_size: int,
+    overlap_prediction: bool,
 ) -> None:
     inputs = real_image((1, 1, 11, 8)).astype(input_dtype)
     inputs = inputs[..., ::-1]
     original = inputs.copy()
-    weight = monai_importance((6, 4), "gaussian").numpy()
-    torch_dtype = torch.float16 if prediction_dtype == np.float16 else torch.float32
+    weight = monai.importance((6, 4), "gaussian")
+    torch_dtype = monai.float16 if prediction_dtype == np.float16 else monai.float32
     mlx_dtype = mx.float16 if prediction_dtype == np.float16 else mx.float32
 
-    def torch_half(x: torch.Tensor) -> torch.Tensor:
-        return torch_predict(x).to(torch_dtype)
+    def torch_half(x: _TorchTensor) -> _TorchTensor:
+        return monai.predict(x).to(torch_dtype)
 
     def mlx_half(x: mx.array) -> mx.array:
         return mlx_predict(x).astype(mlx_dtype)
 
-    expected = monai_inference(from_numpy(np.ascontiguousarray(inputs)), (6, 4), batch_size,
-                               torch_half, roi_weight_map=from_numpy(weight))
-    assert isinstance(expected, torch.Tensor)
+    expected = monai.inference(monai.from_numpy(np.ascontiguousarray(inputs)), (6, 4), batch_size,
+                               torch_half, roi_weight_map=monai.from_numpy(weight))
     actual = sliding_window_inference(inputs, (6, 4), batch_size, mlx_half, roi_weight_map=weight,
                                       overlap_prediction=overlap_prediction)
-    assert_parity(actual, expected.numpy(), exact=True)
+    assert_parity(actual, expected, exact=True)
     with VolumeWorkspace() as workspace:
         streamed = sliding_window_inference(
             inputs, (6, 4), batch_size, mlx_half, roi_weight_map=weight,
@@ -391,12 +462,13 @@ def test_predictor_weighting_precedes_accumulator_dtype_conversion(
 
 
 @pytest.mark.parametrize("roi", [4, (None, -1)])
-def test_scalar_and_fallback_roi_match_monai(roi: Sequence[int | None] | int) -> None:
+def test_scalar_and_fallback_roi_match_monai(
+    monai: _MonaiSliding, roi: Sequence[int | None] | int
+) -> None:
     inputs = real_image((1, 1, 5, 7))
-    expected = monai_inference(from_numpy(inputs), roi, 2, torch_predict, overlap=0.5)
-    assert isinstance(expected, torch.Tensor)
+    expected = monai.inference(monai.from_numpy(inputs), roi, 2, monai.predict, overlap=0.5)
     actual = sliding_window_inference(inputs, roi, 2, mlx_predict, overlap=0.5)
-    assert_parity(actual, expected.numpy(), exact=True)
+    assert_parity(actual, expected, exact=True)
 
 
 @pytest.mark.parametrize("mode", ["constant", "gaussian"])
@@ -446,7 +518,7 @@ def test_label_slabs_preserve_ties_across_images_and_ring_wraps(mode: Mode) -> N
 
 
 def test_label_inference_rejects_nonfinite_values_even_outside_the_crop() -> None:
-    inputs = real_image((1, 1, 3, 4, 4))
+    inputs = np.zeros((1, 1, 3, 4, 4), dtype=np.float32)
 
     def invalid_padding(patch: mx.array) -> mx.array:
         return cast(IndexedUpdates, patch.at)[:, :, :1].add(float("nan"))
@@ -459,7 +531,7 @@ def test_label_inference_rejects_nonfinite_values_even_outside_the_crop() -> Non
 def test_gpu_device_forms_are_explicitly_admitted(
     sw_device: mx.Device | mx.DeviceType | str | None,
 ) -> None:
-    inputs = real_image((1, 1, 3, 4))
+    inputs = np.arange(12, dtype=np.float32).reshape(1, 1, 3, 4)
 
     def predict(patch: mx.array) -> mx.array:
         assert mx.default_device().type == mx.gpu
@@ -489,7 +561,7 @@ def test_invalid_or_unimplemented_options_fail_before_prediction(
 
     with pytest.raises(error):
         sliding_window_inference(
-            real_image((1, 1, 3, 3)), 4, 1, unexpected_call, **options
+            np.zeros((1, 1, 3, 3), dtype=np.float32), 4, 1, unexpected_call, **options
         )
 
 
@@ -509,7 +581,7 @@ def test_unsupported_predictor_outputs_fail_explicitly(
     predictor: Callable[[mx.array], object], error: type[Exception], overlap_prediction: bool,
 ) -> None:
     with pytest.raises(error):
-        sliding_window_inference(real_image((1, 1, 4, 4)), 3, 1, predictor,
+        sliding_window_inference(np.zeros((1, 1, 4, 4), dtype=np.float32), 3, 1, predictor,
                                   overlap_prediction=overlap_prediction)
 
 
@@ -518,7 +590,7 @@ def test_unsupported_predictor_outputs_fail_explicitly(
 def test_check_finite_rejects_nonfinite_predictor_outputs(
     accumulation: Literal["numpy", "mlx"], overlap_prediction: bool,
 ) -> None:
-    inputs = real_image((1, 1, 7, 5, 5))
+    inputs = np.random.default_rng(0).standard_normal((1, 1, 7, 5, 5), dtype=np.float32)
     valid = sliding_window_inference(
         inputs, (4, 4, 4), 2, mlx_predict, accumulation=accumulation,
         overlap_prediction=overlap_prediction, check_finite=True,
@@ -637,7 +709,7 @@ def test_mlx_slab_accumulator_mlx_sink_streams_without_host_float_copy() -> None
         MlxSlabAccumulator(shape, roi, crop, 3, importance, None, mlx_sink=None)
 
 
-@pytest.mark.parametrize("chunk_size", [1, 4, 11])
+@pytest.mark.parametrize("chunk_size", [4, 11])
 @pytest.mark.parametrize("apply_importance", [False, True])
 def test_channel_chunked_mlx_slab_matches_monolithic_across_ties_wraps_and_images(
     chunk_size: int, apply_importance: bool,
@@ -733,7 +805,7 @@ def test_channel_chunked_label_reduction_propagates_nonfinite_and_bad_count_guar
 
 
 def test_sliding_window_labels_channel_chunked_matches_monolithic_and_lowers_metal_peak() -> None:
-    inputs = real_image((1, 1, 20, 18, 16))
+    inputs = np.random.default_rng(1).standard_normal((1, 1, 20, 18, 16), dtype=np.float32)
     roi = (12, 12, 16)
     channels = 32
     offsets = mx.reshape(

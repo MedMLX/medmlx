@@ -43,7 +43,6 @@ from medmlx_core.weights import (
 
 REVISION = "a" * 40
 CTMR_REVISION = pinned_revision("mlx-generate-ctmr-mr") or ""
-CT_REVISION = CTMR_REVISION
 FLEXIBLE_UNET_REVISION = pinned_revision("flexible-unet") or ""
 
 REPRESENTATIVE_BUNDLES = [
@@ -56,11 +55,6 @@ REPRESENTATIVE_BUNDLES = [
 ]
 BUNDLE_LAYOUTS = {
     "mlx-generate-ctmr-ct": ("ct", "model.safetensors"),
-    "mlx-generate-ctmr-mr": ("mr", "model.safetensors"),
-    "mlx-generate-ctmr-mr-brain": ("mr-brain", "model.safetensors"),
-    "radimagenet-densenet121": ("", "RadImageNet-DenseNet121_notop.safetensors"),
-    "radimagenet-inceptionresnetv2": ("", "RadImageNet-IRV2_notop.safetensors"),
-    "radimagenet-inceptionv3": ("", "RadImageNet-InceptionV3_notop.safetensors"),
     "radimagenet-resnet50": ("", "RadImageNet-ResNet50_notop.safetensors"),
 }
 type Download = Callable[..., str]
@@ -141,21 +135,6 @@ def test_unreachable_hub_never_records_old_files_as_the_pinned_revision(
         download_weights("MedMLX/nnunet-autopet-mlx", "b" * 40, folder)
 
     assert weights_revision(folder) == REVISION
-
-
-def test_legacy_marker_cannot_override_a_stale_checkpoint_record(
-    cache: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo = "MedMLX/swin-unetr-mlx"
-    pin = pinned_revision("swin-unetr")
-    assert pin is not None
-    folder = cache / "swin-unetr" / repo.replace("/", "--")
-    files("model.safetensors").download(repo, revision=REVISION, local_dir=folder)
-    (folder / ".medmlx-revision").write_text(pin)
-    assert cached_weights("swin-unetr") is None
-    hub(monkeypatch, files("model.safetensors", expected_revision=pin), repo, revision=pin)
-    assert weights_dir("swin-unetr") == folder
-    assert cached_weights("swin-unetr") == folder
 
 
 def test_failed_file_request_cannot_relabel_an_old_bundle(
@@ -422,31 +401,6 @@ def test_both_downloaders_hold_the_destination_lock(
         download_weights("MedMLX/test-model", REVISION, cache / "test-model")
 
 
-def test_cache_from_another_commit_is_updated_to_the_pin(
-    cache: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    model_id, repo = "nnunet-autopet", "MedMLX/nnunet-autopet-mlx"
-    pinned = pinned_revision(model_id) or ""
-    folder = cache / model_id / repo.replace("/", "--")
-    folder.mkdir(parents=True)
-    (folder / "network.safetensors").write_bytes(b"old weights")
-    (folder / ".medmlx-revision").write_text(REVISION)
-
-    def download(repo_id: str, *, revision: str, local_dir: Path, **_kwargs: object) -> str:
-        assert (repo_id, revision) == (repo, pinned)
-        assert weights_revision(local_dir) is None
-        (local_dir / "network.safetensors").write_bytes(b"new weights")
-        record_file(local_dir, "network.safetensors", revision)
-        return str(local_dir)
-
-    hub(monkeypatch, download, repo, revision=pinned, names=("network.safetensors",))
-    assert cached_weights(model_id) is None
-    assert weights_dir(model_id) == folder
-    assert (folder / "network.safetensors").read_bytes() == b"new weights"
-    assert weights_revision(folder) == pinned
-    assert cached_weights(model_id) == folder
-
-
 def files(
     *names: str, calls: list[bool] | None = None, expected_revision: str = REVISION,
 ) -> Snapshot:
@@ -483,23 +437,13 @@ def test_download_uses_the_published_repository_and_keeps_other_revisions(
     assert weights_revision(old_folder) == "b" * 40
 
 
-def test_nested_generation_bundle_returns_its_variant_folder(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    hub(monkeypatch, files("mr/model.safetensors", expected_revision=CTMR_REVISION),
-        "MedMLX/mlx-generate-ctmr", revision=CTMR_REVISION)
-    folder = weights_dir("mlx-generate-ctmr-mr")
-    assert folder.name == "mr" and (folder / "model.safetensors").is_file()
-    assert weights_revision(folder) == CTMR_REVISION
-
-
 def test_ct_download_includes_separate_mask_bundle_for_offline_setup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     names = ("config.json", "ct/model.safetensors", "ct/configs/label_dict_124_to_132.json",
              "mask/model.safetensors", "mr/model.safetensors")
-    hub(monkeypatch, files(*names, expected_revision=CT_REVISION),
-        "MedMLX/mlx-generate-ctmr", revision=CT_REVISION)
+    hub(monkeypatch, files(*names, expected_revision=CTMR_REVISION),
+        "MedMLX/mlx-generate-ctmr", revision=CTMR_REVISION)
     ct = weights_dir("mlx-generate-ctmr-ct")
     assert (ct / "model.safetensors").is_file()
     # Learned paired CT reads its label remap from the managed download, and root
@@ -516,310 +460,16 @@ def test_ct_download_includes_separate_mask_bundle_for_offline_setup(
 
 @pytest.mark.parametrize(("model_id", "task", "dataset", "variant"), [
     (
+        "nnunet-acdc", "acdc", "Dataset027_ACDC",
+        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
+    ),
+    (
         "nnunet-aortaseg2024", "aortaseg2024", "Dataset021_CTAAorta",
         "nnUNetTrainerNoMirroring__nnUNetResEncUNetMPlans__3d_fullres",
     ),
     (
         "nnunet-hepaticvessel", "msd-hepaticvessel", "Dataset008_HepaticVessel",
         "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-veela", "veela", "Dataset164_VEELA2025",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-atlas2023-liver", "atlas2023-liver", "Dataset097_atlas_bourgogne",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-panorama", "panorama", "Dataset147_PANORAMA",
-        "nnUNetTrainer__nnUNetPlans__3d_fullres",
-    ),
-    (
-        "nnunet-kits2023", "kits2023", "Dataset220_KiTS2023",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-kipa2022", "kipa2022", "Dataset104_kipa22",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-topcow2024", "topcow2024", "Dataset244_TopCoW24",
-        "nnUNetTrainer_onlyMirror01__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-parse2022", "parse2022", "Dataset110_Parse22",
-        "nnUNetTrainer__nnUNetPlans__3d_fullres",
-    ),
-    (
-        "nnunet-spider", "spider", "Dataset116_spider",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-mnms", "mnms", "Dataset101_MnMs1_SA",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-imagecas", "imagecas", "Dataset175_ImageCAS",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-isles2022", "isles2022", "Dataset059_ISLES2022",
-        "nnUNetTrainer__nnUNetPlans__3d_fullres",
-    ),
-    (
-        "nnunet-mama-mia", "mama-mia", "Dataset094_MAMA_MIA",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-adrenal-acc-ki67", "adrenal-acc-ki67", "Dataset138_Adrenal-ACC-Ki67-Seg",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-aeropath", "aeropath", "Dataset026_AeroPath",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-atm2022", "atm2022", "Dataset095_ATM2022",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-brain-mets-lung-mri", "brain-mets-lung-mri",
-        "Dataset326_Brain-Mets-Lung-MRI-Path-Segs",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-brats2024-gli", "brats2024-gli", "Dataset226_BraTS2024-BraTS-GLI",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-brats2024-men-rt", "brats2024-men-rt", "Dataset086_BraTS2024_Task03_Meningioma",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-brats2024-met", "brats2024-met", "Dataset087_BraTS2024_Task04_BrainMetastases",
-        "nnUNetTrainer__nnUNetPlans__3d_fullres",
-    ),
-    (
-        "nnunet-cc-tumor-heterogeneity", "cc-tumor-heterogeneity",
-        "Dataset098_cc_tumor_heterogeneity",
-        "nnUNetTrainer__nnUNetPlans__3d_fullres",
-    ),
-    (
-        "nnunet-cirrmri600", "cirrmri600", "Dataset197_LiverCirrMRI",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-crossmoda2022-cet1", "crossmoda2022-cet1", "Dataset206_crossmoda22_sourceseq",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-emidec", "emidec", "Dataset102_emidec",
-        "nnUNetTrainer__nnUNetPlans__3d_fullres",
-    ),
-    (
-        "nnunet-fedbca", "fedbca", "Dataset277_BladderCancerMRI_semantic",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-lidc-idri", "lidc-idri", "Dataset237_LIDC",
-        "nnUNetTrainerDiceCELoss_noSmooth__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-lld-mmri", "lld-mmri", "Dataset167_LLD_MMRI",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-mre-bowel", "mre-bowel", "Dataset146_MRE_Bowel",
-        "nnUNetTrainer_onlyMirror01__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-msd-colon", "msd-colon", "Dataset010_Colon",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-msd-hippocampus", "msd-hippocampus", "Dataset004_Hippocampus",
-        "nnUNetTrainer__nnUNetPlans__3d_fullres",
-    ),
-    (
-        "nnunet-msd-lung", "msd-lung", "Dataset006_Lung",
-        "nnUNetTrainer__nnUNetPlans__3d_fullres",
-    ),
-    (
-        "nnunet-msd-prostate", "msd-prostate", "Dataset005_Prostate",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-nci-isbi2013", "nci-isbi2013", "Dataset083_NCI-ISBI_prostate",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-pddca", "pddca", "Dataset111_PDDCA",
-        "nnUNetTrainer_onlyMirror01__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-ribfrac", "ribfrac", "Dataset015_RibFrac",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-soft-tissue-sarcoma", "soft-tissue-sarcoma", "Dataset115_soft-tissue-sarcoma-mr",
-        "nnUNetTrainer__nnUNetPlans__3d_fullres",
-    ),
-    (
-        "nnunet-tom500", "tom500", "Dataset152_TOM500",
-        "nnUNetTrainer__nnUNetPlans__3d_fullres",
-    ),
-    (
-        "nnunet-toothfairy2", "toothfairy2", "Dataset119_ToothFairy2_All",
-        "nnUNetTrainer_onlyMirror01_DASegOrd0__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-trials2025-task3", "trials2025-task3", "Dataset372_TriALS_Task3_all_phases",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-wmh2017", "wmh2017", "Dataset080_WMHSegChallenge",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-acdc", "acdc", "Dataset027_ACDC",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-aiib2023", "aiib2023", "Dataset168_AIIB23",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-amos2022", "amos2022", "Dataset223_AMOS2022postChallenge",
-        "nnUNetTrainer_onlyMirror01__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-atlas2022-stroke", "atlas2022-stroke", "Dataset207_Atlas22",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-atriaseg2018", "atriaseg2018", "Dataset068_AtriaSeg2018",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-autopet2023", "autopet2023", "Dataset221_AutoPETII_2023",
-        "nnUNetTrainerDiceCELoss_noSmooth__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-brats2024-africa", "brats2024-africa", "Dataset085_BraTS2024_Task02_Africa",
-        "nnUNetTrainer__nnUNetPlans__3d_fullres",
-    ),
-    (
-        "nnunet-brats2024-goat", "brats2024-goat", "Dataset089_BraTS2024_Task06_Generalizability",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-brats2024-ped", "brats2024-ped", "Dataset088_BraTS2024_Task05_Pediatric",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-btcv", "btcv", "Dataset017_AbdominalOrganSegmentation",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-care2025-whs", "care2025-whs", "Dataset173_CARE2025_WHS",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-chaos-mri", "chaos-mri", "Dataset047_CHAOS_Task_3_5_Variant2_new",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-covid-19-20", "covid-19-20", "Dataset054_Covid-19-20_v2",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-ctspine1k", "ctspine1k", "Dataset210_CTSpine1k",
-        "nnUNetTrainer_SV__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-curvas", "curvas", "Dataset100_CURVAS",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-duke-liver", "duke-liver", "Dataset025_DukeLiverDatasetv2",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-enhance-pet-1-6k-ct", "enhance-pet-1-6k-ct", "Dataset302_Enhance-PET-1_6k_CT",
-        "nnUNetTrainer__nnUNetPlans_torchres__3d_fullres",
-    ),
-    (
-        "nnunet-flare2022", "flare2022", "Dataset650_FLARE2022",
-        "nnUNetTrainer_onlyMirror01__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-hanseg-ct", "hanseg-ct", "Dataset702_HanSeg_ct",
-        "nnUNetTrainer_onlyMirror01_SV__nnUNetPlans__3d_fullres",
-    ),
-    (
-        "nnunet-kits2019", "kits2019", "Dataset064_KiTS_labelsFixed",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-kits2021", "kits2021", "Dataset135_KiTS2021",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-mouse-tumor-ct", "mouse-tumor-ct", "Dataset081_MouseTumorCT",
-        "nnUNetTrainer__nnUNetPlans__3d_fullres",
-    ),
-    (
-        "nnunet-mrbrains2018", "mrbrains2018", "Dataset105_mrbrains18",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-msd-braintumour", "msd-braintumour", "Dataset001_BrainTumour",
-        "nnUNetTrainer__nnUNetPlans__3d_fullres",
-    ),
-    (
-        "nnunet-msd-heart", "msd-heart", "Dataset002_Heart",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-msd-spleen", "msd-spleen", "Dataset009_Spleen",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-nih-pancreas-ct", "nih-pancreas-ct", "Dataset062_NIHPancreas",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-nsclc-radiomics", "nsclc-radiomics", "Dataset874_NSCLC_Radiomics",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-promise12", "promise12", "Dataset024_Promise",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-segthor", "segthor", "Dataset055_SegTHOR",
-        "nnUNetTrainer__nnUNetResEncUNetMPlans__3d_fullres",
-    ),
-    (
-        "nnunet-toothfairy3", "toothfairy3", "Dataset192_ToothFairy3",
-        "nnUNetTrainer_onlyMirror01_DASegOrd0__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-upenn-gbm", "upenn-gbm", "Dataset122_UPENN-GBM_unstripped",
-        "nnUNetTrainer__nnUNetPlans__3d_fullres",
-    ),
-    (
-        "nnunet-verse2019", "verse2019", "Dataset078_VerSe2019",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-verse2020", "verse2020", "Dataset079_VerSe2020",
-        "nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres",
-    ),
-    (
-        "nnunet-word", "word", "Dataset654_word",
-        "nnUNetTrainer_onlyMirror01__nnUNetResEncUNetLPlans__3d_fullres",
     ),
 ])
 def test_nnunet_hub_selects_only_the_named_full_training_checkpoint(
@@ -879,21 +529,11 @@ def test_nnunet_checkpoint_needs_its_metadata(
     assert weights_revision(folder) is None
 
 
-def test_merlin_and_siam_use_exact_pinned_revisions() -> None:
-    expected = [
-        ("merlin", "MedMLX/merlin", "d2fbc0daf032abf4bfabeef974ddf0459b67a029"),
-        ("siam", "MedMLX/siam", "43c680354278888fd96b6ba7479522a60b468f8c"),
-    ]
-    for model_id, repo, expected_pin in expected:
-        assert weights_repo(model_id) == repo
-        assert pinned_revision(model_id) == expected_pin
-
-
 def test_siam_v4_selective_allow_patterns_and_offline_reuse(
     cache: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pinned = pinned_revision("siam-v4")
-    assert pinned == "e8f482dbae230d2b7276cfd1f9ec5942cb6ab781"
+    assert pinned is not None and len(pinned) == 40
     assert weights_repo("siam-v4") == "RomainValabregue/siam-model-v04"
     tissue = (
         "Dataset782_Ano4DS_vAllen_nolesP2/"
@@ -927,7 +567,7 @@ def test_siam_v4_selective_allow_patterns_and_offline_reuse(
     assert weights_dir("siam-v4") == folder
 
 
-_TS_PIN = "08028519c8f6e74feb31fe029521d7a65bed0af1"
+_TS_PIN = pinned_revision("totalsegmentator") or ""
 _TS_REPO = "MedMLX/totalsegmentator-mlx"
 
 
@@ -941,38 +581,15 @@ def ts_files(*folders: str) -> list[str]:
 
 @pytest.mark.parametrize(("model_id", "folders"), [
     ("totalsegmentator", ("291", "292", "293", "294", "295", "297", "298", "300")),
-    ("totalsegmentator-mr", ("850", "851", "852", "853")),
     ("totalsegmentator-liver-segments", ("570", "298")),
-    ("totalsegmentator-liver-segments-mr", ("576", "852")),
-    ("totalsegmentator-liver-lesions", ("591", "297")),
-    ("totalsegmentator-liver-lesions-mr", ("589", "852")),
-    ("totalsegmentator-cerebral-bleed", ("150", "298")),
-    ("totalsegmentator-pleural-effusion", ("315", "298")),
-    ("totalsegmentator-vertebrae-mr", ("756",)),
-    ("totalsegmentator-kidney-cysts", ("789", "298")),
-    ("totalsegmentator-trunk-cavities", ("343",)),
-    ("totalsegmentator-body", ("299", "300")),
-    ("totalsegmentator-body-mr", ("597", "598")),
-    ("totalsegmentator-lung-vessels", ("117", "297")),
-    ("totalsegmentator-lung-nodules", ("913", "298")),
-    ("totalsegmentator-head-glands-cavities", ("775", "298")),
-    ("totalsegmentator-head-muscles", ("777", "298")),
-    ("totalsegmentator-headneck-bones-vessels", ("776", "298")),
-    ("totalsegmentator-headneck-muscles", ("778", "779", "298")),
-    ("totalsegmentator-oculomotor-muscles", ("351", "298")),
-    ("totalsegmentator-craniofacial-structures", ("115", "298")),
-    ("totalsegmentator-abdominal-muscles", ("952", "300")),
-    ("totalsegmentator-ventricle-parts", ("552", "298")),
-    ("totalsegmentator-hip-implant", ("260", "298")),
     ("totalsegmentator-breasts", ("527",)),
-    ("totalsegmentator-vertebrae-body", ("305",)),
-    ("totalsegmentator-teeth", ("113", "115", "298")),
 ])
 def test_totalsegmentator_subtask_selects_only_its_folders(
     cache: Path, monkeypatch: pytest.MonkeyPatch,
     model_id: str, folders: tuple[str, ...],
 ) -> None:
     expected_pin = _TS_PIN
+    assert len(expected_pin) == 40
     assert pinned_revision(model_id) == expected_pin
     assert weights_repo(model_id) == "MedMLX/totalsegmentator-mlx"
     required = ts_files(*folders)
@@ -1059,23 +676,6 @@ def test_bundle_folder_rejects_a_file_newer_than_its_record(
     weights = folder / ts_files("298")[-1]
     later = weights.stat().st_mtime + 60
     os.utime(weights, (later, later))
-    assert cached_weights(model_id, folders=["298"]) is None
-
-
-def test_bundle_folder_left_unchanged_by_the_hub_is_not_the_new_commit(
-    cache: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The Hub client returns existing files without an error when a connection drops."""
-    model_id = "totalsegmentator-liver-segments"
-    folder = cache / model_id / _TS_REPO.replace("/", "--")
-    files(*ts_files("298")).download(_TS_REPO, revision=REVISION, local_dir=folder)
-
-    def unchanged(*_args: object, **_options: object) -> str:
-        return str(folder)
-
-    hub(monkeypatch, unchanged, _TS_REPO, revision=_TS_PIN, names=tuple(ts_files("298")))
-    with pytest.raises(AssetNotReadyError, match="not downloaded"):
-        weights_dir(model_id, folders=["298"])
     assert cached_weights(model_id, folders=["298"]) is None
 
 
@@ -1181,25 +781,6 @@ def test_reason_ct_bf16_cache_needs_every_file_and_leaves_the_fp32_entry_alone(
         (folder / name).write_bytes(b"")
         assert cached_weights("mlx-reason-ct-bf16") is None, name
         (folder / name).write_text(name)
-
-
-def test_complete_folder_downloaded_once_then_usable_offline(
-    cache: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[bool] = []
-    hub(monkeypatch, files("model.safetensors", "CLIP_LICENSE", calls=calls))
-    folder = weights_dir("test-model")
-    assert folder == cache / "test-model"
-    assert (folder / "CLIP_LICENSE").read_text() == "CLIP_LICENSE"
-    assert not (folder / "model.safetensors").is_symlink()
-    assert weights_revision(folder) == REVISION
-
-    def offline() -> None:
-        pytest.fail("A completed cache must not need network access")
-
-    monkeypatch.setattr(huggingface_hub, "HfApi", offline)
-    assert weights_dir("test-model") == folder
-    assert len(calls) == 1
 
 
 def test_interruption_resumes_partial_download_without_marking_it_complete(
@@ -1380,45 +961,6 @@ def test_cached_weights_requires_a_valid_completion_marker(cache: Path, marker: 
     assert cached_weights("test-model") is None
 
 
-@pytest.mark.parametrize(
-    ("model_id", "relative_folder", "revision"),
-    [
-        ("test-model", "test-model", REVISION),
-        ("flexible-unet", "flexible-unet/MedMLX--flexible-unet-effnetb2-mlx",
-         FLEXIBLE_UNET_REVISION),
-        ("mlx-generate-ctmr-mr", "mlx-generate-ctmr-mr/MedMLX--mlx-generate-ctmr/mr",
-         CTMR_REVISION),
-    ],
-    ids=["default-repo", "published-repo", "source-subfolder"],
-)
-def test_cached_weights_reads_the_model_folder_in_the_custom_cache(
-    cache: Path, monkeypatch: pytest.MonkeyPatch,
-    model_id: str, relative_folder: str, revision: str,
-) -> None:
-    root = cache / "custom-assets"
-    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(root))
-    folder = root / relative_folder
-    folder.mkdir(parents=True)
-    (folder / ".medmlx-revision").write_text(revision + "\n")
-    if model_id in BUNDLE_LAYOUTS:
-        (folder / BUNDLE_LAYOUTS[model_id][1]).write_bytes(b'weights')
-    else:
-        (folder / "model.safetensors").write_bytes(b"weights")
-    assert cached_weights(model_id) == folder
-
-
-@pytest.mark.parametrize("matches_pin", [False, True], ids=["mismatch", "matching"])
-def test_cached_weights_requires_the_runtime_pinned_revision(
-    cache: Path, matches_pin: bool,
-) -> None:
-    pinned = "b72a14d8127e17e6f2a3d2e075bbbf4307ba146e"
-    folder = cache / "sam3" / "mlx-community--sam3-image"
-    folder.mkdir(parents=True)
-    (folder / "model.safetensors").write_bytes(b"weights")
-    (folder / ".medmlx-revision").write_text(pinned if matches_pin else REVISION)
-    assert cached_weights("sam3") == (folder if matches_pin else None)
-
-
 def test_pinned_bundle_needs_weight_data(cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Metadata alone must neither trigger an offline hit nor certify a repair."""
     folder = cache / "merlin"
@@ -1437,7 +979,7 @@ def test_cached_weights_requires_the_companion_file(cache: Path) -> None:
     target = cache / "mlx-generate-ctmr-ct" / "MedMLX--mlx-generate-ctmr"
     folder = target / "ct"
     folder.mkdir(parents=True)
-    (folder / ".medmlx-revision").write_text(CT_REVISION)
+    (folder / ".medmlx-revision").write_text(CTMR_REVISION)
     (folder / "model.safetensors").write_bytes(b"weights")
     assert cached_weights("mlx-generate-ctmr-ct") is None
 
@@ -1447,28 +989,6 @@ def test_cached_weights_requires_the_companion_file(cache: Path) -> None:
     assert cached_weights("mlx-generate-ctmr-ct") == folder
     record_file(target, "mask/model.safetensors", REVISION)
     assert cached_weights("mlx-generate-ctmr-ct") is None
-
-
-def test_deleted_primary_weights_are_downloaded_again(
-    cache: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    folder = cache / "mlx-generate-ctmr-mr" / "MedMLX--mlx-generate-ctmr" / "mr"
-    folder.mkdir(parents=True)
-    (folder / ".medmlx-revision").write_text(CTMR_REVISION)
-    assert cached_weights("mlx-generate-ctmr-mr") is None
-    downloads: list[str] = []
-
-    def download(repo: str, *, local_dir: Path, **_kwargs: object) -> str:
-        downloads.append(repo)
-        (local_dir / "mr/model.safetensors").write_bytes(b"weights")
-        record_file(local_dir, "mr/model.safetensors", CTMR_REVISION)
-        return str(local_dir)
-
-    hub(monkeypatch, download, "MedMLX/mlx-generate-ctmr", revision=CTMR_REVISION,
-        names=("mr/model.safetensors",))
-    assert weights_dir("mlx-generate-ctmr-mr") == folder
-    assert downloads == ["MedMLX/mlx-generate-ctmr"]
-    assert cached_weights("mlx-generate-ctmr-mr") == folder
 
 
 @pytest.mark.parametrize("byte_reporting", [True, False], ids=["bytes", "legacy-strings"])

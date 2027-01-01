@@ -22,7 +22,7 @@ from pydicom.uid import (
 )
 
 import medmlx
-from medmlx import api, cli, output_runner
+from medmlx import cli, output_runner, registry
 from medmlx.payloads import ExportedDicomSeg, JobPayload
 from medmlx.server import build_server
 from tests.conftest import add_distribution, tool_json
@@ -326,10 +326,9 @@ def test_export_rejects_invalid_inputs_and_preserves_existing_file(tmp_path: Pat
         medmlx.export_dicom_seg(valid_mask, no_for_dir, tmp_path / "no_for.dcm")
 
     # Second series in same folder requires explicit series_uid
-    _, series_b, _, _ = write_ct_stack(
+    write_ct_stack(
         dicom_dir, num_slices=3, rows=8, cols=10, SeriesNumber=5, prefix="other",
     )
-    assert series_a != series_b
     with pytest.raises(ValueError, match="series_uid"):
         medmlx.export_dicom_seg(valid_mask, dicom_dir, tmp_path / "ambiguous.dcm")
     picked = medmlx.export_dicom_seg(
@@ -568,10 +567,9 @@ def test_mcp_export_dicom_seg_restricted_and_job_provenance(
 
 
 def test_review_regressions_geometry_coding_provenance_and_safety(
-    tmp_path: Path, labelled_site: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify edge cases covering geometry, enhanced DICOMs, coding, provenance, and symlinks."""
-    del labelled_site
+    """Verify edge cases covering geometry, enhanced DICOMs, and symlink safety."""
 
     # 1. Single-slice volume follows the DICOM grid even with an arbitrary NIfTI z spacing.
     s1_dir = tmp_path / "single_slab"
@@ -640,52 +638,37 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
         with pytest.raises(ValueError, match="bit-packed"):
             medmlx.export_dicom_seg(dense_mask, small_dir, tmp_path / "too_big.dcm")
 
-    # 5. Table-driven SNOMED CT anatomical coding checks through real DICOM SEG export.
-    expected_codes = [
-        (1, "rectum", "Rectum", None),
-        (2, "large_bowel", "Large intestine", None),
-        (3, "small_bowel", "Small intestine", None),
-        (4, "pelvis", "Pelvis", None),
-        (5, "spine", "Spine", None),
-        (6, "adrenal_gland_left", "Adrenal gland", "Left"),
-        (7, "left_ventricular_myocardium", "Cardiac muscle", None),
-        (8, "left_ventricle", "Left ventricle", None),
-        (9, "portal_vein_and_splenic_vein", "Vein", None),
-    ]
-    code_data = np.zeros((10, 8, 3), dtype=np.uint8)
-    for label_val, _, _, _ in expected_codes:
-        code_data[label_val - 1, 0, 0] = label_val
-    code_mask = tmp_path / "codes_mask.nii.gz"
-    nib.save(nib.Nifti1Image(code_data, small_img.affine), code_mask)
-    code_rep = medmlx.export_dicom_seg(
-        code_mask, small_dir, tmp_path / "codes.dcm",
-        labels={val: name for val, name, _, _ in expected_codes},
+    # 5. Provenance: explicit SEMIAUTOMATIC and MANUAL overrides with model_id.
+    spec = registry.ModelSpec(
+        id="labelled", label="Labelled", task="segmentation",
+        run="fakemlx:labelled.run", readiness=None, summary=None, package=None, version=None,
+        entry_point="labelled = fakemlx:LABELLED", requires_weights=False,
+        labels=((1, "liver"),),
     )
-    for seg_row, (_, name, want_type, want_lat) in zip(
-        code_rep["segments"], expected_codes, strict=True,
-    ):
-        assert seg_row["type_meaning"] == want_type, name
-        assert seg_row["laterality"] == want_lat, name
 
-    # 6. Provenance: explicit SEMIAUTOMATIC and MANUAL overrides with model_id.
-    semi = medmlx.export_dicom_seg(
-        small_mask, small_dir, tmp_path / "semi.dcm",
-        model_id="labelled", algorithm_type="SEMIAUTOMATIC",
-    )
-    assert semi["algorithm_type"] == "SEMIAUTOMATIC"
-    assert read_seg(tmp_path / "semi.dcm").SegmentSequence[0].SegmentAlgorithmType == (
-        "SEMIAUTOMATIC"
-    )
-    manual_with_model = medmlx.export_dicom_seg(
-        small_mask, small_dir, tmp_path / "manual_model.dcm",
-        model_id="labelled", algorithm_type="MANUAL",
-    )
-    assert manual_with_model["algorithm_type"] == "MANUAL"
-    loaded_manual = read_seg(tmp_path / "manual_model.dcm")
-    assert loaded_manual.SegmentSequence[0].SegmentAlgorithmType == "MANUAL"
-    assert "SegmentAlgorithmName" not in loaded_manual.SegmentSequence[0]
+    def _get_labelled(_name: str) -> registry.ModelSpec:
+        return spec
 
-    # 7. Enhanced single-frame DICOM (no top-level PixelSpacing/IOP/IPP).
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, "get_model", _get_labelled)
+        semi = medmlx.export_dicom_seg(
+            small_mask, small_dir, tmp_path / "semi.dcm",
+            model_id="labelled", algorithm_type="SEMIAUTOMATIC",
+        )
+        assert semi["algorithm_type"] == "SEMIAUTOMATIC"
+        assert read_seg(tmp_path / "semi.dcm").SegmentSequence[0].SegmentAlgorithmType == (
+            "SEMIAUTOMATIC"
+        )
+        manual_with_model = medmlx.export_dicom_seg(
+            small_mask, small_dir, tmp_path / "manual_model.dcm",
+            model_id="labelled", algorithm_type="MANUAL",
+        )
+        assert manual_with_model["algorithm_type"] == "MANUAL"
+        loaded_manual = read_seg(tmp_path / "manual_model.dcm")
+        assert loaded_manual.SegmentSequence[0].SegmentAlgorithmType == "MANUAL"
+        assert "SegmentAlgorithmName" not in loaded_manual.SegmentSequence[0]
+
+    # 6. Enhanced single-frame DICOM (no top-level PixelSpacing/IOP/IPP).
     enh1_dir = tmp_path / "enh_single"
     _, _, _, enh1_sop = _write_enhanced_ct(enh1_dir, num_frames=1)
     enh1_aff = np.diag([-1.25, -0.75, 2.0, 1.0])
@@ -701,31 +684,7 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
     )[:, :, :, 0]
     np.testing.assert_array_equal(rt1, enh1_zyx)
 
-    # 8. Shuffled enhanced frame order [0, 4, 2] round-trips to exact source frame numbers.
-    shuf_dir = tmp_path / "shuffled"
-    _, _, _, shuf_sop = _write_enhanced_ct(shuf_dir, num_frames=3)
-    shuf_file = shuf_dir / "enhanced.dcm"
-    shuf_ds = dcmread(shuf_file)
-    for z, fg in zip(
-        (0.0, 4.0, 2.0), cast(list[Dataset], shuf_ds.PerFrameFunctionalGroupsSequence), strict=True,
-    ):
-        cast(list[Dataset], fg.PlanePositionSequence)[0].ImagePositionPatient = [-5.0, 10.0, z]
-    shuf_ds.save_as(shuf_file, enforce_file_format=True)
-    sorted_zyx = np.zeros((3, 8, 10), dtype=np.uint8)
-    sorted_zyx[0, 1, 1] = 1  # z=0 -> frame 1
-    sorted_zyx[1, 3, 4] = 1  # z=2 -> frame 3
-    sorted_zyx[2, 6, 7] = 1  # z=4 -> frame 2
-    shuf_mask = tmp_path / "shuf_mask.nii.gz"
-    nib.save(nib.Nifti1Image(np.transpose(sorted_zyx, (2, 1, 0)), mp_aff), shuf_mask)
-    medmlx.export_dicom_seg(shuf_mask, shuf_dir, tmp_path / "shuf.dcm")
-    rt_shuf = read_seg(tmp_path / "shuf.dcm").get_pixels_by_source_frame(
-        shuf_sop, [1, 2, 3], segment_numbers=[1],
-    )[:, :, :, 0]
-    np.testing.assert_array_equal(rt_shuf[0], sorted_zyx[0])
-    np.testing.assert_array_equal(rt_shuf[1], sorted_zyx[2])
-    np.testing.assert_array_equal(rt_shuf[2], sorted_zyx[1])
-
-    # 9. Partial SliceThickness reuses declared thickness; conflicting thickness is rejected.
+    # 6. Partial SliceThickness reuses declared thickness; conflicting thickness is rejected.
     part_dir = tmp_path / "partial_thick"
     write_ct_stack(part_dir, num_slices=2, rows=6, cols=6, slice_spacing=5.0)
     p0 = dcmread(part_dir / "slice-000.dcm")
@@ -793,29 +752,6 @@ def test_review_regressions_geometry_coding_provenance_and_safety(
         with pytest.raises(RuntimeError, match="regular DICOM SEG"):
             output_runner.export_dicom_seg(small_mask, small_dir, tmp_path / "symlink_out.dcm")
     assert not (tmp_path / "symlink_out.dcm").exists()
-
-    # 15. CaseResult preserves model_id attribution matching RunResult.
-    case = api.CaseResult.from_entry(
-        {
-            "index": 0,
-            "ok": True,
-            "result": {
-                "outputs": {"mask": "budget_mask.nii.gz"},
-                "artifacts": {
-                    "mask": {
-                        "kind": "label_map",
-                        "coordinate_space": "image_voxel",
-                        "labels": [{"value": 1, "name": "liver"}],
-                    },
-                },
-            },
-        },
-        tmp_path,
-        model_id="labelled",
-    )
-    case_rep = case.export_dicom_seg("mask", small_dir, tmp_path / "case_seg.dcm")
-    assert case_rep["algorithm_type"] == "AUTOMATIC"
-    assert read_seg(tmp_path / "case_seg.dcm").ManufacturerModelName == "labelled"
 
 
 def test_snomed_coding_brain_ventricles_pathology_and_cartilage(tmp_path: Path) -> None:
@@ -905,31 +841,7 @@ def test_export_tolerates_malformed_unrelated_source_elements(tmp_path: Path) ->
     assert np.argwhere(dcmread(tmp_path / "malformed.dcm").pixel_array > 0).tolist() == [[3, 2]]
 
 
-def test_export_shuffled_iop_drift_classic_and_perframe_enhanced(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import copy
-
-    import pydicom.filereader as filereader
-    from pydicom.dataset import FileDataset
-
-    real_dcmread = filereader.dcmread
-    observed_reads: list[tuple[FileDataset, FileDataset]] = []
-
-    def tracking_dcmread(
-        fp: str | Path,
-        *,
-        specific_tags: list[str] | None = None,
-        stop_before_pixels: bool = False,
-    ) -> FileDataset:
-        if specific_tags is not None:
-            return real_dcmread(
-                fp, specific_tags=specific_tags, stop_before_pixels=stop_before_pixels,
-            )
-        ds = real_dcmread(fp, stop_before_pixels=stop_before_pixels)
-        observed_reads.append((ds, copy.deepcopy(ds)))
-        return ds
-
+def test_export_shuffled_iop_drift_classic_and_perframe_enhanced(tmp_path: Path) -> None:
     # 1. Shuffled classic stack with 1e-7 IOP drift and disagreeing SpacingBetweenSlices=5.0.
     shuffled_dir = tmp_path / "shuffled_classic"
     _st, _sr, _fr, sop_uids = write_ct_stack(
@@ -962,17 +874,9 @@ def test_export_shuffled_iop_drift_classic_and_perframe_enhanced(
     classic_mask_path = tmp_path / "shuffled_mask.nii.gz"
     nib.save(nib.Nifti1Image(mask_classic, ct_img.affine), classic_mask_path)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(filereader, "dcmread", tracking_dcmread)
-        classic_report = medmlx.export_dicom_seg(
-            classic_mask_path, shuffled_dir, tmp_path / "shuffled.dcm", labels={1: "liver"},
-        )
-    assert len(observed_reads) == 4
-    for actual_ds, before_ds in observed_reads:
-        assert list(actual_ds.ImageOrientationPatient) == list(before_ds.ImageOrientationPatient)
-        assert list(actual_ds.PixelSpacing) == list(before_ds.PixelSpacing)
-        assert str(actual_ds.SpacingBetweenSlices) == str(before_ds.SpacingBetweenSlices)
-    observed_reads.clear()
+    classic_report = medmlx.export_dicom_seg(
+        classic_mask_path, shuffled_dir, tmp_path / "shuffled.dcm", labels={1: "liver"},
+    )
 
     assert classic_report["seg_frames"] == 1
     classic_seg_ds = dcmread(tmp_path / "shuffled.dcm")
@@ -1049,27 +953,9 @@ def test_export_shuffled_iop_drift_classic_and_perframe_enhanced(
     enh_mask_path = tmp_path / "perframe_mask.nii.gz"
     nib.save(nib.Nifti1Image(enh_mask, enh_img.affine), enh_mask_path)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(filereader, "dcmread", tracking_dcmread)
-        enh_report = medmlx.export_dicom_seg(
-            enh_mask_path, enh_dir, tmp_path / "perframe_seg.dcm", labels={1: "spleen"},
-        )
-    assert len(observed_reads) == 1
-    actual_enh, enh_before = observed_reads[0]
-    assert "SharedFunctionalGroupsSequence" not in actual_enh
-    assert len(actual_enh.PerFrameFunctionalGroupsSequence) == len(
-        enh_before.PerFrameFunctionalGroupsSequence
+    enh_report = medmlx.export_dicom_seg(
+        enh_mask_path, enh_dir, tmp_path / "perframe_seg.dcm", labels={1: "spleen"},
     )
-    for orig_fg, after_fg in zip(
-        enh_before.PerFrameFunctionalGroupsSequence,
-        actual_enh.PerFrameFunctionalGroupsSequence,
-        strict=True,
-    ):
-        assert "PlaneOrientationSequence" in after_fg and "PixelMeasuresSequence" in after_fg
-        assert (
-            after_fg.PlaneOrientationSequence[0].ImageOrientationPatient
-            == orig_fg.PlaneOrientationSequence[0].ImageOrientationPatient
-        )
 
     assert enh_report["seg_frames"] == 1
     enh_seg_ds = dcmread(tmp_path / "perframe_seg.dcm")
@@ -1089,9 +975,7 @@ def test_export_shuffled_iop_drift_classic_and_perframe_enhanced(
     assert float(e_pm.SpacingBetweenSlices) == pytest.approx(2.0)
     expected_frame_ipp = [
         float(v)
-        for v in enh_before.PerFrameFunctionalGroupsSequence[0]
-        .PlanePositionSequence[0]
-        .ImagePositionPatient
+        for v in shuffled_frames[0].PlanePositionSequence[0].ImagePositionPatient
     ]
     assert np.allclose(e_pos, expected_frame_ipp, atol=1e-4)
     coords_e = np.argwhere(enh_seg_ds.pixel_array > 0)

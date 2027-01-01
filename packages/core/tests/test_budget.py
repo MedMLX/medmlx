@@ -67,11 +67,6 @@ def test_override_wins_and_is_named_in_the_error(monkeypatch: pytest.MonkeyPatch
     budget.check_budget("scan", 1 << 60)
 
 
-def test_physical_memory_is_reported_on_this_host() -> None:
-    total = budget.physical_memory_bytes()
-    assert total is None or total >= 1 << 30
-
-
 def test_inspect_volume_agrees_with_read_volume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

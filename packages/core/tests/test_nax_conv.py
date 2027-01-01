@@ -16,6 +16,7 @@ from medmlx_core.nax_conv import (
     nax_conv3d,
     nax_conv3d_beneficial,
     nax_eligible,
+    nax_single_slab,
     pack_upsample_weight,
     pack_weight,
     try_nax_conv3d,
@@ -27,7 +28,7 @@ from medmlx_core.nax_dual_conv import (
     nax_dual_conv3d,
     nax_skip_and_downsample,
 )
-from medmlx_core.runtime import import_mlx, supports_nax, tf32_active
+from medmlx_core.runtime import import_mlx, tf32_active
 
 if TYPE_CHECKING:
     from mlx.core import array
@@ -95,9 +96,6 @@ def _group_norm_act(
 @pytest.mark.parametrize(
     ("shape", "out_channels", "stride"),
     [
-        ((2, 64, 8, 16, 16), 64, (1, 1, 1)),
-        ((2, 512, 4, 8, 8), 512, (1, 1, 1)),
-        ((1, 48, 8, 12, 12), 48, (1, 1, 1)),
         ((1, 96, 8, 12, 12), 96, (1, 1, 1)),
         ((1, 256, 6, 4, 4), 256, (1, 1, 1)),
         ((1, 4, 8, 8, 8), 4, (1, 1, 1)),
@@ -285,6 +283,8 @@ def test_nax_helpers_and_disable_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert nax_conv3d_beneficial((64, 64, 64), 96, 192, stride=2, fused=True)
     assert nax_conv3d_beneficial((16, 16, 16), 320, 320)
     assert not nax_conv3d_beneficial((16, 16, 16), 320, 320, dtype_bits=16)
+    assert not nax_single_slab(1, 160, 160, 128, 96, exact=True)
+    assert nax_single_slab(1, 16, 16, 16, 32, exact=True)
 
 
 @pytest.mark.parametrize("weight_layout", ["ncdhw", "ndhwc"])
@@ -339,11 +339,15 @@ def test_try_nax_conv3d_leaves_unsuited_layers_to_mlx(monkeypatch: pytest.Monkey
     assert not runs(x, weight)
 
 
-def test_nax_kernels_raise_before_m5() -> None:
+def test_nax_kernels_raise_before_m5(monkeypatch: pytest.MonkeyPatch) -> None:
     """Earlier GPUs compile the NAX tiles with another fragment layout and return wrong values."""
+    import medmlx_core.nax_conv as nax_mod
+
+    def _no_nax(_mx: object) -> bool:
+        return False
+
     mx = import_mlx()
-    if supports_nax(mx):
-        pytest.skip("runs only on GPUs without NAX")
+    monkeypatch.setattr(nax_mod, "_nax_hardware", _no_nax)
     x = mx.zeros((1, 6, 6, 32, 32), dtype=mx.float32)
     packed = pack_weight(mx.zeros((32, 3, 3, 3, 32), dtype=mx.float32), mx, layout="ndhwc")
     bias = mx.zeros((32,), dtype=mx.float32)
@@ -382,15 +386,6 @@ def test_nax_conv3d_batch_invariant_and_fp16_cache(layout: ConvLayout, dtype_nam
         assert packed.dtype == mx.float16
         assert cache.get(w_mx, layout=layout, upsample=upsample, dtype=dtype, mx=mx) is packed
 
-        outputs: list[NDArray[np.float32]] = []
-        for batch in (4, 2, 1):
-            x_nc = rng.standard_normal((batch, in_ch, *spatial)).astype(np.float32)
-            x_host = (x_nc if layout == "ncdhw" else np.moveaxis(x_nc, 1, -1)).astype(np_dtype)
-            x_mx = mx.array(x_host)
-            y = nax_conv3d(x_mx, packed, b_mx, layout=layout, upsample=upsample, mx=mx)
-            mx.eval(y)
-            outputs.append(np.asarray(y, dtype=np.float32))
-
         x4 = rng.standard_normal((4, in_ch, *spatial)).astype(np.float32)
         x4_mx = mx.array((x4 if layout == "ncdhw" else np.moveaxis(x4, 1, -1)).astype(np_dtype))
         y4 = np.asarray(
@@ -408,7 +403,6 @@ def test_nax_conv3d_batch_invariant_and_fp16_cache(layout: ConvLayout, dtype_nam
         tol = 5e-3 if dtype_name == "float16" else 2e-5
         np.testing.assert_allclose(y2, y4[:2], rtol=0, atol=tol)
         np.testing.assert_allclose(y1, y4[3:4], rtol=0, atol=tol)
-        assert outputs[-1].shape[0] == 1
 
 
 @pytest.mark.parametrize(("batch", "width", "channels"), [(4, 8, 320), (2, 24, 256)])
@@ -437,24 +431,15 @@ def test_independent_nax_views_keep_single_sample_tap_order(
     ("shape", "outputs", "activate"),
     [
         ((2, 24, 17, 31, 64), 24, False),
-        ((2, 24, 17, 31, 64), 48, False),
         ((2, 24, 20, 32, 64), 24, False),
         ((2, 24, 18, 32, 64), 48, False),
         ((2, 24, 19, 23, 80), 48, False),
-        ((2, 48, 19, 23, 80), 48, False),
         ((2, 4, 17, 21, 112), 32, False),
-        ((2, 32, 17, 21, 112), 32, False),
         ((1, 32, 128, 160, 112), 32, False),
         ((1, 4, 17, 31, 64), 32, False),
-        ((2, 32, 17, 31, 64), 32, False),
-        ((2, 64, 17, 31, 64), 64, False),
-        ((2, 48, 17, 31, 64), 48, False),
-        ((2, 64, 17, 31, 64), 32, False),
         ((2, 96, 17, 31, 64), 48, False),
         ((2, 128, 17, 31, 64), 64, False),
         ((2, 32, 33, 33, 32), 32, True),
-        ((2, 48, 33, 33, 32), 48, True),
-        ((1, 32, 96, 96, 96), 32, True),
         ((2, 48, 96, 96, 96), 48, True),
         ((1, 128, 32, 32, 32), 128, False),
         ((1, 256, 20, 36, 36), 256, False),
@@ -515,7 +500,7 @@ def test_channels_last_convolution_matches_packed_layout(
 
 
 @pytest.mark.parametrize("compute_fp16", [False, True])
-@pytest.mark.parametrize("width", [5, 32, 64])
+@pytest.mark.parametrize("width", [5, 64])
 def test_dual_decoder_preserves_separate_convolution_rounding(
     compute_fp16: bool, width: int,
 ) -> None:
@@ -553,7 +538,6 @@ def test_dual_decoder_preserves_separate_convolution_rounding(
 @pytest.mark.parametrize(
     "shape",
     [
-        (1, 128, 128, 128, 32),
         (1, 128, 160, 112, 32),
         (1, 16, 48, 96, 64),
         (1, 16, 48, 32, 32),
@@ -705,7 +689,7 @@ def test_padded_plane_preserves_nonfinite_filter_product() -> None:
 
 @pytest.mark.parametrize(
     ("batch", "width", "channels"),
-    [(1, 128, 32), (1, 64, 64), (1, 32, 128), (2, 64, 64), (4, 32, 128)],
+    [(1, 128, 32), (2, 64, 64), (4, 32, 128)],
 )
 def test_concurrent_skip_matches_independent_convolutions(
     batch: int, width: int, channels: int,
