@@ -271,7 +271,8 @@ def _io_orientation(affine: Float64Array) -> Float64Array:
 def axis_codes(affine: npt.ArrayLike) -> str:
     """nibabel ``aff2axcodes`` with labels L/R, P/A and I/S, for example ``"RAS"``.
 
-    ``Orientation.inverse`` reorients to ``axis_codes`` of the affine it recorded.
+    To undo ``orient(data, affine, "RAS")``, call ``orient(data, np.eye(4), axis_codes(affine))``.
+    Do not pass the reoriented affine: at 45 degrees of obliquity, rounding can change its codes.
 
     Raises:
         InvalidInputError: A voxel axis has no world direction (singular affine).

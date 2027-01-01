@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 _MODEL_ID = re.compile(r"[a-z0-9][a-z0-9._-]*\Z")
 _REVISION = re.compile(r"[0-9a-f]{40}\Z")
 _REVISION_FILE = ".medmlx-revision"
+_DOWNLOAD_RECORDS = ".cache/huggingface/download"
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY
 
 
@@ -631,7 +632,7 @@ def weights_dir(
     cache directories and files must be owned by the current user and protected
     from group or other writes. Use the registered model's pinned commit, or
     resolve ``main`` once for unlisted model IDs, then atomically record it after
-    downloading. Completed private folders need no network access.
+    downloading. Completed private folders need no network or write access.
     ``refresh=True`` downloads the selected revision again to repair damaged local
     files. Concurrent processes share a lock and the Hub's resumable downloads;
     interruption never marks a partial download done.
@@ -692,6 +693,16 @@ def weights_dir(
     byte_callback: Callable[[DownloadProgress], None] | None = (
         on_download if download_progress is not None or active_sink is not None else None
     )
+
+    def reuse() -> Path | None:
+        """Return the completed folder. This needs no lock and no write access."""
+        if refresh or (cached := cached_weights(model_id, folders=folders)) is None:
+            return None
+        notify(f"Using cached weights for {model_id}.")
+        return cached
+
+    if (cached := reuse()) is not None:
+        return cached
     cache, target, folder = _locations(model_id, source)
     cache.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not _cache_root_is_private(cache):
@@ -721,8 +732,8 @@ def weights_dir(
             cache, target,
         ):
             raise _unsafe_cache(cache)
-        if not refresh and (cached := cached_weights(model_id, folders=folders)) is not None:
-            notify(f"Using cached weights for {model_id}.")
+        # Another process may have finished the download while this one waited.
+        if (cached := reuse()) is not None:
             return cached
         try:
             # Hub exposes its active HTTP client across the httpx to httpx2 transition.
@@ -778,6 +789,7 @@ def weights_dir(
         ):
             notify(f"Weights are available for {model_id}.")
             return folder
+        _forget_removed_files(target, files)
         # The marker contains one commit, not a model manifest. Write it only
         # after downloading every selected file at that revision inside a cache
         # that lower-trust users cannot modify.
@@ -835,6 +847,14 @@ def _download_files(
     Raises:
         OSError: The transfer failed, or a selected file is not at ``revision``.
     """
+    from huggingface_hub.utils import filter_repo_objects
+
+    for name in filter_repo_objects(files.keys(), allow_patterns=allow_patterns):
+        # The client trusts its record of a file without checking the size. A crash can leave
+        # a short file with its old date, which every retry would then keep.
+        path, size = target / name, files[name]
+        if size is not None and path.is_file() and path.stat().st_size != size:
+            _download_record(target, name).unlink(missing_ok=True)
     try:
         hub.snapshot_download(
             repo, revision=revision, local_dir=target, force_download=refresh,
@@ -846,6 +866,18 @@ def _download_files(
         raise OSError(str(error)) from error
     if outdated := _outdated_file(target, files, revision, allow_patterns):
         raise OSError(f"{outdated} was not downloaded at {revision}")
+
+
+def _forget_removed_files(target: Path, files: Mapping[str, int | None]) -> None:
+    """Drop download records of files that the new revision no longer has.
+
+    A local_dir update leaves such a file and its older commit in place. The cache check
+    would read that commit as an incomplete update and contact the Hub on every run.
+    """
+    records = target / _DOWNLOAD_RECORDS
+    for record in list(records.rglob("*.metadata")):
+        if record.relative_to(records).with_suffix("").as_posix() not in files:
+            record.unlink()
 
 
 def _reject_extra_weights(
@@ -1085,8 +1117,7 @@ def managed_tree_is_private(cache: Path, tree: Path, *, allow_missing: bool = Fa
                 return False
         if allow_missing and _path_is_missing(managed):
             return True
-        return _owned_tree(managed, uid, lock_folder=managed / ".cache/huggingface/download",
-                           directory=True)
+        return _owned_tree(managed, uid, lock_folder=managed / _DOWNLOAD_RECORDS, directory=True)
     except (AttributeError, OSError, RuntimeError, ValueError):
         return False
 
@@ -1165,7 +1196,11 @@ def _strip_group_other_write(cache: Path, tree: Path) -> None:
 
 def _owned_tree(path: Path, uid: int, *, lock_folder: Path, directory: bool = False) -> bool:
     """Recursively reject foreign, writable, linked, or special managed entries."""
-    metadata = path.lstat()
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        # A download in another process can finish with a temporary file during the walk.
+        return not directory
     if metadata.st_uid != uid:
         return False
     if metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
@@ -1242,7 +1277,7 @@ def _complete(
     # Older clients could mark a partial refresh complete. Preserve offline
     # copies without Hub metadata, but reject conflicting records for any
     # selected file, including plans and configuration used with the weights.
-    records = target / ".cache/huggingface/download"
+    records = target / _DOWNLOAD_RECORDS
     patterns = _allow_patterns(source)
     for record in records.rglob("*.metadata"):
         name = record.relative_to(records).with_suffix("")
@@ -1267,7 +1302,14 @@ def _complete(
         elif name.suffix == ".safetensors" and commit in (None, cached_revision):
             # Deleted shards from older revisions can leave orphan records.
             return False
-    return True
+    # This check takes no lock. An update removes the marker before it changes a file,
+    # so the same marker at the end means that no update began during the check.
+    return weights_revision(folder) == cached_revision
+
+
+def _download_record(target: Path, name: str) -> Path:
+    """Return where the Hub client records the commit, ETag and date of one file."""
+    return target / _DOWNLOAD_RECORDS / f"{name}.metadata"
 
 
 def _downloaded_commit(target: Path, name: str, *, size: int | None = None) -> str | None:
@@ -1276,7 +1318,7 @@ def _downloaded_commit(target: Path, name: str, *, size: int | None = None) -> s
     The client replaces a file before its record, so an interrupted update leaves an
     old record. Like the client, allow one second for file time precision.
     """
-    record = target / ".cache/huggingface/download" / f"{name}.metadata"
+    record = _download_record(target, name)
     try:
         commit, etag, recorded = record.read_text(encoding="utf-8").splitlines()[:3]
         timestamp = float(recorded)

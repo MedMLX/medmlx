@@ -29,7 +29,8 @@ Main helpers are re-exported from `medmlx_core`. Errors derive from the real
 (`RuntimeError`), and `AssetNotReadyError` (`FileNotFoundError`).
 
 The canonical reference pins are in `tests/reference_spec.json`. MONAI is
-1.6.1, revision [`7af492176792f9069b8f1253d099abd05c5e769d`](https://github.com/Project-MONAI/MONAI/tree/7af492176792f9069b8f1253d099abd05c5e769d).
+[1.6.1](https://github.com/Project-MONAI/MONAI/tree/1.6.1); its PyPI build reports revision
+`7af492176792f9069b8f1253d099abd05c5e769d`.
 PyTorch is 2.14.1, revision [`5c4886908584029761b579af026dcfb627c84070`](https://github.com/pytorch/pytorch/tree/5c4886908584029761b579af026dcfb627c84070).
 Development dependencies pin these package versions; generators reject a different
 version or source revision. Reference frameworks are absent from runtime imports.

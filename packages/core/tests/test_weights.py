@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatch
 from importlib import import_module
 from pathlib import Path
+from threading import Event
 from time import time
 from types import SimpleNamespace
 from typing import Protocol
@@ -309,6 +310,96 @@ def test_current_commit_does_not_certify_truncated_weights(
     with pytest.raises(AssetNotReadyError, match=r"model\.safetensors"):
         weights_dir("test-model")
     assert weights_revision(cache / "test-model") is None
+
+
+@pytest.mark.parametrize("content", [b"", b"mod"], ids=["empty", "truncated"])
+def test_retry_replaces_a_file_that_a_crash_cut_short(
+    cache: Path, monkeypatch: pytest.MonkeyPatch, content: bytes,
+) -> None:
+    """The Hub client keeps any file whose record has the requested commit."""
+    name = "model.safetensors"
+
+    def download(repo: str, *, revision: str, local_dir: Path, **_kwargs: object) -> str:
+        record = local_dir / ".cache/huggingface/download" / f"{name}.metadata"
+        if not (record.is_file() and record.read_text().startswith(revision)):
+            files(name).download(repo, revision=revision, local_dir=local_dir)
+        return str(local_dir)
+
+    hub(monkeypatch, download, size=len(name))
+    folder = cache / "test-model"
+    files(name).download("MedMLX/test-model", revision=REVISION, local_dir=folder)
+    (folder / name).write_bytes(content)
+    assert weights_dir("test-model") == folder
+    assert (folder / name).read_text() == name
+
+
+def test_file_deleted_upstream_does_not_invalidate_the_updated_cache(
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An update leaves the deleted file and its older record in the folder."""
+    repo, pin = "MedMLX/swin-unetr-mlx", pinned_revision("swin-unetr")
+    assert pin is not None
+    folder = cache / "swin-unetr" / repo.replace("/", "--")
+    files("model.safetensors", "notes.md").download(repo, revision=REVISION, local_dir=folder)
+    (folder / ".medmlx-revision").write_text(REVISION)
+    hub(monkeypatch, files("model.safetensors", expected_revision=pin), repo, revision=pin)
+    assert weights_dir("swin-unetr") == folder
+    assert cached_weights("swin-unetr") == folder
+    assert (folder / "notes.md").is_file()
+
+
+def test_complete_cache_works_on_read_only_storage(
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub(monkeypatch, files("model.safetensors"))
+    folder = weights_dir("test-model")
+    lock = cache / ".locks/test-model.lock"
+    lock.chmod(0o400)
+    lock.parent.chmod(0o500)
+    cache.chmod(0o500)
+    try:
+        assert weights_dir("test-model") == folder
+    finally:
+        cache.chmod(0o700)
+        lock.parent.chmod(0o700)
+
+
+def test_update_that_starts_during_the_cache_check_is_not_reused(
+    cache: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replaced checkpoint still has its old record until the Hub client rewrites it."""
+    hub(monkeypatch, files("model.safetensors"))
+    folder = weights_dir("test-model")
+    assert folder.is_relative_to(cache)
+
+    def update_starts(*_arguments: object) -> None:
+        (folder / ".medmlx-revision").unlink()
+        (folder / "model.safetensors").write_text("newer")
+
+    monkeypatch.setattr("medmlx_core.weights._missing_weights", update_starts)
+    assert cached_weights("test-model") is None
+
+
+def test_privacy_check_allows_temporary_files_to_disappear(tmp_path: Path) -> None:
+    """Another process can finish with a temporary download file while the folder is checked."""
+    folder = tmp_path / "model"
+    folder.mkdir()
+    stop = Event()
+
+    def download() -> None:
+        while not stop.is_set():
+            temporary = folder / "download.incomplete"
+            temporary.touch()
+            temporary.unlink()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(download)
+        try:
+            checks = [managed_tree_is_private(tmp_path, folder) for _ in range(2000)]
+        finally:
+            stop.set()
+        writer.result()
+    assert all(checks)
 
 
 @pytest.mark.parametrize("managed", [True, False])
