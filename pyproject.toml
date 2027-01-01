@@ -108,7 +108,15 @@ dicom = [
 ]
 
 [dependency-groups]
-dev = ["pyright==1.1.414", "pytest>=8.4,<10", "ruff>=0.13,<1", "hypothesis>=6.140,<7", "monai==1.6.1", "torch==2.14.1"]
+dev = [
+  "pyright==1.1.414",
+  "pytest>=8.4,<10",
+  "pytest-xdist>=3.8,<4",
+  "ruff>=0.13,<1",
+  "hypothesis>=6.140,<7",
+  "monai==1.6.1",
+  "torch==2.14.1",
+]
 
 [tool.uv]
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]

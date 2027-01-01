@@ -3,6 +3,12 @@
 TESTS ?= tests
 CORE_TESTS ?= packages/core/tests
 PYTEST_ARGS ?=
+XDIST_WORKERS ?= auto
+ifeq ($(TESTS),tests)
+  ifeq ($(strip $(MEDMLX_PROVIDER_CASES)),)
+    XDIST_ARGS ?= -n $(XDIST_WORKERS) --dist worksteal
+  endif
+endif
 SOURCE_DIRS ?= src tests tools/readme_memory.py tools/provider_index.py
 export PYTHONNOUSERSITE := 1
 PYTHON ?= .venv/bin/python
@@ -27,7 +33,7 @@ typecheck: check-env
 	$(RUN) -m ruff check --select TID251,ANN401 --ignore-noqa src tests typings tools/readme_memory.py tools/provider_index.py
 
 test: check-env
-	$(RUN) -m pytest $(TESTS) $(PYTEST_ARGS)
+	$(RUN) -m pytest $(TESTS) $(XDIST_ARGS) $(PYTEST_ARGS)
 
 qa: lint typecheck
 
