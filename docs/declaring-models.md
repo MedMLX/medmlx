@@ -42,7 +42,7 @@ is returned as `instructions`.
 | `train` | Trainer entry point for `medmlx train`. The supervisor supplies `progress(**fields)` and `stop_requested()`. The trainer owns checkpointing and resume behavior. |
 | `requires_weights` | Defaults to `True`; set to `False` for weight-free runtimes. |
 | `setup_supported` | Defaults to `True`; set to `False` when assets must be supplied manually. |
-| `missing_cached_files` | Function called with the bound runner arguments as `arguments=`. Return a tuple of missing weight filenames for this request, or an empty tuple when all required files are present. Check the supplied `weights_path` or the cache without downloading. |
+| `missing_cached_files` | Optional `module:function`, called with the bound runner arguments as `arguments=`. Return a tuple of missing weight filenames for this request, or an empty tuple when all required files are present. Check the supplied `weights_path` or the cache without downloading. |
 | `labels` | Integer label names, such as `{"1": "spleen"}`, for output summaries. |
 | `input_requirements` | [Image combinations](#image-combinations) accepted by the runner. |
 | `example_arguments` | One runnable argument object. |

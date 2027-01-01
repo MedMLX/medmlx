@@ -151,7 +151,7 @@ Run `medmlx models` to see which models are installed.
 | `medgemma` | MedGemma 1 and 1.5 image-to-text | 2D images | [vlm](medvlm-bridge.md) |
 
 Find the model packages in the [MedMLX organization](https://github.com/MedMLX).
-`medgemma`, `medgemma-2` and `mrsegmentator` require local weights.
+`medgemma`, `medgemma-2`, `mrsegmentator` and `nnunet` require local weights.
 
 ### Memory
 

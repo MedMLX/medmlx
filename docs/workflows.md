@@ -128,6 +128,11 @@ into a new output directory. The mask and any accompanying scan need a coded
 NIfTI sform or qform. Axial and 3D diameters span foreground voxel centers.
 Extents include the full width of the outer voxels.
 
+**Version differences.** Version 0.17.0 also accepts files without a coded
+transform, leaves tumors out of kidney volume, reports an unlabeled prostate zone
+as zero and takes the effusion midline from the lungs alone. The description here
+is the development version.
+
 Run a clinical preset on a scan to segment and measure in one command:
 
 ```sh
@@ -202,7 +207,9 @@ Try the [paired masks from Longitudinal-CT case `006f52e910`](longitudinal-ct.ip
 The labeled volume drops from 22.815 to 1.458 mL. Run the example with masks
 alone, then add both scans to check the match and compare mean CT values.
 
-MedMLX measures each mask on its own grid. To match lesions, each mask must
+MedMLX measures each mask on its own grid. The development version also accepts
+NIfTI-2 scans for lesion matching and keeps the axis order on scans near 45
+degrees. To match lesions, each mask must
 share its scan's grid. The two scans can have different spacing and coverage.
 
 **Version differences.** The development version saves each mask's dimensions
@@ -630,7 +637,9 @@ names come from the job. Use `role` for an output other than `mask` and `channel
 to select the source scan for `image_paths`, such as `flair`.
 
 For existing masks, supply the source and mask paths directly. Compare
-cases with the same acquisition protocol and label definitions.
+cases with the same acquisition protocol and label definitions. These are the
+MCP `qc_cohort` arguments; with the CLI, save the `cases` array for `--cases`
+and the `rules` array for `--rules`.
 
 ```json
 {

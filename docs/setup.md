@@ -64,6 +64,9 @@ use public or synthetic inputs and remove private paths from any logs.
 
 ## Optional offline pre-download
 
+Cached weights need no network. Set `HF_HUB_OFFLINE=1` to block downloads;
+`check` then reports missing weights as a blocker.
+
 ```sh
 medmlx setup --all --progress
 medmlx setup mlx-segment-ct --progress
@@ -102,7 +105,8 @@ are compatible. Python has the same checks as `model_readiness(model_ids)` and
 On an M5 Max, check memory for a liver CT at a specific cubic patch size with
 `medmlx check nnunet-liver image_path=ct.nii.gz output_dir=liver patch_size=96 precision=fast-fp32`.
 Under `memory`, `effective_peak_memory_gb` with `peak_memory_source="input_estimate"` predicts
-peak MLX allocations from the CT header and inference settings. `fits` compares that estimate
+peak MLX allocations from the CT header and inference settings. A higher peak measured on this Mac
+for the same model version takes its place (`peak_memory_source="measured"`). `fits` compares the result
 with current available memory. CPU preprocessing and other processes consume additional memory.
 Providers and settings without an estimate use the existing declared or measured peak.
 

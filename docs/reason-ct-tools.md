@@ -6,11 +6,11 @@ report.
 
 ## Run
 
-From the MedMLX checkout with Python 3.13:
+Install the `reason-tools` group, or use `medmlx[all]`:
 
 ```sh
-uv pip install --python .venv/bin/python -e '.[reason-tools]'
-.venv/bin/medmlx setup reason-ct-tools --progress
+uv tool install --python 3.13 "medmlx[reason-tools,mcp]"
+medmlx setup reason-ct-tools --progress
 ```
 
 Setup downloads three sets of weights: `mlx-reason-ct-bf16`, `lung-nodule` and `medsam2`.
@@ -31,8 +31,8 @@ Save this as `arguments.json`, with paths relative to your working directory:
 ```
 
 ```sh
-.venv/bin/medmlx check reason-ct-tools --arguments arguments.json
-.venv/bin/medmlx run reason-ct-tools --arguments arguments.json
+medmlx check reason-ct-tools --arguments arguments.json
+medmlx run reason-ct-tools --arguments arguments.json
 cat outputs/nodule-review/report.txt
 ```
 
@@ -59,7 +59,8 @@ free-text interpretation of the scan.
 
 Use a finite, scalar 3D chest CT in Hounsfield units, saved as NIfTI with
 consistent coded geometry. Set `assume_mm=true` only if its spatial units are
-unknown and you know they are millimeters.
+unknown and you know they are millimeters. `check` does not test the units, so
+a run with unknown units stops at the start.
 
 All three models use the same CT in RAS orientation. Orthogonal images are
 reoriented by flips and axis permutations. Oblique or sheared images are
@@ -95,6 +96,8 @@ upstream MONAI. Detection accuracy, segmentation accuracy and tool-agent
 performance have not been established for this combined workflow.
 
 ## Development checks
+
+From a source checkout:
 
 ```sh
 make qa

@@ -5,9 +5,21 @@
 ### Fixes
 
 - **Lesion matching checks the registration grid.** A shifted registration output could have the expected array dimensions and still pair lesions in the wrong locations. The comparison now stops if the warped scan, warped labels or displacement field differs from the follow-up grid.
-- **Incomplete caches trigger a retry.** The shared runtime checks for empty SafeTensors shards and missing dataset or plan files in downloaded DKFZ nnU-Net bundles. To refresh a managed download manually, run `medmlx setup MODEL_ID --refresh`.
+- **Long-lived tracers need an injection date.** PET conversion now refuses tracers such as zirconium-89 when the header gives the injection time without a date and the injection could have been on an earlier day.
+- **PET headers that contradict themselves are refused.** This now covers an injection date that includes only the hour. Messages about unreadable dates no longer repeat the date.
+- **Oblique scans.** On scans turned by exactly 45 degrees, header rounding could reorder the voxel axes of two equal grids. `compare-scans`, `evaluate`, previews and label summaries now match the voxel axes of the two files. `compare-scans` also accepts NIfTI-2 scans.
+- **MCP resource errors explain themselves.** Reading a resource now returns the same error code, message and next step as a tool call.
+- **Leaving a session call stops the worker.** A client that cancels or disconnects during `open_session` or `close_session` no longer leaves the worker running.
+- **Downloaded weights work on read-only storage.** A complete cache needs no write access.
+- **Incomplete caches trigger a retry.** The shared runtime checks for empty SafeTensors shards and missing dataset or plan files in downloaded DKFZ nnU-Net bundles, and a retry replaces a file that a crash cut short. To refresh a managed download manually, run `medmlx setup MODEL_ID --refresh`.
 
 ### Upgrade notes
+
+- **`measure` needs a coded NIfTI transform.** A mask or scan with neither an sform nor a qform code is now refused.
+- **Kidney and prostate results changed.** The `kidneys` preset counts labeled tumors in total kidney volume. The `prostate` preset reports a central gland label separately, and a zone without a label as unavailable instead of zero.
+- **Effusion sides changed.** The `effusion` preset takes the midline from the lungs and pleural fluid together.
+- **DICOM conversion changed.** `MONOCHROME1` CT, MR and PET series are refused. A single slice without `SpacingBetweenSlices` takes its depth from `SliceThickness`.
+- **Run records stay in `~/.cache/medmlx/.runs`.** `MEDMLX_ASSET_CACHE` no longer moves them. `MEDMLX_RUN_REGISTRY` still does.
 - **The MCP server has 25 tools instead of 28.** `runtime_info` now reports memory and active runs in place of `memory_status`. It also lists runtime packages in place of `list_packages` when you set `include_packages`. `list_checkpoints` is no longer an MCP tool. Update saved prompts and scripts that call the old MCP tools. The Python functions and CLI commands are unchanged.
 
 ## 0.17.0

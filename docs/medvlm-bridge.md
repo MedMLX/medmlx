@@ -75,6 +75,7 @@ medmlx run medgemma image_path=image.png weights_path=medgemma \
 | `output_dir` | Directory for `report.json`, outside `weights_path` |
 | `max_new_tokens` | 1–2048; 2000 by default |
 | `overwrite` | Set to `true` to replace an existing `report.json` |
+| `reuse_cache` | Reuse vision and prompt caches for repeated prompts on one image in a loaded model; `false` by default |
 
 Generation is greedy with a 64-token prefill chunk on Metal. Outputs include
 `outputs["report"]` (`report.json`) and its `report` artifact metadata.
