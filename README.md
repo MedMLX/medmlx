@@ -123,6 +123,7 @@ npx skills add MedMLX/medmlx --skill medmlx
 
 ## Guides
 
+- [3D Slicer extension](https://github.com/MedMLX/SlicerMedMLX) · Run MedMLX models in 3D Slicer.
 - [Weights and setup](https://github.com/MedMLX/medmlx/blob/main/docs/setup.md) · Plan downloads with `medmlx setup --all --plan` or stage one model with `medmlx setup synthseg --progress`.
 - [Workflows](https://github.com/MedMLX/medmlx/blob/main/docs/workflows.md) · Extract radiomics, train nnU-Net, prepare DICOM studies or review masks.
 

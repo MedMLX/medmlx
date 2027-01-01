@@ -61,6 +61,10 @@ correction require the injected dose and patient weight. For `START`, MedMLX
 also uses the tracer half-life, injection time and scan timing to calculate
 the decayed dose. Pass `pet_units="source"` to keep the source values.
 
+## Run MedMLX in 3D Slicer
+
+Use the [MedMLX for 3D Slicer](https://github.com/MedMLX/SlicerMedMLX) extension to run MedMLX models in 3D Slicer. First-time setup installs a private Python 3.13 environment without modifying Slicer's Python and imports predicted masks aligned with the input volume and its parent transform. See the extension's [install guide](https://github.com/MedMLX/SlicerMedMLX#install).
+
 ## Segment organs and extract radiomics
 
 Install the `segment` and `vision` extras. Run `medmlx describe segment-radiomics` to check your installation.
