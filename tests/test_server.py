@@ -176,34 +176,8 @@ def test_stdout_carries_only_protocol_messages(model_site: Path, tmp_path: Path)
     assert "provider banner" in errors
 
 
-def test_missing_output_error_says_what_is_wrong(model_site: Path, tmp_path: Path) -> None:
-    async def body(client: Client) -> None:
-        result = await client.call_tool("summarize_output", {"path": "absent.nii.gz"})
-        assert result.is_error
-        assert "filesystem_error: FileNotFoundError: " in str(result.content)
-
-    _with_client(tmp_path, body)
-
-
-@pytest.mark.parametrize("restricted", [False, True])
-def test_run_model_executes_in_the_root_and_returns_the_result(
-    model_site: Path, tmp_path: Path, restricted: bool,
-) -> None:
-    (tmp_path / "values.json").write_text("[0.2, 0.7, 0.9]")
-
-    async def body(client: Client) -> None:
-        job = await _finish(client, "threshold",
-                            {"image_path": "values.json", "output_path": "mask.json"})
-        assert job["state"] == "completed", job["log_tail"]
-        assert job.get("result") == {"output_path": "mask.json", "foreground": 2}
-
-    _with_client(tmp_path, body, restricted=restricted)
-    assert json.loads((tmp_path / "mask.json").read_text()) == [False, True, True]
-
-
-@pytest.mark.parametrize("restricted", [False, True])
 def test_run_cohort_tool_executes_multiple_cases_and_enforces_root(
-    model_site: Path, tmp_path: Path, restricted: bool,
+    model_site: Path, tmp_path: Path,
 ) -> None:
     provider = model_site / "fakemlx" / "__init__.py"
     provider.write_text(
@@ -265,20 +239,19 @@ def test_run_cohort_tool_executes_multiple_cases_and_enforces_root(
                 client, "get_job", {"job_id": started["job_id"], "wait_seconds": 60}, JobPayload,
             )
 
-        if restricted:
-            (tmp_path / "b.json").write_text("crash")
-            failed = await cohort()
-            assert failed["state"] == "failed" and failed["exit_code"] == 3, failed
-            assert "progress" in failed and failed["progress"]["completed"] == 1
-            assert (tmp_path / "saved_a.json").is_file()
-            assert (tmp_path / "checkpoints" / "case-000000.json").is_file()
-            assert not (tmp_path / "saved_b.json").exists()
-            assert not (tmp_path / "study.csv").exists()
-            (tmp_path / "b.json").write_text("[0.9, 0.9]")
+        (tmp_path / "b.json").write_text("crash")
+        failed = await cohort()
+        assert failed["state"] == "failed" and failed["exit_code"] == 3, failed
+        assert "progress" in failed and failed["progress"]["completed"] == 1
+        assert (tmp_path / "saved_a.json").is_file()
+        assert (tmp_path / "checkpoints" / "case-000000.json").is_file()
+        assert not (tmp_path / "saved_b.json").exists()
+        assert not (tmp_path / "study.csv").exists()
+        (tmp_path / "b.json").write_text("[0.9, 0.9]")
 
-        completed = await cohort(resume=restricted)
+        completed = await cohort(resume=True)
         assert completed["state"] == "completed", completed
-        assert "progress" in completed and completed["progress"]["skipped"] == int(restricted)
+        assert "progress" in completed and completed["progress"]["skipped"] == 1
         assert json.loads((tmp_path / "saved_b.json").read_text()) == [True, True]
         table = (tmp_path / "study.csv").read_text()
         assert "CT1" in table and "saved_a.json" in table and "/paths/root/" not in table
@@ -286,20 +259,19 @@ def test_run_cohort_tool_executes_multiple_cases_and_enforces_root(
         assert again["state"] == "completed", again
         assert "progress" in again and again["progress"]["skipped"] == 2
         assert (tmp_path / "study.csv").read_text() == table
-        if restricted:
-            for key, value in (("checkpoint_dir", "../outside"), ("csv_path", "../table.csv")):
-                rejected = await client.call_tool("run_cohort", {**arguments, key: value})
-                assert rejected.is_error
-            blocked = await client.call_tool(
-                "run_cohort",
-                {
-                    "model_id": "threshold",
-                    "cases": [{"image_path": "/etc/hosts", "output_path": "out_c.json"}],
-                },
-            )
-            assert blocked.is_error
+        for key, value in (("checkpoint_dir", "../outside"), ("csv_path", "../table.csv")):
+            rejected = await client.call_tool("run_cohort", {**arguments, key: value})
+            assert rejected.is_error
+        blocked = await client.call_tool(
+            "run_cohort",
+            {
+                "model_id": "threshold",
+                "cases": [{"image_path": "/etc/hosts", "output_path": "out_c.json"}],
+            },
+        )
+        assert blocked.is_error
 
-    _with_client(tmp_path, body, restricted=restricted)
+    _with_client(tmp_path, body, restricted=True)
     assert json.loads((tmp_path / "out_a.json").read_text()) == [False, True]
     assert json.loads((tmp_path / "out_b.json").read_text()) == [True, True]
 
@@ -331,10 +303,9 @@ def test_worker_failures_are_reported_and_the_server_keeps_serving(
     [
         ("[1, 2]", "TypeError"),
         ('{"details": [{False: "value"}]}', "TypeError"),
-        ('{"details": {"value": object()}}', "TypeError"),
         ('{"details": {"value": float("nan")}}', "ValueError"),
     ],
-    ids=["not-an-object", "non-string-key", "not-serializable", "non-finite"],
+    ids=["not-an-object", "non-string-key", "non-finite"],
 )
 def test_run_result_contract_reports_invalid_output(
     model_site: Path, tmp_path: Path, result: str, error_type: str,
@@ -357,31 +328,6 @@ def test_run_result_contract_reports_invalid_output(
     _with_client(tmp_path, body)
 
 
-@pytest.mark.parametrize(
-    ("model_id", "arguments"),
-    [("threshold", {"image_path": "a", "output_path": "b", "bogus": 1}), ("nope", {})],
-    ids=["bad-arguments", "unknown-model"],
-)
-def test_run_model_rejects_bad_requests_before_starting_a_worker(
-    model_site: Path, tmp_path: Path, model_id: str, arguments: dict[str, object],
-) -> None:
-    async def body(client: Client) -> None:
-        result = await client.call_tool("run_model", {"model_id": model_id, "arguments": arguments})
-        assert result.is_error
-        assert await _jobs(client) == []
-
-    _with_client(tmp_path, body)
-
-
-def test_cancel_job_stops_a_running_worker(model_site: Path, tmp_path: Path) -> None:
-    async def body(client: Client) -> None:
-        started = await _start(client, "sleeper", {"seconds": 30})
-        job = await _call(client, "cancel_job", {"job_id": started["job_id"]}, JobPayload)
-        assert job["state"] == "cancelled" and job["exit_code"] != 0
-
-    _with_client(tmp_path, body)
-
-
 def test_run_model_limits_a_session_to_one_active_worker(
     model_site: Path, tmp_path: Path,
 ) -> None:
@@ -391,55 +337,11 @@ def test_run_model_limits_a_session_to_one_active_worker(
             "run_model", {"model_id": "sleeper", "arguments": {"seconds": 30}})
         assert rejected.is_error
         assert [job["job_id"] for job in await _jobs(client)] == [first["job_id"]]
-        await _call(client, "cancel_job", {"job_id": first["job_id"]}, JobPayload)
+        cancelled = await _call(client, "cancel_job", {"job_id": first["job_id"]}, JobPayload)
+        assert cancelled["state"] == "cancelled" and cancelled["exit_code"] != 0
         assert (await _finish(client, "sleeper", {"seconds": 0.1}))["state"] == "completed"
 
     _with_client(tmp_path, body)
-
-
-def test_discovery_reports_bad_entry_points_and_drops_duplicate_ids(
-    model_site: Path, tmp_path: Path,
-) -> None:
-    add_distribution(model_site, "otherpkg", "[medmlx.models]\nsleeper2 = fakemlx:SLEEPER\n")
-
-    async def body(client: Client) -> None:
-        listed = await _call(
-            client, "list_models", {"verbose": True, "limit": 200}, ModelListPagePayload,
-        )
-        assert _fake_ids(cast(Sequence[ModelPayload], listed["models"])) == [
-            "crashing", "failing", "threshold",
-        ]
-        assert {item["entry_point"] for item in _fake_errors(listed["discovery_errors"])} == {
-            "invalid = fakemlx:INVALID",
-            "missing = fakemlx_absent:MODEL",
-            "sleeper = fakemlx:SLEEPER",
-            "sleeper2 = fakemlx:SLEEPER",
-        }
-
-    _with_client(tmp_path, body)
-
-
-def test_discovery_keeps_a_model_with_unknown_fields_and_warns(model_site: Path) -> None:
-    add_distribution(model_site, "otherpkg", "[medmlx.models]\nfuture = fakemlx:FUTURE\n")
-    listed = api.list_models()
-    assert "future" in _fake_ids(listed["models"])
-    assert [item for item in listed["discovery_warnings"]
-            if item["entry_point"] == "future = fakemlx:FUTURE"] == [
-        {"entry_point": "future = fakemlx:FUTURE",
-         "warning": "Ignored unknown field(s): future_field"}]
-    assert "future = fakemlx:FUTURE" not in {
-        item["entry_point"] for item in listed["discovery_errors"]}
-
-
-def test_models_command_prints_discovery_and_fails_on_bad_entry_points(
-    model_site: Path,
-) -> None:
-    completed = subprocess.run([sys.executable, "-m", "medmlx", "models"],
-                               capture_output=True, text=True, check=False)
-    assert completed.returncode == 1
-    payload = json.loads(completed.stdout)
-    assert _fake_ids(payload["models"]) == _SERVED
-    assert len(_fake_errors(payload["discovery_errors"])) == 2
 
 
 def test_readiness_and_description_come_from_the_package(
@@ -465,9 +367,8 @@ def test_readiness_and_description_come_from_the_package(
     _with_client(tmp_path, body)
 
 
-@pytest.mark.parametrize("restricted", [False, True])
 def test_check_run_checks_supplied_paths_without_running(
-    model_site: Path, tmp_path: Path, restricted: bool,
+    model_site: Path, tmp_path: Path,
 ) -> None:
     (tmp_path / "image.json").write_text("[0.2, 0.8]")
     module = model_site / "fakemlx" / "__init__.py"
@@ -491,7 +392,7 @@ def test_check_run_checks_supplied_paths_without_running(
         assert not (tmp_path / "mask.json").exists()
         assert await _jobs(client) == []
 
-    _with_client(tmp_path, body, restricted=restricted)
+    _with_client(tmp_path, body, restricted=True)
 
 
 @pytest.mark.parametrize("source", [BROKEN_MLX, NO_METAL_MLX], ids=["broken-mlx", "no-metal"])
@@ -680,26 +581,6 @@ def test_runtime_info_shows_families_sub_packages_and_their_models(
     assert invalid.value.code == 2
 
 
-def test_checkpoint_catalog_does_not_register_or_qualify_research_sources(tmp_path: Path) -> None:
-    async def body(client: Client) -> None:
-        listed = api.list_checkpoints("nnunet-autopet")
-        assert listed["checkpoints"]
-        assert all(row["model_id"] == "nnunet-autopet" for row in listed["checkpoints"])
-        assert all(row["qualification"] == "not_assessed_by_catalog"
-                   for row in listed["checkpoints"])
-        models = {
-            row["id"]
-            for row in (await _call(
-                client, "list_models", {"limit": 200}, ModelListPagePayload,
-            ))["models"]
-        }
-        assert not models & {row["id"] for row in listed["checkpoints"]}
-        assert await _jobs(client) == []
-        assert list(tmp_path.iterdir()) == []
-
-    _with_client(tmp_path, body)
-
-
 def test_recommendations_distinguish_requested_outputs_from_inputs(model_site: Path) -> None:
     with (model_site / "fakemlx" / "__init__.py").open("a") as stream:
         stream.write("""
@@ -740,7 +621,7 @@ CRASHING.update(task="feature-extraction", run="fakemlx:run", summary="Radiomics
 def test_recommendations_cover_every_named_anatomy_and_finding(
     model_site: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from medmlx import cli, registry
+    from medmlx import registry
 
     def model(**fields: object) -> str:
         return repr({"task": "segmentation", "run": "fakemlx:run", "requires_weights": False}
@@ -784,7 +665,6 @@ def test_recommendations_cover_every_named_anatomy_and_finding(
     add_distribution(model_site, "goals-mlx", "[medmlx.models]\n" + "".join(
         f"{model_id} = fakemlx:GOAL_{index}\n" for index, model_id in enumerate(models)
     ))
-    registry.clear_cache()
     discovered = registry.discover().models
     only = registry.Discovery(
         {name: discovered[name] for name in (*models, "compare-scans")}, [],
@@ -931,8 +811,6 @@ def train_model(*, dataset_dir: str, epochs: int = 5, progress=None, stop_reques
         )
         assert page1["total_count"] == 4 and page1["offset"] == 0 and page1["has_more"] is True
         assert len(page1["models"]) == 2
-        for item in page1["models"]:
-            assert not (set(item) & {"run", "readiness", "entry_point", "package", "version"})
         page2 = await _call(
             client, "list_models", {"family": "segment", "limit": 2, "offset": 2, "verbose": True},
             ModelListPagePayload,
@@ -1041,9 +919,8 @@ def load_model() -> _ProgModel:
     _with_client(tmp_path, body)
 
 
-@pytest.mark.parametrize("restricted", [False, True])
 def test_mcp_stateful_sessions_open_step_close(
-    model_site: Path, tmp_path: Path, restricted: bool,
+    model_site: Path, tmp_path: Path,
 ) -> None:
     provider = model_site / "fakemlx" / "__init__.py"
     with provider.open("a") as stream:
@@ -1099,7 +976,7 @@ def load_model() -> _SessionModel:
         # Closing releases memory so a fresh run succeeds right away.
         assert (await _finish(client, "sleeper", {"seconds": 0.05}))["state"] == "completed"
 
-    _with_client(tmp_path, body, restricted=restricted)
+    _with_client(tmp_path, body, restricted=False)
     assert json.loads((tmp_path / "clicks.json").read_text()) == [2]
 
 

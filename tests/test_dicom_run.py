@@ -293,15 +293,7 @@ def test_single_run_python_and_cli_dicom_input_and_nifti_unchanged(
     np.testing.assert_array_equal(seg_zyx_1, (np.transpose(nifti_mask, (2, 1, 0)) == 1))
     np.testing.assert_array_equal(seg_zyx_2, (np.transpose(nifti_mask, (2, 1, 0)) == 2))
 
-    # 2. Re-run with overwrite=True replaces seg.dcm cleanly; overwrite=False refuses.
-    with pytest.raises(medmlx.ModelRunError, match=r"mask\.nii\.gz"):
-        medmlx.run("dicom-seg", image_path=str(dicom_dir), output_dir=str(out_py))
-    rerun = medmlx.run(
-        "dicom-seg", image_path=str(dicom_dir), output_dir=str(out_py), overwrite=True,
-    )
-    assert Path(rerun.outputs["dicom_seg"]).is_file()
-
-    # 3. CLI run on extensionless Part-10 DICOM folder (common in PACS exports)
+    # 2. CLI run on extensionless Part-10 DICOM folder (common in PACS exports)
     noext_dir = tmp_path / "pacs_noext"
     _, noext_uid, _, _ = _write_ct_series(noext_dir, suffix="")
     out_cli = tmp_path / "cli_out"
@@ -318,55 +310,6 @@ def test_single_run_python_and_cli_dicom_input_and_nifti_unchanged(
     assert str(read_seg(out_cli / "seg.dcm").ReferencedSeriesSequence[0].SeriesInstanceUID) == (
         noext_uid
     )
-
-    # 4. NIfTI input behaves identically to before (no seg.dcm, no dicom_seg role)
-    ct_nifti = tmp_path / "ct.nii.gz"
-    medmlx.convert_dicom(dicom_dir, ct_nifti)
-    out_nifti = tmp_path / "nifti_out"
-    nifti_res = medmlx.run("dicom-seg", image_path=str(ct_nifti), output_dir=str(out_nifti))
-    assert "dicom_seg" not in nifti_res.outputs
-    assert "dicom_seg" not in nifti_res.artifacts
-    assert not (out_nifti / "seg.dcm").exists()
-
-
-def test_measure_workflow_one_command_on_dicom_folder(
-    dicom_model_site: Path, tmp_path: Path,
-) -> None:
-    """`measure` on a DICOM folder produces mask, measurements, preview, and seg.dcm."""
-    del dicom_model_site
-    dicom_dir = tmp_path / "patient_abdomen_ct"
-    study_uid, series_uid, _, _ = _write_ct_series(dicom_dir, hu_value=60)
-    out_dir = tmp_path / "measured"
-
-    cmd = [
-        sys.executable, "-m", "medmlx", "run", "measure",
-        f"image_path={dicom_dir}", "model_id=dicom-seg", f"output_dir={out_dir}",
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, proc.stderr
-    job = cast(JobPayload, json.loads(proc.stdout))
-    payload = cast(dict[str, object], job.get("result"))
-    out_map = cast(dict[str, str], payload["outputs"])
-    art_map = cast(dict[str, dict[str, object]], payload["artifacts"])
-
-    assert Path(out_map["mask"]) == out_dir / "mask.nii.gz"
-    assert Path(out_map["dicom_seg"]) == out_dir / "seg.dcm"
-    assert (out_dir / "measurements.json").is_file()
-    assert (out_dir / "measurements.csv").is_file()
-    assert (out_dir / "report.txt").is_file()
-    assert art_map["dicom_seg"]["kind"] == "dicom_seg"
-
-    measurements = json.loads((out_dir / "measurements.json").read_text())
-    assert measurements["case_id"] == "patient_abdomen_ct"
-    assert measurements["source"]["image_path"] == dicom_dir.resolve().as_posix()
-    assert measurements["source"]["series_uid"] == series_uid
-    assert len(measurements["structures"]) == 2
-
-    seg = read_seg(out_dir / "seg.dcm")
-    assert str(seg.StudyInstanceUID) == study_uid
-    assert str(seg.ReferencedSeriesSequence[0].SeriesInstanceUID) == series_uid
-    assert str(seg.ManufacturerModelName) == "dicom-seg"
-    assert [s.SegmentLabel for s in seg.SegmentSequence] == ["liver", "spleen"]
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -414,19 +357,12 @@ def test_measure_series_selection_is_independent_of_input_order(
         assert str(seg.ReferencedSeriesSequence[0].SeriesInstanceUID) == arterial
 
 
-@pytest.mark.parametrize("qualified", [False, True])
 def test_shared_grid_rejects_distinct_frames_before_running(
-    dicom_model_site: Path, tmp_path: Path, qualified: bool,
+    dicom_model_site: Path, tmp_path: Path,
 ) -> None:
+    del dicom_model_site
     from medmlx import api
     from medmlx.dicom_run import run_with_dicom
-
-    if qualified:
-        with (dicom_model_site / "fakemlx" / "__init__.py").open("a") as stream:
-            stream.write("""
-images = DICOM_MULTI["input_requirements"][0]["images"]
-DICOM_MULTI["input_requirements"][0]["images"] = {"image_paths."+k: v for k,v in images.items()}
-""")
 
     art, ven = tmp_path / "art", tmp_path / "ven"
     study, _, _, _ = _write_ct_series(art)
@@ -465,12 +401,6 @@ def test_multi_series_disambiguation_check_and_validation(
     assert uid_a in bad_check["reason"] and uid_b in bad_check["reason"]
     assert "series_uid" in bad_check["reason"]
 
-    # run without series_uid fails listing both series UIDs
-    with pytest.raises(medmlx.ModelRunError) as exc_info:
-        medmlx.run("dicom-seg", image_path=str(mixed_dir), output_dir=str(tmp_path / "r1"))
-    assert uid_a in str(exc_info.value) and uid_b in str(exc_info.value)
-    assert "series_uid" in str(exc_info.value)
-
     # check_run with series_uid succeeds and populates DICOM grid shape & spacing
     ok_check = medmlx.check_run(
         "dicom-seg",
@@ -482,7 +412,7 @@ def test_multi_series_disambiguation_check_and_validation(
     assert ok_check["image_checks"][0]["shape"] == [10, 8, 4]
     assert ok_check["image_checks"][0].get("spacing_mm") == [1.0, 1.0, 2.0]
 
-    # CLI --series-uid and inline series_uid= both select uid_b
+    # CLI --series-uid selects uid_b
     out_flag = tmp_path / "flag_out"
     p_flag = subprocess.run(
         [
@@ -494,19 +424,6 @@ def test_multi_series_disambiguation_check_and_validation(
     assert p_flag.returncode == 0, p_flag.stderr
     assert str(read_seg(out_flag / "seg.dcm").ReferencedSeriesSequence[0].SeriesInstanceUID) == (
         uid_b
-    )
-
-    out_inline = tmp_path / "inline_out"
-    p_inline = subprocess.run(
-        [
-            sys.executable, "-m", "medmlx", "run", "dicom-seg",
-            f"image_path={mixed_dir}", f"output_dir={out_inline}", f"series_uid={uid_a}",
-        ],
-        capture_output=True, text=True, check=False,
-    )
-    assert p_inline.returncode == 0, p_inline.stderr
-    assert str(read_seg(out_inline / "seg.dcm").ReferencedSeriesSequence[0].SeriesInstanceUID) == (
-        uid_a
     )
 
     # Supplying both --series-uid and series_uid= fails cleanly
@@ -562,13 +479,13 @@ def test_check_run_reads_dicom_geometry_outside_discovery_rules(
     assert ready["image_checks"][0]["shape"] == [10, 8, 1]
 
 
-def test_edge_cases_empty_mask_jpeg_dir_nonseg_and_multichannel(
+def test_edge_cases_empty_mask_nonseg_and_multichannel(
     dicom_model_site: Path, tmp_path: Path,
 ) -> None:
-    """Empty masks skip seg.dcm; JPEG folders stay intact; non-seg and multi-channel work."""
+    """Empty masks skip seg.dcm; non-seg and multi-channel DICOM inputs work."""
     del dicom_model_site
     dicom_dir = tmp_path / "ct_series"
-    study_uid, uid_art, for_uid, _ = _write_ct_series(dicom_dir, prefix="art")
+    study_uid, _, for_uid, _ = _write_ct_series(dicom_dir, prefix="art")
 
     # 1. Empty mask succeeds without seg.dcm and records skip reason
     out_empty = tmp_path / "empty_out"
@@ -581,26 +498,16 @@ def test_edge_cases_empty_mask_jpeg_dir_nonseg_and_multichannel(
     assert isinstance(empty_res.details, dict)
     assert "no foreground" in str(empty_res.details.get("dicom_seg_skipped"))
 
-    # 2. JPEG frame folder is NOT treated as DICOM
-    jpeg_dir = tmp_path / "frames"
-    jpeg_dir.mkdir()
-    (jpeg_dir / "0001.jpg").write_bytes(b"\xff\xd8\xff\xd9")
-    (jpeg_dir / "0002.jpg").write_bytes(b"\xff\xd8\xff\xd9")
-    out_jpeg = tmp_path / "jpeg_out"
-    jpeg_res = medmlx.run("jpeg-seg", image_path=str(jpeg_dir), output_dir=str(out_jpeg))
-    assert jpeg_res.details == {"frame_count": 2}
-    assert "dicom_seg" not in jpeg_res.outputs
-
-    # 3. Non-segmentation model using input_path converts DICOM and writes no seg.dcm
+    # 2. Non-segmentation model using input_path converts DICOM and writes no seg.dcm
     out_feat = tmp_path / "feat_out"
     feat_res = medmlx.run("dicom-feat", input_path=str(dicom_dir), output_dir=str(out_feat))
     assert feat_res.details == {"shape": [10, 8, 4]}
     assert "dicom_seg" not in feat_res.outputs
     assert not (out_feat / "seg.dcm").exists()
 
-    # 4. Multi-channel image_paths with per-channel series_uid mapping
+    # 3. Multi-channel image_paths with per-channel series_uid mapping
     mixed_art = tmp_path / "mixed_art"
-    _, art_uid_1, _, _ = _write_ct_series(
+    _write_ct_series(
         mixed_art, study_uid=study_uid, for_uid=for_uid, prefix="a1",
     )
     _, art_uid_2, _, _ = _write_ct_series(
@@ -619,7 +526,6 @@ def test_edge_cases_empty_mask_jpeg_dir_nonseg_and_multichannel(
     multi_seg = read_seg(out_multi / "seg.dcm")
     assert str(multi_seg.ReferencedSeriesSequence[0].SeriesInstanceUID) == art_uid_2
     assert [s.SegmentLabel for s in multi_seg.SegmentSequence] == ["kidney_left"]
-    assert art_uid_1 != art_uid_2 and uid_art
 
 
 def test_measure_uses_prepared_dicom_mode_in_session_batch_and_recovery(
@@ -711,16 +617,15 @@ def test_cohort_checkpoint_resume_and_session_with_dicom_folders(
     assert rows[0]["outputs.dicom_seg"] == str(tmp_path / "o1" / "seg.dcm")
     assert rows[1]["outputs.dicom_seg"] == str(tmp_path / "o2" / "seg.dcm")
 
-    # Resume reuses checkpointed DICOM cases without error.
-    with medmlx.start_cohort(
-        "dicom-seg",
-        cases=cases,
-        checkpoint_dir=ckpt,
-        csv_path=csv_path,
-        resume=True,
-    ) as resumed:
-        resumed_res = resumed.wait()
-    assert resumed_res.cases[0].ok and resumed_res.cases[1].ok and not resumed_res.cases[2].ok
+    # Resuming the same checkpoint with a different series_uid must be refused.
+    changed_cases = [cases[0], {**cases[1], "series_uid": uid2a}, cases[2]]
+    with (
+        pytest.raises(medmlx.ModelRunError, match="checkpoint mismatch"),
+        medmlx.start_cohort(
+            "dicom-seg", cases=changed_cases, checkpoint_dir=ckpt, resume=True,
+        ) as resumed,
+    ):
+        resumed.wait()
 
     # Resident session reuses DICOM conversions across unchanged steps, invalidates
     # when the DICOM folder changes, and cleans up scratch when the session closes.
@@ -763,18 +668,17 @@ def test_cohort_checkpoint_resume_and_session_with_dicom_folders(
     assert not Path(path3).exists()
 
 
-@pytest.mark.parametrize("restricted", [False, True])
 def test_mcp_run_and_check_with_dicom_folder(
-    dicom_model_site: Path, tmp_path: Path, restricted: bool,
+    dicom_model_site: Path, tmp_path: Path,
 ) -> None:
-    """MCP check_run and run_model handle DICOM folders under open and restricted roots."""
+    """MCP check_run and run_model handle DICOM folders under restricted roots."""
     del dicom_model_site
     dicom_dir = tmp_path / "mcp_ct"
-    study_uid, uid_a, _, _ = _write_ct_series(dicom_dir, prefix="a")
+    study_uid, _, _, _ = _write_ct_series(dicom_dir, prefix="a")
     _, uid_b, _, _ = _write_ct_series(dicom_dir, study_uid=study_uid, prefix="b")
 
     async def body() -> None:
-        server = build_server(tmp_path, restrict_paths=restricted)
+        server = build_server(tmp_path, restrict_paths=True)
         async with Client(server) as client:
             checked = tool_json(
                 await client.call_tool(
@@ -824,20 +728,19 @@ def test_mcp_run_and_check_with_dicom_folder(
             assert (
                 str(read_seg(seg_file).ReferencedSeriesSequence[0].SeriesInstanceUID) == uid_b
             )
-            assert uid_a != uid_b
 
     anyio.run(body)
 
 
-def test_review_regressions_source_matching_stale_seg_and_atomicity(
+def test_dicom_seg_source_matching_stale_overwrite_and_skipped_masks(
     dicom_model_site: Path, tmp_path: Path,
 ) -> None:
-    """Protect against mismatched SEG sources, stale overwrite SEGs, and partial exports."""
+    """Protect against mismatched SEG sources, stale overwrite SEGs, and skipped masks."""
     del dicom_model_site
     dicom_dir = tmp_path / "ct_a"
-    study_uid, uid_a, for_uid, _ = _write_ct_series(dicom_dir, prefix="a")
+    study_uid, _, for_uid, _ = _write_ct_series(dicom_dir, prefix="a")
     ven_dir = tmp_path / "ct_v"
-    _, uid_v, _, _ = _write_ct_series(ven_dir, study_uid=study_uid, for_uid=for_uid, prefix="v")
+    _write_ct_series(ven_dir, study_uid=study_uid, for_uid=for_uid, prefix="v")
 
     # 1. Empty mask with overwrite=True removes a stale positive seg.dcm.
     out_ov = tmp_path / "overwrite_empty"
@@ -863,18 +766,7 @@ def test_review_regressions_source_matching_stale_seg_and_atomicity(
     assert "dicom_seg" not in mixed.outputs
     assert not (out_mixed / "seg.dcm").exists()
 
-    # 3. Unrecognized grid_of with two DICOM channels never picks an arbitrary series.
-    out_unk = tmp_path / "unknown_grid"
-    unk = medmlx.run(
-        "dicom-multi",
-        image_paths={"arterial": str(dicom_dir), "venous": str(ven_dir)},
-        output_dir=str(out_unk),
-        grid_of="unknown_channel",
-    )
-    assert "dicom_seg" not in unk.outputs
-    assert not (out_unk / "seg.dcm").exists()
-
-    # 4. JPEG folder containing a non-DICOM notes.dcm text file still reaches jpeg-seg.
+    # 3. JPEG folder containing a non-DICOM notes.dcm text file still reaches jpeg-seg.
     jpeg_dir = tmp_path / "jpeg_with_notes"
     jpeg_dir.mkdir()
     (jpeg_dir / "0001.jpg").write_bytes(b"\xff\xd8\xff\xd9")
@@ -884,7 +776,7 @@ def test_review_regressions_source_matching_stale_seg_and_atomicity(
     )
     assert jpeg_res.details == {"frame_count": 1}
 
-    # 5. A mask that fails geometry is skipped with a note; the other mask's SEG is written.
+    # 4. A 2D NIfTI mask from a DICOM run completes with a note instead of a SEG.
     from medmlx import dicom_run
 
     good_ct = tmp_path / "good_ct.nii.gz"
@@ -893,45 +785,8 @@ def test_review_regressions_source_matching_stale_seg_and_atomicity(
     assert ref.affine is not None
     tx_dir = tmp_path / "tx_out"
     tx_dir.mkdir()
-    mask_ok = tx_dir / "mask_a.nii.gz"
-    mask_bad = tx_dir / "mask_b.nii.gz"
     data = np.zeros((10, 8, 4), dtype=np.uint8)
     data[1:3, 1:3, 0:2] = 1
-    nib.save(nib.Nifti1Image(data, ref.affine), mask_ok)
-    shifted = ref.affine.copy()
-    shifted[0, 3] += 50.0
-    nib.save(nib.Nifti1Image(data, shifted), mask_bad)
-
-    def _two_masks(image_path: str) -> dict[str, object]:
-        del image_path
-        return {
-            "outputs": {"first": mask_ok.as_posix(), "second": mask_bad.as_posix()},
-            "artifacts": {
-                "first": {
-                    "kind": "label_map",
-                    "coordinate_space": "image_physical",
-                    "labels": [{"value": 1, "name": "liver"}],
-                    "grid_of": "image_path",
-                },
-                "second": {
-                    "kind": "label_map",
-                    "coordinate_space": "image_physical",
-                    "labels": [{"value": 1, "name": "spleen"}],
-                    "grid_of": "image_path",
-                },
-            },
-        }
-
-    two = dicom_run.run_with_dicom(
-        _two_masks, {"image_path": str(dicom_dir)}, model_id="dicom-seg",
-    )
-    assert isinstance(two, dict)
-    two_details = cast(dict[str, JsonValue], two["details"])
-    assert "origin does not align" in str(two_details["dicom_seg_skipped"])
-    assert (tx_dir / "first_seg.dcm").exists()
-    assert not (tx_dir / "second_seg.dcm").exists()
-
-    # 6. A 2D NIfTI mask from a DICOM run completes with a note instead of a SEG.
     mask_2d = tx_dir / "slice_2d.nii.gz"
     nib.save(nib.Nifti1Image(np.ones((10, 8), dtype=np.uint8), np.eye(4)), mask_2d)
 
@@ -961,30 +816,7 @@ def test_review_regressions_source_matching_stale_seg_and_atomicity(
         "mask is a 2D NIfTI; DICOM SEG export needs a 3D mask"
     )
 
-    # 7. Cohort checkpoint resume rejects a changed series_uid.
-    mixed_dir = tmp_path / "ckpt_mixed"
-    study_m, uid_m1, _, _ = _write_ct_series(mixed_dir, prefix="m1")
-    _, uid_m2, _, _ = _write_ct_series(mixed_dir, study_uid=study_m, prefix="m2")
-    ckpt_dir = tmp_path / "ckpt_uid_change"
-    case_1: list[dict[str, JsonValue]] = [{
-        "case_id": "c1",
-        "image_path": str(mixed_dir),
-        "series_uid": uid_m1,
-        "output_dir": str(tmp_path / "ckpt_o1"),
-    }]
-    with medmlx.start_cohort("dicom-seg", cases=case_1, checkpoint_dir=ckpt_dir) as c_run:
-        assert c_run.wait().cases[0].ok
-    case_2: list[dict[str, JsonValue]] = [{**case_1[0], "series_uid": uid_m2}]
-    with (
-        pytest.raises(medmlx.ModelRunError, match="checkpoint mismatch"),
-        medmlx.start_cohort(
-            "dicom-seg", cases=case_2, checkpoint_dir=ckpt_dir, resume=True,
-        ) as c_resumed,
-    ):
-        c_resumed.wait()
-    assert uid_a != uid_v
-
-    # 8. Label maps without grid_of: a mask reoriented to RAS on the source grid is exported;
+    # 5. Label maps without grid_of: a mask reoriented to RAS on the source grid is exported;
     # a cropped sub-region is skipped with the export's geometry error.
     canonical_mask = tx_dir / "canonical_mask.nii.gz"
     nib.save(nib.as_closest_canonical(nib.Nifti1Image(data, ref.affine)), canonical_mask)

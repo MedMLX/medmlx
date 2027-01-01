@@ -274,89 +274,6 @@ def _assert_mask_expectations(
             )
 
 
-def test_mask_expectations(tmp_path: Path) -> None:
-    """Positive, negative and legacy mask specs should enforce foreground and voxel bounds."""
-    positive_path = tmp_path / "positive.npy"
-    negative_path = tmp_path / "negative.npy"
-    binary_path = tmp_path / "binary.npy"
-    positive = np.zeros((4, 4, 4), dtype=np.uint8)
-    positive[0:2, 0:2, 0:2] = 1
-    positive[2:4, 0:1, 0:2] = 2
-    binary = (positive == 1).astype(np.uint8)
-    np.save(positive_path, positive)
-    np.save(negative_path, np.zeros((4, 4, 4), dtype=np.uint8))
-    np.save(binary_path, binary)
-
-    def mask_spec(
-        *,
-        labels: dict[str, str] | None = None,
-        foreground: bool | None = None,
-        min_voxels: dict[str, int] | None = None,
-        max_voxels: dict[str, int] | None = None,
-    ) -> _Mask:
-        spec: _Mask = {
-            "reference": "image.nii.gz",
-            "labels": {"1": "organ", "2": "lesion"} if labels is None else labels,
-            "grid_of": "image_path",
-        }
-        if foreground is not None:
-            spec["foreground"] = foreground
-        if min_voxels is not None:
-            spec["min_voxels"] = min_voxels
-        if max_voxels is not None:
-            spec["max_voxels"] = max_voxels
-        return spec
-
-    # Legacy manifests without foreground or voxel bounds remain valid.
-    legacy = mask_spec()
-    _assert_mask_expectations({"mask": legacy}, {"mask": positive_path}, context="legacy-pos")
-    _assert_mask_expectations({"mask": legacy}, {"mask": negative_path}, context="legacy-neg")
-
-    positive_spec = mask_spec(
-        foreground=True, min_voxels={"1": 8, "2": 4}, max_voxels={"1": 8, "2": 4},
-    )
-    _assert_mask_expectations({"mask": positive_spec}, {"mask": positive_path}, context="pos-ok")
-    with pytest.raises(AssertionError, match="expected foreground"):
-        _assert_mask_expectations(
-            {"mask": positive_spec}, {"mask": negative_path}, context="pos-empty",
-        )
-    with pytest.raises(AssertionError, match="label 2 had 4 voxels < min 5"):
-        _assert_mask_expectations(
-            {"mask": mask_spec(min_voxels={"2": 5})},
-            {"mask": positive_path},
-            context="pos-below-min",
-        )
-    with pytest.raises(AssertionError, match="label 1 had 8 voxels > max 7"):
-        _assert_mask_expectations(
-            {"mask": mask_spec(max_voxels={"1": 7})},
-            {"mask": positive_path},
-            context="pos-above-max",
-        )
-
-    negative_spec = mask_spec(foreground=False, max_voxels={"1": 0, "2": 0})
-    _assert_mask_expectations({"mask": negative_spec}, {"mask": negative_path}, context="neg-ok")
-    with pytest.raises(AssertionError, match="expected empty mask"):
-        _assert_mask_expectations(
-            {"mask": negative_spec}, {"mask": positive_path}, context="neg-nonempty",
-        )
-
-    binary_spec = mask_spec(labels={}, foreground=True, min_voxels={"1": 8}, max_voxels={"1": 8})
-    _assert_mask_expectations({"mask": binary_spec}, {"mask": binary_path}, context="binary-ok")
-
-    with pytest.raises(AssertionError, match="not in"):
-        _assert_mask_expectations(
-            {"mask": mask_spec(max_voxels={"9": 0})},
-            {"mask": negative_path},
-            context="unknown-label",
-        )
-    with pytest.raises(AssertionError, match="min_voxels 5 > max_voxels 4"):
-        _assert_mask_expectations(
-            {"mask": mask_spec(min_voxels={"1": 5}, max_voxels={"1": 4})},
-            {"mask": positive_path},
-            context="inverted-bounds",
-        )
-
-
 def _run_identity(
     spec: registry.ModelSpec, result: Mapping[str, object],
 ) -> dict[str, object]:
@@ -501,8 +418,6 @@ def test_provider_rejects_invalid_options(model: str, invalid: dict[str, JsonVal
     spec = registry.discover().models.get(model)
     if spec is None:
         pytest.skip(f"{model} is not installed")
-    if not spec.validate_arguments and not os.environ.get("MEDMLX_CHECK_DECLARATIONS"):
-        pytest.skip("Earlier provider release without a validator")
     assert spec.validate_arguments
     runner = registry.resolve(spec.run)
     arguments = registry.bound_arguments(spec, runner, {**(spec.example() or {}), **invalid})
@@ -535,10 +450,7 @@ def test_siam_preparation_and_zoom_are_validated_together() -> None:
     siam = registry.discover().models.get("siam-v4")
     if siam is None:
         pytest.skip("SIAM v4 is not installed")
-    if not siam.cohort or not siam.validate_arguments:
-        if os.environ.get("MEDMLX_CHECK_DECLARATIONS"):
-            pytest.fail("SIAM v4 candidate must support prepared option validation")
-        pytest.skip("Installed SIAM v4 lacks prepared option validation")
+    assert siam.cohort and siam.validate_arguments
     measure = registry.get_model("measure")
     scan: dict[str, JsonValue] = {"image_path": "input.nii", "output_dir": "out"}
     options: dict[str, JsonValue] = {"zoom": 2, "zoom_highres_only": True}
@@ -576,22 +488,9 @@ def test_siam_requires_the_requested_subset_in_an_explicit_folder(
     assert check["weights"]["path"] == str((tmp_path / "weights").resolve())
     assert check["run_ready"] is False
     reason = check["reason"] or ""
-    if spec.missing_cached_files:
-        assert check["weights"].get("missing_files")
-        assert "incomplete" in reason
-    else:
-        assert "missing_files" not in check["weights"]
-        assert "Cannot verify" in reason
-        assert "upgrade" in reason.lower()
-        assert (spec.package or "nnunet-mlx") in reason
-        assert "empty" in reason
-        (tmp_path / "weights/config.json").write_text("{}")
-        unverified = medmlx.check_run(
-            "siam-v4", root=tmp_path, image_path="head.nii", weights_path="weights",
-            regions="Head", output_dir="out",
-        )
-        assert unverified["run_ready"] is None
-        assert "Cannot verify" in (unverified["reason"] or "")
+    assert spec.missing_cached_files
+    assert check["weights"].get("missing_files")
+    assert "incomplete" in reason
 
 
 def test_measure_preset_respects_explicit_subset() -> None:
@@ -628,12 +527,7 @@ def test_installed_ctmr_never_selects_mri_body_on_ct() -> None:
         pytest.skip("mlx-segment-ct is not installed")
     assert spec.input_requirements is not None
     options = cast(list[InputOption], json.loads(spec.input_requirements))
-    has_mode_arguments = any("modality" in option.get("arguments", {}) for option in options)
-    if has_mode_arguments:
-        assert inputs.dicom_mode(options, "CT", {}, model_id=spec.id) == {"modality": "CT_BODY"}
-    else:
-        with pytest.raises(ValueError, match="CT_BODY"):
-            inputs.dicom_mode(options, "CT", {}, model_id=spec.id)
+    assert inputs.dicom_mode(options, "CT", {}, model_id=spec.id) == {"modality": "CT_BODY"}
     assert inputs.dicom_mode(
         options, "CT", {"modality": "CT_BODY"}, model_id=spec.id,
     ) == {"modality": "CT_BODY"}

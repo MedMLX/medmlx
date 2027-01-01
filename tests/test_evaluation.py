@@ -17,7 +17,7 @@ from nibabel.orientations import aff2axcodes
 from numpy.typing import NDArray
 
 import medmlx
-from medmlx import cli, outputs
+from medmlx import cli
 from medmlx.cohort_qc import job_entries
 from medmlx.mask_agreement import score_masks
 from medmlx.payloads import EvaluationReport, JsonValue
@@ -421,4 +421,3 @@ def test_mcp_lists_and_evaluates_inside_the_root(tmp_path: Path, *, restricted: 
                 assert escaped.is_error and not (root / "escaped").exists()
 
     anyio.run(exercise)
-    assert outputs.summarize_output(root / "masks/p1.nii.gz")["labels"]

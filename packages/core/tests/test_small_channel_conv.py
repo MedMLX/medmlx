@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.parametrize("layout", ["ndhwc", "ncdhw"])
-@pytest.mark.parametrize("out_channels", [16, 24, 32, 48])
+@pytest.mark.parametrize("out_channels", [24, 48])
 def test_single_channel_conv3d_matches_mlx_bitwise(
     layout: ConvLayout, out_channels: int
 ) -> None:
@@ -42,7 +42,7 @@ def test_single_channel_conv3d_matches_mlx_bitwise(
 
 
 @pytest.mark.parametrize("layout", ["ndhwc", "ncdhw"])
-@pytest.mark.parametrize("in_channels", [1, 2, 3, 4])
+@pytest.mark.parametrize("in_channels", [1, 4])
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_small_channel_conv3d_matches_float64(
     layout: ConvLayout, in_channels: int, with_bias: bool

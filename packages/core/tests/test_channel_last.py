@@ -15,7 +15,7 @@ mx = import_mlx()
 make_array = mx.array
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def graph_and_arrays() -> tuple[ChannelLastGraph, dict[str, HostArray]]:
     _, arrays = load_fixture("channel_last")
     weights = {
@@ -135,9 +135,9 @@ def test_residual_blocks_match_monai(
     assert_stage(graph.residual3d(make_array(arrays["input_3d"]), name), arrays[f"expected_{name}"])
 
 
-def test_input_contract(graph_and_arrays: tuple[ChannelLastGraph, dict[str, HostArray]]) -> None:
-    graph, arrays = graph_and_arrays
-    x = make_array(arrays["input_2d"])
+def test_input_contract() -> None:
+    graph = ChannelLastGraph({}, mx=mx)
+    x = mx.zeros((1, 5, 7, 4), dtype=mx.float32)
     graph.require_input(x, (5, 7, 4))
     with pytest.raises(ValueError):
         graph.require_input(x, (4, 7, 4))

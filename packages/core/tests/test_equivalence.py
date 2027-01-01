@@ -78,3 +78,26 @@ def test_split_conv_transpose_override_reference_matches_unsplit() -> None:
         arrays["split_conv_transpose3d_ncdhw_12__output_0"],
         budget=helper_budget("ops", "conv_transpose3d_ncdhw"),
     )
+
+
+@pytest.mark.parametrize("stride", [3, 4])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_strided_chunks_match_full_anisotropic_convolution(stride: int, transposed: bool) -> None:
+    from medmlx_core import ops
+
+    values = mx.reshape(mx.arange(14 * 8 * 6, dtype=mx.float32), (1, 1, 14, 8, 6))
+    weight = mx.ones((1, 1, 3, 3, 3))
+
+    def convolve(splits: int) -> object:
+        if transposed:
+            return ops.split_conv_transpose3d_ncdhw(
+                values, weight, None, padding=1, output_padding=1, stride=stride,
+                num_splits=splits, dim_split=0, mx=mx,
+            )
+        return ops.split_conv3d_ncdhw(
+            values, weight, None, padding=1, stride=stride, num_splits=splits, dim_split=0, mx=mx,
+        )
+
+    np.testing.assert_array_equal(
+        np.asarray(convolve(2), dtype=np.float32), np.asarray(convolve(1), dtype=np.float32)
+    )

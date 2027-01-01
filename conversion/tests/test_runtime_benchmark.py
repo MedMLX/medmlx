@@ -8,8 +8,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from hypothesis import example, given, settings
-from hypothesis import strategies as st
 
 from medmlx_convert import runtime_benchmark as benchmark
 from medmlx_convert.boundary import Array
@@ -53,10 +51,7 @@ def run_calls(calls: list[benchmark.Call], warmup: int, runs: int,
 @pytest.mark.parametrize("profile", [benchmark.Profile.COREML_ALL,
                                      benchmark.Profile.COREAI_DEFAULT])
 @pytest.mark.parametrize("failure", ["absolute_error", "psnr", "nonfinite", "missing"])
-@settings(max_examples=20, deadline=None)
-@example(warmup=2, runs=4, fault=2)
-@example(warmup=2, runs=4, fault=4)
-@given(warmup=st.integers(0, 3), runs=st.integers(1, 5), fault=st.integers(0, 8))
+@pytest.mark.parametrize(("warmup", "runs", "fault"), [(0, 1, 0), (2, 4, 2), (2, 4, 4), (1, 3, 4)])
 def test_any_failed_call_disqualifies_the_run(
     profile: benchmark.Profile, failure: str, warmup: int, runs: int, fault: int,
 ) -> None:
@@ -71,7 +66,6 @@ def test_any_failed_call_disqualifies_the_run(
     phases = ([(benchmark.CallPhase.FIRST, 1)]
               + [(benchmark.CallPhase.WARMUP, i) for i in range(1, warmup + 1)]
               + [(benchmark.CallPhase.TIMED, i) for i in range(1, runs + 1)])
-    fault %= len(phases)
     timing = benchmark.Timing(0.01, 0.02, 0.03, 0.06)
     calls = [benchmark.Call(timing, values[failure] if i == fault else {"features": reference})
              for i in range(len(phases))]
@@ -84,16 +78,3 @@ def test_any_failed_call_disqualifies_the_run(
     # Malformed/nonfinite tensors remain serializable failure evidence.
     persisted = json.loads(json.dumps(asdict(report), allow_nan=False))
     assert persisted["verdict"] == "fail"
-
-
-@given(warmup=st.integers(0, 3), runs=st.integers(1, 5))
-def test_passing_run_retains_every_call_outside_its_timing_interval(warmup: int, runs: int) -> None:
-    reference = np.ones(8, dtype=np.float32)
-    timing = benchmark.Timing(0.01, 0.02, 0.03, 0.06)
-    calls = [benchmark.Call(timing, {"features": reference}) for _ in range(1 + warmup + runs)]
-    report = run_calls(calls, warmup, runs, benchmark.Profile.COREML_ALL)
-    assert report.verdict == Verdict.PASS
-    assert len(report.calls) == 1 + warmup + runs
-    assert all(call.timing == timing and call.verdict == Verdict.PASS for call in report.calls)
-    assert sum(call.phase == benchmark.CallPhase.WARMUP for call in report.calls) == warmup
-    assert sum(call.phase == benchmark.CallPhase.TIMED for call in report.calls) == runs

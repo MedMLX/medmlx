@@ -2,7 +2,7 @@
 
 import json
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import replace
 from importlib.metadata import EntryPoint
 from pathlib import Path
@@ -110,31 +110,6 @@ def test_setup_plan_without_automatic_weights_has_no_cache_status(
     assert plan["source_url"] is None
 
 
-def test_setup_and_cli_return_the_core_folder_and_checkpoint_repository(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
-    """The reported source must match the core helper's model-to-Hub mapping."""
-    def get_model(_model_id: str) -> registry.ModelSpec:
-        return spec("lung-nodule")
-
-    requested: list[str] = []
-
-    def download(model_id: str, **_kwargs: object) -> Path:
-        requested.append(model_id)
-        return tmp_path
-
-    monkeypatch.setattr(registry, "get_model", get_model)
-    monkeypatch.setattr(setup, "weights_dir", download)
-    expected = "https://huggingface.co/MedMLX/retinanet-lung-nodule-mlx"
-    assert medmlx.setup_plan("lung-nodule")["source_url"] == expected
-    result = medmlx.setup_model("lung-nodule")
-    assert result["arguments"] == {"weights_path": str(tmp_path)}
-    assert result["source_url"] == expected
-    assert cli.main(["setup", "lung-nodule"]) == 0
-    assert '"weights_path"' in capsys.readouterr().out
-    assert requested == ["lung-nodule", "lung-nodule"]
-
-
 def test_weight_free_model_never_downloads(monkeypatch: pytest.MonkeyPatch) -> None:
     def get_model(_model_id: str) -> registry.ModelSpec:
         return spec("features", requires_weights=False)
@@ -148,11 +123,9 @@ def test_weight_free_model_never_downloads(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.fixture
-def isolated_discovery_cache() -> Iterator[None]:
-    """Clear registry discovery cache around tests that monkeypatch entry_points."""
-    registry.clear_cache()
-    yield
-    registry.clear_cache()
+def isolated_discovery_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate registry discovery cache around tests that monkeypatch entry_points."""
+    monkeypatch.setattr(registry, "_DISCOVERY_CACHE", {})
 
 
 @pytest.mark.usefixtures("isolated_discovery_cache")

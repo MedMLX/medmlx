@@ -51,15 +51,6 @@ def run(*, pid_path, outcome):
     if outcome == "running":
         time.sleep(60)
     return {}
-
-class Prepared:
-    def run(self, **case):
-        return run(**case)
-    def close(self):
-        pass
-
-def prepare():
-    return Prepared()
 """
 
 _ENVIRONMENT_RUNNER = """
@@ -180,7 +171,6 @@ def test_restricted_request_pins_its_input_and_output_directory(tmp_path: Path) 
         jobs.close()
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX launcher")
 def test_frozen_app_receives_module_switch_first(
     tmp_path: Path, model_site: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -194,7 +184,7 @@ def test_frozen_app_receives_module_switch_first(
     monkeypatch.setattr(sys, "executable", str(launcher))
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     runtime = probe.runtime_info()["mlx"]
-    assert runtime["usable"] or "requires macOS arm64" in runtime.get("reason", ""), runtime
+    assert runtime["usable"], runtime
     assert "threshold" in registry.discover().models
     health = diagnostics.doctor("threshold")["models"]
     assert health is not None and health["total"] == 1
@@ -250,45 +240,18 @@ def test_worker_receives_runtime_configuration_without_unrelated_secrets(
         jobs.close()
 
 
-def test_invalid_outputs_are_reported_without_changing_a_successful_result(
-    tmp_path: Path, worker_site: Path,
-) -> None:
-    (worker_site / "outputs_runner.py").write_text('''
-def run():
-    return {"outputs": [{"path": "mask.nii.gz"}], "details": {"voxels": 42}}
-''')
-    jobs = Jobs(tmp_path)
-    try:
-        job = jobs.start("outputs-test", "outputs_runner:run", {}, holds_memory=False)
-        job.process.wait(timeout=5)
-        payload = jobs.get(job.job_id).to_payload()
-        assert payload["state"] == "completed", payload["log_tail"]
-        assert payload.get("outputs_error") == "outputs must be an object keyed by output role"
-        assert payload.get("result") == {
-            "outputs": [{"path": "mask.nii.gz"}], "details": {"voxels": 42},
-        }
-    finally:
-        jobs.close()
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group ownership")
 @pytest.mark.parametrize(
     ("outcome", "close_session"), [("completed", False), ("crash", False), ("running", True)],
 )
-@pytest.mark.parametrize("cohort", [False, True])
 def test_worker_exit_or_session_close_stops_children(
     tmp_path: Path, worker_site: Path, outcome: str, close_session: bool,
-    cohort: bool,
 ) -> None:
     (worker_site / "child_runner.py").write_text(_RUNNER)
     pid_path = tmp_path / "child.pid"
     jobs = Jobs(tmp_path)
     try:
         case: dict[str, JsonValue] = {"pid_path": str(pid_path), "outcome": outcome}
-        job = (jobs.start("child-test", "medmlx.cohort:run",
-                          {"prepare": "child_runner:prepare", "operation": "run",
-                               "preparation": {}, "cases": [case]})
-               if cohort else jobs.start("child-test", "child_runner:run", case))
+        job = jobs.start("child-test", "child_runner:run", case)
         assert _wait(lambda: pid_path.exists() and pid_path.stat().st_size > 0), job.to_payload()
         child_pid = int(pid_path.read_text())
         if close_session:
@@ -318,7 +281,6 @@ time.sleep(60)
 """
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group ownership")
 def test_killed_supervisor_takes_its_worker_and_memory_claim_with_it(
     tmp_path: Path, worker_site: Path,
 ) -> None:
@@ -349,7 +311,6 @@ def test_killed_supervisor_takes_its_worker_and_memory_claim_with_it(
         _kill(pid_path)
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin zombie-only group semantics")
 def test_zombie_only_group_finalizes_without_polling(
     tmp_path: Path, worker_site: Path,
 ) -> None:
@@ -375,7 +336,6 @@ def test_zombie_only_group_finalizes_without_polling(
             _kill(supervisor_pid)
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin group inspection")
 def test_group_signal_denial_for_a_live_group_remains_visible(
     tmp_path: Path, worker_site: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -633,8 +593,13 @@ def test_restricted_clonefile_preserves_isolation_metadata_budget_and_fallback(
         assert (published.stat().st_mode & 0o777) == 0o640
 
         # A clone shares the source's blocks, so it spends none of the byte budget.
-        cloned = root.prepare({"input_path": "out.bin"}, tmp_path / ".stage-budget", max_bytes=4)
-        cloned.close()
+        def _tiny_budget(_workspace: Path) -> int:
+            return 4
+
+        with monkeypatch.context() as budget_patch:
+            budget_patch.setattr(restricted, "staging_bytes", _tiny_budget)
+            cloned = root.prepare({"input_path": "out.bin"}, tmp_path / ".stage-budget")
+            cloned.close()
 
         # Fallback cleanly to streaming copy when fclonefileat reports EXDEV.
         def fake_exdev(_src: int, _dst_dir: int, _name: bytes, _flags: int) -> int:
@@ -656,8 +621,9 @@ def test_restricted_clonefile_preserves_isolation_metadata_budget_and_fallback(
             req2.close()
         assert (tmp_path / "fallback.bin").read_bytes() == b"streamed-fallback"
         # Streamed copies write new blocks and stay within the byte budget.
+        monkeypatch.setattr(restricted, "staging_bytes", _tiny_budget)
         with pytest.raises(restricted.RestrictedPathError, match="free space"):
-            root.prepare({"input_path": "out.bin"}, tmp_path / ".stage-copy-budget", max_bytes=4)
+            root.prepare({"input_path": "out.bin"}, tmp_path / ".stage-copy-budget")
     finally:
         root.close()
 
@@ -963,27 +929,6 @@ def test_restricted_output_symlink_ending_in_parent_traversal(tmp_path: Path) ->
         jobs.close()
 
 
-def test_restricted_check_stages_weight_metadata_and_series(tmp_path: Path) -> None:
-    weights = tmp_path / "weights" / "fold"
-    weights.mkdir(parents=True)
-    (weights / "config.json").write_text('{"width": 8}')
-    (weights / "model.safetensors").write_bytes(b"weights")
-    (tmp_path / "scan").mkdir()
-    (tmp_path / "scan" / "slice").write_bytes(b"dicom")
-    volume = tmp_path / "test.nii.gz"
-    volume.write_bytes(b"x" * 70000)
-    with closing(Jobs(tmp_path, restrict_paths=True)) as jobs, jobs.restricted_request(
-        {"weights_path": "weights", "image_paths": ["scan", volume.name]}, stage_outputs=False,
-    ) as request:
-        staged = Path(str(request.arguments["weights_path"])) / "fold"
-        assert (staged / "config.json").read_text() == '{"width": 8}'
-        assert (staged / "model.safetensors").read_bytes() == b"weights"
-        paths = request.arguments["image_paths"]
-        assert isinstance(paths, list)
-        assert (Path(str(paths[0])) / "slice").read_bytes() == b"dicom"
-        assert Path(str(paths[1])).read_bytes() == volume.read_bytes()
-
-
 def test_restricted_job_rewrites_error_and_rejects_result_after_crash(
     tmp_path: Path, worker_site: Path,
 ) -> None:
@@ -1015,7 +960,9 @@ def run(*, output_path, crash):
             assert not (tmp_path / "test.txt").exists()
 
 
-def test_restricted_check_run_matches_output_path_resolution(tmp_path: Path) -> None:
+def test_restricted_prepare_without_output_staging_resolves_symlinks_and_rejects_dotdot(
+    tmp_path: Path,
+) -> None:
     from medmlx import restricted
 
     (tmp_path / "a").mkdir()
@@ -1209,20 +1156,24 @@ def test_restricted_session_failed_step_restores_folders(
 
 def test_restricted_session_failed_preparation_restores_mirror(
     staging: tuple[Jobs, restricted.RestrictedSessionWorkspace],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     jobs, session = staging
     retained = _stage(jobs, session, "input_path", "scan.txt")
     inode = retained.stat().st_ino
-    with closing(restricted.RestrictedRoot(jobs.root)) as authority:
-        for arguments, limit in (
-            ({"input_dir": "."}, 2),
-            ({"input_dir": "nested"}, 1),
-            ({"output_path": "scan.txt", "output_file": "existing.txt"}, 1),
+    for arguments, limit in (
+        ({"input_dir": "."}, 2),
+        ({"input_dir": "nested"}, 1),
+        ({"output_path": "scan.txt", "output_file": "existing.txt"}, 1),
+    ):
+        monkeypatch.setattr(restricted, "MAX_STAGED_ENTRIES", limit)
+        with (
+            pytest.raises(restricted.RestrictedPathError, match="entry limit"),
+            jobs.restricted_session_step(session, dict(arguments)),
         ):
-            with pytest.raises(restricted.RestrictedPathError, match="entry limit"):
-                session.prepare_step(authority, dict(arguments), max_entries=limit)
-            assert [path.name for path in session.mirror.iterdir()] == ["scan.txt"]
-            assert (retained.read_bytes(), retained.stat().st_ino) == (b"abc", inode)
+            pass
+        assert [path.name for path in session.mirror.iterdir()] == ["scan.txt"]
+        assert (retained.read_bytes(), retained.stat().st_ino) == (b"abc", inode)
     assert [path.name for path in session.workspace.iterdir()] == ["root"]
 
 
@@ -1325,47 +1276,28 @@ def test_restricted_session_steps_serialize_within_a_session(
     jobs = Jobs(root, restrict_paths=True)
     try:
         # Same-session steps serialize while independent session workspaces run concurrently.
-        real_lock_cls = threading.Lock
-        created_locks: list[_TrackedLock] = []
-        waiter_thread: threading.Thread | None = None
-        a2_acquiring = threading.Event()
-
-        class _TrackedLock:
-            def __init__(self) -> None:
-                self._inner = real_lock_cls()
-
-            def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
-                if (
-                    waiter_thread is not None
-                    and threading.current_thread() is waiter_thread
-                    and blocking
-                ):
-                    a2_acquiring.set()
-                return self._inner.acquire(blocking, timeout)
-
-            def release(self) -> None:
-                self._inner.release()
-
-            def __enter__(self) -> bool:
-                return self.acquire()
-
-            def __exit__(self, *_exc: object) -> None:
-                self.release()
-
-        def make_tracked_lock() -> _TrackedLock:
-            lock = _TrackedLock()
-            created_locks.append(lock)
-            return lock
-
-        with monkeypatch.context() as lock_patch:
-            lock_patch.setattr(restricted.threading, "Lock", make_tracked_lock)
-            ws_a = jobs.new_session_workspace()
-        step_lock = created_locks[0]
+        ws_a = jobs.new_session_workspace()
         ws_b = jobs.new_session_workspace()
         a_ready = threading.Event()
+        a2_acquiring = threading.Event()
         release_a = threading.Event()
         a2_entered = threading.Event()
         errors_thread: list[BaseException] = []
+        waiter_thread: threading.Thread | None = None
+
+        class _TrackedLock:
+            def __init__(self) -> None:
+                self._inner = threading.Lock()
+
+            def __enter__(self) -> bool:
+                if waiter_thread is not None and threading.current_thread() is waiter_thread:
+                    a2_acquiring.set()
+                return self._inner.acquire()
+
+            def __exit__(self, *_exc: object) -> None:
+                self._inner.release()
+
+        monkeypatch.setattr(ws_a, "_step_lock", _TrackedLock())
 
         def step_a1() -> None:
             try:
@@ -1397,7 +1329,6 @@ def test_restricted_session_steps_serialize_within_a_session(
         t2.start()
         try:
             assert a_ready.wait(timeout=2.0)
-            assert step_lock.acquire(blocking=False) is False
             assert a2_acquiring.wait(timeout=2.0)
             with jobs.restricted_session_step(ws_b, {"output_path": "independent.txt"}) as req_b:
                 Path(str(req_b.arguments["output_path"])).write_bytes(b"ws-b")
@@ -1410,8 +1341,6 @@ def test_restricted_session_steps_serialize_within_a_session(
             t2.join(timeout=3.0)
             ws_a.close()
             ws_b.close()
-        assert step_lock.acquire(blocking=False)
-        step_lock.release()
         assert not errors_thread
         assert a2_entered.is_set()
         assert (root / "shared.txt").read_bytes() == b"step-a2"

@@ -282,10 +282,14 @@ def test_orientation_and_inverse_match_monai(
 
 
 @pytest.mark.parametrize(
-    "bounds", [(-175.0, 250.0, 0.0, 1.0), (-963.8247715525971, 1053.678477684517, 0.0, 1.0),
-               (-1000.0, 1000.0, -1.0, 2.0), (40.0, 40.0, 0.5, 1.0)]
+    ("bounds", "shape"),
+    [
+        ((-175.0, 250.0, 0.0, 1.0), (6, 7, 8)),
+        ((-1000.0, 1000.0, -1.0, 2.0), (6, 7, 8)),
+        ((40.0, 40.0, 0.5, 1.0), (6, 7, 8)),
+        ((-963.8247715525971, 1053.678477684517, 0.0, 1.0), (193, 173, 65)),
+    ],
 )
-@pytest.mark.parametrize("shape", [(6, 7, 8), (193, 173, 65)])
 def test_scale_intensity_range_matches_monai(
     monai: _Monai, bounds: tuple[float, float, float, float], shape: tuple[int, int, int]
 ) -> None:
@@ -405,7 +409,9 @@ def test_header_correction_matches_monai(monai: _Monai, version: int, case: str)
 
 
 def test_unsupported_inputs_raise() -> None:
-    data = _image((4, 5, 6))
+    data = np.zeros((2, 4, 5, 6), dtype=np.float32)
+    with pytest.raises(InvalidInputError):
+        transforms.spacing_grid(np.eye(4), (4, 4, 4), ())
     with pytest.raises(InvalidInputError):
         wrong = cast(Float32Array, data.astype(np.float64))
         transforms.spatial_resample(wrong, np.eye(4), np.eye(4) * 2, (4, 5, 6))
@@ -413,6 +419,32 @@ def test_unsupported_inputs_raise() -> None:
         transforms.spacing(data, np.eye(4), (2.0,), mode=cast(transforms.Mode, "bicubic"))
     with pytest.raises(InvalidInputError):
         transforms.orient(data, np.eye(4), "RAR")
+
+
+def test_metal_resample_softmax_argmax_matches_cpu_oracle() -> None:
+    from medmlx_core.metal_resample import bundle_resample
+
+    rng = np.random.default_rng(17)
+    channels, shape = 4, (5, 6, 6)
+    data = rng.standard_normal((channels, *shape)).astype(np.float32)
+    winners = rng.integers(0, channels, size=shape)
+    zz, yy, xx = np.meshgrid(
+        np.arange(shape[0]), np.arange(shape[1]), np.arange(shape[2]), indexing="ij"
+    )
+    data[winners, zz, yy, xx] += 8.0
+    src = np.diag([1.5, 1.5, 2.0, 1.0])
+    dst, out_shape = transforms.spacing_grid(src, shape, (1.2, 1.2, 1.5))
+    gpu_out, _ = bundle_resample(
+        data, src, dst, out_shape, arithmetic="paired", argmax=True, softmax=_probabilities
+    )
+    plan = transforms.resample_plan(src, dst, shape, out_shape, arithmetic="paired")
+    assert plan is not None
+    cpu_out = np.full((1, *out_shape), np.nan, dtype=np.float32)
+    coords = plan.axis_indices() if plan.separable else None
+    transforms.resolve_sample_rounding(
+        cpu_out, data, plan, coords, (0, 0, 0), "bilinear", True, _probabilities
+    )
+    np.testing.assert_array_equal(gpu_out, cpu_out)
 
 
 def _probabilities(values: Float32Array, _: npt.NDArray[np.int64]) -> Float32Array:

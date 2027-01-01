@@ -874,7 +874,7 @@ class RestrictedRoot:
     def prepare(
         self, arguments: dict[str, JsonValue], workspace: Path, *, stage_outputs: bool = True,
         exclusive_outputs: bool = False,
-        max_bytes: int | None = None, max_entries: int = MAX_STAGED_ENTRIES,
+        max_entries: int | None = None,
         flat_inputs: bool = False,
         publish_gate: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> RestrictedRequest:
@@ -888,7 +888,6 @@ class RestrictedRoot:
             mirror,
             stage_outputs=stage_outputs,
             exclusive_outputs=exclusive_outputs,
-            max_bytes=max_bytes,
             max_entries=max_entries,
             flat_inputs=flat_inputs,
             publish_gate=publish_gate,
@@ -896,7 +895,6 @@ class RestrictedRoot:
 
     def prepare_session_step(
         self, arguments: dict[str, JsonValue], step: _SessionStep, *,
-        max_bytes: int | None = None, max_entries: int = MAX_STAGED_ENTRIES,
         flat_inputs: bool = False,
         publish_gate: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> RestrictedRequest:
@@ -905,8 +903,6 @@ class RestrictedRoot:
             arguments,
             step.mirror.parent,
             step.mirror,
-            max_bytes=max_bytes,
-            max_entries=max_entries,
             flat_inputs=flat_inputs,
             publish_gate=publish_gate,
             step=step,
@@ -920,8 +916,7 @@ class RestrictedRoot:
         *,
         stage_outputs: bool = True,
         exclusive_outputs: bool = False,
-        max_bytes: int | None = None,
-        max_entries: int = MAX_STAGED_ENTRIES,
+        max_entries: int | None = None,
         flat_inputs: bool = False,
         publish_gate: Callable[[], AbstractContextManager[object]] | None = None,
         step: _SessionStep | None = None,
@@ -929,7 +924,8 @@ class RestrictedRoot:
         if self._descriptor < 0:
             raise RuntimeError("Restricted root is closed")
         budget = _CopyBudget(
-            staging_bytes(workspace) if max_bytes is None else max_bytes, max_entries,
+            staging_bytes(workspace),
+            MAX_STAGED_ENTRIES if max_entries is None else max_entries,
         )
         occurrences: list[_Occurrence] = []
 
@@ -1814,8 +1810,6 @@ class RestrictedSessionWorkspace:
         arguments: dict[str, JsonValue],
         *,
         publish_gate: Callable[[], AbstractContextManager[object]] | None = None,
-        max_bytes: int | None = None,
-        max_entries: int = MAX_STAGED_ENTRIES,
     ) -> RestrictedRequest:
         """Stage one interactive session step, reusing unchanged regular input files."""
         with self._state_lock:
@@ -1827,7 +1821,7 @@ class RestrictedSessionWorkspace:
                 )
         return root.prepare_session_step(
             arguments, _SessionStep(self), flat_inputs="input_dir" in arguments,
-            publish_gate=publish_gate, max_bytes=max_bytes, max_entries=max_entries,
+            publish_gate=publish_gate,
         )
 
     def close(self) -> None:

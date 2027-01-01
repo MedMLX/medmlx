@@ -29,12 +29,10 @@ def _discover_declaration(
     )
     add_distribution(tmp_path, model_id, f"[medmlx.models]\n{model_id} = {module_name}:MODEL\n")
     monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
-    registry.clear_cache()
     try:
         return registry.discover()
     finally:
         sys.modules.pop(module_name, None)
-        registry.clear_cache()
 
 
 @pytest.mark.parametrize("peak", [float("nan"), float("inf"), float("-inf"), -0.1, 0.0])
@@ -125,14 +123,14 @@ def test_outputs_reject_1d_and_nonfinite_zoom_and_range(tmp_path: Path) -> None:
     img_nan.to_filename(pnan)
     assert outputs.summarize_output(pnan, root=tmp_path)["value_range"] is None
 
-    pzero = tmp_path / "zero_zoom.nii"
+    pbad = tmp_path / "nan_zoom.nii"
     raw = bytearray(pnan.read_bytes())
     struct.pack_into("<f", raw, 88, float("nan"))  # pixdim[3], the slice spacing
-    pzero.write_bytes(raw)
+    pbad.write_bytes(raw)
     with pytest.raises(ValueError, match="zoom"):
-        outputs.summarize_output(pzero, root=tmp_path)
+        outputs.summarize_output(pbad, root=tmp_path)
     with pytest.raises(ValueError, match="zoom"):
-        api.preview_output(pzero, root=tmp_path)
+        api.preview_output(pbad, root=tmp_path)
 
 
 def test_corrupt_response_json_marks_job_failed(

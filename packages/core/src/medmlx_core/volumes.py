@@ -60,7 +60,6 @@ _NIFTI2_MAGIC = b"n+2\x00\r\n\x1a\n"
 # Format safeguards against malformed or hostile headers. Decoded size is
 # admitted against ``medmlx_core.budget``, which scales with host memory.
 MAX_NIFTI_AXIS = 32767
-_MAX_NIFTI_AXIS = MAX_NIFTI_AXIS
 _MAX_NIFTI_HEADER_BYTES = 16 << 20
 _MAX_NIFTI_COMPRESSION_RATIO = 2048
 # Strict readers compare coded qform and sform rows to about this tolerance.
@@ -574,9 +573,9 @@ def _validate_nifti_size(
 ) -> int:
     """Bound header-declared parser work; return the decoded peak in bytes."""
     spatial_shape = shape[:3]
-    if max(spatial_shape) > _MAX_NIFTI_AXIS:
+    if max(spatial_shape) > MAX_NIFTI_AXIS:
         raise InvalidInputError(
-            f"{role} axis length exceeds {_MAX_NIFTI_AXIS}; got shape {shape}"
+            f"{role} axis length exceeds {MAX_NIFTI_AXIS}; got shape {shape}"
         )
     voxel_count = prod(spatial_shape)
     stored_bytes = voxel_count * stored_dtype.itemsize

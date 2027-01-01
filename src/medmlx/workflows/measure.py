@@ -232,7 +232,6 @@ def validate_arguments(
     per_component: bool = False,
     preview: bool = True,
     mode: Literal["standard", "fast", "coarse"] | None = None,
-    _preparation: dict[str, JsonValue] | None = None,
 ) -> registry.ProviderCall | None:
     """Return the selected segmentation call, or None for an existing mask."""
     arguments = _MeasureArguments(
@@ -244,7 +243,7 @@ def validate_arguments(
         psa=psa, height_cm=height_cm,
         per_component=per_component, preview=preview, mode=mode,
     )
-    _, call = _validate_arguments(arguments, _preparation)
+    _, call = _validate_arguments(arguments, None)
     return call
 
 

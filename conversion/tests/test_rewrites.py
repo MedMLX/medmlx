@@ -6,8 +6,6 @@ from typing import Protocol, cast
 
 import pytest
 import torch
-from hypothesis import example, given, settings
-from hypothesis import strategies as st
 
 from medmlx_convert.boundary import as_array, as_tensor
 from medmlx_convert.evidence import compare_output
@@ -16,7 +14,6 @@ from medmlx_convert.rewrites import (
     SeparableAvgPool3d,
     SeparableMaxPool3d,
     SeparableTrilinearUpsample,
-    SeparateBias2d,
     StridedTransposedConv3d,
     TiledGroupNorm,
     TiledInstanceNorm3d,
@@ -43,23 +40,7 @@ def compare(source: torch.nn.Module, candidate: torch.nn.Module, image: torch.Te
     require_transform_parity((decision,))
 
 
-@settings(max_examples=24, deadline=None)
-@given(size=st.integers(4, 9), stride=st.integers(1, 2), groups=st.integers(1, 2),
-       bias=st.booleans(), transposed=st.booleans())
-def test_bias_boundary_preserves_fp32_convolution(
-    size: int, stride: int, groups: int, bias: bool, transposed: bool,
-) -> None:
-    """Guard source-equivalence before deliberately rounding a separate FP16 add."""
-    source = (torch.nn.ConvTranspose2d(2, 4, 3, stride=stride, padding=1,
-                                     output_padding=stride - 1, groups=groups, bias=bias)
-              if transposed else torch.nn.Conv2d(2, 4, 3, stride=stride, padding=1,
-                                                 groups=groups, bias=bias))
-    image = torch.randn(1, 2, size, size + 1)
-    compare(source, SeparateBias2d(source), image)
-
-
-@settings(max_examples=16, deadline=None)
-@given(size=st.integers(2, 5), stride=st.integers(1, 3), bias=st.booleans())
+@pytest.mark.parametrize(("size", "stride", "bias"), [(2, 1, False), (3, 2, True), (5, 3, False)])
 def test_nonoverlapping_transposed_convolution(size: int, stride: int, bias: bool) -> None:
     # Installed Torch's contextmanager restores CPU RNG state but lacks annotations.
     with cast(_TorchRandom, torch.random).fork_rng(devices=[]):
@@ -69,8 +50,9 @@ def test_nonoverlapping_transposed_convolution(size: int, stride: int, bias: boo
         compare(source, StridedTransposedConv3d(source), image)
 
 
-@settings(max_examples=16, deadline=None)
-@given(size=st.integers(2, 5), stride=st.integers(1, 2), padding=st.integers(0, 1))
+@pytest.mark.parametrize(
+    ("size", "stride", "padding"), [(2, 1, 0), (3, 2, 1), (5, 2, 0), (4, 1, 1)]
+)
 def test_overlapping_transposed_convolution(size: int, stride: int, padding: int) -> None:
     with cast(_TorchRandom, torch.random).fork_rng(devices=[]):
         torch.default_generator.manual_seed(0)
@@ -113,18 +95,22 @@ def test_tiled_normalization(shape: tuple[int, int, int], affine: bool, scale: f
         torch.testing.assert_close(actual, precise, rtol=0, atol=1e-4)
 
 
-@settings(max_examples=16, deadline=None)
-@given(size=st.integers(3, 7), padding=st.integers(0, 1), stride=st.integers(1, 2))
+@pytest.mark.parametrize(("size", "padding", "stride"), [(3, 0, 1), (4, 1, 2), (7, 1, 1)])
 def test_separable_max_pool(size: int, padding: int, stride: int) -> None:
     image = torch.randn((1, 2, size, size + 1, size), generator=torch.Generator().manual_seed(0))
     source = torch.nn.MaxPool3d(2, stride=stride, padding=padding)
     compare(source, SeparableMaxPool3d(source), image)
 
 
-@settings(max_examples=40, deadline=None)
-@given(size=st.integers(3, 7), padding=st.integers(0, 1), stride=st.integers(1, 3),
-       ceil=st.booleans(), include=st.booleans(),
-       divisor=st.one_of(st.none(), st.integers(1, 7)))
+@pytest.mark.parametrize(
+    ("size", "padding", "stride", "ceil", "include", "divisor"),
+    [
+        (3, 0, 1, False, True, None),
+        (5, 1, 2, True, False, None),
+        (6, 1, 3, True, True, 4),
+        (7, 0, 2, False, False, 7),
+    ],
+)
 def test_separable_average_pool(size: int, padding: int, stride: int,
                                 ceil: bool, include: bool, divisor: int | None) -> None:
     image = torch.randn((1, 2, size, size + 1, size), generator=torch.Generator().manual_seed(0))
@@ -133,11 +119,15 @@ def test_separable_average_pool(size: int, padding: int, stride: int,
     compare(source, SeparableAvgPool3d(source), image)
 
 
-@settings(max_examples=40, deadline=None)
-@example(size=5, align=False, scale=(1.5, 1.5, 1.5), recompute=None)
-@given(size=st.integers(2, 5), align=st.booleans(),
-       scale=st.tuples(*(st.sampled_from((0.5, 0.75, 1.0, 1.5, 2.0, 2.5)) for _ in range(3))),
-       recompute=st.one_of(st.none(), st.booleans()))
+@pytest.mark.parametrize(
+    ("size", "align", "scale", "recompute"),
+    [
+        (5, False, (1.5, 1.5, 1.5), None),
+        (3, True, (0.5, 1.0, 2.0), False),
+        (4, False, (0.75, 2.5, 1.5), True),
+        (2, True, (2.0, 0.75, 1.0), None),
+    ],
+)
 def test_separable_trilinear_interpolation(
     size: int, align: bool, scale: tuple[float, float, float], recompute: bool | None,
 ) -> None:

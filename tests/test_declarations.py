@@ -174,7 +174,6 @@ def test_curation_metadata_and_broken_providers(model_site: Path) -> None:
         "bad-replacement = fakemlx:BAD_REPLACEMENT\n"
         "nnunet-broken-provider = missing_provider_module:MODEL\n",
     )
-    registry.clear_cache()
     spec = registry.get_model("curated-primary")
     assert spec.effective_superseded_by() == "threshold"
 
@@ -235,7 +234,6 @@ def test_get_model_and_discover_agree_across_aliases_and_collisions(
         "dup-model = fakemlx:DUP_A\nlegacy-name = fakemlx:DUP_B\n",
     )
     # Two entry points declaring one id serve neither, even before full discovery ran.
-    registry.clear_cache()
     with pytest.raises(LookupError, match="declared more than once"):
         registry.get_model("dup-model")
     disc = registry.discover()
@@ -282,7 +280,6 @@ def test_system_exit_declaration_is_isolated_in_single_probe(
         "[medmlx.models]\nexit-import = exit_import:MODEL\nexit-callable = exit_callable:model\n",
     )
     counts = _count_probe_runs(monkeypatch)
-    registry.clear_cache()
     discovery = registry.discover()
     assert counts[0] == 1
     assert {"threshold", "sleeper"} <= set(discovery.models)
@@ -310,7 +307,6 @@ def test_os_exit_declaration_is_isolated_without_importing_in_parent(model_site:
     add_distribution(
         model_site, "good-extra-mlx", "[medmlx.models]\ngood-extra = good_extra:MODEL\n",
     )
-    registry.clear_cache()
     discovery = registry.discover()
     assert {"threshold", "sleeper", "good-extra"} <= set(discovery.models)
     errors = {row["entry_point"]: row["error"] for row in discovery.errors}
@@ -332,7 +328,6 @@ def test_bisection_preserves_duplicate_id_conflicts(model_site: Path) -> None:
     add_distribution(model_site, "a-dup", "[medmlx.models]\ndup-a = dup_a:MODEL\n")
     add_distribution(model_site, "b-crash", "[medmlx.models]\ncrash-mid = crash_mid:MODEL\n")
     add_distribution(model_site, "z-dup", "[medmlx.models]\ndup-b = dup_b:MODEL\n")
-    registry.clear_cache()
     discovery = registry.discover()
     assert "dup-model" not in discovery.models
     assert "threshold" in discovery.models
@@ -351,7 +346,6 @@ def test_cache_key_ignores_unrelated_directories_and_invalidates_on_entry_point_
         'TWO = {"id": "added-two", "label": "Two", "task": "workflow", "run": "fakemlx:sleep"}\n'
     )
     counts = _count_probe_runs(monkeypatch)
-    registry.clear_cache()
 
     first = registry.discover()
     assert counts[0] == 1
@@ -388,7 +382,3 @@ def test_cache_key_ignores_unrelated_directories_and_invalidates_on_entry_point_
     assert counts[0] == 4
     assert "future" not in fourth.models
     assert "added-two" in fourth.models
-
-    registry.clear_cache()
-    registry.discover()
-    assert counts[0] == 5

@@ -61,6 +61,7 @@ def test_kits23_sparse_labels_survive_measurement_and_seg_export(
     assert report["summary"]["total_cyst_volume_ml"] == 1
     assert report["summary"]["left_kidney_ml"] is None
     assert report["summary"]["right_kidney_ml"] is None
+    assert report["source"]["image_path"] == ct.resolve().as_posix()
     assert report["source"]["series_uid"] == report["source"]["seg_series_uid"] == "1.2.1.1"
     saved = cast(nib.Nifti1Image, nib.load(report["source"]["mask_path"]))
     np.testing.assert_array_equal(saved.affine, np.diag([-1, -1, 1, 1]))

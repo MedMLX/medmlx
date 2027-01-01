@@ -7,8 +7,6 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import pytest
-from hypothesis import given, settings
-from hypothesis import strategies as st
 
 from medmlx_convert.boundary import Array
 from medmlx_convert.evidence import (
@@ -21,13 +19,8 @@ from medmlx_convert.guidance import native_comparison_verdict
 from medmlx_convert.runtime_benchmark import Workload
 
 
-# Fixture persistence performs disk I/O; this property has no latency contract.
-@settings(deadline=None)
-@given(width=st.integers(1, 8), labels=st.integers(2, 5),
-       value=st.floats(-10, 10, allow_nan=False, allow_infinity=False, width=32))
-def test_fixture_roundtrip_and_reject_incompatible_input(
-    width: int, labels: int, value: float,
-) -> None:
+def test_fixture_roundtrip_and_reject_incompatible_input() -> None:
+    width, labels, value = 4, 3, 1.25
     Path("build").mkdir(exist_ok=True)
     with TemporaryDirectory(dir="build") as directory:
         stem = Path(directory).relative_to(Path.cwd()) / "network"

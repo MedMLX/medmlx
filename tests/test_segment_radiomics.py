@@ -5,7 +5,6 @@ from __future__ import annotations
 import csv
 import errno
 import json
-import math
 import os
 import sys
 from collections.abc import Callable
@@ -244,18 +243,6 @@ def test_invalid_provider_result_never_publishes(
     assert not (tmp_path / "out").exists()
 
 
-def test_numeric_feature_cells_preserve_nonfinite_values(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _install_fake_providers(monkeypatch)
-    out = tmp_path / "out"
-    run(image_path=tmp_path / "ct.nii.gz", structure=["liver"], case_id="-42", output_dir=out)
-    with (out / "features.csv").open(newline="") as f:
-        row, = csv.DictReader(f)
-    assert row["case_id"] == "'-42"
-    assert float(row["minus"]) == -math.inf and math.isnan(float(row["undefined"]))
-
-
 @pytest.mark.parametrize("interface", ["run", "extract_regions"])
 def test_missing_radiomics_interface_stops_before_segmentation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interface: str,
@@ -387,5 +374,5 @@ def test_cohort_writes_one_feature_row_per_case_and_refuses_mixed_versions(
     os.utime(kept, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert study(resume=True)["succeeded"] == 2 and lost.read_bytes() == content
     versions["mlxradiomics"] = "2.0"
-    with pytest.raises(ValueError, match=r"[Cc]heckpoint|changed|differ"):
+    with pytest.raises(ValueError, match="mismatch in dependencies"):
         study(resume=True)

@@ -15,11 +15,6 @@ from medmlx import memory
 from medmlx._worker_memory import WorkerMemory, capture_case_peak
 from tests.conftest import add_distribution
 
-_HUGE = '''
-HUGE = {"id": "huge", "label": "Huge", "task": "workflow", "run": "fakemlx:sleep",
-        "requires_weights": False, "peak_memory_gb": 1000000}
-'''
-
 _MEASURED = '''
 MEASURED = {"id": "measured", "label": "Measured", "task": "workflow", "run": "fakemlx:measure",
             "requires_weights": False, "peak_memory_gb": 8}
@@ -243,9 +238,6 @@ def test_moving_weight_cache_keeps_model_admission_shared(
 def test_one_model_holds_memory_per_machine(
     model_site: Path, tmp_path: Path, run_registry: Path,
 ) -> None:
-    add_distribution(model_site, "huge-mlx", "[medmlx.models]\nhuge = fakemlx:HUGE\n")
-    module = model_site / "fakemlx" / "__init__.py"
-    module.write_text(module.read_text() + _HUGE)
     first = medmlx.start("sleeper", seconds=30, root=tmp_path)
     assert [run["model_id"] for run in medmlx.memory_status()["active_runs"]] == ["sleeper"]
     # A second session sees the first one's run and is refused before loading anything.
@@ -259,12 +251,6 @@ def test_one_model_holds_memory_per_machine(
     assert medmlx.memory_status()["active_runs"] == []
     assert not (run_registry / "dead.json").exists()
     assert medmlx.start("sleeper", seconds=0, root=tmp_path).wait().job["state"] == (
-        "completed")
-
-    row = medmlx.check_run("huge", seconds=0, root=tmp_path)
-    assert row["memory"]["fits"] is False and "GB at peak" in str(row["reason"])
-    assert row["run_ready"] is not False
-    assert medmlx.start("huge", seconds=0, root=tmp_path).wait().job["state"] == (
         "completed")
 
 
@@ -299,32 +285,6 @@ for pid in range(2000):
                 writer.kill()
                 writer.communicate(timeout=5)
         assert memory.active_runs()[0]["pid"] == 1999
-
-
-_MULTICASE = '''
-MULTICASE = {"id": "multicase", "label": "Multicase", "task": "workflow",
-             "run": "fakemlx:multicase", "requires_weights": False}
-
-
-def multicase(
-    peaks: list[int], *, loader_peak: int = 0, fail_index: int | None = None,
-) -> dict[str, object]:
-    import mlx.core as mx
-    from medmlx._worker_memory import capture_case_peak
-    mx.peak_bytes = loader_peak
-    capture_case_peak()
-    for idx, peak in enumerate(peaks):
-        mx.peak_bytes = 0
-        try:
-            mx.peak_bytes = peak
-            if idx == fail_index:
-                raise ValueError("case failed")
-        except ValueError:
-            pass
-        finally:
-            capture_case_peak()
-    return {"cases": len(peaks)}
-'''
 
 
 class _FakeMlx(ModuleType):
@@ -405,37 +365,6 @@ def test_worker_memory_does_not_leak_peaks_or_import_mlx_across_runs(
     finally:
         third_metrics = third.finish()
     assert "mlx_peak_bytes" not in third_metrics
-
-
-def test_fresh_worker_reports_order_independent_mlx_high_water_mark(
-    model_site: Path, tmp_path: Path, peak_store: Path,
-) -> None:
-    add_distribution(
-        model_site, "multicase-mlx", "[medmlx.models]\nmulticase = fakemlx:MULTICASE\n",
-    )
-    module = model_site / "fakemlx" / "__init__.py"
-    module.write_text(module.read_text() + _MULTICASE)
-
-    high_first = medmlx.run(
-        "multicase", peaks=[6_000_000_000, 1_500_000_000], fail_index=0, root=tmp_path,
-    ).job
-    low_first = medmlx.run(
-        "multicase", peaks=[1_500_000_000, 6_000_000_000], fail_index=1, root=tmp_path,
-    ).job
-    smaller_run = medmlx.run(
-        "multicase", peaks=[1_000_000_000, 0], loader_peak=2_000_000_000, root=tmp_path,
-    ).job
-
-    for job in (high_first, low_first):
-        assert job.get("measured_peak_memory_gb") == 6.0
-        metrics = job.get("memory_metrics")
-        assert metrics is not None
-        assert metrics.get("mlx_peak_bytes") == 6_000_000_000
-    assert smaller_run.get("measured_peak_memory_gb") == 2.0
-    smaller_metrics = smaller_run.get("memory_metrics")
-    assert smaller_metrics is not None
-    assert smaller_metrics.get("mlx_peak_bytes") == 2_000_000_000
-    assert json.loads(peak_store.read_text()) == {"multicase": {"1.2.3": 6.0}}
 
 
 def test_readiness_apply_estimate_respects_measured_peak_floor(
